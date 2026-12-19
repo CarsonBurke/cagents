@@ -298,9 +298,7 @@ fn restore_managed(
         pane,
         managed: true,
     };
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
+    host.execution_startups()
         .insert(agent.id, (successor, context.clone()));
     let response = start_publishing(
         host,
@@ -319,10 +317,7 @@ fn restore_managed(
     .and_then(|started| started.into_response(host));
     match response {
         Ok(_) => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .execution_startups
-                .remove(&agent.id);
+            host.execution_startups().remove(&agent.id);
             if let Err(error) = opened.started(&reconnect.registry) {
                 tracing::warn!(agent = %agent.id, %error, "The agent's directory was not recorded");
             }
@@ -348,6 +343,10 @@ pub(super) struct Reconnect {
 }
 
 impl Reconnect {
+    pub(super) fn previous_id(&self) -> TerminalId {
+        self.previous.id
+    }
+
     pub(super) fn parked_previous(&self) -> Option<&Session> {
         self.parked.as_ref().map(|_| &self.previous)
     }
@@ -445,13 +444,7 @@ pub(in crate::host) fn reconcile_startup(
     registry: &SharedRegistry,
     agent: AgentId,
 ) -> Result<(), String> {
-    let startup = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .get(&agent)
-        .cloned();
-    let Some((source, context)) = startup else {
+    let Some((source, context)) = host.execution_startups().get(&agent) else {
         return Ok(());
     };
     if context.reconcile_cleanup()? == LaunchOutcome::Uncertain {
@@ -461,9 +454,6 @@ pub(in crate::host) fn reconcile_startup(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .retire_agent_authority(&source)?;
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .remove(&agent);
+    host.execution_startups().remove(&agent);
     Ok(())
 }

@@ -529,10 +529,11 @@ fn the_archive_is_the_installed_tree_in_release_layout_without_local_markers() {
     );
 }
 
-/// The installer's own archive checks, taken from the install.sh this build
-/// sends, so a change on either side fails here rather than on a device.
-#[test]
-fn the_installer_accepts_the_archive() {
+/// What install.sh's archive checks say of the tree `pack` writes for an
+/// installed build holding `files`: its refusal, if any. The checks are
+/// taken from the install.sh this build sends, so a change on either side
+/// fails here rather than on a device.
+fn installer_refusal(files: &[(&str, u32)]) -> Option<String> {
     let root = tempfile::tempdir().unwrap();
     for (path, mode) in [
         ("bin/cagents", 0o755),
@@ -553,11 +554,14 @@ fn the_installer_accepts_the_archive() {
         ("share/metainfo/dev.cagents.Cagents.metainfo.xml", 0o644),
         ("share/doc/cagents/LICENSE", 0o644),
         (STAGED_MARKER, 0o644),
-    ] {
+    ]
+    .iter()
+    .chain(files)
+    {
         let path = root.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "x").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
     }
     let top = "cagents-0.2.4+local.new";
     let archive = root.path().join("cagents.tar.gz");
@@ -608,11 +612,47 @@ validate_version_members "$4" 0 < "$2"
         .arg(top)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "install.sh would refuse the archive: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn the_installer_accepts_the_archive() {
+    assert_eq!(installer_refusal(&[]), None);
+}
+
+/// An installed build that carries the CEF browser host packs its runtime
+/// beside it, and the installer takes that tree only whole.
+#[test]
+fn the_installer_accepts_the_browser_runtime_only_whole() {
+    let browser = [
+        ("bin/browser/cagents-browser", 0o755),
+        ("bin/browser/libcef.so", 0o644),
+        ("bin/browser/libvk_swiftshader.so", 0o644),
+        ("bin/browser/vk_swiftshader_icd.json", 0o644),
+        ("bin/browser/icudtl.dat", 0o644),
+        ("bin/browser/v8_context_snapshot.bin", 0o644),
+        ("bin/browser/resources.pak", 0o644),
+        ("bin/browser/chrome_100_percent.pak", 0o644),
+        ("bin/browser/chrome_200_percent.pak", 0o644),
+        ("bin/browser/locales/en-US.pak", 0o644),
+        ("bin/browser/locales/de.pak", 0o644),
+        ("share/doc/cagents/CEF-CREDITS.html", 0o644),
+    ];
+    assert_eq!(installer_refusal(&browser), None);
+    for missing in [
+        "bin/browser/libcef.so",
+        "share/doc/cagents/CEF-CREDITS.html",
+    ] {
+        let incomplete = browser
+            .iter()
+            .copied()
+            .filter(|(path, _)| *path != missing)
+            .collect::<Vec<_>>();
+        assert!(
+            installer_refusal(&incomplete).is_some(),
+            "install.sh took a browser runtime without {missing}"
+        );
+    }
 }
 
 #[test]
@@ -627,6 +667,33 @@ fn glibc_requirements_come_from_an_executables_version_needs() {
     assert!(glibc_versions(script.path()).unwrap().is_empty());
     assert_eq!(parse_version("2.41"), Some(vec![2, 41]));
     assert!(vec![2, 9] < vec![2, 41]);
+}
+
+/// A library in the browser host's runtime counts toward what the device
+/// must run, as the executables beside it do.
+#[test]
+fn glibc_requirements_include_the_browser_runtime() {
+    // Beside this test executable, so a hard link stands in for libcef.
+    let executable = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+    let browser = root.path().join("bin/browser");
+    fs::create_dir_all(&browser).unwrap();
+    fs::write(root.path().join("bin/cagents"), "#!/bin/sh\n").unwrap();
+    let local = Local {
+        version: "0.2.4".into(),
+        root: root.path().to_owned(),
+    };
+    assert_eq!(local.required_glibc().unwrap(), None);
+    fs::hard_link(&executable, browser.join("libcef.so")).unwrap();
+    let (version, file) = local.required_glibc().unwrap().unwrap();
+    assert_eq!(file, "browser/libcef.so");
+    assert_eq!(
+        Some(version),
+        glibc_versions(&browser.join("libcef.so"))
+            .unwrap()
+            .into_iter()
+            .max()
+    );
 }
 
 #[test]

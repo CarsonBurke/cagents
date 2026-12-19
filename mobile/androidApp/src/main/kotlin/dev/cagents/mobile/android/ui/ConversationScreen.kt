@@ -1,10 +1,8 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,13 +25,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
-import androidx.compose.material.icons.outlined.ChecklistRtl
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -46,20 +41,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,26 +59,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.data.Draft
-import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.SettledRequest
-import dev.cagents.mobile.client.TranscriptRow
+import dev.cagents.mobile.client.TimelineMemo
+import dev.cagents.mobile.client.TimelineRow
+import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
@@ -97,11 +82,8 @@ import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
-import dev.cagents.mobile.protocol.ImageAttachment
-import dev.cagents.mobile.protocol.PlanStatus
-import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import kotlin.time.TimeMark
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -159,7 +141,6 @@ fun ConversationScreen(
 
     val state = conversation?.state ?: ConversationState()
     val title = state.title ?: view.listedName?.text ?: "Conversation"
-    val providerLabel = view.providerBeside(state.title)
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
@@ -177,62 +158,17 @@ fun ConversationScreen(
         snackbarHost = { if (inChannel?.shown != false) SnackbarHost(snackbar) },
         topBar = {
             Column(Modifier.onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
-                if (inChannel != null) {
-                    if (conversation?.loaded == true) {
-                        ConversationStatus(
-                            title = inChannel.title?.let { state.title ?: it },
-                            state = state,
-                            providerLabel = view.providerLabel,
-                            worktree = inChannel.worktree,
-                            live = live,
-                            onSettings = { watch.sheet = SheetFrom.Settings }.takeIf {
-                                conversation.ended == null && !state.exited && state.readOnly == null &&
-                                    view.capabilities.can(Feature.ChatSettings)
-                            },
-                        )
-                    }
-                } else TopAppBar(
-                    navigationIcon = {
-                        onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
-                    },
-                    actions = {
-                        val open = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
-                        if (open && view.capabilities.can(Feature.ChatSettings)) {
-                            IconButton(onClick = { watch.sheet = SheetFrom.Settings }) {
-                                Icon(Icons.Outlined.Tune, "Conversation settings")
-                            }
-                        }
-                    },
-                    title = {
-                        Column {
-                            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (conversation?.loaded == true) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (asksPermission(state.exited, state.requests)) {
-                                        // The desktop's shield, as its sidebar marks a permission it waits for.
-                                        Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
-                                    } else {
-                                        CompositionLocalProvider(LocalLive provides live) {
-                                            ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
-                                        }
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        listOfNotNull(
-                                            conversationStatus(state.activity, state.exited, state.requests),
-                                            providerLabel,
-                                            state.model,
-                                        ).joinToString(" · "),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    },
-                )
+                // In a channel, the channel's bar names the tab showing.
+                if (inChannel == null) {
+                    SessionBar(
+                        heading = if (conversation?.loaded == true) SessionHeading.of(view, state, worktree = null) else null,
+                        fallbackTitle = title,
+                        onBack = onBack,
+                        live = live,
+                        plan = if (conversation?.loaded == true) state.plan else emptyList(),
+                        onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
+                    )
+                }
                 ConnectionBanner(
                     connection = view.connection,
                     hasData = conversation?.loaded == true,
@@ -243,7 +179,6 @@ fun ConversationScreen(
                     onSettings = onSettings,
                     onReviewHostKey = vm::reviewHostKey,
                 )
-                if (conversation?.loaded == true) PlanStrip(state)
             }
         },
         bottomBar = {
@@ -266,15 +201,20 @@ fun ConversationScreen(
         // outlives a rotation or theme change, and goes with the screen's watch.
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
-        val context = LocalContext.current
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) watch.attach(context, uri)
+        val photoLimit = photoLimit(view.capabilities)
+        val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
+        // The channel's bar asks for this tab's settings.
+        inChannel?.chrome?.let { chrome ->
+            LaunchedEffect(chrome.settingsFor) {
+                if (chrome.settingsFor == session) {
+                    chrome.settingsFor = null
+                    if (changeable) watch.sheet = SheetFrom.Settings
+                }
+            }
         }
         val from = watch.sheet
         if (from != null && changeable) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from) {
-                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-            }
+            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit)
         }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
@@ -292,43 +232,17 @@ fun ConversationScreen(
 
 /**
  * How a conversation shows as a tab of its channel: [above] is how much of
- * the screen the channel's bar and tabs take, [shown] whether it is the tab
- * showing rather than one beside it, as while swiping between them,
- * [title] its whole name, which its tab may cut short, unless the bar
- * names it already, and [worktree] where
- * it works when that isn't where its channel does.
+ * the screen the channel's bar takes, [shown] whether it is the tab showing
+ * rather than one beside it, as while swiping between them, and [chrome]
+ * what the channel's bar asks of it.
  */
 @Immutable
-class InChannel(val above: () -> Dp, val shown: Boolean, val title: String?, val worktree: String?)
+class InChannel(val above: () -> Dp, val shown: Boolean, val chrome: ChannelChrome)
 
-/**
- * A conversation's header beneath its channel's tabs: its whole name, what
- * it is doing, its provider and model, and its settings when they can change.
- */
-@Composable
-private fun ConversationStatus(
-    title: String?,
-    state: ConversationState,
-    providerLabel: String?,
-    worktree: String?,
-    live: Boolean,
-    onSettings: (() -> Unit)?,
-) {
-    PaneHeader(
-        title,
-        mark = {
-            if (asksPermission(state.exited, state.requests)) {
-                Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
-            } else {
-                CompositionLocalProvider(LocalLive provides live) {
-                    ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
-                }
-            }
-        },
-        status = listOfNotNull(conversationStatus(state.activity, state.exited, state.requests), providerLabel, state.model).joinToString(" · "),
-        worktree = worktree,
-        action = onSettings?.let { open -> { IconButton(onClick = open) { Icon(Icons.Outlined.Tune, "Conversation settings") } } },
-    )
+/** What the channel's bar asks of its tabs: [settingsFor] is the session whose settings to open. */
+@Stable
+class ChannelChrome {
+    var settingsFor by mutableStateOf<String?>(null)
 }
 
 /**
@@ -347,8 +261,15 @@ internal data class ConversationView(
     val lastHeard: TimeMark?,
     /** The request the lists name for the session, which the decision sheet opens on. */
     val leadingRequest: String? = null,
+    /** The provider, as the bridge names it, for its mark. */
+    val provider: String? = null,
 ) {
     val computer: String get() = capabilities.computer
+
+    /** Whether the conversation's settings can change now: it is open, and the computer can change them from here. */
+    val settingsOpen: Boolean
+        get() = conversation?.loaded == true && conversation.ended == null && !conversation.state.exited &&
+            conversation.state.readOnly == null && capabilities.can(Feature.ChatSettings)
 
     /**
      * The provider for the header's status line, beneath a title that is the
@@ -365,10 +286,14 @@ internal data class ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
                 leadingRequest = listed?.request?.id,
+                provider = listed?.provider,
             )
         }
     }
 }
+
+/** How many photos one message takes on a computer with [caps]: several where it can send them together. */
+internal fun photoLimit(caps: Capabilities): Int = if (caps.can(Feature.MultipleImages)) MAX_UPLOAD_IMAGES else 1
 
 /**
  * What the computer's cagents can do for this screen, by feature, and which
@@ -403,113 +328,6 @@ internal data class Capabilities(
     }
 }
 
-/**
- * Follows one conversation from when its screen opens until it leaves the
- * back stack, and holds what the person is writing to it. That draft is
- * kept on the phone, so it is there again after leaving the conversation or
- * Android ending the app.
- */
-internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
-    var input by mutableStateOf(TextFieldValue())
-    val text: String get() = input.text
-    var image by mutableStateOf<ImageAttachment?>(null)
-    var sending by mutableStateOf(false)
-        private set
-
-    /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
-    var restored by mutableStateOf(false)
-        private set
-
-    /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
-    private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
-
-    init {
-        vm.openConversation(session)
-        // Sent from a screen of this conversation gone since: no longer a draft here either.
-        viewModelScope.launch {
-            keeper.deliveries.collect { sent -> if (Draft(text, image) == sent) cleared() }
-        }
-        viewModelScope.launch {
-            val kept = keeper.restore()
-            if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
-            if (image == null) image = kept.image
-            restored = true
-            snapshotFlow { Draft(text, image) }.collect(keeper::edited)
-        }
-    }
-
-    /** Where the conversation's sheet was opened from, while it is open. */
-    var sheet by mutableStateOf<SheetFrom?>(null)
-
-    /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
-    var focusRequests by mutableIntStateOf(0)
-        private set
-
-    fun focusField() {
-        focusRequests++
-    }
-
-    /** A photo being made ready to send, and why the last one couldn't be. */
-    var preparing by mutableStateOf(false)
-        private set
-    var imageError by mutableStateOf<String?>(null)
-        private set
-
-    /** Makes the photo at [uri] the draft's, scaled and encoded to send. */
-    fun attach(context: android.content.Context, uri: android.net.Uri) {
-        val app = context.applicationContext
-        preparing = true
-        imageError = null
-        viewModelScope.launch {
-            try {
-                image = prepareImage(app, uri)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                imageError = "Couldn’t prepare this image. Try a smaller photo."
-            } finally {
-                preparing = false
-            }
-        }
-    }
-
-    /**
-     * Sends the draft in [mode]; [done] says whether the computer took it.
-     * The computer decides, as the desktop does, whether it runs a command.
-     */
-    fun send(mode: SendMode, done: (Boolean) -> Unit) {
-        val draft = Draft(this.text, image)
-        sending = true
-        val sent = { delivered: Boolean ->
-            sending = false
-            if (delivered) {
-                // Also once this screen has gone: the draft kept as it went is forgotten.
-                keeper.delivered(draft)
-                if (this.text == draft.text) input = TextFieldValue()
-                if (image === draft.image) image = null
-                // Now, so neither an earlier pause's write nor one due lingers as the draft.
-                keep()
-            }
-            done(delivered)
-        }
-        vm.send(session, draft.text.trim(), mode, draft.image, sent)
-    }
-
-    private fun cleared() {
-        input = TextFieldValue()
-        image = null
-        keep()
-    }
-
-    /** Writes the draft now rather than once typing pauses. */
-    fun keep() = keeper.keep(Draft(text, image))
-
-    override fun onCleared() {
-        keep()
-        vm.closeConversation(session)
-    }
-}
-
 @Composable
 private fun Transcript(
     vm: MainViewModel,
@@ -535,8 +353,18 @@ private fun Transcript(
     val allSettled by vm.settled.collectAsStateWithLifecycle()
     val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
     val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
-    val reversed = remember(conversation.items, settled, pending) {
-        transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()).asReversed()
+    val memo = remember { TimelineMemo() }
+    val reversed = remember(conversation.items, conversation.state, settled, pending) {
+        // Rows a regrouping left as they were stay the same objects, so only the changed ones redraw.
+        memo.keep(
+            conversationTimeline(
+                transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()),
+                conversation.state,
+            ),
+        ).asReversed()
+    }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId) {
+        TimelineContext(if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId)
     }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
@@ -577,19 +405,10 @@ private fun Transcript(
         ) {
             items(reversed, key = { it.key }, contentType = { row ->
                 when (row) {
-                    is TranscriptRow.Of -> row.item.body::class
-                    is TranscriptRow.Settled -> TranscriptRow.Settled::class
+                    is TimelineRow.Prose -> row.item.body::class
+                    else -> row::class
                 }
-            }) { row ->
-                when (row) {
-                    is TranscriptRow.Of -> TranscriptItem(
-                        row.item, if (details) ({ detail = it }) else null,
-                        streaming = row.item.id == conversation.streamingTextId,
-                        updateOn = updateOn,
-                    )
-                    is TranscriptRow.Settled -> SettledRequestRow(row.request)
-                }
-            }
+            }) { row -> TimelineRowView(row, rowContext) }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
                 item(key = "earlier") {
@@ -626,50 +445,6 @@ private fun Transcript(
                 },
             ) {
                 Icon(Icons.Outlined.KeyboardArrowDown, "Jump to latest")
-            }
-        }
-    }
-}
-
-/** The plan, one line until opened. */
-@Composable
-private fun PlanStrip(state: ConversationState) {
-    val plan = state.plan
-    val running = state.subagents.count { !it.waiting && it.status == dev.cagents.mobile.protocol.ToolStatus.Running }
-    if (plan.isEmpty() && running == 0) return
-    var open by rememberSaveable { mutableStateOf(false) }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-        Column(
-            Modifier
-                .clickable(enabled = plan.isNotEmpty()) { open = !open }
-                .clearOfSides()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-                .animateContentSize(),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.ChecklistRtl, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(8.dp))
-                val done = plan.count { it.status == PlanStatus.Done }
-                val current = plan.firstOrNull { it.status == PlanStatus.Active } ?: plan.firstOrNull { it.status == PlanStatus.Pending }
-                Text(
-                    buildList {
-                        if (plan.isNotEmpty()) add("$done of ${plan.size}" + (current?.let { " · ${it.text}" } ?: ""))
-                        if (running > 0) add(if (running == 1) "1 agent running" else "$running agents running")
-                    }.joinToString(" · "),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (open) {
-                plan.forEach { step ->
-                    Text(
-                        (if (step.status == PlanStatus.Done) "✓  " else if (step.status == PlanStatus.Active) "▸  " else "○  ") + step.text,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (step.status == PlanStatus.Done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(start = 24.dp, top = 4.dp),
-                    )
-                }
             }
         }
     }
@@ -717,7 +492,6 @@ private fun BottomPanel(
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
             }
-            state.error?.let { Notice(it, error = true) }
 
             if (deciding) {
                 DecisionSheet(

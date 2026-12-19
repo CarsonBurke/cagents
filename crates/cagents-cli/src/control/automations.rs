@@ -27,7 +27,7 @@ pub(super) fn execute_with_context(
     };
     let (again, page) = again(&command, &super::format::program());
     let (name, request) = request(command)?;
-    if authority.token().is_some() && !request.allowed_from_hosted_conversation() {
+    if !request.allowed_from_hosted_conversation() && context.hosted_agent() {
         return Err(AppError::new(
             "automation_authority",
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
@@ -76,8 +76,8 @@ pub(super) fn execute_with_context(
                     proposal.id
                 ),
                 cagents::automations::ProposalState::Approved {
-                    automation,
-                    execution_revision,
+                    target: automation,
+                    revision: execution_revision,
                 } => format!(
                     "{}\tApproved automation {automation}, execution revision {execution_revision}",
                     proposal.id
@@ -138,6 +138,14 @@ pub(super) fn execute_with_context(
             json!({"cancellation_requested": true}),
             "Cancellation requested; inspect the run for its confirmed outcome.".into(),
         ),
+        Response::PromptAnswering(status) => {
+            let human = answering_human(&status);
+            (json!({"answering": status}), human)
+        }
+        Response::PromptDecisions(decisions) => {
+            let human = decisions_human(&decisions);
+            (json!({"decisions": decisions}), human)
+        }
     };
     if let Some(outcome) = outcome {
         data["outcome"] = json!(outcome);
@@ -147,6 +155,50 @@ pub(super) fn execute_with_context(
         data,
         human,
     })
+}
+
+/// Which automation answers each live session's prompts.
+fn answering_human(status: &cagents::automations::prompts::Status) -> String {
+    if status.sessions.is_empty() {
+        return "No automation answers permission prompts in a live session".into();
+    }
+    let mut lines = vec!["SESSION\tANSWERED BY\tSTATE".to_owned()];
+    lines.extend(status.sessions.iter().map(|coverage| {
+        format!(
+            "{}\t{}\t{}",
+            coverage.session,
+            coverage.name,
+            if coverage.on {
+                "on"
+            } else {
+                "off for this session"
+            }
+        )
+    }));
+    lines.join("\n")
+}
+
+fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> String {
+    if decisions.is_empty() {
+        return "No decisions yet".into();
+    }
+    decisions
+        .iter()
+        .map(|decision| {
+            let mut line = format!(
+                "{} {} {}: {}",
+                decision.session,
+                decision.outcome.label(),
+                decision.asked(),
+                decision.reason
+            );
+            if let Some(action) = &decision.action {
+                line.push_str(&format!(" [{action}]"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The command that lists a page like the one `command` asks for, with the
@@ -513,6 +565,25 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Run { firing } => ("automation.run", Request::ShowFiring { id: firing }),
+        AutomationCommand::Session { session, state } => (
+            "automation.session",
+            Request::SetSessionPrompts {
+                session,
+                answered: state == "on",
+            },
+        ),
+        AutomationCommand::Decisions {
+            automation,
+            session,
+            limit,
+        } => (
+            "automation.decisions",
+            Request::PromptDecisions {
+                automation,
+                session,
+                limit: limit as usize,
+            },
+        ),
     })
 }
 
@@ -557,6 +628,8 @@ mod tests {
             last_state: None,
             blocked: Some("Missing account\nrepair required".into()),
             visibility: Visibility::Headless,
+            event: None,
+            builtin: None,
         };
         let human = list_human(std::slice::from_ref(&entry), "cagents automation list", 20);
         assert_eq!(human.lines().count(), 2);
@@ -901,8 +974,8 @@ mod tests {
             (ProposalState::Declined, 4),
             (
                 ProposalState::Approved {
-                    automation: Uuid::new_v4(),
-                    execution_revision: 1,
+                    target: Uuid::new_v4(),
+                    revision: 1,
                 },
                 0,
             ),

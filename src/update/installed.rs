@@ -421,74 +421,90 @@ pub(super) fn perform(
         .and_then(|name| name.to_str())
         .ok_or_else(unsupported_install)?;
     let context = ReviewContext::capture(selected_version, window_owner_bin)?;
-    let (confirmed, drain) = confirmation::wait_draining(state, job, terminal, |policy| {
-        Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
-    })?;
-    let mut recovery = recovery::Context::default();
-    recovery.capture(state, job)?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
-    // The launch fence now holds new work, as the drain did until here.
-    drop(drain);
-    confirmation::check_cancelled(state, job)?;
-    if let Some(expected) = window_owner_bin {
-        verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;
-    }
-    #[cfg(target_os = "linux")]
-    guard.capture_window_displays()?;
-    let native_startup_verified = windows::verify_candidate(
+    let mut verified_native_startup: Option<bool> = None;
+    let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
         state,
         job,
-        guard.has_running_windows()?,
-        &cancellation,
-        || before.open_ui(root),
-        #[cfg(target_os = "linux")]
-        guard.window_displays(),
-    )?;
-    set_phase(
-        state,
-        job,
-        UpdatePhase::ClosingWindows,
-        "Saving and closing all application windows",
-    )?;
-    confirmation::check_before_window_preparation(state, job, || {
-        confirmation::check_window_checkpoint(terminal, &confirmed)
-    })?;
-    let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
-    if native_startup_verified {
-        windows::remember_slots(
-            state,
-            job,
-            prepared_slots,
-            recovery.retained_source(confirmed.replaces_daemon),
+        terminal,
+        &mut observe,
+        inspection,
+        |observe, policy, inspection| {
+            Ok(context.apply(observe(policy)?.with_inspection(inspection)))
+        },
+        |observe, job, confirmed, drain| {
+            let mut recovery = recovery::Context::default();
+            recovery.capture(state, job)?;
+            let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
+            // The launch fence now holds new work, as the drain did until here.
+            drop(drain);
+            confirmation::check_cancelled(state, job)?;
+            if let Some(expected) = window_owner_bin {
+                verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;
+            }
             #[cfg(target_os = "linux")]
-            guard.window_displays().cloned(),
-        )?;
-    }
-    {
-        let inspected = crate::install_guard::preflight_source_panes(
-            &guard,
-            confirmed
-                .daemon
-                .as_ref()
-                .map(|daemon| daemon.capability.proof.clone()),
-            confirmed.replaces_daemon,
-        )?;
-        let latest = observe(
-            confirmed
-                .daemon
-                .as_ref()
-                .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy),
-        )
-        .map_err(io::Error::other)?
-        .with_inspection(&inspected);
-        if !confirmed.covers(&context.apply(latest))
-            || candidate.digest().map_err(io::Error::other)? != staged.identity.digest
-        {
-            return Err(invalid(
-                "The installed build or session ownership changed during pane inspection; existing windows were kept open",
-            ));
-        }
-    }
+            guard.capture_window_displays()?;
+            let native_startup_verified = match verified_native_startup {
+                Some(verified) => verified,
+                None => {
+                    let verified = windows::verify_candidate(
+                        state,
+                        job,
+                        guard.has_running_windows()?,
+                        &cancellation,
+                        || before.open_ui(root),
+                        #[cfg(target_os = "linux")]
+                        guard.window_displays(),
+                    )?;
+                    verified_native_startup = Some(verified);
+                    verified
+                }
+            };
+            set_phase(
+                state,
+                job,
+                UpdatePhase::ClosingWindows,
+                "Saving and closing all application windows",
+            )?;
+            confirmation::check_before_window_preparation(state, job, || {
+                confirmation::check_window_checkpoint(terminal, confirmed)
+            })?;
+            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
+            if native_startup_verified {
+                windows::remember_slots(
+                    state,
+                    job,
+                    prepared_slots,
+                    recovery.retained_source(confirmed.replaces_daemon),
+                    #[cfg(target_os = "linux")]
+                    guard.window_displays().cloned(),
+                )?;
+            }
+            let inspected = crate::install_guard::preflight_source_panes(
+                &guard,
+                confirmed
+                    .daemon
+                    .as_ref()
+                    .map(|daemon| daemon.capability.proof.clone()),
+                confirmed.replaces_daemon,
+            )?;
+            if candidate.digest().map_err(io::Error::other)? != staged.identity.digest {
+                return Err(invalid(
+                    "The installed build changed during pane inspection; existing windows were kept open",
+                ));
+            }
+            let latest = context.apply(
+                observe(
+                    confirmed
+                        .daemon
+                        .as_ref()
+                        .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy),
+                )
+                .map_err(io::Error::other)?
+                .with_inspection(&inspected),
+            );
+            Ok((latest, inspected, (recovery, guard)))
+        },
+    )?;
     confirmation::check_cancelled(state, job)?;
     #[cfg(target_os = "linux")]
     let parks_successor = confirmed.replaces_daemon

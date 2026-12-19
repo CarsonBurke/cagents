@@ -1435,6 +1435,179 @@ class QueuedWork(unittest.TestCase):
         self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
 
 
+class PermissionReviewer(unittest.TestCase):
+    """--permission-reviewer: OLD's own reviewer, carried over by NEW's built-in."""
+    SESSION = 'reviewed-chat'
+    REVIEWER = 'reviewer-agent'
+
+    def setUp(self):
+        import rehearse_update_reviewer as reviewer
+        self.reviewer = reviewer
+        directory = tempfile.TemporaryDirectory(prefix='ru-reviewer-', dir='/var/tmp')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.data = self.root/'home/.local/share/cagents'
+        self.data.mkdir(parents=True)
+
+    def legacy_store(self, *, agents=(REVIEWER,), opt_outs=(SESSION,)):
+        with closing(sqlite3.connect(self.data/'permission-review.sqlite3')) as db, db:
+            db.execute('CREATE TABLE config(key INTEGER PRIMARY KEY, record TEXT NOT NULL)')
+            db.execute('CREATE TABLE opt_outs(session TEXT PRIMARY KEY)')
+            config = {'enabled': True, 'ttl_ms': 45*60_000, 'retiring': list(agents[1:]),
+                      'reviewer': {'agent': agents[0], 'last_decision_ms': 1} if agents else None}
+            db.execute('INSERT INTO config VALUES (0, ?)', (json.dumps(config),))
+            db.executemany('INSERT INTO opt_outs VALUES (?)', [(session,) for session in opt_outs])
+
+    def model_store(self, opt_outs=(), agents=()):
+        """NEW's store, or OLD's without the opt-out table; AGENTS are (id, closed)."""
+        (self.data/'workspace-model.sqlite3').unlink(missing_ok=True)
+        with closing(sqlite3.connect(self.data/'workspace-model.sqlite3')) as db, db:
+            db.execute('CREATE TABLE agents(id TEXT PRIMARY KEY, closed INTEGER NOT NULL)')
+            db.executemany('INSERT INTO agents VALUES (?, ?)', agents)
+            db.execute('CREATE TABLE automation_prompt_opt_outs(session TEXT PRIMARY KEY)')
+            db.executemany('INSERT INTO automation_prompt_opt_outs VALUES (?)', [(session,) for session in opt_outs])
+
+    def test_the_seed_turns_the_reviewer_on_and_has_it_decide_before_the_update(self):
+        self.legacy_store()
+        self.model_store(agents=[(self.REVIEWER, 0), ('retired', 1)])
+        decision = {'id': 'decision', 'session': self.SESSION, 'outcome': 'Approved'}
+        spawned = []
+        def spawn(name, argv, project=None):
+            spawned.append(argv)
+            response = {'data': {'channel': {'id': 'channel'}}} if argv[:2] == ['channel', 'spawn'] else \
+                {'data': {'agent': {'id': 'reviewed'}}} if argv[:2] == ['agent', 'spawn'] else {'data': {}}
+            return {'state': name, 'exit': 0, 'response': response}
+        def cli(*argv, **_kwargs):
+            if argv == ('agent', 'status', 'reviewed'):
+                return 0, {'data': {'agent': {'session': {'Chat': {'id': self.SESSION}}},
+                                    'run': {'state': 'Succeeded'}}}
+            if argv == ('sessions', '--all'):
+                return 0, {'data': {'sessions': [
+                    {'id': 'reviewer-chat', 'agent': self.REVIEWER, 'channel': 'reviewer-channel', 'state': 'idle'},
+                    {'id': 'closed-chat', 'agent': 'retired', 'state': 'exited'}]}}
+            if argv[:2] == ('permission-reviewer', 'history'):
+                return 0, {'data': [decision]}
+            self.assertEqual(argv, ('permission-reviewer', 'status'))
+            return 0, {'data': {'enabled': True, 'ttl_ms': 45*60_000, 'disabled_sessions': [self.SESSION],
+                                'recent': [decision]}}
+        rehearsal = SimpleNamespace(root=self.root, cli=cli)
+        with patch.object(self.reviewer.time, 'sleep'):
+            evidence = self.reviewer.seed(rehearsal, spawn, '/alpha')
+        self.assertEqual(evidence['errors'], [])
+        self.assertEqual(spawned[:2], [['permission-reviewer', 'configure', '--provider', 'codex',
+                                        '--reuse-minutes', '45'], ['permission-reviewer', 'enable']])
+        self.assertIn(['permission-reviewer', 'session', self.SESSION, 'off'], spawned)
+        self.assertIn(self.reviewer.PROMPT, spawned[3])
+        self.assertNotIn('retried', evidence)
+        self.assertEqual(evidence['opt_outs'], [self.SESSION])
+        self.assertEqual(evidence['reviewers'], [{'agent': self.REVIEWER, 'open': True,
+                                                  'session': 'reviewer-chat', 'channel': 'reviewer-channel'}])
+        # No reviewer agent left open for the update to meet is a failed seed.
+        (self.data/'permission-review.sqlite3').unlink()
+        self.legacy_store(agents=('retired',))
+        with patch.object(self.reviewer.time, 'sleep'):
+            evidence = self.reviewer.seed(rehearsal, spawn, '/alpha')
+        self.assertIn('no open reviewer agent', ' '.join(evidence['errors']))
+
+    def test_a_request_left_for_the_person_is_retried_once_in_a_new_chat(self):
+        self.legacy_store()
+        self.model_store(agents=[(self.REVIEWER, 0)])
+        names = []
+        def spawn(name, argv, project=None):
+            if '--name' in argv:
+                names.append(argv[argv.index('--name')+1])
+            response = {'data': {'channel': {'id': 'channel'}, 'agent': {'id': names[-1] if names else ''}}}
+            return {'state': name, 'exit': 0, 'response': response}
+        def cli(*argv, **_kwargs):
+            agent = names[-1]
+            if argv[:2] == ('agent', 'status'):
+                return 0, {'data': {'agent': {'session': {'Chat': {'id': f'{argv[2]}-chat'}}},
+                                    'run': {'state': 'Succeeded' if agent.endswith('again') else 'Waiting'}}}
+            if argv[:2] == ('permission-reviewer', 'history'):
+                return 0, {'data': [{'id': 'decision', 'session': argv[3], 'outcome': 'Approved'}]
+                           if agent.endswith('again') else []}
+            if argv == ('sessions', '--all'):
+                return 0, {'data': {'sessions': [{'id': 'reviewer-chat', 'agent': self.REVIEWER, 'state': 'idle'}]}}
+            return 0, {'data': {'left': [{'session': 'codex-reviewed-chat', 'request_id': 'r'}],
+                                'enabled': True, 'ttl_ms': 45*60_000, 'disabled_sessions': ['codex-reviewed-again-chat'],
+                                'recent': [{'id': 'decision'}]}}
+        with patch.object(self.reviewer.time, 'sleep'):
+            evidence = self.reviewer.seed(SimpleNamespace(root=self.root, cli=cli), spawn, '/alpha')
+        self.assertEqual(names, ['codex-reviewed', 'codex-reviewed-again'])
+        self.assertEqual(evidence['errors'], [])
+        self.assertTrue(evidence['attempts'][0]['left'])
+        self.assertIn('retried with codex-reviewed-again', evidence['retried'])
+
+    def test_a_reviewer_that_never_decides_fails_the_seed(self):
+        def spawn(name, argv, project=None):
+            response = {'data': {'channel': {'id': 'channel'}, 'agent': {'id': 'reviewed'}}}
+            return {'state': name, 'exit': 0, 'response': response}
+        def cli(*argv, **_kwargs):
+            if argv[:2] == ('agent', 'status'):
+                return 0, {'data': {'agent': {'session': {'Chat': {'id': self.SESSION}}},
+                                    'run': {'state': 'Waiting'}}}
+            return 0, {'data': []}
+        ticks = iter(range(0, 1000, 10))
+        with patch.object(self.reviewer.time, 'sleep'), \
+                patch.object(self.reviewer.time, 'monotonic', side_effect=lambda: next(ticks)):
+            evidence = self.reviewer.seed(SimpleNamespace(root=self.root, cli=cli), spawn, '/alpha')
+        self.assertIn('did not approve', ' '.join(evidence['errors']))
+
+    def saved(self):
+        (self.root/self.reviewer.EVIDENCE).write_text(json.dumps({
+            'decision': {'id': 'decision'}, 'opt_outs': [self.SESSION],
+            'reviewers': [{'agent': self.REVIEWER, 'session': 'reviewer-chat', 'channel': 'reviewer-channel'}]}))
+
+    def verify(self, *, enabled=True, reuse=45, closed=True, decisions=('decision',), opt_outs=(SESSION,)):
+        self.saved()
+        self.model_store(opt_outs, [] if closed is None else [(self.REVIEWER, int(closed))])
+        automation = {'enabled': enabled, 'definition': {'reuse_minutes': reuse,
+                                                         'builtin': {'key': 'permission-reviewer', 'version': 2}}}
+        def cli(*argv, **_kwargs):
+            if argv[1:3] == ('automation', 'show'):
+                self.assertEqual(argv[3], self.reviewer.AUTOMATION)
+                return 0, {'data': {'automation': automation}}
+            if argv[1:3] == ('automation', 'decisions'):
+                return 0, {'data': {'decisions': [{'id': value} for value in decisions]}}
+            self.fail(f'unexpected command {argv}')
+        ticks = iter(range(0, 1000, 10))
+        with patch.object(self.reviewer.time, 'sleep'), \
+                patch.object(self.reviewer.time, 'monotonic', side_effect=lambda: next(ticks)):
+            return self.reviewer.verify(SimpleNamespace(root=self.root, cli=cli))[1]
+
+    def test_new_must_carry_the_reviewer_over_and_close_its_agents(self):
+        self.assertEqual(self.verify(), [])
+        for label, change, message in (
+                ('off', {'enabled': False}, 'is off on NEW'),
+                ('reuse time', {'reuse': 30}, 'for 30 min'),
+                ('still open', {'closed': False}, 'still open on NEW'),
+                ('missing', {'closed': None}, 'does not say whether'),
+                ('decision', {'decisions': ()}, 'decision decision is not among'),
+                ('opt-out', {'opt_outs': ()}, 'opt-outs did not carry over')):
+            with self.subTest(label=label):
+                errors = self.verify(**change)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(message, errors[0])
+
+    def test_the_comparison_accepts_closing_only_the_reviewers_own_work(self):
+        before, after = snapshot(), snapshot()
+        before['permission_reviewer'] = {'reviewers': [
+            {'agent': 'reviewer', 'session': 'reviewer-chat', 'channel': 'reviewer-channel'}]}
+        before['agents']['reviewer'] = {'agent': {'id': 'reviewer', 'closed': False}, 'state': 'Succeeded'}
+        after['agents']['reviewer'] = {'agent': {'id': 'reviewer', 'closed': True}, 'state': 'Succeeded'}
+        before['sessions']['reviewer-chat'] = {'id': 'reviewer-chat', 'state': 'Idle'}
+        before['channels']['reviewer-channel'] = {'id': 'reviewer-channel', 'title': 'Permission reviewer'}
+        changes = records.compare(before, after)
+        self.assertEqual({(change['kind'], change['id']) for change in changes},
+                         {('agents', 'reviewer'), ('sessions', 'reviewer-chat'), ('channels', 'reviewer-channel')})
+        self.assertFalse(any(change['regression'] for change in changes))
+        self.assertTrue(all(change['disposition'] == records.RETIRED for change in changes))
+        # Anything else closing is still lost.
+        del after['agents']['agent']
+        self.assertTrue(any(change['regression'] for change in records.compare(before, after)
+                            if change['id'] == 'agent'))
+
+
 class AgentRecords(unittest.TestCase):
     def test_a_record_read_by_id_must_still_be_open(self):
         spec = importlib.util.spec_from_file_location('rehearsal_agents', REPOSITORY/'scripts/rehearse_update_run.py')
@@ -4115,6 +4288,59 @@ class CarriedWork(unittest.TestCase):
                    "background work will not resume automatically\n"
                    "[rehearsal prompt='Update now? [Y/n]' answer='']\n")
         self.assertEqual(list(interruptions_consented(changed)), ["chat-subagents", "codex-alpha"])
+
+    def test_in_app_serving_error_handles_same_protocol_and_protocol_bump(self):
+        from rehearse_update_run import in_app_serving_error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            versions = root / "home/.local/share/cagents-install/versions"
+            (versions / "0.2.15").mkdir(parents=True)
+            (versions / "0.2.18").mkdir(parents=True)
+            current = root / "home/.local/share/cagents-install/current"
+            current.symlink_to("versions/0.2.18")
+
+            kept_old = {"data": {"running": True, "daemon_version": "0.2.15", "cli_version": "0.2.18"}}
+            replaced_new = {"data": {"running": True, "daemon_version": "0.2.18", "cli_version": "0.2.18"}}
+
+            # Protocol bump strictly requires NEW daemon serving immediately.
+            self.assertIsNone(in_app_serving_error(root, 0, replaced_new, "0.2.15", "0.2.18", same_protocol=False))
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=False),
+            )
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 1, replaced_new, "0.2.15", "0.2.18", same_protocol=False),
+            )
+
+            # Same-protocol update accepts either kept compatible OLD or replaced NEW daemon,
+            # provided current and the active CLI both switched to NEW.
+            self.assertIsNone(in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=True))
+            self.assertIsNone(in_app_serving_error(root, 0, replaced_new, "0.2.15", "0.2.18", same_protocol=True))
+
+            # Rejects stale CLI, unexpected daemon version, stopped daemon, or stale current link.
+            stale_cli = {"data": {"running": True, "daemon_version": "0.2.15", "cli_version": "0.2.15"}}
+            self.assertIn(
+                "NEW CLI 0.2.18 is not active",
+                in_app_serving_error(root, 0, stale_cli, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            wrong_daemon = {"data": {"running": True, "daemon_version": "0.2.12", "cli_version": "0.2.18"}}
+            self.assertIn(
+                "unexpected daemon 0.2.12",
+                in_app_serving_error(root, 0, wrong_daemon, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            stopped = {"data": {"running": False, "daemon_version": "0.2.15", "cli_version": "0.2.18"}}
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 0, stopped, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            current.unlink()
+            current.symlink_to("versions/0.2.15")
+            self.assertIn(
+                "current points to 0.2.15, not 0.2.18",
+                in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=True),
+            )
 
 
 if __name__ == "__main__":

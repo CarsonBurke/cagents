@@ -93,6 +93,29 @@ where
     )
 }
 
+/// Reveals `top` as a floating overlay directly beneath `base` on hover,
+/// keyboard focus in `top`, or while `pinned` — without reserving any dead
+/// vertical space under `base` or inflating inter-row gaps.
+///
+/// `base` keeps its exact layout size so sibling rows flow with uniform
+/// spacing. When revealed, `top` renders in Iced's overlay layer clipped to
+/// the enclosing viewport, staying reachable as the pointer crosses the small
+/// `gap` from `base` onto `top`.
+pub fn over_under<'a, Message, Theme, Renderer>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    top: impl Into<Element<'a, Message, Theme, Renderer>>,
+    pinned: bool,
+    align_x: iced::Alignment,
+    gap: f32,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
+    hover_under(base.into(), top.into(), pinned, align_x, gap)
+}
+
 /// Which keyboard focus, besides the pointer, shows `top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reveal {
@@ -547,6 +570,554 @@ where
     })
 }
 
+fn hover_under<'a, Message, Theme, Renderer>(
+    base: Element<'a, Message, Theme, Renderer>,
+    top: Element<'a, Message, Theme, Renderer>,
+    pinned: bool,
+    align_x: iced::Alignment,
+    gap: f32,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
+    use iced::advanced::Shell;
+    use iced::advanced::layout::{self, Layout};
+    use iced::advanced::mouse;
+    use iced::advanced::overlay;
+    use iced::advanced::renderer;
+    use iced::advanced::widget::tree::{self, Tree};
+    use iced::{Event, Point, Rectangle, Size, Vector};
+
+    struct HoverUnder<'a, Message, Theme, Renderer> {
+        base: Element<'a, Message, Theme, Renderer>,
+        top: Element<'a, Message, Theme, Renderer>,
+        pinned: bool,
+        align_x: iced::Alignment,
+        gap: f32,
+    }
+
+    #[derive(Default)]
+    struct UnderState {
+        is_base_hovered: bool,
+        is_top_hovered: bool,
+        is_top_focused: bool,
+        is_top_overlay_active: bool,
+        max_width: f32,
+    }
+
+    impl UnderState {
+        fn is_revealed(&self, pinned: bool) -> bool {
+            pinned
+                || self.is_base_hovered
+                || self.is_top_hovered
+                || self.is_top_focused
+                || self.is_top_overlay_active
+        }
+    }
+
+    fn holds_focus<Message, Theme, Renderer: core::Renderer>(
+        element: &mut Element<'_, Message, Theme, Renderer>,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> bool {
+        let mut count = operation::focusable::count();
+        element.as_widget_mut().operate(
+            tree,
+            layout,
+            renderer,
+            &mut operation::black_box(&mut count),
+        );
+        matches!(count.finish(), operation::Outcome::Some(count) if count.focused.is_some())
+    }
+
+    fn child_layouts<'b>(
+        layout: Layout<'b>,
+    ) -> impl DoubleEndedIterator<Item = Layout<'b>> + ExactSizeIterator {
+        layout
+            .children()
+            .map(move |child| child.with_virtual_offset(layout.virtual_offset()))
+    }
+
+    impl<'a, Message, Theme, Renderer> HoverUnder<'a, Message, Theme, Renderer> {
+        fn elements(
+            &self,
+        ) -> impl DoubleEndedIterator<Item = &Element<'a, Message, Theme, Renderer>> {
+            [&self.base, &self.top].into_iter()
+        }
+
+        fn elements_mut(
+            &mut self,
+        ) -> impl Iterator<Item = &mut Element<'a, Message, Theme, Renderer>> {
+            [&mut self.base, &mut self.top].into_iter()
+        }
+    }
+
+    struct UnderOverlay<'b, 'a, Message, Theme, Renderer> {
+        top: &'b mut Element<'a, Message, Theme, Renderer>,
+        tree: &'b mut Tree,
+        state: &'b mut UnderState,
+        anchor: Rectangle,
+        clip: Rectangle,
+        align_x: iced::Alignment,
+        gap: f32,
+        max_width: f32,
+    }
+
+    impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
+        for UnderOverlay<'_, '_, Message, Theme, Renderer>
+    where
+        Renderer: core::Renderer,
+    {
+        fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
+            let max_w = self.max_width.max(self.anchor.width).min(bounds.width);
+            let node = self.top.as_widget_mut().layout(
+                self.tree,
+                renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(max_w, bounds.height)),
+            );
+            let size = node.size();
+            let raw_x = match self.align_x {
+                iced::Alignment::Start => self.anchor.x,
+                iced::Alignment::Center => self.anchor.x + (self.anchor.width - size.width) / 2.0,
+                iced::Alignment::End => self.anchor.x + self.anchor.width - size.width,
+            };
+            let min_x = self.clip.x;
+            let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
+            let x = raw_x.clamp(min_x, max_x);
+            let preferred_y = self.anchor.y + self.anchor.height + self.gap;
+            let clip_bottom = self.clip.y + self.clip.height;
+            let y = if preferred_y + size.height <= clip_bottom {
+                preferred_y
+            } else {
+                (clip_bottom - size.height).max(self.anchor.y)
+            };
+            node.move_to(Point::new(x, y))
+        }
+
+        fn draw(
+            &self,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+        ) {
+            let bounds = layout.bounds();
+            let Some(clip) = cagents_ui_kit::ui_controls::ring_clip(bounds, &self.clip) else {
+                return;
+            };
+            renderer.with_layer(clip, |renderer| {
+                self.top.as_widget().draw(
+                    self.tree, renderer, theme, style, layout, cursor, &self.clip,
+                );
+            });
+        }
+
+        fn operate(
+            &mut self,
+            layout: Layout<'_>,
+            renderer: &Renderer,
+            operation: &mut dyn operation::Operation,
+        ) {
+            self.top
+                .as_widget_mut()
+                .operate(self.tree, layout, renderer, operation);
+        }
+
+        fn update(
+            &mut self,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+            clipboard: &mut dyn core::Clipboard,
+            shell: &mut Shell<'_, Message>,
+        ) {
+            let bounds = layout.bounds();
+            // Bridge the tiny gap between `base`'s bottom edge and `top` so
+            // moving the pointer straight down onto Copy never drops hover.
+            let bridge_top = self.anchor.y + self.anchor.height;
+            let bridge_height = (bounds.y + bounds.height - bridge_top).max(bounds.height);
+            let bridge = Rectangle {
+                x: bounds.x,
+                y: bridge_top.min(bounds.y),
+                width: bounds.width,
+                height: bridge_height,
+            };
+            let over_top = cursor.is_over(bounds)
+                || ((self.state.is_base_hovered || self.state.is_top_hovered)
+                    && cursor.is_over(bridge));
+            if over_top != self.state.is_top_hovered {
+                self.state.is_top_hovered = over_top;
+                shell.request_redraw();
+            }
+            if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                self.state.is_top_focused = holds_focus(self.top, self.tree, layout, renderer);
+            }
+            self.top.as_widget_mut().update(
+                self.tree, event, layout, cursor, renderer, clipboard, shell, &self.clip,
+            );
+            // Swallow pointer presses on the floating pill so they never fall
+            // through to a sibling row beneath it.
+            if cursor.is_over(bounds)
+                && matches!(
+                    event,
+                    Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+                )
+            {
+                shell.capture_event();
+            }
+        }
+
+        fn mouse_interaction(
+            &self,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+        ) -> mouse::Interaction {
+            if !cursor.is_over(layout.bounds()) {
+                return mouse::Interaction::None;
+            }
+            self.top
+                .as_widget()
+                .mouse_interaction(self.tree, layout, cursor, &self.clip, renderer)
+        }
+
+        fn overlay<'c>(
+            &'c mut self,
+            layout: Layout<'c>,
+            renderer: &Renderer,
+        ) -> Option<overlay::Element<'c, Message, Theme, Renderer>> {
+            let nested = self.top.as_widget_mut().overlay(
+                self.tree,
+                layout,
+                renderer,
+                &self.clip,
+                Vector::ZERO,
+            );
+            self.state.is_top_overlay_active = nested.is_some();
+            nested
+        }
+    }
+
+    impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+        for HoverUnder<'_, Message, Theme, Renderer>
+    where
+        Renderer: core::Renderer,
+    {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<UnderState>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(UnderState::default())
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.elements().map(Tree::new).collect()
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            tree.diff_children(&mut self.elements_mut().collect::<Vec<_>>());
+        }
+
+        fn size(&self) -> Size<Length> {
+            self.base.as_widget().size()
+        }
+
+        fn size_hint(&self) -> Size<Length> {
+            self.base.as_widget().size_hint()
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            let base = self
+                .base
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, limits);
+            let max_width = limits.max().width;
+            tree.state.downcast_mut::<UnderState>().max_width = max_width;
+            let top = self.top.as_widget_mut().layout(
+                &mut tree.children[1],
+                renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(max_width, f32::INFINITY)),
+            );
+            let base_size = base.size();
+            let top_x = match self.align_x {
+                iced::Alignment::Start => 0.0,
+                iced::Alignment::Center => (base_size.width - top.size().width) / 2.0,
+                iced::Alignment::End => base_size.width - top.size().width,
+            };
+            let top = top.move_to(Point::new(top_x, base_size.height + self.gap));
+            // Report strictly `base`'s own size so inter-row spacing stays even.
+            layout::Node::with_children(base_size, vec![base, top])
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            if layout.bounds().intersection(viewport).is_some() {
+                let base_layout = child_layouts(layout).next().unwrap();
+                self.base.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    base_layout,
+                    cursor,
+                    viewport,
+                );
+            }
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            renderer: &Renderer,
+            operation: &mut dyn operation::Operation,
+        ) {
+            let children = self
+                .elements_mut()
+                .zip(child_layouts(layout).zip(&mut tree.children));
+            for (child, (layout, tree)) in children {
+                child
+                    .as_widget_mut()
+                    .operate(tree, layout, renderer, operation);
+            }
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+            clipboard: &mut dyn core::Clipboard,
+            shell: &mut Shell<'_, Message>,
+            viewport: &Rectangle,
+        ) {
+            if let Event::A11y(id, request) = event {
+                use iced_accessibility::{
+                    A11yId, IdEq,
+                    accesskit::{Action, TreeId},
+                };
+                let target = A11yId::from(id.clone());
+                if request.target_tree != TreeId::ROOT
+                    || request.target_node != target.clone().into()
+                {
+                    return;
+                }
+                let branch = self
+                    .elements()
+                    .zip(child_layouts(layout).zip(&tree.children))
+                    .position(|(child, (layout, tree))| {
+                        let accessible = child.as_widget().a11y_nodes(layout, tree, cursor);
+                        accessible
+                            .root()
+                            .iter()
+                            .chain(accessible.children())
+                            .any(|node| {
+                                IdEq::eq(node.id(), &target)
+                                    && node.node().supports_action(
+                                        if request.action == Action::Blur {
+                                            Action::Focus
+                                        } else {
+                                            request.action
+                                        },
+                                    )
+                            })
+                    });
+                let Some(branch) = branch else { return };
+                match request.action {
+                    Action::Focus => {
+                        let mut focus = operation::focusable::focus::<()>(id.clone());
+                        self.operate(tree, layout, renderer, &mut focus);
+                        tree.state.downcast_mut::<UnderState>().is_top_focused = branch == 1;
+                    }
+                    Action::Blur => {
+                        let mut unfocus = operation::focusable::unfocus::<()>();
+                        let child = self.elements_mut().nth(branch).unwrap();
+                        child.as_widget_mut().operate(
+                            &mut tree.children[branch],
+                            child_layouts(layout).nth(branch).unwrap(),
+                            renderer,
+                            &mut unfocus,
+                        );
+                        if branch == 1 {
+                            tree.state.downcast_mut::<UnderState>().is_top_focused = false;
+                        }
+                    }
+                    _ => {
+                        let child = self.elements_mut().nth(branch).unwrap();
+                        child.as_widget_mut().update(
+                            &mut tree.children[branch],
+                            event,
+                            child_layouts(layout).nth(branch).unwrap(),
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                        return;
+                    }
+                }
+                shell.capture_event();
+                shell.request_redraw();
+                return;
+            }
+            let mut children = child_layouts(layout).zip(&mut tree.children);
+            let (base_layout, base_tree) = children.next().unwrap();
+            let (top_layout, top_tree) = children.next().unwrap();
+            let over_base = cursor.is_over(layout.bounds());
+            let state = tree.state.downcast_mut::<UnderState>();
+            if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                state.is_top_focused = holds_focus(&mut self.top, top_tree, top_layout, renderer);
+                state.is_base_hovered = over_base;
+            } else if over_base != state.is_base_hovered {
+                state.is_base_hovered = over_base;
+                shell.request_redraw();
+            }
+            // Keyboard events reach a focused `top` even before an overlay pass
+            // mounts `UnderOverlay`; mouse events are owned strictly by
+            // `UnderOverlay` while revealed so an invisible pill never steals
+            // clicks from the row below.
+            if state.is_top_focused && matches!(event, Event::Keyboard(_)) {
+                self.top.as_widget_mut().update(
+                    top_tree, event, top_layout, cursor, renderer, clipboard, shell, viewport,
+                );
+                if shell.is_event_captured() {
+                    return;
+                }
+            }
+            self.base.as_widget_mut().update(
+                base_tree,
+                event,
+                base_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        fn a11y_nodes(
+            &self,
+            layout: Layout<'_>,
+            tree: &Tree,
+            cursor: mouse::Cursor,
+        ) -> iced_accessibility::A11yTree {
+            use iced_accessibility::{A11yTree, accesskit::Action};
+            let mut accessible = A11yTree::join(
+                self.elements()
+                    .zip(child_layouts(layout).zip(&tree.children))
+                    .map(|(child, (layout, tree))| {
+                        child.as_widget().a11y_nodes(layout, tree, cursor)
+                    }),
+            );
+            for node in accessible.root_mut() {
+                if node.node().supports_action(Action::Focus) {
+                    node.node_mut().add_action(Action::Blur);
+                }
+            }
+            for node in accessible.children_mut() {
+                if node.node().supports_action(Action::Focus) {
+                    node.node_mut().add_action(Action::Blur);
+                }
+            }
+            accessible
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &Renderer,
+        ) -> mouse::Interaction {
+            let base_layout = child_layouts(layout).next().unwrap();
+            self.base.as_widget().mouse_interaction(
+                &tree.children[0],
+                base_layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut Tree,
+            layout: Layout<'b>,
+            renderer: &Renderer,
+            viewport: &Rectangle,
+            translation: Vector,
+        ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+            let mut children = child_layouts(layout).zip(tree.children.iter_mut());
+            let (base_layout, base_tree) = children.next().unwrap();
+            let (_, top_tree) = children.next().unwrap();
+            let base_overlay = self.base.as_widget_mut().overlay(
+                base_tree,
+                base_layout,
+                renderer,
+                viewport,
+                translation,
+            );
+            let state = tree.state.downcast_mut::<UnderState>();
+            let anchor = layout.bounds() + translation;
+            let visible = state.is_revealed(self.pinned) && anchor.intersection(viewport).is_some();
+            if !visible {
+                state.is_top_hovered = false;
+                state.is_top_overlay_active = false;
+                return base_overlay;
+            }
+            let max_width = state.max_width;
+            let under_overlay = overlay::Element::new(Box::new(UnderOverlay {
+                top: &mut self.top,
+                tree: top_tree,
+                state,
+                anchor,
+                clip: *viewport,
+                align_x: self.align_x,
+                gap: self.gap,
+                max_width,
+            }));
+            match base_overlay {
+                Some(base_overlay) => {
+                    Some(overlay::Group::with_children(vec![base_overlay, under_overlay]).overlay())
+                }
+                None => Some(under_overlay),
+            }
+        }
+    }
+
+    Element::new(HoverUnder {
+        base,
+        top,
+        pinned,
+        align_x,
+        gap,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +1303,177 @@ mod tests {
         let (size, base, top) = layout(Alignment::End, 200.0);
         assert_eq!(size, Size::new(200.0, 40.0));
         assert_eq!((base.x, top.x), (0.0, 100.0));
+    }
+
+    #[test]
+    fn under_overlay_preserves_base_height_and_only_reveals_when_hovered_or_pinned() {
+        use iced::Alignment;
+        use iced::widget::Space;
+
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(200.0).height(40.0),
+            Space::new().width(100.0).height(24.0),
+            false,
+            Alignment::Start,
+            4.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        // Zero reserved dead vertical space beneath `base`.
+        assert_eq!(node.size(), Size::new(200.0, 40.0));
+        // Not hovered or pinned -> no overlay is active.
+        assert!(
+            element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .is_none()
+        );
+        // Hovering `base` reveals the overlay right beneath `base`.
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(20.0, 20.0),
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("hovered base reveals under-overlay");
+        let overlay_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        assert_eq!(
+            overlay_node.bounds(),
+            iced::Rectangle {
+                x: 0.0,
+                y: 44.0,
+                width: 100.0,
+                height: 24.0,
+            }
+        );
+    }
+
+    #[test]
+    fn hidden_under_overlay_does_not_steal_clicks_below_base() {
+        use iced::Alignment;
+        use iced::widget::Space;
+
+        let top_button = cosmic::widget::button::custom(Space::new().width(100.0).height(24.0))
+            .on_press(())
+            .width(100.0)
+            .height(24.0);
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(200.0).height(40.0),
+            top_button,
+            false,
+            Alignment::Start,
+            4.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+
+        // Clicking where the hidden overlay would sit (in the sibling row
+        // directly below `base`) while `base` is NOT hovered must neither fire
+        // `top` nor capture the click.
+        let below_base = Point::new(20.0, 52.0);
+        let mut messages = Vec::new();
+        for event in [
+            iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: below_base,
+            }),
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(below_base),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            assert!(
+                !shell.is_event_captured(),
+                "hidden under-overlay must not steal events from the row below"
+            );
+        }
+        assert!(
+            messages.is_empty(),
+            "hidden under-overlay button must not activate when base is not hovered"
+        );
+
+        // Hovering `base` reveals the overlay, and clicking inside the overlay
+        // activates the button and captures the click.
+        let over_base = Point::new(20.0, 20.0);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: over_base,
+            }),
+            layout,
+            mouse::Cursor::Available(over_base),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+            .expect("hovered base reveals under-overlay");
+        let overlay_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let overlay_layout = Layout::new(&overlay_node);
+        for event in [
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            overlay.as_overlay_mut().update(
+                &event,
+                overlay_layout,
+                mouse::Cursor::Available(below_base),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+            );
+            assert!(
+                shell.is_event_captured(),
+                "revealed under-overlay captures clicks on its own pill"
+            );
+        }
+        assert_eq!(messages.len(), 1);
     }
 }

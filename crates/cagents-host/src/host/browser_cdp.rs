@@ -23,7 +23,7 @@ use std::{
 };
 
 pub(in crate::host) use endpoint::Grant;
-use hub::{APPROVALS_LIMITED, ClientKey, Hub, SESSION_ENDED, Work};
+use hub::{ClientKey, Hub, NOW_SANDBOXED, SESSION_ENDED, Work};
 use service::Service;
 
 use super::state::{HostLock, SharedHost};
@@ -116,7 +116,7 @@ impl Bridge {
         };
         if matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, grant) {
             self.hub()
-                .reply(client, Hub::reply_error(id, APPROVALS_LIMITED), true);
+                .reply(client, Hub::reply_error(id, NOW_SANDBOXED), true);
             self.owners_changed();
             return;
         }
@@ -240,7 +240,7 @@ impl Bridge {
                 && !ended.iter().any(|(ended, _)| *ended == key)
                 && !self.may_drive(&host, grant)
             {
-                ended.push((key, APPROVALS_LIMITED));
+                ended.push((key, NOW_SANDBOXED));
             }
         }
         self.authorities().retain(|grant, _| match grant {
@@ -268,7 +268,7 @@ impl Bridge {
             .filter(|(_, grant)| {
                 matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, *grant)
             })
-            .map(|(key, _)| (key, APPROVALS_LIMITED))
+            .map(|(key, _)| (key, NOW_SANDBOXED))
             .collect();
         if !limited.is_empty() {
             self.hub().end(&limited);
@@ -314,58 +314,54 @@ impl Bridge {
             return None;
         };
         let host = self.host.upgrade()?;
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.session_working_directory(session)
+        host.session_working_directory(session)
     }
 }
 
 /// The daemon's bridge, made the first time a window relays its browser or
 /// an agent asks for an endpoint.
 pub(in crate::host) fn bridge(host: &SharedHost) -> Arc<Bridge> {
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(bridge) = &state.browser_cdp {
-        return bridge.clone();
-    }
-    let (reconcile, wakes) = mpsc::sync_channel(1);
-    let bridge = Arc::new_cyclic(|bridge: &Weak<Bridge>| {
-        let serving = bridge.clone();
-        Bridge {
-            service: Service::new(Arc::new(move |grant, socket| {
-                if let Some(bridge) = serving.upgrade() {
-                    connection::serve(&bridge, grant, socket);
-                }
-            })),
-            hub: Mutex::new(Hub::default()),
-            host: Arc::downgrade(host),
-            reconcile,
-            authorities: Mutex::default(),
-        }
-    });
-    let reconciling = Arc::downgrade(&bridge);
-    let started = thread::Builder::new()
-        .name("browser-cdp-owners".into())
-        .spawn(move || {
-            loop {
-                let woken = match wakes.recv_timeout(APPROVALS_RECHECK) {
-                    Ok(()) => true,
-                    Err(mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                };
-                let Some(bridge) = reconciling.upgrade() else {
-                    return;
-                };
-                if !woken {
-                    bridge.recheck_approvals();
-                } else if let Err(error) = bridge.reconcile() {
-                    tracing::warn!(%error, "could not read who controls the agents' browser panes");
-                }
+    host.services().get_or_init_browser_cdp(|| {
+        let (reconcile, wakes) = mpsc::sync_channel(1);
+        let bridge = Arc::new_cyclic(|bridge: &Weak<Bridge>| {
+            let serving = bridge.clone();
+            Bridge {
+                service: Service::new(Arc::new(move |grant, socket| {
+                    if let Some(bridge) = serving.upgrade() {
+                        connection::serve(&bridge, grant, socket);
+                    }
+                })),
+                hub: Mutex::new(Hub::default()),
+                host: Arc::downgrade(host),
+                reconcile,
+                authorities: Mutex::default(),
             }
         });
-    if let Err(error) = started {
-        tracing::error!(%error, "could not start reading browser pane owners");
-    }
-    state.browser_cdp = Some(bridge.clone());
-    bridge
+        let reconciling = Arc::downgrade(&bridge);
+        let started = thread::Builder::new()
+            .name("browser-cdp-owners".into())
+            .spawn(move || {
+                loop {
+                    let woken = match wakes.recv_timeout(APPROVALS_RECHECK) {
+                        Ok(()) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+                    let Some(bridge) = reconciling.upgrade() else {
+                        return;
+                    };
+                    if !woken {
+                        bridge.recheck_approvals();
+                    } else if let Err(error) = bridge.reconcile() {
+                        tracing::warn!(%error, "could not read who controls the agents' browser panes");
+                    }
+                }
+            });
+        if let Err(error) = started {
+            tracing::error!(%error, "could not start reading browser pane owners");
+        }
+        bridge
+    })
 }
 
 /// A one-use endpoint URL for `grant`, starting the endpoint the first time.

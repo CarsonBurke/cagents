@@ -7,7 +7,7 @@
 - [Native platform roadmap](#native-platform-roadmap)
 - [Publishing](#publishing)
 - [Signing](#signing)
-- [Comparing package variants](#comparing-package-variants)
+- [Local package builds](#local-package-builds)
 
 GitHub Actions builds and signs eligible releases. The release operator
 publishes the draft after rehearsing the update on fw16. Releases that need
@@ -18,30 +18,32 @@ the recovery key are built and signed on the local release path.
 `scripts/build-release-linux` builds an exact Git tag in a private, rootless
 Ubuntu 22.04 environment with Rust 1.93, Zig 0.17.1, and Git 2.55. This
 keeps the glibc 2.35 baseline instead of inheriting a newer workstation's libc.
-It runs no tests itself: every lane's tests (CLI, host, browserless UI,
-integrated UI, dictation helper and editor) gate a release earlier, when main's
+It runs no tests itself: every lane's tests (CLI, host, UI, CEF browser host,
+dictation helper and editor) gate a release earlier, when main's
 build sentinel on fw16 runs them on each commit it checks, in the ordinary test
 profile ([Watching main after merges](development.md#watching-main-after-merges)).
 `mise run release -- build` requires the tagged commit's passing verdict. The
 builder packages the shipped binaries with `release` and checks them and the
-desktop metadata. The full archive and Debian package ship Ceditor beside
-the matched Cagents binaries. Both cagents packages ship the dictation helper
-`cagents-dictate` and its third-party notices. The helper links against the
+desktop metadata. The archive and Debian package ship Ceditor beside
+the matched Cagents binaries, along with the dictation helper `cagents-dictate`
+and its third-party notices. The helper links against the
 sherpa-onnx libraries that `scripts/sherpa-onnx-libs` verifies. The builder and
 the publisher require the helper and its notices for sources that include it.
 
-The full package and standalone archive share one Ceditor build. Release
-qualification builds Ceditor with the browserless UI's Tokio features so Cargo
-can reuse their common libraries. The standalone archive uses private copies
-of the staged browserless CLI and daemon. Each Cagents variant builds its own
-CLI, daemon and UI for its product identity, and both use one staged dictation
-helper. The size reports count the shared helper's build time under the full
-variant. Cargo builds one variant at a time while a single-CPU worker packages
-the previous one.
+The archive, Debian package and AppImage also ship the CEF browser host
+with the Chromium runtime it loads; see
+[CEF browser panes](browser.md#packaging). The builder keeps the pinned
+CEF distribution in the cache's `cef/` directory, so only the first build
+downloads it.
 
-Before exposing the bundle, the builder installs and removes each Debian
-package and extracts each portable archive in a disposable Ubuntu 24.04 runtime
-image, all five at once. This runtime checks actual package dependencies, shipped commands,
+The `cagents` package and standalone `ceditor` archive share one Ceditor build
+and staged `cagents` and `cagentsd` binaries. Sharded GitHub Actions builds
+split Linux compilation into three parallel shards (`full-ui`, `core`, and
+`editor`, with `cagents-browser` built beside `ceditor` in `editor`).
+
+Before exposing the bundle, the builder installs and removes the Debian
+package and extracts the portable and standalone editor archives in disposable
+Ubuntu 24.04 runtime images, all at once. This runtime checks actual package dependencies, shipped commands,
 matched daemon startup as the production instance (which shows the shipped
 binaries were built without debug assertions or the development feature, the
 setting their whole production identity follows) and safe shutdown, live-daemon removal guards, and
@@ -53,7 +55,7 @@ Before compiling, the builder validates the runtime cache or provisions it with
 network access using `scripts/prepare-release-smoke-rootfs`. Every artifact
 execution uses a separate networkless namespace with private user state. The
 runtime cache defaults to
-`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64-v5` (or under `~/.cache`),
+`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64-v6` (or under `~/.cache`),
 and `CAGENTS_RELEASE_SMOKE_CACHE` overrides it. Each cache keeps one pinned base
 archive and one provisioned runtime image. The next preparation reclaims scratch
 directories left by interrupted preparations while it holds the cache lock.
@@ -97,21 +99,15 @@ empty target directory with a build after switching commits.
 
 ## Native integrated browser capability smoke
 
-Before publishing integrated artifacts, follow [the Wayland capability qualification](browser-wayland.md#qualification) with matched native executables. The browser requires `wl_compositor`, `wl_subcompositor`, and `wp_viewporter` at version 1 or newer. Verify a capable compositor and missing-protocol/timeout states, normal workspace startup, retained descriptors, and the system-browser action. Source registry fixtures do not replace Winit/native validation. Browserless artifacts retain their external-browser behavior.
+Before publishing Linux artifacts, follow [the Wayland capability qualification](browser-wayland.md#qualification) with matched native executables. The browser requires `wl_compositor`, `wl_subcompositor`, and `wp_viewporter` at version 1 or newer. Verify a capable compositor and missing-protocol/timeout states, normal workspace startup, retained descriptors, and the system-browser action. Source registry fixtures do not replace Winit/native validation.
 
 ## Artifacts
 
 - `cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
 - `cagents_${VERSION}_amd64.deb`
 - `cagents-${VERSION}-sizes.txt`
-- `cagents-${VERSION}-artifact-comparison.txt`
-- `cagents-${VERSION}-x86_64.AppImage` and its identical `cagents-x86_64.AppImage` alias
 - `SHA256SUMS`
 - `install.sh`
-- `cagents-browserless-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
-- `cagents-browserless_${VERSION}_amd64.deb`
-- `cagents-browserless-${VERSION}-sizes.txt`
-- `SHA256SUMS-browserless`
 - `ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
 - `SHA256SUMS-ceditor`
 - with a Linux AppImage build, `cagents-${VERSION}-x86_64.AppImage` and its
@@ -281,9 +277,16 @@ while waiting for the Linux bundle.
 ## Android
 
 The Android companion ships with local releases that include `--android-assets`.
-Once the public download is enabled, include the APKs in every new latest release
-so the [stable download link](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
-keeps working. Use the local release path for Android.
+Building it is slow, so the APKs are optional: attach them to the releases you
+choose. The [Android app page](https://cagents.carsonburke.com/mobile/#install)
+links the newest published release that carries `cagents-android-VERSION.apk`
+and `SHA256SUMS-android`, and names its version when a later release has none.
+The site reads the release list when it builds, and publishing a release
+rebuilds it. Assets attached to an already published release appear at the
+next site deploy: run the **Deploy website to GitHub Pages** workflow on
+`main` to show them sooner. Because the latest release may lack the APK, don't
+link `releases/latest/download/cagents-android.apk`. Use the local release path
+for Android.
 
 ### Set up Android signing on fw16
 
@@ -388,7 +391,7 @@ need to be established for each target.
 
 | Target | Current release status | Decision or prerequisite |
 | --- | --- | --- |
-| Linux x86_64 GNU | Supported local build/package lane | Keep matched full, browserless and editor artifacts and native smoke coverage |
+| Linux x86_64 GNU | Supported build/package lane | Keep matched `cagents` and standalone `ceditor` artifacts and native smoke coverage |
 | Windows x64 | No supported native application or package | Qualify runtime and companion discovery before choosing installer layout |
 | Windows ARM64 | Unqualified; inclusion undecided | Choose support policy and qualify dependencies/toolchains before enabling artifacts |
 | macOS Apple Silicon | Packaging, installer and release lane ([macOS](#macos)); the daemon and UI ports are in progress | Qualify the native runtime, then publish the first release with the macOS build |
@@ -397,9 +400,9 @@ need to be established for each target.
 Each new target progresses through the following gates. Passing an isolated
 crate check is useful evidence, but does not establish application support.
 
-1. **Runtime and build boundaries.** Check and test the CLI, daemon, browserless
-   UI, integrated UI and standalone editor on the native target, keeping the
-   daemon/UI graphs isolated. Establish native IPC, process/session ownership,
+1. **Runtime and build boundaries.** Check and test the CLI, daemon, UI, CEF
+   browser host, and standalone editor on the native target, keeping the
+   daemon/UI/CEF graphs isolated. Establish native IPC, process/session ownership,
    filesystem/storage, shell/PTY and display behavior. Preserve saved browser
    descriptors when embedded surfaces are unavailable, and report the actual
    browser capability. Linux X11 support in [#2](https://github.com/CarsonBurke/cagents/issues/2)
@@ -407,7 +410,7 @@ crate check is useful evidence, but does not establish application support.
 2. **Provider-free native smoke.** Run a matched executable set in an isolated
    native session. Open the UI, use settings and a hosted terminal, and exercise
    reconnect, daemon shutdown and restart without invoking a paid provider.
-   Check both browserless preservation and the target's actual integrated
+   Check both unavailable-browser preservation and the target's actual integrated
    browser capability. Record source identity, toolchain, architecture and
    binary identities before proposing installable artifacts.
 3. **Installation and lifecycle.** Choose the native layout and explicit
@@ -442,15 +445,17 @@ steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
 draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
-Before publishing, land the release's summary for the website's
+Before tagging, land the release's summary for the website's
 [release notes](https://cagents.carsonburke.com/releases/) by adding it to
 `website/releases.json` on main: the tag, the expected date, a one-sentence
 headline, up to five New and up to four Fixed items, and any Install notes
 (new packages or platforms). Write each item as one short sentence about what
 a person can now do or what no longer goes wrong; leave out internal, test and
-release-tooling changes. The site shows a summary only once its release is
-published, dated as GitHub published it, and publishing rebuilds the site from
-main, so the summary appears with the release. A release without one is
+release-tooling changes. The tagged commit's summary also leads the notes
+installed apps show (see [Release notes](#release-notes)). The site shows a
+summary only once its release is published, dated as GitHub published it, and
+publishing rebuilds the site from main, so the summary appears with the
+release. A release without one is
 listed with its date and a link to its GitHub notes.
 
 The GitHub release body leads with the same summary, so the release page and
@@ -465,21 +470,66 @@ the commit notes. A list the check refuses leaves the summary out of the
 draft, with a warning, and stops publication until main is fixed. A published
 release's body is never rewritten.
 
+### Release notes
+
+The notes an installed cagents shows before it updates are signed into the
+release's metadata, so they are fixed before main can be consulted:
+`scripts/release-metadata notes` reads the summary from the tagged commit's
+own `website/releases.json`. Land the summary before tagging for it to reach
+installed apps. With one, the notes lead with it, as the release body does,
+and the commit notes follow under "Every change"; without one, or with a list
+the check refuses (which it warns about), they are the commit notes alone.
+`scripts/release cut`, `build`, the release workflow and
+`scripts/build-release-linux` all write them this way, so the notes the cut
+prints are the ones that are signed. The release body replaces their summary
+with main's.
+
+The commit notes list the changes since the highest earlier published stable
+release tag on origin (see [Abandoned tags](#abandoned-tags)); if that tag is
+on a maintenance branch, they start where the two histories diverged. `feat`,
+`fix` and `perf` subjects go under New, Fixed and Faster, and every other
+subject under Changed, except `build`, `chore`, `ci`, `docs`, `refactor`,
+`revert`, `style` and `test` commits, `ci`, `docs`, `rehearsal`, `release`,
+`test` and `website` scopes, plain subjects about tests, rehearsals, the website or
+starting, qualifying or abandoning a release version, and commits that change
+only documentation, tests, scripts, workflows or the website. When they would
+pass the 64 KiB limit, the list stops where the limit falls, so the later
+sections and the oldest changes go first, and a closing line counts what is
+left out and links to the commits on GitHub.
+
+Run every release command from an up-to-date checkout of main, such as a
+worktree made with
+`git fetch origin main && git worktree add --detach .worktrees/release origin/main`.
+Before `cut`, `build`, `prepare-macos`, `rehearse` or `publish` does
+anything, it compares this checkout's `scripts/` and
+`packaging/smoke-release-artifact`, uncommitted and untracked files included,
+with main on origin, and refuses if they differ: older tooling lacks main's
+later refusals, and a tag it pushes cannot be moved or reused. Main moves
+between steps, so refresh the worktree before each one
+(`git fetch origin main && git -C .worktrees/release checkout --detach origin/main`);
+the refusal prints these, then the worktree's `scripts/release` with your
+arguments. Maintenance releases run from main's checkout too, since tags
+belong to the repository. Only `bump` and `feed` run with any tooling, and
+pushing a tag any other way skips these checks.
+
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
    behind main and offers to wait for a prebuild of the tip instead; `--wait`
    waits without asking, building the tip at normal priority while its tests
    run beside it. A failed or unavailable test verdict ends that wait.
-   `--commit SHA` picks a particular bundle. It then:
+   `--commit SHA` picks a particular bundle. It first refuses a commit whose
+   `src/update/source.rs` no longer qualifies the daemon protocol of every
+   earlier published release as a live-update source, as publication would,
+   naming each release and protocol: keep them in `RELEASED_SOURCES` on
+   main, then cut a commit that has them. With `--wait` it checks main's
+   tip before waiting for its prebuild. It then:
    - copies the bundle to `~/.local/state/cagents-release/VERSION`, where
      VERSION is the one the commit declares;
    - checks every file against the size and digest recorded when it was built
      and smoke-tested;
-   - writes the release notes an installed cagents shows before it updates.
-     The default includes `feat`, `fix` and `perf` commits since the highest
-     earlier stable release tag on origin. If that tag is on a maintenance
-     branch, the notes start where the two histories diverged. Pass
-     `--notes FILE` to supply your own notes (at most 64 KiB);
+   - writes the release notes an installed cagents shows before it updates
+     (see [Release notes](#release-notes)). Pass `--notes FILE` to supply
+     your own notes (at most 64 KiB);
    - tags the commit `vVERSION` locally;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command
@@ -508,6 +558,12 @@ release's body is never rewritten.
      inventory before the update begins, including when the provider
      outlives the worker. Published 0.2.3 and 0.2.4 run the standard matrix
      without that seed;
+   - when the published source tag still has the Permission reviewer's own
+     command (`crates/cagents-cli/src/control/permission_review.rs`, 0.2.9
+     through 0.2.12), it turns the reviewer on and has it decide a request
+     with `--permission-reviewer`. After the update, the built-in automation
+     must have carried the reviewer over and closed its agents. A source
+     without that command skips this seed;
    - the published build's own updater finds the cut in a file feed made
      from the cut bundle, checks its signature against the release keys, and
      updates;
@@ -606,7 +662,7 @@ under the next patch version and add the tag to `ABANDONED_TAGS` in
 published release. Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
 Linux build crashed with SIGILL on CPUs that lacked its build host's
-instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6.
+instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 was to be the first release after 0.2.9. `v0.2.11` is abandoned: its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not have updated to it live; 0.2.12 is the first release after 0.2.9. `v0.2.13` is abandoned: its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not have updated to it live; 0.2.14 was to be the first release after 0.2.12. `v0.2.14` is abandoned: updating a 0.2.12 install with the Permission reviewer on failed its recovery check, because the update closed the legacy reviewer's chat that the pre-update census still expected; 0.2.15 is the first release after 0.2.12. `v0.2.16` is abandoned: `scripts/release-actions` declared a top-level Bash 4 associative array (`declare -A`), which failed under macOS's Bash 3.2 in `Qualify the Apple Silicon bundle`; 0.2.17 was to be the first release after 0.2.15. `v0.2.17` is abandoned: `packaging/macos/smoke` checked contender refusal for the old lock-contention message instead of the updated user-facing message (`another update or window launch is in progress`) in `Qualify the Apple Silicon bundle`; 0.2.18 is the first release after 0.2.15.
 
 ## Signing
 
@@ -699,21 +755,21 @@ rehearsed. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. To qualify Linux before pushing a release tag, run
-   `gh workflow run release.yml --ref main -R CarsonBurke/cagents` while
-   fw16 tests the candidate. The run builds and smoke-tests
-   the commit at dispatch and keeps its bundle for seven days. Once it
-   succeeds, take the run's commit SHA and use
-   `mise run release -- cut --actions --commit SHA` to tag that commit
-   `vVERSION` locally, even if main has moved. The cut requires the exact
-   passing fw16 verdict and asks the sentinel to test that SHA if no verdict
-   exists. From 0.2.5, the source must include the workflow that builds both
-   desktop packages. A cut without `--commit` selects the commit as above.
-   The cut copies and signs nothing.
+1. Once a `main` tip passes every check and test lane on fw16, the sentinel
+   automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
+   so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
+   the bundles for seven days. A newer `main` dispatch cancels any superseded
+   in-progress `main` qualification run (tag pushes are never cancelled). You
+   can also dispatch it by hand while fw16 tests a candidate.
 
-   Add `-f verify_macos=true` to the workflow command to also build the
-   Apple Silicon archive and mount and verify its disk image before cutting
-   the tag.
+   `mise run release -- cut --actions` picks the newest `main` commit with both
+   a passing fw16 verdict and qualified Actions bundles (preferring commits
+   where both Linux and Apple Silicon are ready), falling back to fw16's newest
+   prebuilt bundle when none is qualified on Actions yet. Pass `--commit SHA`
+   to tag a specific `main` commit `vVERSION` locally, even if main has moved:
+   the cut requires the exact passing fw16 verdict and asks the sentinel to test
+   that SHA if no verdict exists. From 0.2.5, the source must include the
+   workflow that builds both desktop packages. The cut copies and signs nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
@@ -755,7 +811,10 @@ The workflow's jobs:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
-  published itself. It admits the tag for signing only when all of these hold:
+  published itself, and whose source keeps each earlier published release a
+  live-update source. `publish --actions` runs this admission before it
+  pushes, so a tag that a release published after its cut invalidates is
+  never pushed. It admits the tag for signing only when all of these hold:
   - the tag does not begin a trust generation;
   - every published release of its generation trusts the Actions key, as
     `publish-release` requires;
@@ -765,20 +824,41 @@ The workflow's jobs:
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
-- **build** has no signing secrets. It uses the qualified bundle of a
-  successful manual Release run from this repository's `main` branch at the
-  exact tagged commit. It selects the unexpired artifact of that run attempt
-  by ID, checks all Linux assets and checksums, including both AppImage names,
-  and generates notes from the current tags. When the prepared artifact is
+- **build** has no signing secrets. It uses the qualified bundle of a manual
+  Release run from this repository's `main` branch at the exact tagged commit
+  whose "Qualify the Linux bundle" job succeeded, whatever became of its Apple
+  Silicon job or the run as a whole. It reads the jobs of each attempt, newest
+  first, to find the attempt that ran that job. A rerun attempt lists the jobs
+  it did not rerun under its own number with their original start and end, so
+  a success belongs to the earliest of the consecutive attempts listing it
+  with the same times.
+  Rerunning only a cancelled or failed Apple Silicon job therefore keeps the
+  Linux bundle of the attempt that built it. It considers the five newest
+  such runs, reading at most ten attempts' jobs between them, and takes the
+  newest qualification. It selects that attempt's unexpired artifact by ID,
+  checks all Linux assets and checksums, including both AppImage names, and
+  generates notes from the current tags. When the prepared artifact is
   missing or fails verification, it builds, packages and smoke-tests the
   admitted commit with `scripts/build-release-linux`. A cold build and smoke
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
   tag to move that time off the signing path.
   [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **build-macos** exports the same admitted commit on an Apple Silicon runner,
-  builds and smoke-tests the archive and verifies the disk image. Its artifact
-  contains the archive, installer, checksums, and both disk image names. The app
-  bundle uses macOS ad hoc code signing.
+- **build-macos** (and **build-macos-fallback**) have no signing secrets. Like
+  **build**, they first look for the unexpired `qualified-macos-*` artifact of
+  the attempt that ran a successful "Qualify the Apple Silicon bundle" (or its
+  fallback) job in a Release qualification run (`verify_macos=true`) from this
+  repository's `main` branch at the exact tagged commit, whatever became of its
+  Linux job. They select the artifact by ID, verify its asset inventory,
+  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
+  version metadata, launcher, bundled archive and installer), and reuse it
+  without rebuilding when every check passes. When no valid prepared artifact
+  exists, they export the admitted commit on an Apple Silicon runner, build and
+  smoke-test the archive and verify the disk image. If `macos-15` runner
+  acquisition is cancelled by GitHub capacity constraints,
+  **build-macos-fallback** automatically runs on `macos-14` (reusing any
+  completed shards or prepared bundle) so the release still completes without
+  manual reruns. The artifact contains the archive, installer, checksums, and
+  both disk image names. The app bundle uses macOS ad hoc code signing.
 - **sign** takes both artifacts by ID and verifies them as one inventory before
   signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
@@ -791,7 +871,11 @@ The workflow's jobs:
   from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
-can supply its Linux bundle for a later release tag.
+can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
+Silicon bundle—for a later release tag. Each platform's bundle counts once its
+own job succeeds: when runner capacity cancels the Apple Silicon job, the Linux
+bundle still qualifies, and rerunning only the Apple Silicon job can qualify it
+too without rebuilding Linux.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:
@@ -863,25 +947,21 @@ Development builds, and rehearsal builds compiled with
 directory with the same layout (`latest/download/…` and `download/vVERSION/…`).
 Published builds ignore that variable.
 
-## Comparing package variants
+## Local package builds
 
-`scripts/package-linux.sh` builds the full package by default and writes
-browserless build outputs to a separate Cargo target directory. Run both
-variants to compare their measurement reports without either overwriting the
-other:
+`scripts/package-linux.sh` builds the Linux portable archive, Debian package,
+and size report:
 
 ```sh
-mise run package -- --variant full
-mise run package -- --variant browserless
-cat dist/cagents-"${VERSION}"-sizes.txt \
-  dist/cagents-browserless-"${VERSION}"-sizes.txt
+mise run package
+cat dist/cagents-"${VERSION}"-sizes.txt
 ```
 
-Automation schedules use the operating system's IANA timezone database. Both
-Debian variants depend on `tzdata`; portable Linux installations also need that
+Automation schedules use the operating system's IANA timezone database. The
+Debian package depends on `tzdata`; portable Linux installations also need that
 package (or the distribution's equivalent zoneinfo database). The build and
 offline runtime images install it explicitly, including UTC and named regional
 zones, so minimal images exercise the same schedule contract as desktops. The
-runtime smoke cache uses provisioning version 4, which adds ALSA for the
-dictation helper; choose a new cache directory (`CAGENTS_RELEASE_SMOKE_CACHE`)
-when upgrading a previously prepared image.
+runtime smoke cache uses provisioning version 6, which adds the libraries the
+CEF browser host loads; its default directory changes with the version, and a
+`CAGENTS_RELEASE_SMOKE_CACHE` prepared for an older version must be replaced.

@@ -1,6 +1,18 @@
 use super::*;
 use crate::document_link::{self, DocumentLink};
 
+/// In-flight external file/image opens and live edited device copies for [`Cagents`].
+#[derive(Default)]
+pub(super) struct ExternalOpensState {
+    /// Device files being copied here to open in this computer's apps.
+    pub(super) device_file_opens: HashMap<uuid::Uuid, DeviceFileOpen>,
+    /// Device files open in this computer's app whose saves go back to the device.
+    pub(super) device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Images the app stores itself being copied for another app, by
+    /// digest, with the progress notice of one read from the device.
+    pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,
+}
+
 /// Where a clicked file link opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileOpener {
@@ -268,13 +280,7 @@ impl Cagents {
         let remote = crate::device::is_remote();
         match resolved {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
-                match system_open(remote, &path) {
-                    SystemOpen::Here => self.open_file_in_system(path),
-                    SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
-                    SystemOpen::DeviceFolder => {
-                        self.update_device(super::device_ui::Action::OpenAt(path))
-                    }
-                }
+                self.open_in_system(path)
             }
             Ok(DocumentLink::Local { path, fragment }) => {
                 // A device's folder opens in Device files; its file opens in
@@ -328,15 +334,25 @@ impl Cagents {
             )));
             return Task::none();
         }
-        #[cfg(feature = "integrated-browser")]
-        if crate::browser::separates_profiles()
-            && self.settings.link_destination(self.clicked_link_gesture())
-                == LinkOpenDestination::IntegratedBrowser
+        #[cfg(target_os = "linux")]
+        if self.settings.link_destination(self.clicked_link_gesture())
+            == LinkOpenDestination::IntegratedBrowser
             && let Ok(url) = Url::from_file_path(&path)
         {
             return self.add_browser(url);
         }
         self.hand_to_system_as(&path, shown.title.clone(), false)
+    }
+
+    /// Opens `path` with the application the system opens it with. In a
+    /// device window it names the device's file: a file is copied here
+    /// first, and a folder opens in Device files.
+    pub(super) fn open_in_system(&mut self, path: PathBuf) -> Task<Message> {
+        match system_open(crate::device::is_remote(), &path) {
+            SystemOpen::Here => self.open_file_in_system(path),
+            SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
+            SystemOpen::DeviceFolder => self.update_device(super::device_ui::Action::OpenAt(path)),
+        }
     }
 
     /// Opens a local file, or folder, with the application the system
@@ -416,9 +432,14 @@ impl Cagents {
         dialog: Option<DialogOpen>,
     ) -> Task<Message> {
         let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) = self.device_file_opens.iter().find(|(_, open)| {
-            open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-        }) {
+        if let Some((id, open)) = self
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| {
+                open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+            })
+        {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
@@ -436,7 +457,7 @@ impl Cagents {
         };
         let device = open.device.clone();
         self.report_file_open(open.dialog.is_some(), open.notice(id, None));
-        self.device_file_opens.insert(id, open);
+        self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
             4,
@@ -480,7 +501,7 @@ impl Cagents {
     /// Says how far a device file's copy has come, in tenths, for one large
     /// enough to take a while.
     pub(super) fn device_file_progress(&mut self, id: uuid::Uuid, received: u64, total: u64) {
-        let Some(open) = self.device_file_opens.get_mut(&id) else {
+        let Some(open) = self.external_opens.device_file_opens.get_mut(&id) else {
             return;
         };
         let tenths = received.saturating_mul(10) / total.max(1);
@@ -500,7 +521,7 @@ impl Cagents {
         id: uuid::Uuid,
         fetched: Result<Fetched, String>,
     ) -> Task<Message> {
-        let Some(open) = self.device_file_opens.remove(&id) else {
+        let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
@@ -550,10 +571,16 @@ impl Cagents {
         }
     }
 
-    /// Open a provider-reported filesystem path without applying URL semantics.
+    /// Open a provider-reported filesystem path without applying URL semantics,
+    /// jumping to an optional fragment such as `L42`.
     /// Local callers resolve symlinks off-thread before creating the pane;
     /// device callers retain components for resolution by the owning daemon.
-    pub(super) fn open_file_path(&mut self, source: CardId, path: PathBuf) -> Task<Message> {
+    pub(super) fn open_file_path_at(
+        &mut self,
+        source: CardId,
+        path: PathBuf,
+        fragment: Option<String>,
+    ) -> Task<Message> {
         if self.workspace.card(source).is_none() || self.workspace_inputs_blocked() {
             return Task::none();
         }
@@ -564,7 +591,7 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.open_file_in_pane(Some(source), path, None)
+        self.open_file_in_pane(Some(source), path, fragment)
     }
 
     /// Opens `path` in a file pane. In a device window the pane reads and
@@ -708,8 +735,8 @@ impl Cagents {
             let mut runtime = RepositoryRuntime::new_directory(view.clone());
             runtime.set_auto_save(self.settings.editor_auto_save);
             runtime.set_wrap(self.settings.editor_wrap());
-            runtime.set_syntax_theme(self.settings.editor_syntax_theme);
-            runtime.set_external_editors(self.sidebar_model.external_editors.clone());
+            runtime.set_syntax_theme(self.settings.syntax_theme());
+            runtime.set_external_editors((*self.sidebar_model.external_editors).clone());
             self.cards
                 .insert(card, CardRuntime::Repository(Box::new(runtime)));
         }

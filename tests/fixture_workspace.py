@@ -42,7 +42,7 @@ def tree_digest(root):
     the conversation history, which the resume picker orders by. Git's index
     is a stat cache of the checkout, so it is the one file left out."""
     digest = hashlib.sha256()
-    history = os.path.join(root, "home")
+    history = (os.path.join(root, "home", ".claude") + os.sep, os.path.join(root, "home", ".codex") + os.sep)
     for directory, names, files in os.walk(root):
         names.sort()
         for name in sorted(files):
@@ -50,7 +50,7 @@ def tree_digest(root):
             if name == "index" and f"{os.sep}.git" in path:
                 continue
             digest.update(os.path.relpath(path, root).encode() + b"\0")
-            if path.startswith(history + os.sep):
+            if path.startswith(history):
                 digest.update(str(os.lstat(path).st_mtime_ns).encode() + b"\0")
             with open(path, "rb") as file:
                 digest.update(hashlib.sha256(file.read()).digest())
@@ -477,13 +477,43 @@ class Profiles(unittest.TestCase):
                             for c in channels))
         self.assertTrue(any(c["title"].endswith("…") for c in channels))
 
-    def test_website_profile_is_the_sidebar_with_projects_in_home(self):
+    def test_profiles_place_projects_in_home_and_keep_root_symlink(self):
+        for name in ("small", "sidebar", "website"):
+            planner = self.plan(name)
+            self.assertTrue(planner.projects, name)
+            for project in planner.projects:
+                self.assertTrue(
+                    project["checkout"].startswith("/nonexistent/fixture/home/projects/"),
+                    (name, project["checkout"]),
+                )
         sidebar, website = self.plan("sidebar"), self.plan("website")
-        for project in website.projects:
-            self.assertTrue(project["checkout"].startswith("/nonexistent/fixture/home/projects/"))
-        moved = [(p["name"], p["checkout"].replace("/home/projects/", "/projects/"))
-                 for p in website.projects]
-        self.assertEqual(moved, [(p["name"], p["checkout"]) for p in sidebar.projects])
+        self.assertEqual(
+            [(p["name"], p["checkout"]) for p in website.projects],
+            [(p["name"], p["checkout"]) for p in sidebar.projects],
+        )
+
+    def test_generated_workspace_symlinks_legacy_projects_directory(self):
+        with tempfile.TemporaryDirectory(prefix="fixture-projects-home-", dir="/var/tmp") as root:
+            run("generate", "--profile", "small", "--root", root)
+            home_projects = Path(root) / "home" / "projects"
+            legacy_projects = Path(root) / "projects"
+            self.assertTrue(home_projects.is_dir())
+            self.assertTrue(legacy_projects.is_symlink())
+            self.assertEqual(os.readlink(legacy_projects), os.path.join("home", "projects"))
+            self.assertEqual(legacy_projects.resolve(), home_projects.resolve())
+
+    def test_each_main_checkouts_leading_chat_has_a_conversation(self):
+        # The app names the main checkout's channel after that conversation;
+        # the sidebar profile opens more chats than it has transcripts.
+        for seed in (1, 4):
+            planner = Planner(profiles.resolve("sidebar"), seed, "/nonexistent/fixture").plan()
+            chats = {c["id"]: c for c in planner.cards if c["kind"]["type"] == "chat"}
+            leading = [next(chats[p] for p in v["panes"] if p in chats) for v in planner.views
+                       if v.get("worktree") is v["project"]["worktrees"][0]
+                       and any(p in chats for p in v["panes"])]
+            self.assertTrue(leading)
+            for card in leading:
+                self.assertTrue(card["kind"]["session_id"], card["title"])
 
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")

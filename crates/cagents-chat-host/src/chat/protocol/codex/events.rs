@@ -1,0 +1,2093 @@
+use super::*;
+
+impl Codex {
+    /// Sends queued report reads while few are out and the conversation's
+    /// own requests have room; the rest go as replies free a place.
+    pub(super) fn send_report_reads(&mut self, step: &mut Step) -> Result<(), String> {
+        let mut out = self
+            .pending
+            .values()
+            .filter(|pending| matches!(pending, Pending::Reports { .. }))
+            .count();
+        while out < reports::MAX_READS
+            && self.pending.len() < MAX_PENDING / 2
+            && let Some(read) = self.reports.next_read()
+        {
+            self.call(
+                step,
+                "thread/turns/list",
+                read.params,
+                Pending::Reports {
+                    child: read.child,
+                    pages: read.pages,
+                },
+            )?;
+            out += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_compaction(&mut self, step: &mut Step) {
+        if let Some(compaction) = &mut self.tracked_compaction
+            && compaction.acknowledged
+            && let Some(outcome) = compaction.outcome.take()
+        {
+            if compaction.report {
+                step.compaction = Some(outcome);
+            }
+            self.tracked_compaction = None;
+        }
+    }
+
+    pub(super) fn complete_compaction_turn(
+        &mut self,
+        turn_id: &str,
+        turn: &Value,
+        step: &mut Step,
+    ) {
+        use crate::agent_execution::CompactionOutcome::{Completed, Failed, Unconfirmed};
+        let Some(compaction) = &mut self.tracked_compaction else {
+            return;
+        };
+        if compaction.turn.as_deref() != Some(turn_id) || compaction.outcome.is_some() {
+            return;
+        }
+        for item in turn["items"].as_array().into_iter().flatten() {
+            compaction.compacted |= item["type"] == "contextCompaction";
+            compaction.user_input |= item["type"] == "userMessage";
+        }
+        if compaction.user_input || !(compaction.started || compaction.compacted) {
+            // This can be an earlier queued turn that Codex interrupted for
+            // compaction. Keep the fence so a later request cannot claim
+            // the actual compaction turn even if it chooses to retry.
+            compaction.uncertain = true;
+            compaction.turn = None;
+            compaction.started = false;
+            compaction.compacted = false;
+            compaction.user_input = false;
+            if std::mem::take(&mut compaction.report) {
+                step.compaction = Some(Unconfirmed(
+                    "Codex did not identify the observed turn as the requested compaction".into(),
+                ));
+            }
+            return;
+        }
+        compaction.outcome = Some(match turn["status"].as_str() {
+            Some("completed") if compaction.compacted => Completed,
+            Some("failed") => Failed(
+                turn["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex compaction failed")
+                    .into(),
+            ),
+            Some("interrupted") => Failed("Codex compaction was interrupted".into()),
+            _ => Unconfirmed("Codex did not confirm compaction on the requested turn".into()),
+        });
+        self.publish_compaction(step);
+    }
+
+    /// Whether a `turn/start` this thread sent is still unanswered.
+    pub(super) fn starting_turn(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Turn { .. }))
+    }
+
+    pub(super) fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
+        let mut step = Step::default();
+        if !frame.is_object() {
+            return Err("Codex sent a non-object JSON-RPC frame".into());
+        }
+        if frame.get("method").is_some() && frame.get("id").is_some() {
+            self.request(frame, &mut step)?;
+            return Ok(step);
+        }
+        if frame.get("id").is_some() {
+            let id = rpc_id(&frame["id"])?;
+            let pending = self
+                .pending
+                .remove(&id)
+                .ok_or("Codex response has an unknown request ID")?;
+            if let Pending::IdleGoal { revision } = pending {
+                self.idle_retirement.goal_api_unavailable = frame["error"]["code"] == -32601;
+                if revision == self.idle_retirement.goal_revision {
+                    self.idle_retirement.goal_finished = frame["result"]
+                        .get("goal")
+                        .is_some_and(|goal| goal.is_null() || goal["status"] == "complete");
+                }
+                return Ok(step);
+            }
+            if matches!(pending, Pending::RetiredChild) {
+                return Ok(step);
+            }
+            if let Pending::Reports { child, pages } = pending {
+                if frame.get("error").is_some() {
+                    self.reports.failed(&child);
+                    return Ok(step);
+                }
+                step.events.extend(self.reports.read(&child, pages, &frame));
+                return Ok(step);
+            }
+            if let Pending::ChildRpc {
+                child: id,
+                original_id,
+            } = &pending
+            {
+                let mut response = frame;
+                response["id"] = original_id.clone();
+                if let Some(child) = self.children.get_mut(id) {
+                    let content = child.receive(response)?;
+                    self.child_step(id, content, &mut step)?;
+                }
+                if self
+                    .children
+                    .get(id)
+                    .is_some_and(|child| !child.history_loading)
+                {
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
+                        let content = self.children.get_mut(id).unwrap().receive(buffered)?;
+                        self.child_step(id, content, &mut step)?;
+                    }
+                }
+                return Ok(step);
+            }
+            if matches!(pending, Pending::History { .. }) {
+                self.history_loading = false;
+            }
+            let releases_reservation =
+                matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
+            if releases_reservation {
+                self.activity.set_reserved(false);
+            }
+            if let Some(error) = frame.get("error") {
+                // The courier delivers it after the turn instead; the
+                // conversation has nothing to show for it.
+                if let Pending::CourierSteer { turn } = pending {
+                    // Codex refuses a steer for the rest of a turn it cannot
+                    // be steered in (a review, a compaction, another output
+                    // schema), so that turn is not asked again. An app-server
+                    // overloaded for the moment asks to be retried.
+                    if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
+                        self.courier_refused_turn = Some(turn);
+                    }
+                    self.courier_steer = Some(Err(error["message"]
+                        .as_str()
+                        .unwrap_or("Codex refused the steer")
+                        .to_owned()));
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::Compact) {
+                    self.compaction_starting = false;
+                    if self
+                        .tracked_compaction
+                        .take()
+                        .is_some_and(|compaction| compaction.report)
+                    {
+                        step.compaction = Some(crate::agent_execution::CompactionOutcome::Failed(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused compaction")
+                                .into(),
+                        ));
+                    }
+                }
+                if let Pending::LoginRecovery {
+                    failure, revision, ..
+                } = &pending
+                {
+                    if *revision == self.lifecycle_revision && !self.activity.is_busy() {
+                        step.events.push(Event::LoginVerificationFailed {
+                            failure: failure.clone(),
+                            detail: format!(
+                                "Sign-in verification failed: {}",
+                                error["message"]
+                                    .as_str()
+                                    .unwrap_or("Codex account/read failed")
+                            ),
+                        });
+                    }
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::History { .. }) {
+                    self.finish_history(&mut step)?;
+                }
+                if let Pending::ChildResume(id) = &pending {
+                    let message = error["message"]
+                        .as_str()
+                        .unwrap_or("Unknown provider error");
+                    self.child_read_failed(id, message, &mut step)?;
+                    return Ok(step);
+                }
+                if let Pending::ChildUnsubscribe(id) = &pending {
+                    tracing::debug!(%id, error = %error, "Codex could not unsubscribe a retired child");
+                    return Ok(step);
+                }
+                if let Pending::SideQuestion { id, turn } = &pending {
+                    let reason = if error["code"].as_i64() == Some(-32601) {
+                        self.samples_unsupported = true;
+                        step.events.push(Event::Capabilities(self.capabilities()));
+                        CODEX_SAMPLES_UNSUPPORTED.to_owned()
+                    } else {
+                        match error["message"].as_str().map(str::trim) {
+                            Some(message) if !message.is_empty() => side_failure(message),
+                            _ => chat::SideQuestion::refused(crate::agent::Provider::Codex, ""),
+                        }
+                    };
+                    let moved = reason == SIDE_TURN_MOVED;
+                    step.events.push(Event::SideAnswer(chat::SideAnswer::failed(
+                        id.clone(),
+                        reason,
+                    )));
+                    // Turns ran that this adapter never saw, so the next
+                    // question needs the thread's own newest turn. Reading it
+                    // is a courtesy to that question: one that can't be read
+                    // now leaves this answer and the conversation as they are.
+                    if moved && let Err(error) = self.reread_side_source(turn, &mut step) {
+                        tracing::debug!(
+                            error,
+                            "Codex thread reread after a stale side question failed"
+                        );
+                    }
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::SideSource { .. }) {
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::Prediction) {
+                    if error["code"].as_i64() == Some(-32601) {
+                        self.predictions_unsupported = true;
+                    }
+                    // Predictions are optional. Failure cannot affect chat.
+                    return Ok(step);
+                }
+                // A server without the read compacts where its model's
+                // default says, which the usage reading still gives.
+                if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
+                    self.queue_available = false;
+                    self.queue_listing.clear();
+                    step.events.push(Event::QueueChanged(Vec::new()));
+                    step.events.push(Event::Capabilities(self.capabilities()));
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::Skills) {
+                    // An app-server without a skills catalog answers with an
+                    // error, and a composer that offers no completions is not
+                    // worth putting a failure in the transcript over.
+                    self.finish_setup(&mut step);
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::Models) && !self.listing.is_empty() {
+                    // The pages that did arrive are all the listing there
+                    // will be.
+                    self.models = std::mem::take(&mut self.listing);
+                    self.model_events(&mut step);
+                }
+                if let Pending::QueueDelete(id) = &pending {
+                    // Whatever the queue holds now, this entry was not taken
+                    // out of it by the request.
+                    step.events.push(Event::QueueRemoval(chat::QueueRemoval {
+                        id: id.clone(),
+                        removed: false,
+                    }));
+                    self.read_queue(&mut step)?;
+                    // That answers the reader's take-back or removal, which
+                    // says so where it was asked; the conversation did
+                    // nothing wrong.
+                    return Ok(step);
+                }
+                // The actor marks a submitted prompt busy before the server
+                // acknowledges it. A rejected start has no turn/completed
+                // notification to release that optimistic state. Only repair
+                // the lifecycle this request observed: a newer genuine turn
+                // must retain its own activity and waiting state.
+                if matches!(pending, Pending::Turn { .. }) && self.held_stop == HeldStop::Waiting {
+                    self.held_stop = HeldStop::Dropped;
+                }
+                if let Pending::Turn {
+                    notification_revision,
+                    ..
+                } = &pending
+                    && *notification_revision != self.notification_revision
+                {
+                    // A rejected old start cannot replace a newer turn's
+                    // error. Its exact managed execution is handled below.
+                    step.suppress_current_notification = true;
+                }
+                if let Pending::Turn { revision, .. } = &pending
+                    && *revision == self.lifecycle_revision
+                {
+                    self.activity.end_turn();
+                    self.history_turn = None;
+                    step.events.push(Event::Waiting(false));
+                    step.events.push(Event::Status {
+                        busy: false,
+                        detail: "Turn failed".into(),
+                    });
+                }
+                let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
+                let message = format!(
+                    "{}: {}",
+                    if matches!(pending, Pending::StopChild(_)) {
+                        "Codex could not stop the subagent"
+                    } else {
+                        "Codex RPC error"
+                    },
+                    error["message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.to_string())
+                );
+                step.events
+                    .push(if matches!(pending, Pending::History { .. }) {
+                        Event::HistoryError(message)
+                    } else {
+                        Event::Error { message, fatal }
+                    });
+                if self.execution.as_ref().is_some_and(|execution| {
+                    frame["id"].as_str() == Some(execution.request.as_str())
+                }) {
+                    let execution = self.execution.take().unwrap();
+                    execution_end(execution.run, crate::notifications::Kind::Failed, &mut step);
+                }
+                if releases_reservation {
+                    self.publish_released_start(&mut step);
+                }
+                return Ok(step);
+            }
+            let result = frame
+                .get("result")
+                .ok_or("Codex RPC response is missing result/error")?;
+            match pending {
+                Pending::IdleGoal { .. } => {
+                    unreachable!("idle evidence handled before provider outcomes")
+                }
+                Pending::LoginRecovery {
+                    failure,
+                    expected,
+                    revision,
+                } => {
+                    if revision != self.lifecycle_revision || self.activity.is_busy() {
+                        return Ok(step);
+                    }
+                    let Ok(identity) = crate::account::codex::parse_account(result) else {
+                        step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex sign-in is still unavailable; finish signing in before resuming".into()});
+                        return Ok(step);
+                    };
+                    if identity.email.is_none()
+                        || expected
+                            .as_ref()
+                            .is_some_and(|expected| !expected.same_login(&identity))
+                    {
+                        step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex signed in to a different or unverifiable account; open Accounts to resolve the login identity".into()});
+                        return Ok(step);
+                    }
+                    step.events.push(Event::LoginRecovered { failure });
+                }
+                Pending::Initialize => {
+                    if let Some(retained) = &self.retained_identity {
+                        if result["codexHome"].as_str() != Some(retained.reported_home.as_str()) {
+                            return Err("Retained Codex server changed its account identity".into());
+                        }
+                    } else {
+                        crate::agent::observe::socket::verify_account(result, &self.expected_home)?;
+                    }
+                    let user_agent = result
+                        .get("userAgent")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty() && value.len() <= 1024);
+                    let identity = user_agent.map(|user_agent| ServerIdentity {
+                        user_agent: user_agent.to_owned(),
+                        canonical_home: self.expected_home.clone(),
+                        reported_home: result["codexHome"]
+                            .as_str()
+                            .expect("account identity was verified above")
+                            .to_owned(),
+                    });
+                    if self
+                        .retained_identity
+                        .as_ref()
+                        .is_some_and(|retained| Some(retained) != identity.as_ref())
+                    {
+                        return Err("Retained Codex server identity changed".into());
+                    }
+                    self.server_identity = identity;
+                    step.writes
+                        .push(json!({"method":"initialized","params":{}}));
+                    let pending = Pending::Attach {
+                        renamed: None,
+                        source_order: self.next_id.saturating_add(1),
+                    };
+                    if self.thread.is_some() {
+                        self.call(&mut step, "thread/resume", json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}), pending)?;
+                    } else {
+                        self.call(&mut step, "thread/start", self.start.clone(), pending)?;
+                    }
+                    self.call(
+                        &mut step,
+                        "model/list",
+                        json!({"limit":100}),
+                        Pending::Models,
+                    )?;
+                    // Configuration layers - the home's, the project's,
+                    // profiles and overrides - are Codex's to resolve.
+                    self.call(
+                        &mut step,
+                        "config/read",
+                        json!({"includeLayers":false,"cwd":self.cwd}),
+                        Pending::Config,
+                    )?;
+                    self.skills(&mut step)?;
+                }
+                Pending::Attach {
+                    renamed,
+                    source_order,
+                } => {
+                    let thread = &result["thread"];
+                    let id = string(thread, "id")?;
+                    if self.thread.as_ref().is_some_and(|expected| expected != id) {
+                        return Err(
+                            "Codex resumed a different thread; refusing conversation takeover"
+                                .into(),
+                        );
+                    }
+                    let fresh = self.thread.is_none();
+                    if fresh {
+                        self.cursor = None;
+                        self.history_initialized = false;
+                        self.received_live_plan = false;
+                    }
+                    self.thread = Some(id.into());
+                    self.attached = true;
+                    self.direct_input = thread["canAcceptDirectInput"].as_bool() == Some(true);
+                    self.idle_retirement.launch_approval = result["approvalPolicy"].clone();
+                    self.idle_retirement.launch_sandbox = result["sandbox"].clone();
+                    self.idle_retirement.launch_tier = result["serviceTier"].clone();
+                    self.selected = result["model"].as_str().map(str::to_owned);
+                    self.effective_model = self.selected.clone();
+                    self.service_tier = result["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier_revision = self.service_tier_revision.saturating_add(1);
+                    self.reasoning = result["reasoningEffort"].as_str().map(str::to_owned);
+                    self.effective_reasoning = self.reasoning.clone();
+                    self.model_turn = None;
+                    self.running_model = self.effective_model.clone();
+                    self.running_reasoning = self.effective_reasoning.clone();
+                    self.observe_scalar_busy(thread["status"]["type"] == "active");
+                    self.report_permission_mode(
+                        permission_mode(&result["approvalPolicy"], &result["sandbox"]),
+                        &mut step,
+                    );
+                    step.events
+                        .push(Event::Waiting(waiting_on_user(&thread["status"])));
+                    let cleared = matches!(renamed, Some(None));
+                    let title = match renamed {
+                        Some(title) => {
+                            self.name_revision = self.name_revision.wrapping_add(1);
+                            title
+                        }
+                        None => thread_name(&thread["name"]),
+                    };
+                    step.events.push(Event::Session {
+                        id: id.into(),
+                        title,
+                    });
+                    if fresh {
+                        step.events.push(Event::OpeningHistoryComplete);
+                    }
+                    if cleared {
+                        step.events
+                            .push(Event::ProviderTitleCleared { id: id.into() });
+                    }
+                    step.events.push(Event::Status {
+                        busy: self.activity.is_busy(),
+                        detail: "Connected to Codex".into(),
+                    });
+                    step.events.push(Event::Commands(Vec::new()));
+                    self.model_events(&mut step);
+                    self.listing_generation += 1;
+                    self.list_children(&mut step, None, 0, Vec::new())?;
+                    if result["initialTurnsPage"].is_object() {
+                        let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
+                        self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
+                        if self.activity.is_busy() && self.turn().is_none() {
+                            self.history_turn = turn;
+                        }
+                        // Only the initial coherent attach response may bind
+                        // an active history turn. Later pages are display data.
+                        if self.lifecycle_revision == 0
+                            && self.notification_revision == 0
+                            && self.turn_boundary.current().is_none()
+                            && let Some(id) = self.history_turn.take()
+                        {
+                            self.adopt_turn(id, &mut step);
+                        }
+                    } else {
+                        self.history(&mut step, None)?;
+                    }
+                    self.finish_setup(&mut step);
+                }
+                Pending::Config => {
+                    let config = &result["config"];
+                    let token_budget = &config["features"]["token_budget"];
+                    self.context_config = ContextConfig {
+                        // A limit scoped to what grows after the carried
+                        // prefix doesn't bound the whole context the reading
+                        // reports, so only the window's own point applies.
+                        auto_compact: config["model_auto_compact_token_limit"]
+                            .as_u64()
+                            .filter(|limit| *limit > 0)
+                            .filter(|_| {
+                                config["model_auto_compact_token_limit_scope"]
+                                    .as_str()
+                                    .is_none_or(|scope| scope == "total")
+                            }),
+                        window: config["model_context_window"]
+                            .as_u64()
+                            .filter(|window| *window > 0),
+                        post_turn_percent: config["model_post_turn_compact_threshold_percent"]
+                            .as_u64()
+                            .filter(|percent| (1..=100).contains(percent))
+                            // Token-budget mode uses its own rollover policy.
+                            // Model and account activation are resolved
+                            // internally by Codex.
+                            .filter(|_| token_budget != true && token_budget["enabled"] != true)
+                            .and_then(|percent| u8::try_from(percent).ok()),
+                    };
+                    if let Some(usage) = &mut self.usage {
+                        let compact_limit = self.context_config.compact_limit(usage.context_limit);
+                        if usage.compact_limit != compact_limit {
+                            usage.compact_limit = compact_limit;
+                            step.events.push(Event::Usage(usage.clone()));
+                        }
+                    }
+                }
+                Pending::Models => {
+                    for value in array(result, "data")? {
+                        let model = Model::from_codex(value).ok_or_else(|| {
+                            "Unsupported Codex frame: missing string model".to_owned()
+                        })?;
+                        let id = model.id.clone();
+                        if let Some(effort) = value["defaultReasoningEffort"].as_str() {
+                            self.default_reasoning.insert(id.clone(), effort.to_owned());
+                        } else {
+                            self.default_reasoning.remove(&id);
+                        }
+                        let tiers = value["serviceTiers"].as_array();
+                        let fast = if let Some(tiers) = tiers {
+                            tiers.iter().any(|tier| tier["id"].as_str() == Some("fast"))
+                        } else {
+                            value["additionalSpeedTiers"]
+                                .as_array()
+                                .is_some_and(|tiers| {
+                                    tiers.iter().any(|tier| tier.as_str() == Some("fast"))
+                                })
+                        };
+                        if fast {
+                            self.fast_models.insert(id.clone());
+                        } else {
+                            self.fast_models.remove(&id);
+                        }
+                        if let Some(existing) = self.listing.iter_mut().find(|m| m.id == id) {
+                            *existing = model;
+                        } else {
+                            self.listing.push(model);
+                        }
+                        if self.listing.len() > MAX_MODELS {
+                            return Err("Codex model catalog exceeds native client bound".into());
+                        }
+                        self.modalities.insert(
+                            id,
+                            value["inputModalities"]
+                                .as_array()
+                                .map(|m| {
+                                    m.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec!["text".into(), "image".into()]),
+                        );
+                    }
+                    if let Some(cursor) = result["nextCursor"].as_str() {
+                        self.call(
+                            &mut step,
+                            "model/list",
+                            json!({"limit":100,"cursor":cursor}),
+                            Pending::Models,
+                        )?;
+                    } else {
+                        self.models = std::mem::take(&mut self.listing);
+                        self.fast_models
+                            .retain(|id| self.models.iter().any(|model| &model.id == id));
+                        self.model_events(&mut step);
+                    }
+                }
+                Pending::Skills => {
+                    struct ListedSkill<'a> {
+                        skill: Skill,
+                        path: Option<String>,
+                        identity: Option<PathBuf>,
+                        scope: &'a str,
+                    }
+                    // Each skill with the path it is at and the scope that
+                    // owns it, which tell apart two skills sharing a name.
+                    let mut catalog: Vec<ListedSkill<'_>> = Vec::new();
+                    // The cap has to stop the outer walk as well: a catalog
+                    // split across many directories would otherwise add one
+                    // more skill per directory after the cap was reached.
+                    'catalog: for entry in result["data"].as_array().into_iter().flatten() {
+                        for value in entry["skills"].as_array().into_iter().flatten() {
+                            if catalog.len() >= MAX_SKILLS {
+                                break 'catalog;
+                            }
+                            let Some(name) = value["name"].as_str().filter(|n| !n.is_empty())
+                            else {
+                                continue;
+                            };
+                            // A name is a file name in the working tree, so it
+                            // is as much provider-controlled text as the
+                            // description and is bounded the same way.
+                            let name = name.chars().take(MAX_SKILL_NAME).collect::<String>();
+                            let path = value["path"].as_str().map(str::to_owned);
+                            // Codex can list one skill through both a
+                            // symlinked skill directory and its target. Keep
+                            // the original path for the typed input, but use
+                            // the resolved path to identify the same file.
+                            let identity = path.as_ref().map(|path| {
+                                std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+                            });
+                            // List a physical skill once even if several
+                            // searched directories reach it.
+                            if value["enabled"].as_bool() == Some(false)
+                                || catalog.iter().any(|known| {
+                                    known.skill.name == name
+                                        && (known.identity.as_ref() == identity.as_ref()
+                                            || path.is_none())
+                                })
+                            {
+                                continue;
+                            }
+                            // The short description is the one written for a
+                            // picker; the long one is written for the model
+                            // and runs to paragraphs.
+                            let description = value["interface"]["shortDescription"]
+                                .as_str()
+                                .or_else(|| value["shortDescription"].as_str())
+                                .or_else(|| value["description"].as_str())
+                                .unwrap_or_default();
+                            catalog.push(ListedSkill {
+                                skill: Skill {
+                                    description: description
+                                        .lines()
+                                        .next()
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(160)
+                                        .collect(),
+                                    // Codex acts on a skill the message names
+                                    // with a leading dollar sign. It has no
+                                    // command for one, so there is nothing to
+                                    // dispatch.
+                                    invocation: format!("${name}"),
+                                    name,
+                                },
+                                path,
+                                identity,
+                                scope: value["scope"].as_str().unwrap_or_default(),
+                            });
+                        }
+                    }
+                    // A name two skills share loads neither, so each is named
+                    // by a link to its own file instead, which Codex reads
+                    // too, and its scope says which one it is.
+                    let shared = |name: &str| {
+                        catalog
+                            .iter()
+                            .filter(|listed| listed.skill.name == name)
+                            .nth(1)
+                            .is_some()
+                    };
+                    let skills = catalog
+                        .iter()
+                        .map(|listed| {
+                            let skill = &listed.skill;
+                            let scope = listed.scope;
+                            match &listed.path {
+                                Some(path) if shared(&skill.name) && !path.contains(')') => Skill {
+                                    invocation: format!("[${}]({path})", skill.name),
+                                    description: {
+                                        let same_scope = catalog
+                                            .iter()
+                                            .filter(|other| {
+                                                other.skill.name == skill.name
+                                                    && other.scope == scope
+                                            })
+                                            .nth(1)
+                                            .is_some();
+                                        let source = (scope.is_empty() || same_scope).then(|| {
+                                            skill_source(
+                                                path,
+                                                catalog
+                                                    .iter()
+                                                    .filter(|other| other.skill.name == skill.name)
+                                                    .filter_map(|other| other.path.as_deref())
+                                                    .filter(|other_path| {
+                                                        *other_path != path.as_str()
+                                                    }),
+                                            )
+                                        });
+                                        [
+                                            (!scope.is_empty()).then_some(scope),
+                                            source.as_deref(),
+                                            Some(skill.description.as_str()),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|part| !part.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" · ")
+                                    },
+                                    name: skill.name.clone(),
+                                },
+                                _ => skill.clone(),
+                            }
+                        })
+                        .collect();
+                    self.skill_paths = catalog
+                        .into_iter()
+                        .filter_map(|listed| Some((listed.skill.name, listed.path?)))
+                        .collect();
+                    step.events.push(Event::Skills(skills));
+                    self.finish_setup(&mut step);
+                    if std::mem::take(&mut self.skills_stale) {
+                        self.skills(&mut step)?;
+                    }
+                }
+                Pending::History {
+                    earlier,
+                    source_order,
+                    initial_notification_binding,
+                    adoption_binding,
+                } => {
+                    let turn = self.page(result, &mut step, earlier)?;
+                    if !earlier {
+                        self.observe_latest_turn_page(result, source_order);
+                    }
+                    if !earlier
+                        && !self.starting_turn()
+                        && adoption_binding
+                            == Some((self.lifecycle_revision, self.notification_revision))
+                        && self.activity.is_busy()
+                        && self.turn().is_none()
+                    {
+                        self.history_turn = turn;
+                    }
+                    if initial_notification_binding
+                        == Some((self.lifecycle_revision, self.notification_revision))
+                        && self.turn_boundary.current().is_none()
+                        && self.activity.is_busy()
+                        && let Some(id) = self.history_turn.take()
+                    {
+                        self.adopt_turn(id, &mut step);
+                    }
+                    self.finish_history(&mut step)?;
+                }
+                Pending::FastMode {
+                    enabled,
+                    revision,
+                    model,
+                    reasoning,
+                } => {
+                    // A settings notification can confirm or supersede this
+                    // request before its acknowledgement arrives.
+                    if revision == self.service_tier_revision {
+                        self.service_tier = enabled.then(|| "fast".into());
+                        if model.is_some() {
+                            self.effective_model = model;
+                            self.effective_reasoning = reasoning;
+                            if !self.activity.is_busy() {
+                                self.model_turn = None;
+                                self.running_model = self.effective_model.clone();
+                                self.running_reasoning = self.effective_reasoning.clone();
+                                self.active_model_event(&mut step);
+                            }
+                        }
+                        self.service_tier_revision = self.service_tier_revision.saturating_add(1);
+                        self.fast_mode_event(&mut step);
+                        step.events.push(Event::Capabilities(self.capabilities()));
+                    }
+                }
+                Pending::Turn {
+                    revision,
+                    notification_revision,
+                    model,
+                    reasoning,
+                    tier,
+                    mut early,
+                    terminal_ids_overflowed,
+                } => {
+                    self.materialized = true;
+                    let id = string(&result["turn"], "id")?;
+                    let owns_current = notification_revision == self.notification_revision
+                        || self.turn_boundary.current() == Some(id);
+                    let early_completion = early.remove(id);
+                    // Only this answer binds the held Stop to our submitted
+                    // request. A shared connection can announce another
+                    // client's start before the answer names our turn. The
+                    // ACK reports InProgress even if completion arrived first.
+                    if self.held_stop == HeldStop::Waiting {
+                        if terminal_ids_overflowed
+                            || early_completion
+                                .as_ref()
+                                .is_some_and(|early| early.terminal_observed)
+                        {
+                            self.held_stop = HeldStop::Dropped;
+                        } else {
+                            self.call(
+                                &mut step,
+                                "turn/interrupt",
+                                json!({"threadId":self.thread,"turnId":id}),
+                                Pending::Other,
+                            )?;
+                            self.held_stop = HeldStop::Sent;
+                        }
+                    }
+                    // An active-status update may announce newer work before
+                    // its turn ID arrives. The old request's correlation alone
+                    // cannot assign that lifecycle to its acknowledged turn.
+                    let owns_lifecycle = owns_current
+                        && (revision == self.lifecycle_revision
+                            || self.turn_boundary.current() == Some(id)
+                            // Scalar idle can follow this early completion.
+                            // It announces no newer work to protect from replay.
+                            || (!self.activity.is_busy()
+                                && !early_completion.as_ref().is_some_and(|entry| entry.superseded)));
+                    let early_completion = early_completion.filter(|_| owns_lifecycle);
+                    // A completion can beat its ACK too. Confirming that
+                    // exact last turn fills its model without reviving work.
+                    let owns_model = owns_lifecycle
+                        || (self.ready && self.attached && self.model_turn.as_deref() == Some(id));
+                    if owns_model {
+                        self.running_model = model.clone().or_else(|| self.effective_model.clone());
+                        self.running_reasoning = reasoning;
+                        self.bind_model_turn(id);
+                        self.active_model_event(&mut step);
+                    }
+                    // Even a late reply identifies its turn. Remember it so
+                    // a delayed start cannot replace a newer turn's status.
+                    self.remember_model_turn(id);
+                    self.remember_turn_pricing(id, model, tier);
+                    // Notifications can finish this turn or start another before
+                    // its RPC reply. An acknowledgement only fills missing state.
+                    let announced_start = owns_lifecycle && self.observe_turn_start(id, &mut step);
+                    if announced_start {
+                        self.latest_turn = Some(id.into());
+                        self.latest_turn_evidence = self.next_id;
+                    }
+                    if owns_lifecycle && (announced_start || revision == self.lifecycle_revision) {
+                        self.subagent_status = Some(ToolStatus::Running);
+                        step.events.push(Event::Waiting(false));
+                        step.events.push(Event::Status {
+                            busy: true,
+                            detail: "Codex turn started".into(),
+                        });
+                    }
+                    let execution_completion = if let Some(execution) = self.execution.as_mut()
+                        && frame["id"].as_str() == Some(execution.request.as_str())
+                    {
+                        let turn = string(&result["turn"], "id")?.to_owned();
+                        execution.turn = Some(turn.clone());
+                        let completed = execution
+                            .early
+                            .remove(&turn)
+                            .map(|completed| completed.turn);
+                        execution.early.clear();
+                        completed
+                    } else {
+                        None
+                    };
+                    if let Some(early) = early_completion {
+                        if !early.preview_transferred {
+                            // The start this reply announces belongs to the
+                            // context streamed before it; it must not reset it.
+                            step.notification_preview = Some(if announced_start {
+                                early.preview.at_observed_start()
+                            } else {
+                                early.preview
+                            });
+                        }
+                        if let Some(completed) = early.completed {
+                            // Preserve the original final frame's context, rather
+                            // than sampling whatever the actor currently shows.
+                            let mut replay = json!({
+                                "method":"turn/completed",
+                                "params":{"threadId":self.thread},
+                            });
+                            replay["params"]["turn"] = completed.turn;
+                            let completion = self.receive(replay)?;
+                            step.events.extend(completion.events);
+                            step.writes.extend(completion.writes);
+                        }
+                    } else if !owns_lifecycle {
+                        step.suppress_current_notification = true;
+                    }
+                    if let Some(completed) = execution_completion
+                        && self.execution.is_some()
+                    {
+                        // The replay above normally settles the exact managed
+                        // execution too. Otherwise retain its outcome without
+                        // changing a newer conversation lifecycle.
+                        self.finish_execution(&completed, &mut step, true)?;
+                        if !self.activity.is_busy() {
+                            step.events.push(Event::Status {
+                                busy: false,
+                                detail: turn_detail(&completed["status"]),
+                            });
+                        }
+                    }
+                }
+                // The one visible effect of compaction is the context figure,
+                // and no notification announces that it has moved, so the
+                // acknowledgement re-reads the thread the way a refresh does.
+                // Without this the reader pressed a control and the gauge it
+                // exists to move kept its old reading until some later frame
+                // happened to carry a new one.
+                Pending::Compact => {
+                    if let Some(compaction) = &mut self.tracked_compaction {
+                        compaction.acknowledged = true;
+                        if self.compaction_attribution_lost {
+                            compaction.outcome = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
+                                "Codex cannot identify this compaction after an earlier unconfirmed attempt".into(),
+                            ));
+                        }
+                        self.publish_compaction(&mut step);
+                    }
+                    self.reread(&mut step)?;
+                }
+                Pending::QueueAdd => self.read_queue(&mut step)?,
+                Pending::QueueDelete(id) => {
+                    step.events.push(Event::QueueRemoval(chat::QueueRemoval {
+                        id,
+                        removed: true,
+                    }));
+                    self.read_queue(&mut step)?;
+                }
+                Pending::Fork => {
+                    let id = string(&result["thread"], "id")?;
+                    if uuid::Uuid::parse_str(id).is_err() || self.thread.as_deref() == Some(id) {
+                        return Err("Codex did not create a distinct conversation".into());
+                    }
+                    self.call(
+                        &mut step,
+                        "thread/unsubscribe",
+                        json!({"threadId":id}),
+                        Pending::Other,
+                    )?;
+                    step.events.push(Event::Forked(id.into()));
+                }
+                Pending::ChildList { generation, .. } if generation != self.listing_generation => {}
+                Pending::ChildList {
+                    listed, deferred, ..
+                } => {
+                    let page = result["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(32)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let listed = listed + page.len();
+                    let mut remaining = page.iter().chain(&deferred).collect::<Vec<_>>();
+                    while !remaining.is_empty() {
+                        let before = remaining.len();
+                        let mut deferred = Vec::new();
+                        for thread in remaining {
+                            // Older servers can ignore an unknown list filter.
+                            // Require explicit lineage before subscribing or routing
+                            // approvals from an account-wide result.
+                            let Some(parent) = thread["parentThreadId"].as_str() else {
+                                continue;
+                            };
+                            let unloaded = self.listed_unloaded.contains_key(parent)
+                                || self.retired_children.iter().any(|child| child == parent);
+                            let parent_deleted = self.is_deleted_child(parent);
+                            if self.thread.as_deref() != Some(parent)
+                                && !self.children.contains_key(parent)
+                                && !unloaded
+                                && !parent_deleted
+                            {
+                                deferred.push(thread);
+                                continue;
+                            }
+                            if let Some(id) = thread["id"].as_str()
+                                && valid_child_id(id)
+                                && self.thread.as_deref() != Some(id)
+                                && !self.is_deleted_child(id)
+                            {
+                                if parent_deleted
+                                    || self
+                                        .unconfirmed_child_deletions
+                                        .iter()
+                                        .any(|deleted| deleted == id)
+                                {
+                                    self.discover_child_as(
+                                        id,
+                                        thread,
+                                        ChildName::Listed,
+                                        false,
+                                        false,
+                                        &mut step,
+                                    )?;
+                                    continue;
+                                }
+                                // Newest first, so the live children are the
+                                // newest: one past them is published unread,
+                                // rather than evicting a newer one, unless it
+                                // is still running and a settled one can make
+                                // room. A child of an unread one is unread
+                                // too: Codex reads it only through its loaded
+                                // parent.
+                                let running =
+                                    agent_status(&thread["status"]) == Some(ToolStatus::Running);
+                                // The listing may have been taken before a
+                                // live notification that renamed the child.
+                                let load = self.children.contains_key(id)
+                                    || !unloaded
+                                        && !self
+                                            .listed_unloaded
+                                            .get(id)
+                                            .is_some_and(UnloadedChild::active)
+                                        && (self.children.len() < MAX_LIVE_CHILDREN || running);
+                                self.discover_child_as(
+                                    id,
+                                    thread,
+                                    ChildName::Listed,
+                                    false,
+                                    load,
+                                    &mut step,
+                                )?;
+                            }
+                        }
+                        if deferred.len() == before {
+                            remaining = deferred;
+                            break;
+                        }
+                        remaining = deferred;
+                    }
+                    // Newest first: a nested child can come a page before
+                    // the child that started it.
+                    if let Some(cursor) = result["nextCursor"].as_str()
+                        && !page.is_empty()
+                        && listed < MAX_LISTED_CHILDREN
+                    {
+                        let deferred = remaining.into_iter().cloned().collect();
+                        self.list_children(&mut step, Some(cursor.into()), listed, deferred)?;
+                    } else if !remaining.is_empty() {
+                        tracing::debug!(
+                            threads = remaining.len(),
+                            "Codex listed subagent threads whose parent the listing never named"
+                        );
+                    }
+                }
+                Pending::ChildResume(id) => {
+                    let exact = result["thread"]["id"].as_str() == Some(id.as_str());
+                    if exact {
+                        if !self.remember_child_parent(
+                            &id,
+                            parent_thread(&result["thread"]),
+                            &mut step,
+                        ) {
+                            return Ok(step);
+                        }
+                        self.read_child_name(&id, &result["thread"], &mut step);
+                    }
+                    self.resume_waiting_children(&id, &mut step)?;
+                    // Overflow abandons only hydration, retaining live content.
+                    if !self.child_buffer.contains_key(&id) {
+                        return Ok(step);
+                    }
+                    if !exact {
+                        return Err("Codex returned a different child thread".into());
+                    }
+                    if let Some(child) = self.children.get_mut(&id) {
+                        let mut content = Step::default();
+                        child.selected = result["model"]
+                            .as_str()
+                            .filter(|model| !model.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| child.selected.clone());
+                        child.thread_state(&result["thread"], true, true, &mut content)?;
+                        child.ready = true;
+                        child.materialized = true;
+                        if result["initialTurnsPage"].is_object() {
+                            let turn =
+                                child.page(&result["initialTurnsPage"], &mut content, false)?;
+                            if child.activity.is_busy() && child.turn().is_none() {
+                                child.history_turn = turn;
+                            }
+                            // This is the child's coherent initial attachment;
+                            // buffered live frames have not been replayed yet.
+                            // Later history pages remain presentation only.
+                            if child.notification_revision == 0
+                                && child.turn_boundary.current().is_none()
+                                && child.activity.is_busy()
+                                && let Some(id) = child.history_turn.take()
+                            {
+                                child.adopt_turn(id, &mut step);
+                            }
+                        } else {
+                            for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
+                                // A turn still under way leaves its work running.
+                                let done = turn["status"] != "inProgress";
+                                for value in turn["items"].as_array().into_iter().flatten() {
+                                    if child.repeats_spawn(string(turn, "id")?, value) {
+                                        continue;
+                                    }
+                                    for item in parse_item(value, done, string(turn, "id")?)? {
+                                        content.events.push(Event::Item(item));
+                                    }
+                                }
+                            }
+                            child.child_history_outcome(
+                                result["thread"]["turns"]
+                                    .as_array()
+                                    .and_then(|turns| turns.last()),
+                                &mut content,
+                            );
+                            if result["thread"]["turns"]
+                                .as_array()
+                                .is_none_or(Vec::is_empty)
+                            {
+                                child.history(&mut content, None)?;
+                            }
+                        }
+                        self.child_step(&id, content, &mut step)?;
+                    }
+                    let buffered = if self
+                        .children
+                        .get(&id)
+                        .is_some_and(|child| child.history_loading)
+                    {
+                        Vec::new()
+                    } else {
+                        self.child_buffer.remove(&id).unwrap_or_default().frames
+                    };
+                    for frame in buffered {
+                        if let Some(child) = self.children.get_mut(&id) {
+                            let content = child.receive(frame)?;
+                            self.child_step(&id, content, &mut step)?;
+                        }
+                    }
+                }
+                Pending::QueueList => {
+                    if let Err(message) = self.queue_page(result, &mut step) {
+                        self.queue_listing.clear();
+                        step.events.push(Event::Error {
+                            message,
+                            fatal: false,
+                        });
+                    }
+                }
+                Pending::ChildRpc { .. } | Pending::RetiredChild | Pending::Reports { .. } => {
+                    unreachable!("handled above")
+                }
+                // The child's own turn completion reports how it ended.
+                Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
+                Pending::SideQuestion { id, .. } => {
+                    let answer = match result["text"].as_str().map(str::trim) {
+                        Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),
+                        // Codex gives no text when the model reached for a
+                        // tool, which a side question cannot use.
+                        _ => chat::SideAnswer::failed(
+                            id,
+                            "Codex tried to use a tool instead of answering. Side questions can't use tools, so try asking another way.",
+                        ),
+                    };
+                    step.events.push(Event::SideAnswer(answer));
+                }
+                Pending::SideSource { source_order, .. } => {
+                    self.observe_latest_turn_page(result, source_order)
+                }
+                Pending::ReadThread {
+                    name_revision,
+                    activity_revision,
+                } => {
+                    if result["thread"].is_object() {
+                        self.thread_state(
+                            &result["thread"],
+                            name_revision == self.name_revision,
+                            activity_revision
+                                == (self.lifecycle_revision, self.notification_revision),
+                            &mut step,
+                        )?;
+                    }
+                }
+                Pending::Other | Pending::PermissionMode => {
+                    if result["thread"].is_object() {
+                        // This reply was not a fenced read of thread activity.
+                        self.thread_state(&result["thread"], true, false, &mut step)?;
+                    }
+                }
+                Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
+            }
+            if releases_reservation {
+                self.publish_released_start(&mut step);
+            }
+            return Ok(step);
+        }
+        let method = string(&frame, "method")?;
+        let params = &frame["params"];
+        let thread = params["threadId"]
+            .as_str()
+            .or_else(|| params["thread"]["id"].as_str());
+        if method == "thread/started" {
+            let metadata = &params["thread"];
+            let parent = parent_thread(metadata);
+            if let (Some(parent), Some(id)) = (parent, thread) {
+                let load =
+                    self.thread.as_deref() == Some(parent) || self.children.contains_key(parent);
+                if load
+                    || self.listed_unloaded.contains_key(parent)
+                    || self.is_deleted_child(parent)
+                {
+                    self.discover_child_as(
+                        id,
+                        metadata,
+                        ChildName::Current,
+                        false,
+                        load,
+                        &mut step,
+                    )?;
+                    // Discovery already consumed this metadata. Replaying its
+                    // initial active state after hydration could revive a
+                    // child that finished while the read was pending.
+                    return Ok(step);
+                }
+            }
+        }
+        if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
+            if method == "thread/deleted" {
+                // The app-server is shared. A deletion alone does not
+                // establish that a thread belongs to this conversation.
+                if valid_child_id(id) && !self.is_deleted_child(id) {
+                    if self.children.contains_key(id)
+                        || self.listed_unloaded.contains_key(id)
+                        || self.child_names.contains_key(id)
+                        || self.child_lineage.contains_key(id)
+                        || self
+                            .children
+                            .values()
+                            .any(|child| child.parent_child.as_deref() == Some(id))
+                        || self
+                            .child_lineage
+                            .values()
+                            .any(|known| known.parent.as_deref() == Some(id))
+                    {
+                        self.retire_child_tree(id, method, &mut step);
+                    } else {
+                        Self::remember_deletion(&mut self.unconfirmed_child_deletions, id);
+                    }
+                }
+                return Ok(step);
+            }
+            if method == "thread/closed" {
+                self.clear_child_requests(|thread| thread == id, &mut step);
+            }
+            if self.children.contains_key(id) {
+                if method == "serverRequest/resolved" {
+                    let request_id = rpc_id(&params["requestId"])?;
+                    if self.requests.get(&request_id).is_some_and(|request| {
+                        request.frame["params"]["threadId"].as_str() == Some(id)
+                    }) {
+                        self.requests.remove(&request_id);
+                        step.events.push(Event::RequestResolved { id: request_id });
+                    }
+                    return Ok(step);
+                }
+                if params["item"]["type"] == "collabAgentToolCall" {
+                    self.discover_collab_children(&params["item"], id, &mut step)?;
+                }
+                if params["item"]["type"] == "subAgentActivity"
+                    && matches!(method, "item/started" | "item/completed")
+                {
+                    self.discover_activity_child(
+                        &params["item"],
+                        id,
+                        ChildName::Current,
+                        false,
+                        &mut step,
+                    )?;
+                }
+                if let Some(buffer) = self.child_buffer.get_mut(id) {
+                    if let Some(encoded_bytes) = buffer.encoded_bytes_after(&frame) {
+                        buffer.frames.push(frame);
+                        buffer.encoded_bytes = encoded_bytes;
+                        return Ok(step);
+                    }
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
+                        let content = self.children.get_mut(id).unwrap().receive(buffered)?;
+                        self.child_step(id, content, &mut step)?;
+                    }
+                }
+                if let Some(child) = self.children.get_mut(id) {
+                    let id = id.to_owned();
+                    let content = child.receive(frame)?;
+                    self.child_step(&id, content, &mut step)?;
+                }
+            } else {
+                self.observe_unloaded_activity(id, method, params, &mut step);
+            }
+            return Ok(step);
+        }
+        let notification_frame_turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if method != "turn/started"
+            && notification_frame_turn
+                .is_some_and(|turn| self.turn_boundary.current() != Some(turn))
+        {
+            step.suppress_current_notification = true;
+        }
+        match method {
+            "thread/started" => {
+                if self.ready {
+                    self.thread_state(&params["thread"], self.name_revision == 0, true, &mut step)?;
+                }
+            }
+            "thread/status/changed" if thread.is_some() => {
+                if self.observe_thread_status(&params["status"], &mut step) {
+                    step.events.push(Event::Waiting(self.subagent_waiting));
+                    step.events.push(Event::Status {
+                        busy: self.activity.is_busy(),
+                        detail: self.subagent_detail.clone(),
+                    });
+                }
+            }
+            "thread/prediction/updated" => {
+                if !self.activity.is_busy()
+                    && params["sourceTurnId"].as_str() == self.suggestion_turn.as_deref()
+                    && self.suggestion_turn.is_some()
+                {
+                    self.suggestion_turn = None;
+                    if params["result"]["type"] == "completed"
+                        && let Some(text) = params["result"]["text"].as_str()
+                        && chat::PromptSuggestion::valid_text(text)
+                    {
+                        step.events.push(Event::PromptSuggestion {
+                            session_id: self.thread.clone().unwrap(),
+                            source: string(params, "sourceTurnId")?.into(),
+                            text: text.into(),
+                        });
+                    }
+                }
+            }
+            "thread/name/updated" => {
+                if let Some(id) = params["threadId"].as_str()
+                    && self.thread.as_deref() == Some(id)
+                {
+                    let title = thread_name(&params["threadName"]);
+                    let cleared = params.get("threadName").is_some_and(Value::is_null);
+                    let changed = title.is_some() || cleared;
+                    if self.attached || self.is_child {
+                        if changed {
+                            self.name_revision = self.name_revision.wrapping_add(1);
+                        }
+                        step.events.push(if cleared {
+                            Event::ProviderTitleCleared { id: id.into() }
+                        } else {
+                            Event::Session {
+                                id: id.into(),
+                                title,
+                            }
+                        });
+                    } else if changed
+                        && let Some(Pending::Attach { renamed, .. }) = self
+                            .pending
+                            .values_mut()
+                            .find(|pending| matches!(pending, Pending::Attach { .. }))
+                    {
+                        *renamed = Some(title);
+                    }
+                }
+            }
+            "thread/goal/updated" | "thread/goal/cleared"
+                if self.thread.is_some() && thread == self.thread.as_deref() =>
+            {
+                self.idle_retirement.goal_revision =
+                    self.idle_retirement.goal_revision.wrapping_add(1);
+                self.idle_retirement.goal_finished =
+                    method == "thread/goal/cleared" || params["goal"]["status"] == "complete";
+            }
+            "thread/settings/updated" => {
+                let settings = &params["threadSettings"];
+                if self.idle_retirement.policy_confirmed() {
+                    self.idle_retirement.observe_settings(settings);
+                }
+                if settings.get("model").is_some() {
+                    self.effective_model = settings["model"].as_str().map(str::to_owned);
+                }
+                if settings.get("effort").is_some() {
+                    self.effective_reasoning = settings["effort"].as_str().map(str::to_owned);
+                }
+                if !self.activity.is_busy() {
+                    self.model_turn = None;
+                    self.running_model = self.effective_model.clone();
+                    self.running_reasoning = self.effective_reasoning.clone();
+                }
+                if settings.get("serviceTier").is_some() {
+                    self.service_tier = settings["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier_revision = self.service_tier_revision.saturating_add(1);
+                    self.fast_mode_event(&mut step);
+                    step.events.push(Event::Capabilities(self.capabilities()));
+                }
+                // An update of other settings leaves the mode as it was.
+                if settings.get("approvalPolicy").is_some()
+                    || settings.get("sandboxPolicy").is_some()
+                {
+                    self.report_permission_mode(
+                        permission_mode(&settings["approvalPolicy"], &settings["sandboxPolicy"]),
+                        &mut step,
+                    );
+                }
+                if !self.selection_dirty {
+                    self.selected = params["threadSettings"]["model"]
+                        .as_str()
+                        .map(str::to_owned);
+                    self.reasoning = params["threadSettings"]["effort"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                self.model_events(&mut step);
+            }
+            "turn/started" | "turn/completed" => {
+                let Some(thread_id) = thread else {
+                    step.suppress_current_notification = true;
+                    return Ok(step);
+                };
+                let turn = &params["turn"];
+                let turn_id = string(turn, "id")?;
+                if method == "turn/started" {
+                    self.idle_retirement.refresh_goal();
+                    let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
+                    if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
+                        || (same_model_turn
+                            && (self.model_turn_settled
+                                || (!self.activity.is_busy()
+                                    && self.turn_boundary.current() != Some(turn_id))))
+                    {
+                        step.suppress_current_notification = true;
+                        return Ok(step);
+                    }
+                    self.compaction_starting = false;
+                    if thread.is_some()
+                        && !self.compaction_attribution_lost
+                        && let Some(compaction) = &mut self.tracked_compaction
+                    {
+                        compaction.turn.get_or_insert_with(|| turn_id.to_owned());
+                    }
+                    if !same_model_turn {
+                        // A start has no request ID. An outstanding override
+                        // cannot be attributed until its exact ACK arrives.
+                        let awaiting_ack = self
+                            .pending
+                            .values()
+                            .any(|pending| matches!(pending, Pending::Turn { .. }));
+                        self.running_model = (!awaiting_ack)
+                            .then(|| self.effective_model.clone())
+                            .flatten();
+                        self.running_reasoning = (!awaiting_ack)
+                            .then(|| self.effective_reasoning.clone())
+                            .flatten();
+                        self.bind_model_turn(turn_id);
+                    }
+                }
+                // A completed ID is current only when a start, active attach,
+                // or exact accepted request reply has established ownership.
+                let current =
+                    method == "turn/started" || self.turn_boundary.current() == Some(turn_id);
+                if method == "turn/completed"
+                    && let Some(Pending::Turn {
+                        notification_revision,
+                        early,
+                        terminal_ids_overflowed,
+                        ..
+                    }) = self
+                        .pending
+                        .values_mut()
+                        .find(|pending| matches!(pending, Pending::Turn { .. }))
+                {
+                    let replay = !current && *notification_revision == self.notification_revision;
+                    let limit_error = "Codex notification completion exceeded pending request correlation capacity";
+                    if !early.contains_key(turn_id) && early.len() >= MAX_EARLY_TURNS {
+                        if replay {
+                            return Err(limit_error.into());
+                        }
+                        // A Stop can arrive later. Keep the loss of evidence
+                        // with this request until its exact reply.
+                        *terminal_ids_overflowed = true;
+                    } else {
+                        // Charge the ID only once its payload fits. A rejected
+                        // candidate must leave room for subsequent receipts.
+                        let completion = if replay {
+                            let retained_bytes: usize = early
+                                .iter()
+                                .filter(|(id, _)| id.as_str() != turn_id)
+                                .filter_map(|(_, entry)| entry.completed.as_ref())
+                                .map(|completed| completed.encoded_bytes)
+                                .sum();
+                            let available =
+                                crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
+                            let encoded_bytes =
+                                encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
+                            Some(EarlyCompletion {
+                                turn: turn.clone(),
+                                encoded_bytes,
+                            })
+                        } else {
+                            None
+                        };
+                        let entry = early.entry(turn_id.to_owned()).or_default();
+                        entry.terminal_observed = true;
+                        if let Some(completion) = completion {
+                            entry.completed = Some(completion);
+                        }
+                    }
+                }
+                if !current {
+                    step.suppress_current_notification = true;
+                }
+                if method == "turn/started" {
+                    // The observed start now proves the early stream's exact
+                    // owner. Transfer it once, before later live deltas, and
+                    // consume the saved preview so the RPC ACK cannot rewind
+                    // it. Retain any known terminal proof for that exact ACK.
+                    if let Some(Pending::Turn { early, .. }) = self.pending.values_mut().find(|pending|
+                        matches!(pending, Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
+                        && let Some(context) = early.get_mut(turn_id) {
+                            step.notification_preview = Some(std::mem::take(&mut context.preview).at_observed_start());
+                            context.preview_transferred = true;
+                        }
+                    self.notification_revision = self.notification_revision.wrapping_add(1);
+                    self.suggestion_turn = None;
+                    self.observe_turn_start(turn_id, &mut step);
+                    step.events
+                        .push(Event::PromptCache(chat::prompt_cache::Evidence::Request));
+                }
+                self.materialized = true;
+                if method == "turn/completed" {
+                    self.complete_compaction_turn(turn_id, turn, &mut step);
+                }
+                if method == "turn/completed" && current {
+                    use crate::notifications::Kind;
+                    let outcome = match turn["status"].as_str() {
+                        Some("completed") => Some(Kind::Succeeded),
+                        Some("failed") => Some(Kind::Failed),
+                        Some("interrupted") => Some(Kind::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(outcome) = outcome {
+                        TurnBoundary::Finished {
+                            key: Some(format!("codex:{thread_id}:{turn_id}")),
+                            outcome,
+                        }
+                        .publish(&mut step.events);
+                    }
+                }
+                if method == "turn/started" {
+                    let (model, _reasoning, tier) = self
+                        .pending
+                        .values()
+                        .find_map(|pending| match pending {
+                            Pending::Turn {
+                                model,
+                                reasoning,
+                                tier,
+                                ..
+                            } => Some((model.clone(), reasoning.clone(), tier.clone())),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                self.effective_model.clone(),
+                                self.effective_reasoning.clone(),
+                                self.service_tier.clone(),
+                            )
+                        });
+                    self.remember_turn_pricing(turn_id, model, tier);
+                    self.prediction_turn = Some(turn_id.into());
+                    self.latest_turn = Some(turn_id.into());
+                    self.latest_turn_evidence = self.next_id;
+                }
+                let prediction_turn =
+                    method == "turn/completed" && self.prediction_turn.as_deref() == Some(turn_id);
+                if prediction_turn {
+                    self.prediction_turn = None;
+                }
+                if current {
+                    if method == "turn/completed" {
+                        if self.model_turn.as_deref() == Some(turn_id) {
+                            self.model_turn_settled = true;
+                        }
+                        if !self.adopted_parent_turn() || self.activity.turn_is_busy() {
+                            TurnBoundary::Settled.publish(&mut step.events);
+                        }
+                    }
+                    self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
+                    if method == "turn/completed" {
+                        self.activity.end_turn();
+                    }
+                    self.subagent_waiting = false;
+                    self.subagent_detail = turn_detail(&turn["status"]);
+                    self.subagent_status = if method == "turn/started" {
+                        Some(ToolStatus::Running)
+                    } else {
+                        agent_status(&turn["status"])
+                    };
+                    step.events.push(Event::Waiting(false));
+                    self.model_events(&mut step);
+                }
+                for value in array(turn, "items")? {
+                    self.note_file_change(turn_id, value, &mut step);
+                    let mut windows = BTreeMap::new();
+                    let parsed = if self.repeats_spawn(turn_id, value) {
+                        Vec::new()
+                    } else {
+                        parse_item_with_windows(
+                            value,
+                            method == "turn/completed",
+                            turn_id,
+                            |id, window| {
+                                windows.insert(id.to_owned(), window);
+                            },
+                        )?
+                    };
+                    for item in parsed {
+                        if method == "turn/started" {
+                            self.track_snapshot_item(value, &item, windows.remove(&item.id), true);
+                        }
+                        step.events.push(Event::Item(item));
+                    }
+                }
+                // Where the person stopped the turn, after the work it shows,
+                // as its history shows it.
+                if method == "turn/completed" && current && turn["status"] == "interrupted" {
+                    step.events.push(Event::Item(stopped_marker(turn_id)));
+                }
+                // Its diff can no longer change, and its row says all of it.
+                if method == "turn/completed" {
+                    self.turn_diffs.remove(turn_id);
+                }
+                // Non-blocking questions can outlive their originating turn.
+                // Only serverRequest/resolved or thread closure invalidates them.
+                if current {
+                    if method == "turn/completed" {
+                        // A call the turn ended without finishing, as a stop
+                        // leaves one, ran no further than the turn did.
+                        self.stop_active_items(&mut step);
+                    }
+                    step.events.push(Event::Status {
+                        busy: self.activity.is_busy(),
+                        detail: if method == "turn/completed" && self.activity.is_busy() {
+                            "Waiting for Codex to acknowledge the prompt".into()
+                        } else {
+                            self.subagent_detail.clone()
+                        },
+                    });
+                }
+                if turn["error"].is_object() {
+                    let message = turn["error"]["message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| turn["error"].to_string());
+                    // Codex repeats a child's final error notification in the
+                    // turn's failed completion; one failure keeps one item.
+                    let reported = self
+                        .child_failure
+                        .as_ref()
+                        .is_some_and(|(turn, text)| turn == turn_id && *text == message);
+                    if self.is_child && !reported {
+                        step.events.push(provider_error_notice(message));
+                    } else if !self.is_child {
+                        step.events.push(Event::Error {
+                            message,
+                            fatal: false,
+                        });
+                    }
+                }
+                if method == "turn/completed" {
+                    self.finish_execution(turn, &mut step, false)?;
+                    if current {
+                        self.notification_revision = self.notification_revision.wrapping_add(1);
+                        self.turn_boundary.retire();
+                    }
+                    if current
+                        && prediction_turn
+                        && turn["status"] == "completed"
+                        && !self.is_child
+                        && !self.predictions_unsupported
+                        && self.pending.len() < MAX_PENDING
+                        && !self
+                            .pending
+                            .values()
+                            .any(|pending| matches!(pending, Pending::Prediction))
+                    {
+                        self.suggestion_turn = Some(turn_id.into());
+                        self.call(
+                            &mut step,
+                            "thread/prediction/request",
+                            json!({"threadId":self.thread,"sourceTurnId":turn_id}),
+                            Pending::Prediction,
+                        )?;
+                    }
+                }
+            }
+            "item/started" | "item/completed" => {
+                let done = method == "item/completed";
+                if thread.is_some()
+                    && !step.suppress_current_notification
+                    && params["item"]["type"] == "contextCompaction"
+                    && let (Some(turn), Some(item)) =
+                        (params["turnId"].as_str(), params["item"]["id"].as_str())
+                {
+                    if !done {
+                        self.compaction_item = Some((turn.into(), item.into()));
+                    } else if self
+                        .compaction_item
+                        .as_ref()
+                        .is_some_and(|(owner, started)| owner == turn && started == item)
+                    {
+                        self.compaction_item = None;
+                    }
+                }
+                if thread.is_some()
+                    && let Some(compaction) = &mut self.tracked_compaction
+                    && compaction
+                        .turn
+                        .as_deref()
+                        .is_some_and(|turn| params["turnId"] == turn)
+                {
+                    let context_compaction = params["item"]["type"] == "contextCompaction";
+                    compaction.started |= context_compaction;
+                    compaction.compacted |= done && context_compaction;
+                    compaction.user_input |= params["item"]["type"] == "userMessage";
+                }
+                if params["item"]["type"] == "collabAgentToolCall"
+                    && let Some(parent) = self.thread.clone()
+                {
+                    self.discover_collab_children(&params["item"], &parent, &mut step)?;
+                }
+                if params["item"]["type"] == "subAgentActivity"
+                    && let Some(parent) = self.thread.clone()
+                {
+                    self.discover_activity_child(
+                        &params["item"],
+                        &parent,
+                        ChildName::Current,
+                        false,
+                        &mut step,
+                    )?;
+                }
+                let mut windows = BTreeMap::new();
+                let parsed = if self.repeats_spawn(string(params, "turnId")?, &params["item"]) {
+                    Vec::new()
+                } else {
+                    parse_item_with_windows(
+                        &params["item"],
+                        done,
+                        string(params, "turnId")?,
+                        |id, window| {
+                            windows.insert(id.to_owned(), window);
+                        },
+                    )?
+                };
+                if done {
+                    self.note_file_change(string(params, "turnId")?, &params["item"], &mut step);
+                }
+                for item in parsed {
+                    if done {
+                        self.active_items.remove(&item.id);
+                        self.output_streams.remove(&item.id);
+                        self.output_windows.remove(&item.id);
+                    } else {
+                        self.track_snapshot_item(
+                            &params["item"],
+                            &item,
+                            windows.remove(&item.id),
+                            true,
+                        );
+                    }
+                    step.events.push(Event::Item(item));
+                }
+                // Codex sends a tool's result back in a new request. Hosted
+                // tools run inside the request that called them. Codex reports
+                // a request's usage only after its tools finish, so the reading
+                // that follows may belong to an earlier request.
+                if done
+                    && matches!(
+                        params["item"]["type"].as_str(),
+                        Some(
+                            "commandExecution"
+                                | "fileChange"
+                                | "mcpToolCall"
+                                | "dynamicToolCall"
+                                | "collabAgentToolCall"
+                                | "imageView"
+                        )
+                    )
+                {
+                    step.events
+                        .push(Event::PromptCache(chat::prompt_cache::Evidence::Continued));
+                }
+            }
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta" => {
+                let base = item_key(string(params, "turnId")?, string(params, "itemId")?);
+                let thinking = method.contains("reasoning");
+                let id = if thinking {
+                    let (kind, index) = if method.ends_with("summaryTextDelta") {
+                        (
+                            "summary",
+                            params["summaryIndex"]
+                                .as_u64()
+                                .ok_or("Missing reasoning summary index")?,
+                        )
+                    } else {
+                        (
+                            "content",
+                            params["contentIndex"]
+                                .as_u64()
+                                .ok_or("Missing reasoning content index")?,
+                        )
+                    };
+                    format!("{base}/{kind}/{index}")
+                } else {
+                    base
+                };
+                step.events.push(Event::TextDelta {
+                    id,
+                    role: Role::Assistant,
+                    thinking,
+                    delta: string(params, "delta")?.into(),
+                });
+            }
+            "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "item/mcpToolCall/progress" => {
+                let id = item_key(string(params, "turnId")?, string(params, "itemId")?);
+                // A delta for an item this adapter is not tracking belongs to
+                // an item that already completed, or to one that never
+                // streamed, and losing the tail of its output is better than
+                // ending the session over a delta nothing can render.
+                if let Some(item) = self.active_items.get_mut(&id) {
+                    let bytes = item.content.byte_len();
+                    // A fileChange's content is its patch rather than a stream, so the
+                    // deprecated textual delta that used to accompany one has nowhere to land.
+                    if let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } =
+                        &mut item.content
+                    {
+                        // An MCP progress notification only carries a message
+                        // when the server wrote one.
+                        let delta = if method.ends_with("progress") {
+                            params["message"].as_str().unwrap_or_default().into()
+                        } else if method.starts_with("item/commandExecution") {
+                            // A command writes for a terminal, and a delta
+                            // may end anywhere in what it wrote.
+                            std::borrow::Cow::Owned(
+                                self.output_streams
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .push(string(params, "delta")?),
+                            )
+                        } else {
+                            std::borrow::Cow::Borrowed(string(params, "delta")?)
+                        };
+                        let delta = delta.as_ref();
+                        let limit =
+                            MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+                        let offset = output.len();
+                        let window = self.output_windows.entry(id.clone()).or_default();
+                        match append_display_output(output, delta, limit, window) {
+                            OutputChange::Unchanged => {}
+                            OutputChange::Appended => step.events.push(Event::OutputDelta {
+                                id,
+                                offset,
+                                delta: output[offset..].to_owned(),
+                            }),
+                            OutputChange::Rewritten => {
+                                step.events.push(Event::Item(item.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            "item/fileChange/patchUpdated" => {
+                let id = item_key(string(params, "turnId")?, string(params, "itemId")?);
+                // The patch is parsed only once there is an item to hold it, so
+                // a notification for an item this adapter never tracked cannot
+                // fail the session over a patch nothing would render.
+                if let Some(item) = self.active_items.get_mut(&id)
+                    && let ItemContent::Changes { changes, .. } = &mut item.content
+                {
+                    *changes = file_changes(params)?;
+                    step.events.push(Event::Item(item.clone()));
+                }
+            }
+            "serverRequest/resolved" => {
+                let id = rpc_id(&params["requestId"])?;
+                self.requests.remove(&id);
+                step.events.push(Event::RequestResolved { id });
+            }
+            "thread/tokenUsage/updated" => {
+                let usage = &params["tokenUsage"];
+                let tokens = |value: &Value| chat::pricing::Tokens {
+                    input: value["inputTokens"].as_u64().unwrap_or(0),
+                    cached_input: value["cachedInputTokens"].as_u64().unwrap_or(0),
+                    cache_write_input: value["cacheWriteInputTokens"].as_u64().unwrap_or(0),
+                    output: value["outputTokens"].as_u64().unwrap_or(0),
+                };
+                let observed = self
+                    .turn_pricing
+                    .iter()
+                    .rev()
+                    .find(|(turn, _, _)| Some(turn.as_str()) == params["turnId"].as_str());
+                let cost_estimate = self.pricing.update(
+                    observed.and_then(|(_, model, _)| model.as_deref()),
+                    observed.and_then(|(_, _, tier)| tier.as_deref()),
+                    tokens(&usage["total"]),
+                    tokens(&usage["last"]),
+                );
+                // Codex repeats its latest reading when a request fails, such
+                // as on a usage limit; only a grown total is a new request's.
+                // `inputTokens` includes what the cache served.
+                let total = usage["total"]["inputTokens"].as_u64().unwrap_or(0);
+                if total > std::mem::replace(&mut self.cache_reading_total, total) {
+                    step.events
+                        .push(Event::PromptCache(chat::prompt_cache::Evidence::Read {
+                            prompt: usage["last"]["inputTokens"].as_u64().unwrap_or(0),
+                            cached: usage["last"]["cachedInputTokens"].as_u64().unwrap_or(0),
+                        }));
+                }
+                let context_limit = usage["modelContextWindow"].as_u64().unwrap_or(0);
+                let reading = Usage {
+                    cost_estimate,
+                    input_tokens: usage["total"]["inputTokens"].as_u64().unwrap_or(0),
+                    output_tokens: usage["total"]["outputTokens"].as_u64().unwrap_or(0),
+                    context_tokens: usage["last"]["totalTokens"].as_u64().unwrap_or(0),
+                    context_limit,
+                    compact_limit: self.context_config.compact_limit(context_limit),
+                    cost_microusd: None,
+                };
+                self.usage = Some(reading.clone());
+                step.events.push(Event::Usage(reading));
+            }
+            "thread/closed" | "thread/deleted" => {
+                self.disconnect_thread(method, thread.is_some(), &mut step);
+            }
+            "error" => {
+                let message = params["error"]["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| params["error"].to_string());
+                if params["willRetry"] == true {
+                    // Work is still in progress. Keep the advisory in the
+                    // timeline without giving it terminal error provenance.
+                    step.events.push(transcript_notice("codex-retry", message));
+                } else if self.is_child {
+                    // Child errors stay in the child timeline. Remember an
+                    // explicit error so its later completion can restate it.
+                    if let Some(turn) = params["turnId"].as_str() {
+                        self.child_failure = Some((turn.to_owned(), message.clone()));
+                    }
+                    step.events.push(provider_error_notice(message));
+                } else {
+                    step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    });
+                }
+            }
+            "warning" | "configWarning" | "guardianWarning" | "deprecationNotice" => {
+                let summary = params["message"]
+                    .as_str()
+                    .or_else(|| params["summary"].as_str())
+                    .filter(|text| !text.trim().is_empty());
+                let mut message = summary
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| params.to_string());
+                if summary.is_some() {
+                    for key in ["details", "path"] {
+                        if let Some(text) = params[key].as_str().filter(|text| !text.is_empty()) {
+                            message.push_str("\n\n");
+                            message.push_str(text);
+                        }
+                    }
+                }
+                step.events.push(session_notice(message));
+            }
+            // The turn's cumulative diff restates the file changes its own
+            // items show; only the files none of them edited are its own.
+            "turn/diff/updated" => {
+                let turn = string(params, "turnId")?;
+                self.turn_diff(turn).diff = string(params, "diff")?.into();
+                self.show_turn_diff(turn, &mut step);
+            }
+            "turn/plan/updated" => {
+                self.received_live_plan = true;
+                step.events.push(Event::Plan {
+                    steps: plan_steps(&params["plan"]),
+                });
+            }
+            "thread/queue/changed" => self.read_queue(&mut step)?,
+            // The catalog is a cache the server watches for itself, so a
+            // change notification is an invalidation and nothing more.
+            "skills/changed" => self.skills(&mut step)?,
+            // The account this server runs on, which the surface keeps apart
+            // from the transcript. A rate-limit update is sparse and is
+            // forwarded as what it names, for the surface to merge.
+            "account/rateLimits/updated" => {
+                if let Some(update) = account::codex::parse_update(params) {
+                    step.events
+                        .push(Event::AccountUsage(LiveReport::CodexLimits(update)));
+                }
+            }
+            "account/updated" => step.events.push(Event::AccountUsage(LiveReport::CodexLogin(
+                account::codex::parse_login_update(params),
+            ))),
+            "thread/compacted" => {
+                if thread.is_some()
+                    && let Some(compaction) = &mut self.tracked_compaction
+                    && compaction
+                        .turn
+                        .as_deref()
+                        .is_some_and(|turn| params["turnId"] == turn)
+                {
+                    compaction.compacted = true;
+                }
+            }
+            "item/reasoning/summaryPartAdded" => {}
+            // Auxiliary app-server notifications are not transcript data.
+            // Unknown item types are shown as tool disclosures and unknown
+            // requests are visibly rejected above.
+            _ => {}
+        }
+        if step.suppress_current_notification
+            && let Some(turn) = notification_frame_turn
+                && let Some(Pending::Turn { early, .. }) = self.pending.values_mut().find(|pending|
+                    matches!(pending, Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
+                {
+                    if !early.contains_key(turn) {
+                        if early.len() >= MAX_EARLY_TURNS {
+                            return Err("Codex notification context exceeded pending request correlation capacity".into());
+                        }
+                        early.insert(turn.to_owned(), EarlyNotification::default());
+                    }
+                    let context = early.get_mut(turn).expect("notification context was inserted");
+                    for event in &step.events { context.preview.observe(event); }
+                }
+        Ok(step)
+    }
+}

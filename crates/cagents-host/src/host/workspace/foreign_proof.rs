@@ -17,7 +17,9 @@ pub(in crate::host) fn adopt_foreign_panes(host: &SharedHost) {
         let live: Vec<_> = state
             .chats
             .values()
-            .filter(|record| !record.handle.is_completed() && !record.handle.is_read_only_history())
+            .filter(|record| {
+                !record.handle().is_completed() && !record.handle().is_read_only_history()
+            })
             .map(|record| record.current_session())
             .filter(|session| session.proof.as_ref() == Some(&serving))
             .collect();
@@ -93,6 +95,7 @@ mod tests {
             id: CardId::new(),
             title: "chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: Some(directory.path().to_owned()),

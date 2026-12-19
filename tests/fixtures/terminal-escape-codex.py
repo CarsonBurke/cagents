@@ -195,7 +195,7 @@ def serve(connection, root, payload_bytes, start_lock, stream_started):
                       "model": "gpt-5.4-mini", "reasoningEffort": "low", "approvalPolicy": "never",
                       "sandbox": {"type": "dangerFullAccess"}, "initialTurnsPage": {"data": [], "nextCursor": None}}
         elif method == "model/list":
-            result = {"data": [{"id": "fixture-mini", "model": "gpt-5.4-mini", "displayName": "Offline fixture mini",
+            result = {"data": [{"id": "fixture-mini", "model": "gpt-5.4-mini", "displayName": "Fixture Codex",
                        "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fixture"}], "defaultReasoningEffort": "low"}], "nextCursor": None}
         elif method in ("skills/list", "thread/list", "thread/turns/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}

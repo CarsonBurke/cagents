@@ -104,10 +104,8 @@ pub(in crate::host::agent_execution) fn compact(
         return Ok(reply(session, None, CompactionState::Unsupported));
     }
     let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone()
+        .services()
+        .mailbox()
         .ok_or("The conversation courier is unavailable")?;
     let now = super::super::now();
     let limited = target.provider.is_some_and(|provider| {
@@ -139,10 +137,8 @@ pub(in crate::host::agent_execution) fn status(
 ) -> Result<TrackedCompaction, String> {
     caller(host, authority)?;
     let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone()
+        .services()
+        .mailbox()
         .ok_or("The conversation courier is unavailable")?;
     let (session, state, owner) = {
         let state = courier.0.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -347,15 +343,12 @@ impl Handle {
             request,
             ..
         } = pending;
-        let (availability, held) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let availability = state
-                .chats
-                .get(session)
-                .filter(|record| record.handle.same_attachment(conversation))
-                .map_or(Availability::Exited, |_| state.chat_availability(*session));
-            (availability, state.held_followups.contains_key(session))
-        };
+        let availability = host
+            .chat_presentation()
+            .availability_and_handle(*session)
+            .filter(|(_, handle)| handle.same_attachment(conversation))
+            .map_or(Availability::Exited, |(availability, _)| availability);
+        let held = host.held_followups().is_held(*session);
         if availability == Availability::Exited && !conversation.provider_parked() {
             return (
                 Err("The session's provider is no longer running".into()),

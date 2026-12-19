@@ -14,16 +14,15 @@ use url::Url;
 
 use super::{
     BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
-    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState,
-    fallback::{SubsurfacePosition, WaylandSubsurfaceFactory},
-    runtime,
+    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState, engine,
+    subsurface::{SubsurfacePosition, WaylandSubsurfaceFactory},
 };
 
 const COMMAND_CAPACITY: usize = 64;
 // Count dispatches, so mixed input cannot queue more engine work than a burst
 // of keys. Keep navigation and replies on their own budget.
 const INPUT_COMMAND_CAPACITY: usize = 64;
-// Give other cards and Servo wakeups a turn between batches.
+// Give other cards and engine wakeups a turn between batches.
 const KEY_BATCH_SIZE: usize = 32;
 const EVENT_CAPACITY: usize = 128;
 const CRITICAL_EVENT_RESERVE: usize = 8;
@@ -32,6 +31,11 @@ static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) enum Command {
     Import(super::ImportRequest),
+    /// Wakes the browser client so it notices that an active import's cancel
+    /// flag has been set without polling (#8095).
+    CancelImport,
+    /// The person was offered the import the engine asked for.
+    ImportOffered,
     Navigate(Url),
     /// As [`Command::Navigate`], after forgetting what an agent may have left
     /// for the new address: see [`BrowserHandle::navigate_fresh`].
@@ -50,21 +54,30 @@ pub(crate) enum Command {
         id: DelegateRequestId,
         result: Result<String, String>,
     },
-    FilePickerResult {
-        id: DelegateRequestId,
-        paths: Option<Vec<PathBuf>>,
-    },
     /// What the person chose from the page's context menu `id`.
     ContextMenu {
         id: u64,
         command: super::ContextMenuCommand,
+    },
+    /// Fetches an agent pane's PDF inside the CEF host using the pane's own
+    /// request context.
+    FetchPdf {
+        job: u64,
+        url: String,
+        user_agent: String,
+        path: PathBuf,
+        max_bytes: Option<u64>,
+    },
+    /// Cancels an active host-side PDF fetch.
+    CancelPdfFetch {
+        job: u64,
     },
     WakeCoalesced,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct CoalescedCommands {
-    /// Full physical size Servo renders this card at, clip or no clip.
+    /// Full physical size the browser renders this card at, clip or no clip.
     pub viewport: Option<PhysicalViewport>,
     /// Where the child surface sits and which part of that buffer it presents.
     pub placement: Option<SurfacePlacement>,
@@ -215,6 +228,7 @@ impl CommandMailbox {
     }
 
     /// What the engine selects on to learn that this card has work.
+    #[cfg(test)]
     pub(crate) fn receiver(&self) -> &Receiver<()> {
         &self.ready_rx
     }
@@ -374,6 +388,7 @@ enum EventKind {
     Url,
     History,
     Title,
+    Scroll,
     Load,
     Focus,
     InputMethod,
@@ -386,6 +401,8 @@ enum EventKind {
     Lifecycle,
     Refused,
     AgentConnected,
+    /// Progress of one agent PDF fetch.
+    PdfFetch(u64),
 }
 
 fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
@@ -393,6 +410,7 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::UrlChanged(_) => Some(EventKind::Url),
         BrowserEvent::HistoryChanged { .. } => Some(EventKind::History),
         BrowserEvent::TitleChanged(_) => Some(EventKind::Title),
+        BrowserEvent::ScrollChanged { .. } => Some(EventKind::Scroll),
         BrowserEvent::LoadStateChanged(_) => Some(EventKind::Load),
         BrowserEvent::FocusChanged(_) => Some(EventKind::Focus),
         BrowserEvent::InputMethod(_) => Some(EventKind::InputMethod),
@@ -400,6 +418,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::Error(_) => Some(EventKind::Error),
         BrowserEvent::Refused { .. } => Some(EventKind::Refused),
         BrowserEvent::AgentConnected(_) => Some(EventKind::AgentConnected),
+        BrowserEvent::PdfFetch { job, update } if !update.is_edge() => {
+            Some(EventKind::PdfFetch(*job))
+        }
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),
@@ -415,6 +436,8 @@ fn is_critical(event: &BrowserEvent) -> bool {
     matches!(
         event,
         BrowserEvent::Ready { .. }
+            | BrowserEvent::Unsandboxed(_)
+            | BrowserEvent::CookiesWithoutKeyring
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::ClosedByContent
             | BrowserEvent::ActiveDocumentChanged
@@ -441,10 +464,11 @@ impl EventBus {
         })
     }
 
-    /// Publishes without blocking Servo. Replaceable state is coalesced by
-    /// semantic kind. Lifecycle edges have dedicated reserved capacity, while
-    /// callers of rejectable delegate requests can use the return value to
-    /// complete the Servo request immediately when regular capacity is full.
+    /// Publishes without blocking the browser thread. Replaceable state is
+    /// coalesced by semantic kind. Lifecycle edges have dedicated reserved
+    /// capacity, while callers of rejectable delegate requests can use the
+    /// return value to complete the request immediately when regular capacity
+    /// is full.
     pub(crate) fn semantic(&self, event: BrowserEvent) -> bool {
         let supersedable = supersedable_kind(&event);
         let critical = is_critical(&event);
@@ -456,6 +480,15 @@ impl EventBus {
                 .position(|queued| supersedable_kind(queued) == Some(kind))
         {
             queue[index] = event;
+            drop(queue);
+            let _ = self.wake_tx.try_send(());
+            return true;
+        }
+
+        // A PDF fetch's terminal edges are never dropped: its viewer would
+        // otherwise stay loading forever.
+        if matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge()) {
+            queue.push_back(event);
             drop(queue);
             let _ = self.wake_tx.try_send(());
             return true;
@@ -552,7 +585,7 @@ pub struct BrowserHandle {
     pub(crate) mailbox: Arc<CommandMailbox>,
     events: Arc<EventBus>,
     /// Teardown barrier. Nothing is ever sent on it; the engine thread holds
-    /// the paired sender for as long as this card owns any Servo or Wayland
+    /// the paired sender for as long as this card owns any engine or Wayland
     /// resource, so a `recv` here returns exactly when they are all destroyed.
     teardown: Option<Receiver<()>>,
 }
@@ -570,7 +603,7 @@ thread_local! {
     static SPAWN_FIXTURE: std::cell::RefCell<Option<RecordedSpawns>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Records admission at the engine boundary without starting Servo or a window.
+/// Records admission at the engine boundary without starting a browser or a window.
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 pub(crate) struct SpawnFixture(RecordedSpawns);
 
@@ -620,20 +653,31 @@ impl BrowserHandle {
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
     }
-    /// Registers a browser card on the shared Servo engine thread, or the
-    /// CEF client thread when CEF is selected, starting that thread if it is
-    /// not already running.
+
+    /// Wakes the browser client thread to observe import cancellation (#8095).
+    pub fn cancel_import(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::CancelImport)
+    }
+
+    /// Says the person was offered the import [`BrowserEvent::OfferImport`]
+    /// asked for, so the profile doesn't ask again.
+    ///
+    /// [`BrowserEvent::OfferImport`]: super::BrowserEvent::OfferImport
+    pub fn import_offered(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::ImportOffered)
+    }
+    /// Registers a browser card on the selected engine's thread, starting that
+    /// thread if it is not already running.
     ///
     /// `agent` names the agent's pane this is, whose page runs in the
-    /// agent's profile, apart from the person's; only an engine that
-    /// [separates profiles](super::separates_profiles) opens one.
+    /// agent's profile, apart from the person's.
     pub fn spawn(
         restore: BrowserRestoreState,
         agent: Option<super::AgentPane>,
         visible: bool,
-        fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+        subsurface: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
-        match fallback.as_ref().map(|factory| factory.availability()) {
+        match subsurface.as_ref().map(|factory| factory.availability()) {
             Some(super::CapabilityProbe::Available) => {}
             Some(super::CapabilityProbe::Unavailable(reason)) => {
                 return Err(BrowserError::Capability(reason));
@@ -653,21 +697,15 @@ impl BrowserHandle {
         let mailbox = CommandMailbox::new();
         let events = EventBus::new();
         let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-        let registration = runtime::Registration {
+        let registration = engine::Registration {
             mailbox: mailbox.clone(),
             events: events.clone(),
             restore,
             visible,
-            fallback_factory: fallback,
+            subsurface_factory: subsurface,
             teardown,
         };
-        if super::cef::selected() {
-            super::cef::register(registration, agent)?;
-        } else if agent.is_some() {
-            return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
-        } else {
-            runtime::register(registration)?;
-        }
+        engine::register(registration, agent)?;
         Ok(Self {
             mailbox,
             events,
@@ -693,7 +731,7 @@ impl BrowserHandle {
 
     /// Reloads a page an agent ran scripts in, forgetting the service
     /// workers its origin has, which would outlive them, and loading past
-    /// the cache. Servo, which runs no agent's page, just reloads.
+    /// the cache.
     pub fn reload_fresh(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::FreshReload)
     }
@@ -718,6 +756,41 @@ impl BrowserHandle {
         self.mailbox.send(Command::ContextMenu { id, command })
     }
 
+    /// Fetches an agent pane's PDF inside the CEF host into `path`.
+    pub fn fetch_pdf(
+        &self,
+        job: u64,
+        url: String,
+        user_agent: String,
+        path: PathBuf,
+        max_bytes: Option<u64>,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FetchPdf {
+            job,
+            url,
+            user_agent,
+            path,
+            max_bytes,
+        })
+    }
+
+    /// Cancels an active host-side PDF fetch.
+    pub fn cancel_pdf_fetch(&self, job: u64) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::CancelPdfFetch { job })
+    }
+
+    /// The PDF fetch requests and cancellations sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_pdf_fetches(&self) -> Vec<(u64, Option<PathBuf>)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::FetchPdf { job, path, .. } => Some((job, Some(path))),
+                Command::CancelPdfFetch { job } => Some((job, None)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The context menu answers sent to the page so far, in order.
     #[cfg(test)]
     pub(crate) fn sent_context_menu_answers(&self) -> Vec<(u64, super::ContextMenuCommand)> {
@@ -729,17 +802,30 @@ impl BrowserHandle {
             .collect()
     }
 
-    /// Sets the full physical size Servo renders at, independently of how much
-    /// of it is presented.
+    /// The clipboard answers sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_clipboard_answers(
+        &self,
+    ) -> Vec<(DelegateRequestId, Result<String, String>)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::ClipboardText { id, result } => Some((id, result)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sets the full physical size the browser renders at, independently of
+    /// how much of it is presented.
     pub fn resize(&self, viewport: PhysicalViewport) -> Result<(), BrowserError> {
         self.mailbox
             .update_coalesced(|state| state.viewport = Some(viewport))
     }
 
     /// Positions the native child surface and clips the region of `buffer` it
-    /// presents. Servo keeps rendering the whole `buffer`, so panning a card
-    /// past the edge of its clip crops the presented pixels without reflowing
-    /// the page.
+    /// presents. The browser keeps rendering the whole `buffer`, so panning a
+    /// card past the edge of its clip crops the presented pixels without
+    /// reflowing the page.
     ///
     /// Called on the UI thread before the frame that shows the placement: the
     /// position is sent from here, so that frame's commit applies it, and the
@@ -775,14 +861,14 @@ impl BrowserHandle {
     }
 
     /// Application-layer residency: whether this card is allowed to hold live
-    /// Servo and Wayland resources at all.
+    /// browser and Wayland resources at all.
     ///
     /// This is one of two independent inputs to the worker's effective
     /// visibility, and it is owned exclusively by the application's
     /// hibernate/restore policy. The other is
     /// [`set_presented`](Self::set_presented), owned by the widget. The worker
-    /// runs Servo only while both are true, so neither owner can clobber the
-    /// other's decision by writing last in a frame.
+    /// runs the browser only while both are true, so neither owner can clobber
+    /// the other's decision by writing last in a frame.
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
             .update_capture(visible, |state| state.residency = Some(visible))
@@ -872,14 +958,6 @@ impl BrowserHandle {
         self.mailbox.send(Command::ClipboardText { id, result })
     }
 
-    pub fn respond_file_picker(
-        &self,
-        id: DelegateRequestId,
-        paths: Option<Vec<PathBuf>>,
-    ) -> Result<(), BrowserError> {
-        self.mailbox.send(Command::FilePickerResult { id, paths })
-    }
-
     pub fn drain_events(&self) -> Vec<BrowserEvent> {
         let mut events = Vec::new();
         while let Ok(event) = self.events.try_recv() {
@@ -890,7 +968,7 @@ impl BrowserHandle {
 
     /// Event-driven integration with iced. Prefer this over polling
     /// [`drain_events`](Self::drain_events); the bounded channel wakes iced only
-    /// when Servo produces a semantic event.
+    /// when the browser produces a semantic event.
     pub fn subscription(&self) -> cosmic::iced::Subscription<BrowserEvent> {
         cosmic::iced::Subscription::run_with(SubscriptionSource(self.events.clone()), event_stream)
     }
@@ -900,8 +978,8 @@ impl BrowserHandle {
         self.mailbox.request_shutdown();
     }
 
-    /// Requests card shutdown and waits until every Servo and Wayland resource
-    /// owned by this card has been destroyed on the engine thread.
+    /// Requests card shutdown and waits until every browser and Wayland
+    /// resource owned by this card has been destroyed on the engine thread.
     ///
     /// Repeated calls are harmless. The engine drops this card's teardown
     /// sender only after its webview, rendering context and Wayland lease are
@@ -918,7 +996,7 @@ impl BrowserHandle {
         let Some(teardown) = self.teardown.take() else {
             return;
         };
-        if runtime::on_engine_thread() {
+        if engine::on_engine_thread() {
             return;
         }
         // Disconnection is the ordinary end of this wait: the engine drops
@@ -1488,6 +1566,69 @@ mod tests {
     }
 
     #[test]
+    fn pdf_fetch_progress_coalesces_and_completion_edges_survive_a_full_queue() {
+        use super::super::PdfFetchUpdate;
+        let events = EventBus::new();
+        for sequence in 0..EVENT_CAPACITY {
+            events.semantic(BrowserEvent::Delegate(
+                super::super::DelegateRequest::ClipboardRead {
+                    id: DelegateRequestId(sequence as u64),
+                },
+            ));
+        }
+        assert!(events.semantic(BrowserEvent::PdfFetch {
+            job: 7,
+            update: PdfFetchUpdate::Finished {
+                path: "/cache/doc.pdf".into(),
+                bytes: 42,
+            },
+        }));
+        assert!(events.semantic(BrowserEvent::PdfFetch {
+            job: 8,
+            update: PdfFetchUpdate::TooLarge,
+        }));
+        let edges: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                BrowserEvent::PdfFetch { job, update } => Some((job, update)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                (
+                    7,
+                    PdfFetchUpdate::Finished {
+                        path: "/cache/doc.pdf".into(),
+                        bytes: 42,
+                    }
+                ),
+                (8, PdfFetchUpdate::TooLarge),
+            ]
+        );
+
+        for received in [10, 20, 30] {
+            assert!(events.semantic(BrowserEvent::PdfFetch {
+                job: 9,
+                update: PdfFetchUpdate::Progress {
+                    received,
+                    total: Some(100),
+                },
+            }));
+        }
+        let progress: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                BrowserEvent::PdfFetch {
+                    update: PdfFetchUpdate::Progress { received, .. },
+                    ..
+                } => received,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(progress, [30]);
+    }
+
+    #[test]
     fn pressure_evicts_only_telemetry_and_preserves_control_edges() {
         let events = EventBus::new();
         for sequence in 0..EVENT_CAPACITY - CRITICAL_EVENT_RESERVE - 2 {
@@ -1505,7 +1646,7 @@ mod tests {
         )));
         assert!(events.semantic(BrowserEvent::Ready {
             backend: super::super::BackendSelection {
-                selected: super::super::BrowserBackend::WaylandSubsurface,
+                selected: super::super::BrowserBackend::CefHost,
             },
         }));
         assert!(events.semantic(BrowserEvent::Crashed {
@@ -1574,7 +1715,7 @@ mod tests {
         }
         assert!(events.semantic(BrowserEvent::Ready {
             backend: super::super::BackendSelection {
-                selected: super::super::BrowserBackend::WaylandSubsurface,
+                selected: super::super::BrowserBackend::CefHost,
             },
         }));
         assert!(events.semantic(BrowserEvent::Crashed {

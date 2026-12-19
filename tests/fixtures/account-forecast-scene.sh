@@ -94,8 +94,8 @@ for theme in ${THEMES:-light dark}; do
     await 'Add account' --timeout 15
     sleep 2
     shot pane
-    # Over the chart, where this side draws one: left of its Now rule.
-    now=$(locate 'text == "Now"' 'x - 140, y + 60')
+    # Over the chart, where this side draws one: left of its now rule.
+    now=$(locate 'text.lower() == "now"' 'x - 140, y + 60')
     if [ -n "$now" ]; then
         "$ne" drive hover "$now" >/dev/null
         shot pane-hover keep-pointer
@@ -127,7 +127,7 @@ done
 # times, so a --ui-trace session logs the frames hovering it costs. The sweep
 # covers the same points on a side without a chart.
 if [ -n "${MEASURE:-}" ]; then
-    y=$(locate 'text == "Now"' '0, y + 60')
+    y=$(locate 'text.lower() == "now"' '0, y + 60')
     y=${y#*,}
     y=${y:-470}
     echo "measure start $(date +%s) y=$y"

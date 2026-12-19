@@ -1,16 +1,23 @@
 //! Automatic subscription routing uses provider-reported quota, never credentials.
-use std::{collections::BTreeMap, fmt};
+//!
+//! Each eligible account is scored by [`capacity`]: the probability that it
+//! sustains the work already on it plus the proposed conversation until its
+//! allowance resets, and how much allowance the conversation would save from
+//! expiring unused there.
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, claude, codex, omp, schedule,
+    AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, capacity, claude, codex, omp,
+    schedule,
 };
 use crate::agent::Provider;
 
+/// Total time account routing can wait for provider evidence.
+pub const ROUTING_TIMEOUT: Duration = Duration::from_secs(12);
+
 const FULL_ALLOWANCE: u16 = 10_000;
-const MIN_REMAINING: u16 = 1_000;
-const IN_FLIGHT_COST_PER_RUN: u32 = 500;
 const FIVE_HOURS: u64 = 5 * 3_600;
 const SEVEN_DAYS: u64 = 7 * 86_400;
 
@@ -34,7 +41,17 @@ pub struct CommandAccount<'a> {
     pub signed_in: bool,
     pub usage: Option<&'a UsageSnapshot>,
     pub antigravity_models: Option<&'a BTreeMap<String, Vec<String>>>,
-    pub runs_since_reading: u32,
+    /// The conversations already working on this account, or reserved for it
+    /// by launches that have yet to start.
+    pub sessions: &'a [capacity::Session],
+}
+
+/// What is known of the conversation being placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proposal {
+    /// Runs without someone replying between turns, as an automation or a
+    /// delegated agent does.
+    pub autonomous: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,31 +75,122 @@ pub struct RoutingCandidate {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoutingBasis {
-    Pace(RoutingScore),
+    Capacity(CapacityScore),
     Unmeasured(UsageGap),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct RoutingScore {
+/// An account's capacity for the proposed conversation, in figures that
+/// can be shown and compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityScore {
+    /// The longest window that binds the account: the budget the others
+    /// pace.
     pub window: ScoredWindow,
-    /// Allowance the provider reported, before estimating in-flight use.
+    /// Allowance the provider reported left in it.
     pub remaining_basis_points: u16,
-    /// Fraction of the window's time still to run, in basis points.
-    pub window_remaining_basis_points: u16,
-    pub in_flight_debit_basis_points: u16,
+    /// What the account's conversations are expected to spend of it before
+    /// it resets, including since the reading.
+    pub committed_basis_points: u16,
     pub reset_ms: Option<u64>,
+    /// How long one period of it lasts.
+    pub span_ms: u64,
+    /// The probability that [`Self::risk_window`] runs out before its reset
+    /// with the proposed conversation.
+    pub risk_basis_points: u16,
+    /// The part of that risk the account's state adds beyond what the
+    /// conversation would run on an untouched account, which decides
+    /// whether the account is safe.
+    pub avoidable_risk_basis_points: u16,
+    /// The window whose state puts the conversation most at risk.
+    pub risk_window: ScoredWindow,
+    /// Allowance saved from expiring unused, weighted by how perishable it
+    /// is, in millionths of a window.
+    pub utilization_ppm: u32,
+    /// Conversation-hours of stalls the conversation is expected to add, in
+    /// thousandths.
+    pub added_disruption_millihours: u32,
 }
 
-impl RoutingScore {
-    pub fn effective_remaining_basis_points(&self) -> u16 {
-        self.remaining_basis_points
-            .saturating_sub(self.in_flight_debit_basis_points)
+impl CapacityScore {
+    fn new(windows: &[ScoredCapacity], outlook: &capacity::Outlook) -> Option<Self> {
+        let fraction =
+            |value: f64| (value.clamp(0.0, 1.0) * f64::from(FULL_ALLOWANCE)).round() as u16;
+        let index_of = |chosen: &capacity::WindowOutlook| {
+            outlook
+                .windows
+                .iter()
+                .position(|window| std::ptr::eq(window, chosen))
+        };
+        let budget = index_of(outlook.budget()?)?;
+        let binding = index_of(outlook.binding()?)?;
+        let budget_outlook = &outlook.windows[budget];
+        Some(Self {
+            window: windows[budget].kind,
+            remaining_basis_points: fraction(budget_outlook.remaining),
+            committed_basis_points: fraction(budget_outlook.committed.mean),
+            reset_ms: windows[budget].reset_ms,
+            span_ms: windows[budget].span_ms,
+            risk_basis_points: fraction(outlook.windows[binding].risk_after),
+            avoidable_risk_basis_points: fraction(outlook.avoidable_risk()),
+            risk_window: windows[binding].kind,
+            utilization_ppm: (outlook.utilization() * 1e6)
+                .round()
+                .clamp(0.0, f64::from(u32::MAX)) as u32,
+            added_disruption_millihours: (outlook.added_disruption() * 1e3)
+                .round()
+                .clamp(0.0, f64::from(u32::MAX)) as u32,
+        })
     }
 
-    pub fn surplus_basis_points(&self) -> i32 {
-        i32::from(self.effective_remaining_basis_points())
-            - i32::from(self.window_remaining_basis_points)
+    /// Whether the account is likely to sustain the conversation until its
+    /// windows reset.
+    pub fn safe(&self) -> bool {
+        f64::from(self.avoidable_risk_basis_points)
+            <= capacity::RISK_TOLERANCE * f64::from(FULL_ALLOWANCE)
     }
+
+    /// How much of the budget window's period is still to run at `now`, in
+    /// basis points: all of it where its reset is unknown.
+    pub fn time_left_basis_points(&self, now: u64) -> u16 {
+        self.reset_ms.map_or(FULL_ALLOWANCE, |reset| {
+            let fraction = (reset.saturating_sub(now) as f64 / self.span_ms.max(1) as f64).min(1.0);
+            (fraction * f64::from(FULL_ALLOWANCE)).round() as u16
+        })
+    }
+
+    /// What allowance is expected to be left once committed work is done.
+    pub fn spare_basis_points(&self) -> u16 {
+        self.remaining_basis_points
+            .saturating_sub(self.committed_basis_points)
+    }
+
+    /// Safe accounts by the allowance they save from expiring; risky ones
+    /// by the fewest stalls added, then the lowest risk.
+    fn rank(&self) -> (bool, i64, i32) {
+        let merit = if self.safe() {
+            i64::from(self.utilization_ppm)
+        } else {
+            -i64::from(self.added_disruption_millihours)
+        };
+        (self.safe(), merit, -i32::from(self.risk_basis_points))
+    }
+}
+
+/// How an eligible candidate ranks: a safe measured account, then one
+/// with no usable figures, then a measured account likely to run out.
+fn rank(basis: &RoutingBasis) -> (u8, (bool, i64, i32)) {
+    match basis {
+        RoutingBasis::Capacity(score) if score.safe() => (2, score.rank()),
+        RoutingBasis::Unmeasured(_) => (1, (false, 0, 0)),
+        RoutingBasis::Capacity(score) => (0, score.rank()),
+    }
+}
+
+/// One window that binds a candidate, as the capacity model sees it.
+struct ScoredCapacity {
+    kind: ScoredWindow,
+    reset_ms: Option<u64>,
+    span_ms: u64,
 }
 
 /// Weekly and session periods can be scored. A nonstandard allowance can
@@ -131,7 +239,7 @@ pub enum RoutingRefusal {
     LowAllowance {
         window: ScoredWindow,
         label: String,
-        /// Allowance left after subtracting the in-flight debit.
+        /// Allowance the provider reported left: none.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
@@ -146,7 +254,12 @@ pub enum RoutingRefusal {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoutingAlternative<'a> {
     Refused(&'a RoutingRefusal),
-    LessSurplus,
+    /// Safe, but less of its allowance would otherwise go unused.
+    LessToSpare,
+    /// Likelier to run out before its reset.
+    Risky {
+        risk_basis_points: u16,
+    },
     LowerPreference,
     Unmeasured(UsageGap),
 }
@@ -171,12 +284,27 @@ impl RoutingEvaluation {
                 }
                 let reason = match (&candidate.outcome, winner) {
                     (Err(refusal), _) => RoutingAlternative::Refused(refusal),
-                    (Ok(RoutingBasis::Pace(score)), Some(RoutingBasis::Pace(best)))
-                        if score.surplus_basis_points() < best.surplus_basis_points() =>
+                    (Ok(RoutingBasis::Capacity(score)), Some(best))
+                        if !score.safe() && rank(best).0 >= 1 =>
                     {
-                        RoutingAlternative::LessSurplus
+                        RoutingAlternative::Risky {
+                            risk_basis_points: score.risk_basis_points,
+                        }
                     }
-                    (Ok(RoutingBasis::Unmeasured(gap)), Some(RoutingBasis::Pace(_))) => {
+                    (Ok(RoutingBasis::Capacity(score)), Some(RoutingBasis::Capacity(best)))
+                        if score.rank() < best.rank() =>
+                    {
+                        if score.safe() {
+                            RoutingAlternative::LessToSpare
+                        } else {
+                            RoutingAlternative::Risky {
+                                risk_basis_points: score.risk_basis_points,
+                            }
+                        }
+                    }
+                    (Ok(RoutingBasis::Unmeasured(gap)), Some(RoutingBasis::Capacity(best)))
+                        if best.safe() =>
+                    {
                         RoutingAlternative::Unmeasured(*gap)
                     }
                     (Ok(_), _) => RoutingAlternative::LowerPreference,
@@ -205,16 +333,17 @@ impl RoutingEvaluation {
 }
 
 /// Route one command using only the supplied observations and Unix milliseconds.
-/// Accounts are passed in registry order. `None` permits any account, and an empty
-/// pinned set permits none.
+/// Accounts are passed in preference order, which settles exact ties. `None`
+/// permits any account, and an empty pinned set permits none.
 pub fn route_command(
     variants: &[CommandVariant<'_>],
     accounts: &[CommandAccount<'_>],
     pinned: Option<&[AccountId]>,
+    proposal: Proposal,
     now: u64,
 ) -> RoutingEvaluation {
     let mut candidates = Vec::new();
-    let mut best = None;
+    let mut best: Option<(usize, (u8, (bool, i64, i32)))> = None;
     for (variant_index, variant) in (0..=u32::MAX).zip(variants) {
         for account in accounts
             .iter()
@@ -223,15 +352,12 @@ pub fn route_command(
             let outcome = if pinned.is_some_and(|ids| !ids.contains(account.id)) {
                 Err(RoutingRefusal::OutsidePinnedSet)
             } else {
-                command_basis(variant, account, now)
+                command_basis(variant, account, proposal, now)
             };
             if let Ok(basis) = &outcome {
-                let surplus = match basis {
-                    RoutingBasis::Pace(score) => Some(score.surplus_basis_points()),
-                    RoutingBasis::Unmeasured(_) => None,
-                };
-                if best.is_none_or(|(_, best_surplus)| surplus > best_surplus) {
-                    best = Some((candidates.len(), surplus));
+                let rank = rank(basis);
+                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                    best = Some((candidates.len(), rank));
                 }
             }
             candidates.push(RoutingCandidate {
@@ -255,6 +381,7 @@ pub fn route_command(
 fn command_basis(
     variant: &CommandVariant<'_>,
     account: &CommandAccount<'_>,
+    proposal: Proposal,
     now: u64,
 ) -> Result<RoutingBasis, RoutingRefusal> {
     if !account.enabled {
@@ -309,11 +436,8 @@ fn command_basis(
     {
         return Err(RoutingRefusal::Limited { reset_ms: None });
     }
-    let debit = account
-        .runs_since_reading
-        .saturating_mul(IN_FLIGHT_COST_PER_RUN)
-        .min(u32::from(FULL_ALLOWANCE)) as u16;
-    let mut score: Option<RoutingScore> = None;
+    let mut scored = Vec::new();
+    let mut modeled = Vec::new();
     let mut stale = false;
     let mut expired_limit = false;
     let mut incomplete = false;
@@ -335,46 +459,59 @@ fn command_basis(
             continue;
         }
         let scored_window = ScoredWindow::from_kind(kind);
-        let nominal_span = scored_window.nominal_span_secs();
         let reported = (window.left() * f32::from(FULL_ALLOWANCE)).round() as u16;
-        let debit = if nominal_span.is_some() { debit } else { 0 };
-        let remaining = reported.saturating_sub(debit);
-        if remaining < MIN_REMAINING {
+        if reported == 0 {
             low = Some(match low {
-                None => (scored_window, &window.label, remaining, reset_ms),
+                None => (scored_window, &window.label, reported, reset_ms),
                 Some((kind, label, left, prior_reset)) => {
                     let latest_reset = prior_reset.zip(reset_ms).map(|(a, b)| a.max(b));
-                    if remaining < left {
-                        (scored_window, &window.label, remaining, latest_reset)
-                    } else {
-                        (kind, label, left, latest_reset)
-                    }
+                    (kind, label, left, latest_reset)
                 }
             });
-        } else if let Some(nominal_span) = nominal_span {
-            let span = window
-                .span_secs
-                .filter(|span| *span > 0)
-                .unwrap_or(nominal_span);
-            let window_remaining_basis_points = reset_ms.map_or(FULL_ALLOWANCE, |at| {
-                let fraction = ((at - now) as f64 / (span as f64 * 1_000.0)).min(1.0);
-                (fraction * f64::from(FULL_ALLOWANCE)).round() as u16
-            });
-            let candidate = RoutingScore {
-                window: scored_window,
-                remaining_basis_points: reported,
-                window_remaining_basis_points,
-                in_flight_debit_basis_points: debit,
-                reset_ms,
-            };
-            if score.as_ref().is_none_or(|current| {
-                candidate.window > current.window
-                    || candidate.window == current.window
-                        && candidate.surplus_basis_points() < current.surplus_basis_points()
-            }) {
-                score = Some(candidate);
-            }
+            continue;
         }
+        // A period of unknown length with no known reset can refuse a run
+        // but says nothing about how long its allowance must last.
+        let Some(span_ms) = window
+            .span_secs
+            .filter(|span| *span > 0)
+            .or(scored_window.nominal_span_secs())
+            .map(|span| span.saturating_mul(1_000))
+            .or_else(|| reset_ms.map(|reset| reset - now))
+        else {
+            continue;
+        };
+        scored.push(ScoredCapacity {
+            kind: scored_window,
+            reset_ms,
+            span_ms,
+        });
+        modeled.push(capacity::Window {
+            remaining: f64::from(window.left()),
+            observed_at: snapshot.window_observed_at(window),
+            reset_ms,
+            span_ms,
+            rate: capacity::Rate::prior(span_ms),
+            background_per_hour: 0.0,
+            weight: 0.0,
+        });
+    }
+    // The longest weekly or session period is the budget the others pace.
+    // A nonstandard allowance can stop work but has no pace to keep.
+    let budget = scored
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| window.kind != ScoredWindow::Other)
+        .max_by_key(|(_, window)| (window.kind, window.span_ms))
+        .map(|(index, _)| index);
+    for (index, (window, model)) in scored.iter().zip(&mut modeled).enumerate() {
+        model.weight = if Some(index) == budget {
+            1.0
+        } else if window.kind == ScoredWindow::Other {
+            0.0
+        } else {
+            capacity::PACING_WEIGHT
+        };
     }
 
     if let Some((window, label, remaining_basis_points, reset_ms)) = low {
@@ -391,9 +528,19 @@ fn command_basis(
     }
     if !incomplete
         && snapshot.status != UsageStatus::Unavailable
-        && let Some(score) = score
+        && budget.is_some()
+        && let Some(score) = CapacityScore::new(
+            &scored,
+            &capacity::Outlook::new(
+                &modeled,
+                account.sessions,
+                capacity::Session::proposed(now, proposal.autonomous),
+                &capacity::Behavior::default(),
+                now,
+            ),
+        )
     {
-        return Ok(RoutingBasis::Pace(score));
+        return Ok(RoutingBasis::Capacity(score));
     }
     unmeasured(if stale {
         UsageGap::Stale
@@ -560,7 +707,12 @@ impl fmt::Display for RoutingAlternative<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "{refusal}"),
-            Self::LessSurplus => f.write_str("Less spare allowance before reset"),
+            Self::LessToSpare => f.write_str("Less of its allowance is at risk of going unused"),
+            Self::Risky { risk_basis_points } => write!(
+                f,
+                "{}% likely to run out before its reset",
+                percent(*risk_basis_points)
+            ),
             Self::LowerPreference => f.write_str("Later in command or account order"),
             Self::Unmeasured(gap) => {
                 write!(f, "Skipped because {gap} for this account")
@@ -579,45 +731,82 @@ impl fmt::Display for RoutingEvaluation {
             write!(f, " · {label}")?;
         }
         match &chosen.outcome {
-            Ok(RoutingBasis::Pace(score)) => {
-                let period = match score.window {
-                    ScoredWindow::Weekly => "weekly",
-                    ScoredWindow::Session => "session",
-                    ScoredWindow::Other => "provider",
-                };
-                let estimate = if score.in_flight_debit_basis_points > 0 {
-                    "about "
-                } else {
-                    ""
-                };
+            Ok(RoutingBasis::Capacity(score)) => {
                 write!(
                     f,
-                    " — {estimate}{:.0}% of the {period} allowance left",
-                    f32::from(score.effective_remaining_basis_points()) / 100.0
+                    " — {}% of the {} allowance left",
+                    percent(score.remaining_basis_points),
+                    score.window.period()
                 )?;
-                if score.in_flight_debit_basis_points > 0 {
-                    f.write_str(" (estimate includes runs in progress)")?;
+                if score.committed_basis_points >= 50 {
+                    write!(
+                        f,
+                        ", about {}% expected for work in progress",
+                        percent(score.committed_basis_points)
+                    )?;
                 }
                 if let Some(reset) = score.reset_ms {
-                    let minutes = reset
-                        .saturating_sub(self.evaluated_ms)
-                        .div_ceil(60_000)
-                        .max(1);
-                    if minutes < 60 {
-                        write!(f, ", resets in {minutes}m")?;
-                    } else {
-                        let hours = minutes.div_ceil(60);
-                        match (hours / 24, hours % 24) {
-                            (0, hours) => write!(f, ", resets in {hours}h")?,
-                            (days, 0) => write!(f, ", resets in {days}d")?,
-                            (days, hours) => write!(f, ", resets in {days}d {hours}h")?,
+                    write!(
+                        f,
+                        ", resets in {}",
+                        duration(reset.saturating_sub(self.evaluated_ms))
+                    )?;
+                }
+                if !score.safe() {
+                    write!(
+                        f,
+                        "; {}% likely to run out before {} resets",
+                        percent(score.risk_basis_points),
+                        if score.risk_window == score.window {
+                            "it"
+                        } else {
+                            score.risk_window.allowance()
                         }
-                    }
+                    )?;
                 }
                 Ok(())
             }
             Ok(RoutingBasis::Unmeasured(gap)) => write!(f, " — {gap}"),
             Err(_) => unreachable!("refused accounts cannot be chosen"),
+        }
+    }
+}
+
+/// Basis points as a whole percentage, rounded to the nearest.
+fn percent(basis_points: u16) -> u16 {
+    (basis_points + 50) / 100
+}
+
+/// A time to come, to the minute under an hour and to the hour above it.
+fn duration(ms: u64) -> String {
+    let minutes = ms.div_ceil(60_000).max(1);
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = minutes.div_ceil(60);
+    match (hours / 24, hours % 24) {
+        (0, hours) => format!("{hours}h"),
+        (days, 0) => format!("{days}d"),
+        (days, hours) => format!("{days}d {hours}h"),
+    }
+}
+
+impl ScoredWindow {
+    /// The period's name as an adjective: "the weekly allowance".
+    pub fn period(self) -> &'static str {
+        match self {
+            Self::Weekly => "weekly",
+            Self::Session => "session",
+            Self::Other => "provider",
+        }
+    }
+
+    /// The allowance as a noun phrase: "the session allowance".
+    pub fn allowance(self) -> &'static str {
+        match self {
+            Self::Weekly => "the weekly allowance",
+            Self::Session => "the session allowance",
+            Self::Other => "another allowance",
         }
     }
 }
@@ -717,9 +906,12 @@ pub fn admission_block(
     if snapshot.status != UsageStatus::Limited && needs_alternate_for(account, snapshot, now) {
         return Some(AdmissionBlock::LoginNeeded);
     }
-    if account.provider == crate::agent::Provider::Antigravity {
-        // Its Limited status can describe a pool that this model doesn't use.
-        let model = model?;
+    if account.provider == crate::agent::Provider::Antigravity
+        && let Some(model) = model
+    {
+        // When a model is named, inspect its pool specifically: an account's
+        // overall Limited status only triggers when every pool is exhausted,
+        // while one pool can be empty while another still has quota.
         let quota = reading
             .antigravity_quota(account)
             .filter(|_| report_is_current(snapshot, now))?;
@@ -784,89 +976,161 @@ pub fn available(snapshot: &UsageSnapshot, now: u64) -> bool {
         }
 }
 
-/// Daemon-side defaults use the same provider evidence as windows. Explicit
-/// CLI `--account` requests bypass this function and remain concrete choices.
+/// Daemon-side automatic choice for new work, by the capacity of each of the
+/// provider's accounts given the conversations already on it (`load`).
+/// Explicit CLI `--account` requests and fixed project or global choices
+/// bypass this function and remain concrete choices.
+///
+/// `preferred` is the account new work would use without routing. It stays
+/// the choice wherever evidence is lacking: another login is chosen only on
+/// positive, current provider evidence that it is signed in, is the login
+/// the registry names, and has allowance for the requested model.
 #[cfg(any(feature = "ui", feature = "host"))]
+#[allow(clippy::too_many_arguments)]
 pub fn select_cached(
     registry: &super::registry::Registry,
     homes: Option<&super::home::Homes>,
     preferred: super::Account,
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    proposal: Proposal,
     now: u64,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
-) -> super::Account {
-    let pool = match (preferred.provider, model) {
+) -> Selected {
+    let unrouted = |account| Selected {
+        account,
+        score: None,
+    };
+    let provider = preferred.provider;
+    let pool = match (provider, model) {
         (crate::agent::Provider::Antigravity, Some(model)) => {
             let Some(pool) = AntigravityPool::for_model(model) else {
-                return preferred;
+                return unrouted(preferred);
             };
             Some((pool, model))
         }
         _ => None,
     };
     let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
-    if !entry(&preferred).is_some_and(|reading| {
-        let snapshot = &reading.entry.snapshot;
-        if let Some((pool, _)) = pool {
-            // An account-wide Limited status only summarizes the pools the
-            // probe could read. The requested pool needs its own evidence.
-            (snapshot.status != UsageStatus::Limited
-                && needs_alternate_for(&preferred, snapshot, now))
-                || (reading.antigravity_quota(&preferred).is_some()
-                    && pool.remaining(snapshot, now) == Some(0.0))
-        } else {
-            needs_alternate_for(&preferred, snapshot, now)
-        }
-    }) {
-        return preferred;
-    }
-    registry
+    let alternates = registry
         .accounts(homes)
         .into_iter()
+        .filter(|candidate| candidate.provider == provider && candidate.id() != preferred.id())
         .filter(|candidate| {
-            candidate.provider == preferred.provider && candidate.id() != preferred.id()
-        })
-        .filter_map(|candidate| {
-            let reading = entry(&candidate)?;
+            let Some(reading) = entry(candidate) else {
+                return false;
+            };
             let snapshot = &reading.entry.snapshot;
-            let allowance = match pool {
+            let evidence = match pool {
                 Some((pool, model)) => {
-                    if !matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
-                        || snapshot.ordinary_usage_allowed == Some(false)
-                        || !reading
-                            .antigravity_quota(&candidate)?
-                            .offers(model, reasoning_effort)
-                    {
-                        return None;
-                    }
-                    pool.remaining(snapshot, now).filter(|left| *left > 0.0)
+                    matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+                        && snapshot.ordinary_usage_allowed != Some(false)
+                        && reading
+                            .antigravity_quota(candidate)
+                            .is_some_and(|quota| quota.offers(model, reasoning_effort))
+                        && pool.remaining(snapshot, now).is_some_and(|left| left > 0.0)
                 }
-                None => available(snapshot, now).then(|| {
-                    snapshot
-                        .binding_window()
-                        .map_or(1.0, super::UsageWindow::left)
+                None => available(snapshot, now),
+            };
+            evidence
+                && candidate
+                    .registry_key()
+                    .and_then(|key| registry.find(key))
+                    .is_none_or(|registered| {
+                        reading
+                            .entry
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| !registered.conflicts_with(identity))
+                    })
+        });
+    let candidates: Vec<super::Account> = std::iter::once(preferred.clone())
+        .chain(alternates)
+        .collect();
+    if candidates.len() < 2 {
+        return unrouted(preferred);
+    }
+    if provider == crate::agent::Provider::Antigravity && model.is_none() {
+        // Without an explicit model we don't know which Antigravity quota pool
+        // applies, so keep a healthy preferred login. When the preferred login
+        // is itself blocked (for example NeedsLogin or account-limited), fall
+        // over to the least-loaded confirmed alternate.
+        let blocked = entry(&preferred)
+            .is_some_and(|reading| needs_alternate_for(&preferred, &reading.entry.snapshot, now));
+        if !blocked {
+            return unrouted(preferred);
+        }
+        let chosen = candidates[1..]
+            .iter()
+            .min_by_key(|candidate| load(&candidate.id()).len())
+            .cloned()
+            .unwrap_or(preferred);
+        return unrouted(chosen);
+    }
+    let ids: Vec<AccountId> = candidates.iter().map(super::Account::id).collect();
+    let loads: Vec<Vec<capacity::Session>> = ids.iter().map(load).collect();
+    let catalogs: Vec<_> = candidates
+        .iter()
+        .map(|candidate| {
+            entry(candidate)
+                .and_then(|reading| reading.antigravity_quota(candidate))
+                .map(|quota| &quota.models)
+        })
+        .collect();
+    let accounts: Vec<CommandAccount<'_>> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let reading = entry(candidate);
+            CommandAccount {
+                id: &ids[index],
+                provider,
+                label: None,
+                enabled: true,
+                // Alternates were admitted on positive evidence. The preferred
+                // login is presumed signed in unless shown otherwise, as it
+                // would be used without routing.
+                signed_in: reading.is_none_or(|reading| {
+                    let snapshot = &reading.entry.snapshot;
+                    snapshot.status == UsageStatus::Limited
+                        || !needs_alternate_for(candidate, snapshot, now)
                 }),
-            }?;
-            candidate
-                .registry_key()
-                .and_then(|key| registry.find(key))
-                .is_none_or(|registered| {
-                    reading
-                        .entry
-                        .identity
-                        .as_ref()
-                        .is_some_and(|identity| !registered.conflicts_with(identity))
-                })
-                .then_some((candidate, allowance))
+                usage: reading.map(|reading| &reading.entry.snapshot),
+                antigravity_models: catalogs[index],
+                sessions: &loads[index],
+            }
         })
-        .max_by(|(left, left_allowance), (right, right_allowance)| {
-            left_allowance
-                .total_cmp(right_allowance)
-                .then_with(|| right.id().cmp(&left.id()))
-        })
-        .map(|(account, _)| account)
-        .unwrap_or(preferred)
+        .collect();
+    let variant = CommandVariant {
+        provider,
+        model,
+        effort: reasoning_effort,
+    };
+    let evaluation = route_command(&[variant], &accounts, None, proposal, now);
+    // Refused everywhere: the preferred account's own launch path reports why.
+    let Some(chosen) = evaluation.chosen() else {
+        return unrouted(preferred);
+    };
+    let Some(index) = ids.iter().position(|id| *id == chosen.account) else {
+        return unrouted(preferred);
+    };
+    Selected {
+        account: candidates[index].clone(),
+        score: match &chosen.outcome {
+            Ok(RoutingBasis::Capacity(score)) => Some(score.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// The account automatic selection chose, and its capacity where it was
+/// chosen by capacity among several.
+#[cfg(any(feature = "ui", feature = "host"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    pub account: super::Account,
+    pub score: Option<CapacityScore>,
 }
 
 #[derive(Clone, Copy)]
@@ -1219,12 +1483,14 @@ mod tests {
                     None,
                     preferred.clone(),
                     &cache.load_for_routing(now),
+                    &|_| Vec::new(),
+                    Proposal { autonomous: false },
                     now,
                     None,
                     None,
                 );
                 assert_eq!(
-                    selected,
+                    selected.account,
                     if expected {
                         alternate.clone()
                     } else {
@@ -1343,10 +1609,13 @@ mod tests {
                 None,
                 preferred.clone(),
                 &cache.load_for_routing(now),
+                &|_| Vec::new(),
+                Proposal { autonomous: false },
                 now,
                 model,
                 effort,
             )
+            .account
         };
         publish(
             &preferred,

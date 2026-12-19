@@ -180,6 +180,171 @@ pub fn verify(
     mac(key, nonce, peer, claim).verify_slice(proof).is_ok()
 }
 
+/// What this computer's daemon signs to carry its sessions' mail to and
+/// from a device: the device's nonce and the peer the link names this
+/// computer as. Its domain differs from a session's [`proof`], so neither
+/// can stand for the other.
+#[cfg(feature = "host")]
+pub fn relay_proof(
+    key: &LinkKey,
+    nonce: &[u8; SECRET_BYTES],
+    peer: uuid::Uuid,
+) -> [u8; SECRET_BYTES] {
+    use hmac::Mac;
+    relay_mac(key, nonce, peer).finalize().into_bytes().into()
+}
+
+#[cfg(feature = "host")]
+fn relay_mac(
+    key: &LinkKey,
+    nonce: &[u8; SECRET_BYTES],
+    peer: uuid::Uuid,
+) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.bytes())
+        .expect("HMAC accepts a key of any length");
+    mac.update(b"cagents device relay v1\0");
+    mac.update(nonce);
+    mac.update(peer.as_bytes());
+    mac
+}
+
+/// Whether `proof` is what [`relay_proof`] signs, compared in constant time.
+#[cfg(feature = "host")]
+pub fn verify_relay(
+    key: &LinkKey,
+    nonce: &[u8; SECRET_BYTES],
+    peer: uuid::Uuid,
+    proof: &[u8; SECRET_BYTES],
+) -> bool {
+    use hmac::Mac;
+    relay_mac(key, nonce, peer).verify_slice(proof).is_ok()
+}
+
+/// The longest a device holds a [`Relay::Watch`] with no mail to give before
+/// answering with none, so a connection that died, as across a computer's
+/// sleep, is found out and made again.
+pub const RELAY_WATCH: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How a linked computer's daemon carries its sessions' mail on a device to
+/// them, through the `device.relay.v1` capability, as a device's own courier
+/// carries mail to its own sessions.
+///
+/// A session that proves itself to the device has a peer lineage there, and
+/// the device records which of the computer's lineages it is. Mail left for it
+/// there goes to that computer: the computer's daemon keeps a connection open
+/// that proves itself with [`Relay::Authenticate`] and from then on may only
+/// relay, until it closes or the computer is forgotten. It
+/// [`Relay::Watch`]es for that mail, keeps what it is given, and only then
+/// [`Relay::Acknowledge`]s it, so mail lost on the way is given again and
+/// mail kept twice is kept once. Its sessions answer with [`Relay::Reply`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Relay {
+    /// Presents [`relay_proof`] for the connection's last peer challenge.
+    Authenticate {
+        peer: uuid::Uuid,
+        proof: [u8; SECRET_BYTES],
+    },
+    /// The mail waiting on the device for the computer's sessions, given as
+    /// soon as there is any, or none after [`RELAY_WATCH`]. A reply to a
+    /// session that waits on it with a relayed reply is given too: its
+    /// computer holds it for the session.
+    Watch {
+        /// The computer's sessions that take no mail now, because as much
+        /// waits for them there as may, or as far as the computer knows they
+        /// never used the device; theirs waits on the device for a later
+        /// watch.
+        refused: Vec<Lineage>,
+    },
+    /// Marks mail given for `lineage` as received, once the computer has
+    /// kept it.
+    Acknowledge {
+        lineage: Lineage,
+        ids: Vec<crate::model::MessageId>,
+    },
+    /// Answers `reply_to`, a message `lineage` received from the device, as
+    /// `cagents reply` would there. The reply keeps the `id` the computer
+    /// gave it, so one relayed again is kept once.
+    Reply {
+        id: crate::model::MessageId,
+        lineage: Lineage,
+        /// The replying session's title on the computer.
+        title: Option<String>,
+        reply_to: crate::model::MessageId,
+        body: String,
+        /// How long the replying session waits for an answer, as with
+        /// `cagents reply --wait`.
+        wait_ms: Option<u64>,
+    },
+}
+
+/// How a relayed reply reaches its recipient on the device. Frozen for
+/// `device.relay.v1`: new mailbox [`crate::agent_execution::mailbox::Reach`]
+/// variants must map onto these four rather than adding a variant here,
+/// because postcard encodes unit enum variants by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayReach {
+    Conversation,
+    Inbox,
+    Offline,
+    Hooked,
+}
+
+impl From<crate::agent_execution::mailbox::Reach> for RelayReach {
+    fn from(reach: crate::agent_execution::mailbox::Reach) -> Self {
+        use crate::agent_execution::mailbox::Reach;
+        match reach {
+            Reach::Conversation => Self::Conversation,
+            Reach::Inbox => Self::Inbox,
+            Reach::Offline => Self::Offline,
+            Reach::Hooked => Self::Hooked,
+        }
+    }
+}
+
+impl From<RelayReach> for crate::agent_execution::mailbox::Reach {
+    fn from(reach: RelayReach) -> Self {
+        match reach {
+            RelayReach::Conversation => Self::Conversation,
+            RelayReach::Inbox => Self::Inbox,
+            RelayReach::Offline => Self::Offline,
+            RelayReach::Hooked => Self::Hooked,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayReply {
+    Authenticated,
+    Mail(Vec<RelayedMail>),
+    Acknowledged,
+    /// How the reply reaches its recipient on the device, and whether its
+    /// sender may wait for an answer: not when no one there can answer
+    /// before a session starts or a usage limit resets.
+    Replied {
+        reach: RelayReach,
+        waits: bool,
+    },
+}
+
+/// One message waiting on the device for a linked computer's session. Its
+/// layout is the relay's own, independent of the mailbox's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedMail {
+    /// The linked computer's lineage the message is for.
+    pub lineage: Lineage,
+    pub id: crate::model::MessageId,
+    /// The sending session on the device, if a session sent it.
+    pub sender_lineage: Option<Lineage>,
+    pub sender_title: Option<String>,
+    /// The message on the device it answers.
+    pub reply_to: Option<crate::model::MessageId>,
+    pub body: String,
+    /// How much longer, in milliseconds, the sender waits for the reply. A
+    /// duration rather than a time, so neither computer's clock matters.
+    pub waiting_ms: Option<u64>,
+}
+
 /// The lineage a peer's session has on the device. It is derived from both,
 /// so no peer can name a lineage of the device's own or of another peer.
 pub fn peer_lineage(peer: uuid::Uuid, lineage: Lineage) -> Lineage {
@@ -231,6 +396,38 @@ mod tests {
     fn a_key_never_prints() {
         let key = LinkKey::from_bytes([7; SECRET_BYTES]);
         assert_eq!(format!("{key:?}"), "LinkKey(<redacted>)");
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_relay_proof_binds_its_key_nonce_and_peer_and_is_no_sessions_proof() {
+        let key = LinkKey::from_bytes([1; SECRET_BYTES]);
+        let (nonce, peer) = ([2; SECRET_BYTES], uuid::Uuid::new_v4());
+        let signed = relay_proof(&key, &nonce, peer);
+        assert!(verify_relay(&key, &nonce, peer, &signed));
+        assert!(!verify_relay(
+            &LinkKey::from_bytes([9; SECRET_BYTES]),
+            &nonce,
+            peer,
+            &signed
+        ));
+        assert!(!verify_relay(&key, &[3; SECRET_BYTES], peer, &signed));
+        assert!(!verify_relay(&key, &nonce, uuid::Uuid::new_v4(), &signed));
+        // Neither proof stands for the other.
+        let claim = Claim {
+            lineage: lineage(),
+            ceiling: crate::agent_execution::permission::StatedCeiling {
+                provider: None,
+                mode: None,
+            },
+        };
+        assert!(!verify(&key, &nonce, peer, &claim, &signed));
+        assert!(!verify_relay(
+            &key,
+            &nonce,
+            peer,
+            &proof(&key, &nonce, peer, &claim)
+        ));
     }
 
     #[cfg(feature = "host")]

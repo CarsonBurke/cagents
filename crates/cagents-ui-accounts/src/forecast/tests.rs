@@ -296,14 +296,25 @@ fn a_pool_runs_out_only_when_every_account_is_spent_at_once() {
 fn paces_and_moments_read_in_the_readers_terms() {
     assert_eq!(
         describe_pace(WindowKind::Weekly, 0.09 / DAY as f64),
-        "≈ 9% of the weekly allowance a day"
+        "≈\u{a0}9% of the weekly allowance a day"
     );
     assert_eq!(
         describe_pace(WindowKind::Session, 0.001 / HOUR as f64),
         "under 1% of the session allowance an hour"
     );
-    assert_eq!(approximate_moment(T + 40 * 60, T), "in ≈ 40 min");
-    assert_eq!(approximate_moment(T + 3 * HOUR + 1_000, T), "in ≈ 3 h");
+    assert_eq!(
+        pace_rate(WindowKind::Weekly, 0.43 / DAY as f64),
+        "≈\u{a0}43% a day"
+    );
+    assert_eq!(
+        pace_rate(WindowKind::Session, 0.001 / HOUR as f64),
+        "under 1% an hour"
+    );
+    assert_eq!(approximate_moment(T + 40 * 60, T), "in ≈\u{a0}40\u{a0}min");
+    assert_eq!(
+        approximate_moment(T + 3 * HOUR + 1_000, T),
+        "in ≈\u{a0}3\u{a0}h"
+    );
     let later = approximate_moment(T + 3 * DAY, T);
     assert!(
         ["morning", "afternoon", "evening", "night"]

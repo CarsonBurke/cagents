@@ -17,8 +17,16 @@ impl Registry {
 
     fn capture_update_floor_snapshot(&self, record: &mut Record) -> Result<(), String> {
         let views = super::views::store::published_snapshot(&self.db)?;
+        // An update captures the running predecessor's store as it is, so
+        // read agents as that store's schema holds them.
+        let version = self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .map_err(|e| e.to_string())?;
         for session in &record.chats {
-            let Some(agent) = self.agent_for_session(session.id)? else {
+            let Some(agent) =
+                super::execution::agent_for_session_at(&self.db, session.id, version)?
+            else {
                 continue;
             };
             if agent.closed
@@ -153,6 +161,8 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
             Default::default(),
         )),
+        mail_posted: Default::default(),
+        write_turn: super::super::lock::WriteTurn::for_database(path),
     };
     let snapshot = registry
         .db
@@ -416,6 +426,7 @@ mod tests {
             id,
             title: "kept".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: CardKind::Chat(session.clone()),
@@ -434,7 +445,7 @@ mod tests {
         db.execute("INSERT INTO projects VALUES('/work','Work',1,'git')", [])
             .unwrap();
         db.execute(
-            "INSERT INTO channels VALUES(?1,'/work','Channel',1,2,NULL,0)",
+            "INSERT INTO channels VALUES(?1,'/work','Channel',1,2,NULL,0,NULL)",
             [channel.to_string()],
         )
         .unwrap();
@@ -468,6 +479,8 @@ mod tests {
                 concurrency: std::sync::Arc::new(
                     crate::agent_execution::concurrency::Setting::fixed(Default::default()),
                 ),
+                mail_posted: Default::default(),
+                write_turn: Default::default(),
             },
             Record::new(proof, vec![session], vec![]),
             agent,

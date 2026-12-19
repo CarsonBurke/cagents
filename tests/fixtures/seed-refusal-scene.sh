@@ -24,7 +24,7 @@ case "$layout" in wide|narrow) ;; *) exit 2 ;; esac
 : "${CAGENTS_EVIDENCE_TOOL:?name scripts/native-evidence on the host}"
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$fixture/home/.claude" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$fixture/home/.claude" ] || {
     printf '%s\n' 'seed-refusal-scene: start native-evidence first' >&2
     exit 2
 }
@@ -51,11 +51,11 @@ seed)
 {"type":"result","subtype":"success","is_error":false,"result":"The release checklist is ready."}
 {"_end":true}
 FRAMES
-    evidence cli project open "$fixture/project" >/dev/null
-    evidence cli --json channel spawn --repository "$fixture/project" --title 'Release planning' >"$scene_state/channel.json"
+    evidence cli project open "$fixture/home/project" >/dev/null
+    evidence cli --json channel spawn --repository "$fixture/home/project" --title 'Release planning' >"$scene_state/channel.json"
     channel=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["channel"]["id"])' "$scene_state/channel.json")
     evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --channel "$channel" \
+        --repository "$fixture/home/project" --channel "$channel" \
         --prompt 'Prepare the release checklist.' >"$scene_state/agent.json"
     open_channel
     evidence drive wait 'launch notes' --timeout 45 >/dev/null

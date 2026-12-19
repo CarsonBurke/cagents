@@ -215,8 +215,8 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
 }
 
 #[test]
-fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
-    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_cannot_delegate_to_another_account").is_some() {
+fn a_strict_antigravity_lead_delegates_only_children_that_ask() {
+    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_delegates_only_children_that_ask").is_some() {
         return;
     }
     use crate::agent_execution::permission::Tier;
@@ -274,18 +274,30 @@ fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
     let strict_authority = agent_authority(&host, strict.agent.id);
 
     // A later account settings edit doesn't change the strict policy this
-    // lead runs with, even though its ACP mode itself is Auto.
+    // lead runs with, even though its ACP mode itself is Auto: it counts as
+    // asking, so it starts a child, on any account, that asks too (#7859).
     std::fs::write(&system_settings, r#"{"toolPermission":"request-review"}"#).unwrap();
-    assert!(caller_ceiling(&host, &strict_authority).is_err());
-    for mode in ["auto", "default"] {
-        let mut child = auto(mode, linked.clone());
-        let Destination::New(spec) = &mut child.destination else {
-            unreachable!()
-        };
-        spec.permission_mode = Some(mode.into());
-        let failure = submit(&host, &strict_authority, child).unwrap_err();
-        assert!(String::from(failure).contains("with strict review"));
-    }
+    assert_eq!(
+        caller_ceiling(&host, &strict_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::Ask
+    );
+    let failure = submit(&host, &strict_authority, auto("auto", linked.clone())).unwrap_err();
+    assert!(String::from(failure).contains("runs in auto mode with strict review"),);
+    let mut asking = auto("default", linked.clone());
+    let Destination::New(spec) = &mut asking.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("default".into());
+    let asking = submit(&host, &strict_authority, asking).unwrap();
+    assert_eq!(settled(&host, asking.run.id).state, State::Succeeded);
+    assert!(
+        close(&host, &strict_authority, asking.agent.id)
+            .unwrap()
+            .closed
+    );
 
     let ordinary = submit(&host, &person, auto("ordinary-lead", system)).unwrap();
     assert_eq!(settled(&host, ordinary.run.id).state, State::Succeeded);
@@ -307,6 +319,81 @@ fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
     );
     assert!(close(&host, &person, ordinary.agent.id).unwrap().closed);
     assert!(close(&host, &person, strict.agent.id).unwrap().closed);
+}
+
+#[test]
+fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
+    if isolated("host::agent_execution::tests::acp_mode::a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::Tier;
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let system_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(system_settings.parent().unwrap()).unwrap();
+    std::fs::write(&system_settings, r#"{"enableTerminalSandbox":true}"#).unwrap();
+
+    let agy_auto = |id: &str| {
+        let mut req = request.clone();
+        let Destination::New(spec) = &mut req.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("auto".into());
+        req.idempotency_key = id.to_owned();
+        req
+    };
+    let person = Authority::default();
+    let lead = submit(&host, &person, agy_auto("sandboxed-lead")).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead_authority = agent_authority(&host, lead.agent.id);
+
+    // Sandboxed Antigravity ranks as AutoEdit across providers (#7872).
+    let lead_ceiling = caller_ceiling(&host, &lead_authority).unwrap().unwrap();
+    assert_eq!(lead_ceiling.tier(), Tier::AutoEdit);
+    assert!(lead_ceiling.requires_sandbox(Provider::Antigravity));
+    assert!(!lead_ceiling.may_approve());
+
+    // It cannot start an unsandboxed Claude bypassPermissions child.
+    let mut claude_bypass = request.clone();
+    let Destination::New(spec) = &mut claude_bypass.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Claude;
+    spec.permission_mode = Some("bypassPermissions".into());
+    claude_bypass.idempotency_key = "claude-bypass".into();
+    assert!(submit(&host, &lead_authority, claude_bypass).is_err());
+
+    // It can start an Antigravity child in `auto`, which inherits `--sandbox`.
+    let child = submit(&host, &lead_authority, agy_auto("sandboxed-child")).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let (record, _) = status(&host, &lead_authority, child.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("expected chat session for Antigravity child");
+    };
+    assert!(
+        crate::agent::antigravity::names_sandbox(&session.launch.recipe.arguments),
+        "child launch should inherit --sandbox: {:?}",
+        session.launch.recipe.arguments
+    );
+    let child_authority = agent_authority(&host, child.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &child_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::AutoEdit
+    );
+
+    assert!(
+        close(&host, &lead_authority, child.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(close(&host, &person, lead.agent.id).unwrap().closed);
 }
 
 #[test]
@@ -473,7 +560,7 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     else {
         panic!("Antigravity did not bind the conversation");
     };
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     handle
         .command(Command::SetModel {
             model: "gemini-3.8-flash".into(),
@@ -514,7 +601,7 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     .unwrap();
     assert_eq!(receipt, Start::Sent { resumed: true });
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
-    let reopened = host.lock().unwrap().chats[&source.id].handle.clone();
+    let reopened = host.lock().unwrap().chats[&source.id].handle();
     assert_eq!(
         reopened.confirmed_session_id(),
         handle.confirmed_session_id()
@@ -570,7 +657,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         execution_environment: Default::default(),
     };
     request(start(session.clone())).unwrap();
-    let seed = host.lock().unwrap().chats[&session.id].handle.clone();
+    let seed = host.lock().unwrap().chats[&session.id].handle();
     eventually(|| seed.is_ready(), "the Plan fixture did not open");
     assert_eq!(seed.permission_mode().as_deref(), Some("plan"));
     let saved_id = seed.confirmed_session_id().unwrap();
@@ -597,7 +684,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     session.launch.session_id = Some(saved_id.clone());
     std::fs::write(&marker, "").unwrap();
     request(start(session.clone())).unwrap();
-    let failed = host.lock().unwrap().chats[&session.id].handle.clone();
+    let failed = host.lock().unwrap().chats[&session.id].handle();
     eventually(
         || failed.is_completed(),
         "the sign-in refusal left a provider",
@@ -608,7 +695,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     assert_eq!(failed.antigravity_startup_policy().unwrap().mode(), "plan");
     let current_is_failed = || {
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&failed)
     };
     let resume = || ClientRequest::ChatResumeDirect {
@@ -702,7 +789,7 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
         terminate_source: false,
         execution_environment: Default::default(),
     });
-    let old = host.lock().unwrap().chats[&id].handle.clone();
+    let old = host.lock().unwrap().chats[&id].handle();
     eventually(|| old.is_ready(), "the Auto fixture did not open");
     assert_eq!(old.permission_mode().as_deref(), Some("auto"));
     let command = |command| {
@@ -825,7 +912,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     let Some(HostedSession::Chat(stopped)) = agent.session else {
         panic!("agent owns no stopped chat")
     };
-    let old = host.lock().unwrap().chats[&stopped.id].handle.clone();
+    let old = host.lock().unwrap().chats[&stopped.id].handle();
     eventually(|| old.is_completed(), "the failed provider never completed");
     assert!(old.confirmed_session_id().is_none());
     assert!(old.permission_mode().is_none());
@@ -867,7 +954,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     }
     assert!(
         host.lock().unwrap().chats[&stopped.id]
-            .handle
+            .handle()
             .same_actor(&old)
     );
     assert!(
@@ -914,7 +1001,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         );
         assert!(
             host.lock().unwrap().chats[&stopped.id]
-                .handle
+                .handle()
                 .same_actor(&old)
         );
         assert_eq!(
@@ -959,7 +1046,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         let ServerResponse::ChatAttached { session, snapshot } = resume_pane().unwrap() else {
             panic!("the pane did not reopen");
         };
-        let installed = host.lock().unwrap().chats[&stopped.id].handle.clone();
+        let installed = host.lock().unwrap().chats[&stopped.id].handle();
         assert!(!installed.same_actor(&old));
         assert_eq!(session.id, stopped.id);
         assert!(snapshot.ready && session.launch.session_id.is_some());
@@ -974,7 +1061,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         ));
         assert!(
             host.lock().unwrap().chats[&stopped.id]
-                .handle
+                .handle()
                 .same_actor(&installed)
         );
     } else {

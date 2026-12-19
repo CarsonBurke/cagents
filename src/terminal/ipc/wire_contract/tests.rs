@@ -870,3 +870,62 @@ fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
     let decoded: ServerMessage = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, message);
 }
+
+/// An older client has no edit for an agent's channel name, so the edge
+/// holding one refuses to encode for it and the daemon withholds it; it is
+/// sent an agent's name as the person's, and a pane without one.
+#[test]
+fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
+    use crate::{
+        model::{CardId, ChannelId, ChannelTitleSource},
+        terminal_ipc::AGENT_NAMES,
+        workspace_model::{ModelChannel, ModelEdit, views::Pane},
+    };
+
+    let older = AGENT_NAMES - 1;
+    let edit = ModelEdit::AgentRetitleChannel {
+        id: ChannelId::new(),
+        title: "Release".into(),
+    };
+    assert!(encoding_for(older, || postcard::to_stdvec(&edit)).is_err());
+    let bytes = postcard::to_stdvec(&edit).unwrap();
+    assert_eq!(postcard::from_bytes::<ModelEdit>(&bytes).unwrap(), edit);
+
+    let channel = ModelChannel {
+        id: ChannelId::new(),
+        repository: "/repo".into(),
+        title: "Release".into(),
+        title_source: ChannelTitleSource::Agent,
+        ordinal: 1,
+        checkout: None,
+        internal: false,
+        agent_title: Some("Release".into()),
+    };
+    let bytes = encoding_for(older, || postcard::to_stdvec(&channel)).unwrap();
+    let seen: ModelChannel = decoding_from(older, || postcard::from_bytes(&bytes)).unwrap();
+    assert_eq!(seen.title_source, ChannelTitleSource::Manual);
+    assert_eq!(seen.title, "Release");
+    assert_eq!(seen.agent_title, None);
+    let bytes = postcard::to_stdvec(&channel).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<ModelChannel>(&bytes).unwrap(),
+        channel
+    );
+
+    let pane = Pane {
+        id: CardId::new(),
+        title: "shell".into(),
+        user_title: None,
+        agent_title: Some("Lead".into()),
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        kind: crate::model::CardKind::Settings,
+        scope: None,
+    };
+    let bytes = encoding_for(older, || postcard::to_stdvec(&(&pane, 7u32))).unwrap();
+    let (seen, following): (Pane, u32) =
+        decoding_from(older, || postcard::from_bytes(&bytes)).unwrap();
+    assert_eq!(following, 7);
+    assert_eq!(seen.agent_title, None);
+    assert_eq!(seen.title, pane.title);
+}

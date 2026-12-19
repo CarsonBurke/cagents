@@ -295,7 +295,7 @@ async fn explicit_save_seals_typing_even_when_an_existing_save_is_in_flight() {
     }
     insert(&mut runtime, card, 'a');
     let before_save = runtime.editor_text().unwrap();
-    let save = runtime.request_save_inner(card, false, SaveTrigger::Automatic);
+    let save = runtime.request_save_inner(card, false);
     assert!(runtime.is_saving());
     assert_eq!(runtime.request_save(card, false).units(), 0);
     insert(&mut runtime, card, 'b');
@@ -318,7 +318,7 @@ async fn automatic_save_does_not_seal_an_ongoing_typing_group() {
         document.history_time = Some(Instant::now());
     }
     insert(&mut runtime, card, 'a');
-    let save = runtime.request_save_inner(card, false, SaveTrigger::Automatic);
+    let save = runtime.request_save_inner(card, false);
     assert!(runtime.is_saving());
     insert(&mut runtime, card, 'b');
     drop(runtime.update(RepositoryAction::Undo { card }));
@@ -747,7 +747,6 @@ async fn resolved_cleanup_keeps_warning_until_a_real_save_qualifies_the_baseline
     let save = runtime.request_save_with_writer(
         card,
         false,
-        true,
         move |root, path, text, hash, overwrite, context| {
             crate::editor::retained_save::save_file_with_cleanup_warning_at(
                 root,
@@ -910,4 +909,213 @@ async fn file_link_under_a_symlinked_directory_opens_and_saves_through_the_link(
         );
         assert!(!custody.lock().unwrap().is_pending());
     }
+}
+
+#[tokio::test]
+async fn opening_another_file_while_autosave_owes_a_save_saves_then_opens_it() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::opening_another_file_while_autosave_owes_a_save_saves_then_opens_it",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    assert!(runtime.blocks_navigation());
+    assert!(runtime.save_releases_navigation());
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    assert!(runtime.deferred_open.is_some());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    // The save is due at once rather than after the idle delay.
+    let mut due = iced::runtime::task::into_stream(open).unwrap();
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        due.next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    finish(&mut runtime, save).await;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("file.txt")).unwrap(),
+        runtime_saved_text("baseline", '!'),
+    );
+    // The landed save let the open through.
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+    assert!(runtime.deferred_open.is_none());
+}
+
+#[tokio::test]
+async fn typing_while_a_deferred_open_waits_saves_again_before_opening() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::typing_while_a_deferred_open_waits_saves_again_before_opening",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        iced::runtime::task::into_stream(open).unwrap().next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    // Typed while the save runs: that save no longer covers the buffer.
+    insert(&mut runtime, card, '?');
+    let mut again = None;
+    let mut stream = iced::runtime::task::into_stream(save).unwrap();
+    while let Some(action) = stream.next().await {
+        let iced::runtime::Action::Output(action) = action else {
+            continue;
+        };
+        let finished = matches!(
+            action,
+            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+        );
+        let followup = runtime.update(action);
+        if finished {
+            let mut followup = iced::runtime::task::into_stream(followup).unwrap();
+            while let Some(action) = followup.next().await {
+                if let iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. }) =
+                    action
+                {
+                    again = Some(due);
+                }
+            }
+        }
+    }
+    // Still on the file, its newer edits saved at once rather than after
+    // the idle delay.
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    assert!(runtime.deferred_open.is_some());
+    let again = again.expect("the newer edits were not saved straight away");
+    let save = runtime.update(again);
+    assert!(runtime.is_saving());
+    finish(&mut runtime, save).await;
+    let saved = std::fs::read_to_string(directory.path().join("file.txt")).unwrap();
+    assert!(saved.contains('!') && saved.contains('?'), "{saved:?}");
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+}
+
+#[tokio::test]
+async fn a_refused_save_forgets_the_open_that_waited_on_it() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_refused_save_forgets_the_open_that_waited_on_it",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    let Some(iced::runtime::Action::Output(RepositoryAction::AutoSaveDue {
+        identity,
+        revision,
+        ticket,
+    })) = iced::runtime::task::into_stream(open).unwrap().next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    // The host refuses the save, as when it cannot place file recovery.
+    assert!(runtime.retire_auto_save_due(&identity, revision, ticket));
+    assert!(runtime.deferred_open.is_none());
+    // A later save, asked for by hand, does not carry the reader off.
+    let save = runtime.request_save(card, false);
+    finish(&mut runtime, save).await;
+    assert!(!runtime.is_dirty());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+}
+
+#[tokio::test]
+async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::without_autosave_an_unsaved_buffer_still_refuses_another_file",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    runtime.set_auto_save(false);
+    insert(&mut runtime, card, '!');
+    assert!(!runtime.save_releases_navigation());
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    finish(&mut runtime, open).await;
+    assert!(runtime.deferred_open.is_none());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    assert!(runtime.is_dirty());
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("file.txt")).unwrap(),
+        "baseline"
+    );
+}
+
+/// The text an insert at the caret of a freshly opened `baseline` saves.
+fn runtime_saved_text(baseline: &str, inserted: char) -> String {
+    format!("{inserted}{baseline}")
+}
+
+/// Saving from Preview keeps the reader in Preview: the write changes nothing
+/// they are looking at. Only a save that needs them, such as one that finds
+/// the file changed on disk, brings the editor back.
+#[tokio::test]
+async fn saving_from_the_preview_stays_there_unless_the_save_needs_the_editor() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::saving_from_the_preview_stays_there_unless_the_save_needs_the_editor",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, "baseline").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    let save = runtime.request_save(card, false);
+    assert!(runtime.is_saving());
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    finish(&mut runtime, save).await;
+    assert!(!runtime.is_dirty());
+    assert!(runtime.save_error().is_none());
+    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    for preview in [false, true] {
+        drop(runtime.update(RepositoryAction::ApplyMarkdownMode { card, preview }));
+        if !preview {
+            insert(&mut runtime, card, '?');
+        }
+    }
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    let save = runtime.request_save(card, false);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    finish(&mut runtime, save).await;
+    assert!(runtime.save_error().is_some());
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
 }

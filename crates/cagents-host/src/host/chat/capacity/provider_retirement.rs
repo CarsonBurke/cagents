@@ -1,6 +1,7 @@
 //! Stop idle providers whose next managed prompt can reopen the same conversation.
 use super::*;
-use crate::host::{account_lifecycle, agent_execution, service};
+use crate::host::{account_lifecycle, agent_execution, service, state::DeliberateClose};
+use crate::upgrade::handoff::CloseReason;
 use std::{
     collections::BTreeMap,
     sync::{Condvar, Mutex},
@@ -17,7 +18,11 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
         let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
-        if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+        if host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+        {
             return service::Next::Stop;
         }
         sweep.collect(&host, agent_execution::now());
@@ -40,29 +45,37 @@ struct Candidate {
     handle: Handle,
     generation: u64,
     finished_at: Option<u64>,
+    outdated_actor: bool,
+}
+
+struct ExitedOutdated {
+    id: TerminalId,
+    instance: uuid::Uuid,
+    handle: Handle,
 }
 
 fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
-    let handle = &record.handle;
+    let handle = &record.handle();
     let generation = handle.resident_generation();
-    if state.held_followups.contains_key(&id)
+    let outdated_actor = is_outdated_actor(record);
+    if state.held_followups.is_held(id)
         || state
-            .mailbox
-            .as_ref()
+            .services
+            .mailbox()
             .is_some_and(|courier| courier.has_pending_compaction(id))
         || state
             .chat_work_instances
             .get(&id)
             .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance && work.has_pending()
+                *instance == record.execution_instance() && work.has_pending()
             })
-        || !match record.session.launch.provider {
+        || !match record.session().launch.provider {
             Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session.owns_codex_listener(),
+            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
             _ => false,
         }
         || !can_stop(state, id, record)
-        || !handle.supports_provider_retirement()
+        || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
@@ -70,20 +83,70 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     }
     Some(Candidate {
         id,
-        instance: record.execution_instance,
-        provider: record.session.launch.provider,
+        instance: record.execution_instance(),
+        provider: record.session().launch.provider,
         handle: handle.clone(),
         generation,
         finished_at: handle.finished_at(),
+        outdated_actor,
+    })
+}
+
+fn exited_outdated_candidate(
+    state: &HostState,
+    id: TerminalId,
+    record: &Record,
+) -> Option<ExitedOutdated> {
+    let handle = &record.handle();
+    if !is_outdated_actor(record)
+        || !handle.is_completed()
+        || handle.is_close_only()
+        || has_ui_subscribers(record)
+        || record.returning_terminal()
+        || record.paired_terminal.is_some()
+        || record
+            .session()
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| state.terminals.contains_key(&terminal.id))
+        || state.chat_spawning.contains_key(&id)
+        || state.native_actor_startups.contains_key(&id)
+        || state.native_closing.contains_key(&id)
+        || state.chat_handoffs.contains_key(&id)
+        || state.chat_close_reservations.contains_key(&id)
+        || state.held_followups.is_held(id)
+        || state
+            .services
+            .mailbox()
+            .is_some_and(|courier| courier.has_pending_compaction(id))
+        || state
+            .chat_work_instances
+            .get(&id)
+            .is_some_and(|(instance, work)| {
+                *instance == record.execution_instance() && work.has_pending()
+            })
+        || handle.confirmed_session_id().is_none()
+        || handle.failure().is_some()
+    {
+        return None;
+    }
+    Some(ExitedOutdated {
+        id,
+        instance: record.execution_instance(),
+        handle: handle.clone(),
     })
 }
 
 impl Candidate {
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
+        if self.outdated_actor {
+            return true;
+        }
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
-                .prompt_cache
+                .services
+                .prompt_cache()
                 .estimate(self.provider, None, activity, context_tokens)
                 .map(|cache| cache.expires_at())
         } else {
@@ -97,7 +160,7 @@ impl Candidate {
 }
 
 fn serving(state: &HostState) -> bool {
-    !state.shutting_down && state.startup_state() == crate::terminal_ipc::StartupState::Ready
+    !state.shutting_down() && state.startup_state() == crate::terminal_ipc::StartupState::Ready
 }
 
 #[derive(Default)]
@@ -111,36 +174,44 @@ impl Sweep {
         let gate = crate::host::client::control_gate(host);
         let tick = Instant::now();
         self.retry_at.retain(|_, retry| *retry > tick);
-        let (candidates, registry) = {
+        let (candidates, exited_outdated, registry) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(registry) = state.execution_registry.clone().filter(|_| serving(&state))
+            let Some(registry) = state
+                .services
+                .execution_registry()
+                .filter(|_| serving(&state))
             else {
                 self.observed_idle.clear();
                 return;
             };
             let mut idle = BTreeMap::new();
             let mut candidates = Vec::new();
+            let mut exited_outdated = Vec::new();
             for (&id, record) in &state.chats {
-                let Some(candidate) = idle_candidate(&state, id, record) else {
-                    continue;
-                };
-                // A provider which resumed an existing conversation may sit
-                // ready indefinitely without reporting a turn finish. Time
-                // its idle period from the first eligible sample instead.
-                let observed_idle_at = match self.observed_idle.get(&id) {
-                    Some(&(instance, since)) if instance == candidate.instance => since,
-                    _ => now,
-                };
-                if candidate.finished_at.is_none() {
-                    idle.insert(id, (candidate.instance, observed_idle_at));
-                }
-                if !self.retry_at.contains_key(&id) && candidate.due(&state, now, observed_idle_at)
+                if let Some(candidate) = idle_candidate(&state, id, record) {
+                    // A provider which resumed an existing conversation may sit
+                    // ready indefinitely without reporting a turn finish. Time
+                    // its idle period from the first eligible sample instead.
+                    let observed_idle_at = match self.observed_idle.get(&id) {
+                        Some(&(instance, since)) if instance == candidate.instance => since,
+                        _ => now,
+                    };
+                    if candidate.finished_at.is_none() {
+                        idle.insert(id, (candidate.instance, observed_idle_at));
+                    }
+                    if !self.retry_at.contains_key(&id)
+                        && candidate.due(&state, now, observed_idle_at)
+                    {
+                        candidates.push((candidate, observed_idle_at));
+                    }
+                } else if !self.retry_at.contains_key(&id)
+                    && let Some(exited) = exited_outdated_candidate(&state, id, record)
                 {
-                    candidates.push((candidate, observed_idle_at));
+                    exited_outdated.push(exited);
                 }
             }
             self.observed_idle = idle;
-            (candidates, registry)
+            (candidates, exited_outdated, registry)
         };
         for (candidate, observed_idle_at) in candidates {
             let Some(_control) = gate.try_shared() else {
@@ -158,6 +229,20 @@ impl Sweep {
                 continue;
             };
             if !retirement.close(host) {
+                self.retry_at.insert(id, Instant::now() + RETRY_BACKOFF);
+            }
+        }
+        for exited in exited_outdated {
+            let Some(_control) = gate.try_shared() else {
+                return;
+            };
+            if agent_execution::mailbox::defers_for_update(host)
+                || account_lifecycle::ensure_idle(host).is_err()
+            {
+                return;
+            }
+            let id = exited.id;
+            if !retire_exited_outdated(host, &registry, exited) {
                 self.retry_at.insert(id, Instant::now() + RETRY_BACKOFF);
             }
         }
@@ -195,7 +280,7 @@ impl Completion {
 struct Retirement {
     candidate: Candidate,
     interactive: bool,
-    _fence: Reservation,
+    fence: Reservation,
 }
 
 impl Retirement {
@@ -211,7 +296,11 @@ impl Retirement {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let agent = registry.agent_for_session(id).ok()?;
             let pane = if agent.is_none() {
-                Some(registry.chat_pane_descriptor(id).ok()??)
+                if candidate.outdated_actor {
+                    registry.chat_pane_descriptor(id).ok()?
+                } else {
+                    Some(registry.chat_pane_descriptor(id).ok()??)
+                }
             } else {
                 None
             };
@@ -240,35 +329,39 @@ impl Retirement {
             .unwrap_or(crate::agent_execution::Lineage(id));
         if owes_nothing(&registry, id, &waiting) != Ok(agent)
             || (pane.is_some()
-                && (registry.chat_pane_descriptor(id).ok()? != pane
-                    || registry.lineage_agent(lineage).ok()?.is_some()))
+                && !candidate.outdated_actor
+                && registry.chat_pane_descriptor(id).ok()? != pane)
+            || (agent.is_none() && registry.lineage_agent(lineage).ok()?.is_some())
         {
             return None;
         }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id)?;
         if !serving(&state)
-            || !record.handle.same_attachment(&candidate.handle)
-            || pane
-                .as_ref()
-                .is_some_and(|pane| *pane != record.current_session())
+            || !record.handle().same_attachment(&candidate.handle)
+            || (!candidate.outdated_actor
+                && pane
+                    .as_ref()
+                    .is_some_and(|pane| *pane != record.current_session()))
             || !idle_candidate(&state, id, record).is_some_and(|current| {
                 current.instance == candidate.instance
                     && current.generation == candidate.generation
+                    && current.outdated_actor == candidate.outdated_actor
                     && current.due(&state, now, observed_idle_at)
             })
         {
             return None;
         }
-        let source = record.session.clone();
+        let source = record.session();
         let fence = Reservation::closing(host, &mut state, &source).ok()?;
         state
             .retiring_providers
             .insert(id, Arc::new(Completion::default()));
+        let interactive = pane.is_some() || (candidate.outdated_actor && agent.is_none());
         Some(Self {
             candidate,
-            interactive: pane.is_some(),
-            _fence: fence,
+            interactive,
+            fence,
         })
     }
 
@@ -279,13 +372,81 @@ impl Retirement {
         } else {
             agent_execution::detached_work_on_close(host, id)
         };
-        match self
-            .candidate
-            .handle
-            .try_retire_idle_provider(self.candidate.generation, detached)
-        {
+        let stopping = match DeliberateClose::record(host, id, CloseReason::IdleProvider) {
+            Ok(stopping) => stopping,
+            Err(error) => {
+                tracing::warn!(chat = %id, %error, "an idle provider stays until its stop can be recorded");
+                return false;
+            }
+        };
+        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
+            #[cfg(test)]
+            {
+                !super::outdated_test_override::forces_legacy_stop(id)
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        let retired = if supports_retirement {
+            self.candidate
+                .handle
+                .try_retire_idle_provider(self.candidate.generation, detached)
+        } else {
+            // Older retained helpers (such as 0.2.9) predate
+            // `try_retire_idle_provider` but support `try_stop_if_idle`, which
+            // enforces all helper-side `IdleClose::Capacity` safety checks
+            // (background tasks, scheduled work, queued messages, pending
+            // inputs). Never fall back to `try_close_if_idle`, which skips them.
+            self.candidate
+                .handle
+                .try_stop_if_idle(self.candidate.generation, detached)
+        };
+        if retired.is_err() {
+            stopping.defer_until_settled();
+        } else {
+            drop(stopping);
+        }
+        match retired {
             Ok(true) => {
-                tracing::info!(chat = %id, provider = %self.candidate.provider.label(), "retired an idle provider");
+                if self.candidate.outdated_actor {
+                    match retained_actor::finish_outdated_exited_attachment(
+                        host,
+                        id,
+                        &self.candidate.handle,
+                        &self.fence,
+                        detached,
+                    ) {
+                        Ok(true) => {
+                            tracing::info!(
+                                chat = %id,
+                                provider = %self.candidate.provider.label(),
+                                "rotated an idle outdated retained actor helper"
+                            );
+                        }
+                        Ok(false) => {
+                            tracing::info!(
+                                chat = %id,
+                                provider = %self.candidate.provider.label(),
+                                "stopped an idle outdated provider; helper awaits subscriber detach"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                chat = %id,
+                                %error,
+                                "stopped idle outdated provider; helper retirement will retry"
+                            );
+                        }
+                    }
+                } else {
+                    tracing::info!(
+                        chat = %id,
+                        provider = %self.candidate.provider.label(),
+                        "retired an idle provider"
+                    );
+                }
                 true
             }
             Ok(false) => false,
@@ -293,6 +454,97 @@ impl Retirement {
                 tracing::debug!(chat = %id, %error, "idle provider close was not confirmed");
                 false
             }
+        }
+    }
+}
+
+fn retire_exited_outdated(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    candidate: ExitedOutdated,
+) -> bool {
+    let id = candidate.id;
+    let agent = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(agent) = registry.agent_for_session(id) else {
+            return false;
+        };
+        agent.map(|agent| agent.id)
+    };
+    let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
+    let Ok(_starts) = gate.as_ref().map(|gate| gate.try_lock()).transpose() else {
+        return false;
+    };
+    let fence = {
+        // Hold `registry` across `host.lock()` and `Reservation::closing`
+        // (matching `Retirement::reserve`'s lock order `_starts -> registry -> host`)
+        // so no agent or pending message can attach before the teardown fence.
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(waiting) = registry.pending_message_lineages() else {
+            return false;
+        };
+        let Ok(lineage) = registry.session_lineage(id) else {
+            return false;
+        };
+        let lineage = lineage.unwrap_or(crate::agent_execution::Lineage(id));
+        if owes_nothing(&registry, id, &waiting) != Ok(agent)
+            || (agent.is_none() && registry.lineage_agent(lineage).ok().flatten().is_some())
+        {
+            return false;
+        }
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&id) else {
+            return true;
+        };
+        if !serving(&state)
+            || !record.handle().same_attachment(&candidate.handle)
+            || !exited_outdated_candidate(&state, id, record)
+                .is_some_and(|current| current.instance == candidate.instance)
+        {
+            return false;
+        }
+        let source = record.session();
+        let Ok(fence) = Reservation::closing(host, &mut state, &source) else {
+            return false;
+        };
+        state
+            .retiring_providers
+            .insert(id, Arc::new(Completion::default()));
+        fence
+    };
+    let detached = if agent.is_none() {
+        crate::daemon::owned_children::DetachedWork::Spare
+    } else {
+        agent_execution::detached_work_on_close(host, id)
+    };
+    let stopping = match DeliberateClose::record(host, id, CloseReason::IdleProvider) {
+        Ok(stopping) => stopping,
+        Err(error) => {
+            tracing::warn!(chat = %id, %error, "an exited outdated helper stays until its stop can be recorded");
+            return false;
+        }
+    };
+    let retired = retained_actor::finish_outdated_exited_attachment(
+        host,
+        id,
+        &candidate.handle,
+        &fence,
+        detached,
+    );
+    if retired.is_err() {
+        stopping.defer_until_settled();
+    } else {
+        drop(stopping);
+    }
+    match retired {
+        Ok(true) => {
+            tracing::info!(chat = %id, "retired an already-stopped outdated retained actor helper");
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            tracing::debug!(chat = %id, %error, "exited outdated helper retirement was not confirmed");
+            false
         }
     }
 }
@@ -315,7 +567,7 @@ mod tests {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         broker
     }
 
@@ -349,7 +601,9 @@ mod tests {
         {
             let mut state = host.lock().unwrap();
             state.register_client(client);
-            state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+            state.services.set_chat_deliveries(Some(Arc::new(
+                chat::runtime::Deliveries::in_memory().unwrap(),
+            )));
         }
         let Destination::New(spec) = request.destination else {
             unreachable!();
@@ -375,6 +629,7 @@ mod tests {
                     id: card,
                     title: "Ordinary pane".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.5,
                     kind: CardKind::Chat(draft.clone()),
@@ -402,7 +657,7 @@ mod tests {
         .unwrap() else {
             panic!("first Send did not start its pane");
         };
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
         agent_execution::tests::eventually(
             || handle.is_ready(),
             "first provider did not become ready",
@@ -578,7 +833,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (source, handle) = {
             let state = host.lock().unwrap();
             let record = &state.chats[&bound.id];
-            (record.current_session(), record.handle.clone())
+            (record.current_session(), record.handle())
         };
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         super::super::require_reproducible_codex_account(&source, &handle).unwrap();
@@ -699,7 +954,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             session
         };
         assert_eq!(session.id, source.id);
-        let successor = host.lock().unwrap().chats[&session.id].handle.clone();
+        let successor = host.lock().unwrap().chats[&session.id].handle();
         agent_execution::tests::eventually(
             || successor.confirmed_session_id().as_deref() == Some(thread),
             "Codex did not confirm its original thread",
@@ -735,13 +990,60 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
 
+        // An update handed this conversation over while it sat idle.
+        let current = host.lock().unwrap().chats[&source.id].current_session();
+        let handed = agent_execution::tests::HandedOver::record(&host, &current);
+
+        // A stop that left the conversation running withdraws its record:
+        // whatever loses it later is a loss.
+        let attempt = DeliberateClose::record(&host, source.id, CloseReason::IdleProvider).unwrap();
+        assert!(handed.closed_on_purpose());
+        drop(attempt);
+        assert!(
+            !handed.closed_on_purpose(),
+            "a conversation still listed is not accounted as closed"
+        );
+
+        // An unconfirmed remote stop keeps its record until the proxy reports
+        // either a newer running state (withdrawing it) or closure (keeping it) (#8051).
+        let unconfirmed =
+            DeliberateClose::record(&host, source.id, CloseReason::IdleProvider).unwrap();
+        let running_handle = host.lock().unwrap().chats[&source.id].handle();
+        let recorded_gen = running_handle.observe_next_update();
+        unconfirmed.defer_until_settled();
+        assert!(
+            handed.closed_on_purpose(),
+            "unconfirmed stop keeps its deliberate-close record while unsettled"
+        );
+        crate::host::chat::changed(
+            &Arc::downgrade(&host),
+            source.id,
+            crate::chat::runtime::Update::Observed {
+                generation: recorded_gen + 1,
+            },
+        );
+        assert!(
+            !handed.closed_on_purpose(),
+            "a newer running observation withdraws the unconfirmed deliberate-close record"
+        );
+
         let mut sweep = Sweep::default();
         let now = agent_execution::now() + UNKNOWN_CACHE_IDLE.as_millis() as u64;
         sweep.collect(&host, now);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
+        );
+        assert!(
+            !crate::host::chat::chat_list_inventory(&host.lock().unwrap())
+                .iter()
+                .any(|listed| listed.id == source.id),
+            "a parked provider's conversation is no longer listed"
+        );
+        assert!(
+            handed.closed_on_purpose(),
+            "the update accounts for the conversation whose idle provider stopped"
         );
 
         let client = agent_execution::EXECUTION_CLIENT;
@@ -764,7 +1066,11 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         .unwrap() else {
             panic!("the original conversation did not reopen");
         };
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
+        assert!(
+            !handed.closed_on_purpose(),
+            "reopening a parked conversation withdraws its earlier deliberate-close record (#8051)"
+        );
         assert_eq!(
             handle.confirmed_session_id().as_deref(),
             Some(conversation.as_str())
@@ -822,7 +1128,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         assert_eq!(handle.requests().len(), 1);
 
         Sweep::default().collect(&host, u64::MAX);
@@ -871,7 +1177,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let holder = handle.actor_identity().unwrap().record.holder;
         let provider = handle.provider_process().unwrap();
         let helper = ContinueHelper(PinnedProcess::open(holder.pid as u32).unwrap());
@@ -963,7 +1269,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         Sweep::default().collect(&host, u64::MAX);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
         );
         assert!(
@@ -981,8 +1287,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (host, request, path) = fixture();
         let _lease = lease(&host);
         let _notifications = notifications(&host);
-        host.lock().unwrap().chat_deliveries =
-            Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+        host.services().set_chat_deliveries(Some(Arc::new(
+            chat::runtime::Deliveries::in_memory().unwrap(),
+        )));
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
@@ -991,7 +1298,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             r#"{"totalTokens":424242,"maxTokens":1000000}"#,
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let provider = handle.provider_process().unwrap();
         let client = 17;
         crate::host::chat::process(
@@ -1071,7 +1378,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         assert!(handle.actor_identity().is_some());
         let process = handle.provider_process().unwrap();
         let expiry = deadline(handle.finished_at().unwrap(), None);
@@ -1273,7 +1580,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         Sweep::default().collect(&host, u64::MAX);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
         );
 
@@ -1335,7 +1642,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let settings_applied = |snapshot: &chat::Snapshot| {
             snapshot.permission_mode.as_deref() == Some("acceptEdits")
                 && snapshot
@@ -1408,7 +1715,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (reopened, resumed_conversation) = confirmed_conversation(&host, &path, &next);
         assert_eq!(resumed_conversation, conversation);
         assert_eq!(reopened.launch.recipe, source.launch.recipe);
-        let reopened_handle = host.lock().unwrap().chats[&reopened.id].handle.clone();
+        let reopened_handle = host.lock().unwrap().chats[&reopened.id].handle();
         assert!(settings_applied(&reopened_handle.snapshot(None).unwrap()));
         let received = std::fs::read_to_string(frames).unwrap();
         let before_prompt = received.split_once("first prompt").unwrap().0;
@@ -1419,6 +1726,320 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             r#""mode":"acceptEdits""#,
         ] {
             assert!(before_prompt.contains(setting), "{received}");
+        }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn outdated_idle_retained_actor_rotates_immediately_and_resumes_on_current_helper() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let (handle, holder, provider) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            (
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
+            )
+        };
+        let _outdated = super::outdated_test_override::mark(source.id);
+        let current = host.lock().unwrap().chats[&source.id].current_session();
+        let handed = agent_execution::tests::HandedOver::record(&host, &current);
+
+        // Even with stale terminal-origin metadata (no live terminal attached),
+        // an outdated idle actor is eligible immediately on startup. Restore
+        // the real helper's issued session before retiring so final receipt
+        // verification matches the helper's actual issued source.
+        {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&source.id).unwrap();
+            let recipe = record.session().launch.recipe.clone();
+            let saved_terminal = record.with_session_mut(|session| {
+                session.terminal.replace(Box::new(
+                    crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                        TerminalId::new(),
+                        recipe,
+                        None,
+                    )
+                    .session,
+                ))
+            });
+            let candidate = idle_candidate(&state, source.id, &state.chats[&source.id])
+                .expect("stale terminal-origin metadata must not pin an outdated idle actor");
+            assert!(candidate.outdated_actor);
+            assert!(candidate.due(&state, agent_execution::now(), agent_execution::now()));
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_terminal(saved_terminal);
+        }
+
+        // Rotating at the current timestamp (no 30-minute idle wait) stops the
+        // provider, exits the outdated helper process, and records deliberate close.
+        assert!(!handle.is_completed());
+        Sweep::default().collect(&host, agent_execution::now());
+        assert!(handle.is_completed());
+        assert!(
+            provider.reaped(),
+            "outdated actor's provider was not stopped"
+        );
+        assert!(
+            holder.reaped(),
+            "outdated actor helper process was not reaped"
+        );
+        assert!(
+            !host.lock().unwrap().chats.contains_key(&source.id),
+            "rotated outdated actor must leave state.chats"
+        );
+        assert!(
+            handed.closed_on_purpose(),
+            "update verification must account for rotated outdated actors"
+        );
+
+        // Follow-up work seamlessly resumes the exact conversation on a new helper.
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue after rotating the outdated helper".into(),
+                idempotency_key: "after-outdated-rotation".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed_conversation) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed_conversation, conversation);
+        assert_ne!(reopened.id, source.id);
+        assert!(
+            !super::is_outdated_actor(&host.lock().unwrap().chats[&reopened.id]),
+            "reopened helper must run on the current daemon version"
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn outdated_actor_stops_while_subscribed_and_reaps_helper_once_detached() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let (handle, holder, provider) = {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&source.id).unwrap();
+            record.stream().subscribers.insert(42, true);
+            (
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
+            )
+        };
+        let _outdated = super::outdated_test_override::mark(source.id);
+
+        // Even while visible to a subscriber, the outdated provider stops and
+        // frees its capacity slot; the helper stays attached until detach.
+        Sweep::default().collect(&host, agent_execution::now());
+        assert!(
+            provider.reaped(),
+            "visible outdated provider must still stop"
+        );
+        assert!(handle.is_completed());
+        assert!(
+            !super::holding(&host.lock().unwrap(), &source.id),
+            "stopped outdated actor must not hold a capacity slot"
+        );
+        assert!(holder.is_current(), "subscribed helper stays until detach");
+
+        // Once the subscriber detaches, the next sweep exits the old helper too.
+        host.lock()
+            .unwrap()
+            .chats
+            .get_mut(&source.id)
+            .unwrap()
+            .stream()
+            .subscribers
+            .clear();
+        Sweep::default().collect(&host, agent_execution::now());
+        assert!(
+            holder.reaped(),
+            "detached outdated helper must exit on the next sweep"
+        );
+        assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn outdated_actor_preserves_pending_permission_and_active_work() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        request.prompt = "BACKGROUND_PERMISSION".into();
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let _outdated = super::outdated_test_override::mark(source.id);
+        assert_eq!(handle.requests().len(), 1);
+
+        Sweep::default().collect(&host, agent_execution::now());
+        assert!(
+            handle.provider_process().unwrap().is_current(),
+            "outdated actor with a pending permission must never be retired"
+        );
+        let requests = handle.requests();
+        let [pending] = requests.as_slice() else {
+            panic!("pending permission disappeared");
+        };
+        handle
+            .command(chat::Command::Answer {
+                request_id: pending.id.clone(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            })
+            .unwrap();
+        let settled = Instant::now() + Duration::from_secs(5);
+        while !handle.requests().is_empty() {
+            assert!(Instant::now() < settled, "fixture did not take answer");
+            thread::sleep(Duration::from_millis(10));
+        }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn legacy_outdated_actor_uses_try_stop_if_idle_and_reaps_helper() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let (handle, holder, provider) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            (
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
+            )
+        };
+        let _outdated = super::outdated_test_override::mark_legacy(source.id);
+
+        // Exercises the `!supports_provider_retirement()` (`try_stop_if_idle`)
+        // branch used for 0.2.9-era helpers, then reaps the helper process.
+        Sweep::default().collect(&host, agent_execution::now());
+        assert!(handle.is_completed());
+        assert!(!handle.provider_parked());
+        assert!(
+            provider.reaped(),
+            "legacy outdated provider was not stopped"
+        );
+        assert!(holder.reaped(), "legacy outdated helper was not reaped");
+        assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue after legacy outdated helper rotation".into(),
+                idempotency_key: "after-legacy-outdated-rotation".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        assert_eq!(confirmed_conversation(&host, &path, &next).1, conversation);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn outdated_actor_rejects_unconfirmed_session_and_returning_terminal() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let _outdated = super::outdated_test_override::mark(source.id);
+
+        {
+            let mut state = host.lock().unwrap();
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_returning_terminal(true);
+            assert!(
+                idle_candidate(&state, source.id, &state.chats[&source.id]).is_none(),
+                "outdated actor returning to a terminal must never be selected"
+            );
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_returning_terminal(false);
+            assert!(idle_candidate(&state, source.id, &state.chats[&source.id]).is_some());
+
+            // An unconfirmed retained actor (no confirmed_session_id) must never
+            // be selected by either idle_candidate or exited_outdated_candidate.
+            let unconfirmed_id = TerminalId::new();
+            let _unconfirmed_outdated = super::outdated_test_override::mark(unconfirmed_id);
+            let mut unconfirmed_session = source.clone();
+            unconfirmed_session.id = unconfirmed_id;
+            unconfirmed_session.launch.session_id = None;
+            let unconfirmed_record = {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = unconfirmed_session;
+                let __handle = Handle::fixture_ended_remote();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
+                Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: true,
+                    stream: __stream,
+                }
+            };
+            assert!(unconfirmed_record.handle().confirmed_session_id().is_none());
+            assert!(idle_candidate(&state, unconfirmed_id, &unconfirmed_record).is_none());
+            assert!(
+                exited_outdated_candidate(&state, unconfirmed_id, &unconfirmed_record).is_none()
+            );
         }
         crate::host::finish_chat_shutdown(&host).unwrap();
     }

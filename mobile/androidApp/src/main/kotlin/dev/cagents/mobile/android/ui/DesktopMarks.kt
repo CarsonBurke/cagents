@@ -34,6 +34,9 @@ object DesktopMark {
     val Folder: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_folder)
     val Terminal: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_terminal)
     val Agent: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_agent)
+    val Chat: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_chat)
+    val Plus: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_plus)
+    val WorktreeAdd: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_worktree_add)
 }
 
 /** A provider's mark, and whether it is drawn in the text's colour rather than its own. */
@@ -51,14 +54,17 @@ private fun providerArt(provider: String?): ProviderArt? = when (provider) {
 /** Whether the desktop has a mark for [provider], as the bridge names it. */
 fun hasProviderMark(provider: String?): Boolean = providerArt(provider) != null
 
-/** [provider]'s mark, as the desktop draws it; nothing for one it has no mark for. */
+/**
+ * [provider]'s mark, as the desktop draws it; nothing for one it has no mark
+ * for. [description] names it to TalkBack where the mark stands in for the name.
+ */
 @Composable
-fun ProviderMark(provider: String?, size: Dp, modifier: Modifier = Modifier) {
+fun ProviderMark(provider: String?, size: Dp, modifier: Modifier = Modifier, description: String? = null) {
     val art = providerArt(provider) ?: return
     if (art.symbolic) {
-        Icon(painterResource(art.drawable), null, modifier.size(size), tint = MaterialTheme.colorScheme.onSurface)
+        Icon(painterResource(art.drawable), description, modifier.size(size), tint = MaterialTheme.colorScheme.onSurface)
     } else {
-        Image(painterResource(art.drawable), null, modifier.size(size))
+        Image(painterResource(art.drawable), description, modifier.size(size))
     }
 }
 

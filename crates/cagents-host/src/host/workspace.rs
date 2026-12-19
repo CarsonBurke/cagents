@@ -22,6 +22,7 @@ mod foreign_proof;
 mod pane_move;
 #[cfg(test)]
 mod pending_tests;
+mod rename;
 #[cfg(test)]
 mod tests;
 pub(super) mod titles;
@@ -49,6 +50,7 @@ pub(super) use browser_panes::{
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
+pub(super) use rename::rename;
 
 fn unavailable(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::Internal, message, false)
@@ -80,10 +82,8 @@ fn withdrawn_open() -> ProtocolError {
 }
 
 pub(super) fn writer(host: &SharedHost) -> Result<Arc<Mutex<Registry>>, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .workspace_registry
-        .clone()
+    host.services()
+        .workspace_registry()
         .ok_or_else(|| unavailable("The workspace model writer is unavailable"))
 }
 
@@ -93,17 +93,13 @@ pub(super) fn snapshot(
     host: &SharedHost,
     watcher: Option<ClientId>,
 ) -> Result<WorkspaceModel, ProtocolError> {
-    let writer = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let writer = state
-            .workspace_registry
-            .clone()
-            .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
-        if let Some(watcher) = watcher {
-            state.subscribe_model(watcher);
-        }
-        writer
-    };
+    let writer = host
+        .services()
+        .workspace_registry()
+        .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
+    if let Some(watcher) = watcher {
+        host.watchers().subscribe_model(watcher);
+    }
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.model().map_err(unavailable)
 }
@@ -120,7 +116,7 @@ pub(super) fn subscriber_snapshot(
         #[cfg(target_os = "linux")]
         if let Some(watcher) = watcher
             && state.workspace_reopening
-            && state.workspace_registry.is_none()
+            && state.services.workspace_registry().is_none()
         {
             if !state.subscribe_reopening_model(watcher) {
                 return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
@@ -141,7 +137,7 @@ pub(super) fn subscriber_snapshot(
             // writer has returned, its next subscription belongs on a fresh connection.
             return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
         }
-        let writer = state.workspace_registry.clone().ok_or_else(|| {
+        let writer = state.services.workspace_registry().ok_or_else(|| {
             // Reopening observers were handled above. A registry can also
             // open without a writer, so a watch only reports permanent
             // absence if the base registry itself is missing.
@@ -199,10 +195,10 @@ pub(super) fn metadata(
                     .map_err(unavailable);
                 }
             }
-            state.workspace_registry.clone()
+            state.services.workspace_registry()
         }
         #[cfg(not(target_os = "linux"))]
-        state.workspace_registry.clone()
+        state.services.workspace_registry()
     }
     .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
@@ -333,6 +329,7 @@ fn edit_then_guarded<T, G>(
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
     // Classifying a named retained resume may read durable recovery records.
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.
@@ -382,11 +379,8 @@ fn edit_then_guarded<T, G>(
         }
     });
     let admission = update.as_ref().unwrap_or(&edit);
-    let serving = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.ensure_view_retention_available(admission)?;
-        state.proof().clone()
-    };
+    host.ensure_view_retention_available(admission)?;
+    let serving = host.proof().clone();
     let replay = match &edit {
         ModelEdit::ChangeView { operation, .. } => registry
             .view_operation_seen(*operation)
@@ -492,16 +486,13 @@ fn announce_applied_edit(
     if !applied.changed {
         return;
     }
-    let waiting = Instant::now();
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let acquired = Instant::now();
-    state.announce_model_edit(
+    let started = Instant::now();
+    host.announce_model_edit(
         origin,
         applied.receipt.sequence,
         edit,
         &applied.receipt.effects,
     );
-    drop(state);
     // Closing a project pauses its automations and queues their notice.
     // Wake the scheduler to send it even if there is no schedule left.
     if matches!(
@@ -510,11 +501,17 @@ fn announce_applied_edit(
     ) {
         super::automations::wake(host);
     }
+    // The first project opened is where the built-in automations are added.
+    if matches!(
+        edit,
+        ModelEdit::OpenProject { .. } | ModelEdit::ReopenProject { .. }
+    ) {
+        super::automations::prompts::automations_changed(host);
+    }
     tracing::debug!(
         operation = "workspace-model-edit",
         sequence = applied.receipt.sequence,
-        host_lock_wait_us = acquired.duration_since(waiting).as_micros() as u64,
-        host_lock_hold_us = acquired.elapsed().as_micros() as u64,
+        publish_us = started.elapsed().as_micros() as u64,
         "Published a workspace model edit"
     );
 }
@@ -815,14 +812,12 @@ pub(super) fn complete_terminal(
             result => {
                 let applied = result?;
                 if applied.changed {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .announce_model_edit(
-                            0,
-                            applied.receipt.sequence,
-                            &edit,
-                            &applied.receipt.effects,
-                        );
+                    host.announce_model_edit(
+                        0,
+                        applied.receipt.sequence,
+                        &edit,
+                        &applied.receipt.effects,
+                    );
                 }
                 return Ok(());
             }

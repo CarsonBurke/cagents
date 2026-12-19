@@ -56,6 +56,10 @@ pub struct Plot {
     pub start: u64,
     pub now: u64,
     pub end: u64,
+    /// Each reset the projection refills at, after the latest reading and
+    /// within the span, in time order, without repeats; none where nothing
+    /// is projected.
+    pub resets: Vec<u64>,
     pub samples: Vec<(u64, Sample)>,
 }
 
@@ -141,6 +145,21 @@ fn began(history: Option<&WindowHistory>) -> Option<u64> {
     history?.points.first().map(|point| point.from)
 }
 
+/// `forecast`'s resets after `after`, through `until`, in time order.
+fn resets_after(forecast: &WindowForecast, after: u64, until: u64) -> impl Iterator<Item = u64> {
+    let period = forecast.period.max(1);
+    // A reset past what time can hold is none at all.
+    let first = forecast.resets_at.and_then(|reset| {
+        if reset > after {
+            return Some(reset);
+        }
+        let periods = (after - reset) / period + 1;
+        reset.checked_add(periods.checked_mul(period)?)
+    });
+    std::iter::successors(first, move |reset| reset.checked_add(period))
+        .take_while(move |reset| *reset <= until)
+}
+
 /// Samples `members` from `now - past` to `now + ahead`, Unix seconds,
 /// with now taken at its last whole step.
 pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
@@ -148,6 +167,7 @@ pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
     let now = now / step * step;
     let start = now.saturating_sub(past);
     let end = now.saturating_add(ahead);
+    let mut resets = Vec::new();
     let mut samples = Vec::new();
 
     // The past, on the grid, then exactly now.
@@ -214,19 +234,15 @@ pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
         let mut moments: Vec<u64> = ((now / step + 1) * step..=end)
             .step_by(step as usize)
             .collect();
-        for member in members {
-            let forecast = member.forecast;
-            let Some(first) = forecast.resets_at else {
-                continue;
-            };
-            let mut reset = first;
-            while reset <= end {
-                if reset > from {
-                    moments.extend([reset - 1, reset]);
-                }
-                reset = reset.saturating_add(forecast.period.max(1));
-            }
-        }
+        // Each reset the projection refills at, a member's second among
+        // them: these, and only these, the chart marks.
+        resets = members
+            .iter()
+            .flat_map(|member| resets_after(member.forecast, from, end))
+            .collect();
+        resets.sort_unstable();
+        resets.dedup();
+        moments.extend(resets.iter().flat_map(|&reset| [reset - 1, reset]));
         moments.retain(|at| *at > from && *at <= end);
         moments.sort_unstable();
         moments.dedup();
@@ -267,6 +283,7 @@ pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
         start,
         now,
         end,
+        resets,
         samples,
     }
 }

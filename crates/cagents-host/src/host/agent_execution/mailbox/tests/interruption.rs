@@ -59,7 +59,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
     else {
         panic!("the fixture must host the agent in a chat");
     };
-    let idle = || host.lock().unwrap().chats[&session.id].handle.is_idle();
+    let idle = || host.lock().unwrap().chats[&session.id].handle().is_idle();
     await_condition(idle, "the first run did not leave an idle conversation");
 
     let interrupted = {
@@ -85,13 +85,10 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
 
     // Use the live courier handle, but drive its scans explicitly so a
     // background scan cannot mask the immediate request's behavior.
-    let (seal, frames) = {
-        let state = host.lock().unwrap();
-        (
-            state.mailbox_seal.clone().unwrap(),
-            state.delivered_frames.clone(),
-        )
-    };
+    let (seal, frames) = (
+        host.services().mailbox_seal().unwrap(),
+        host.services().delivered_frames(),
+    );
     let courier = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
@@ -101,13 +98,14 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         frames,
         state: Mutex::default(),
         wait: wait::Wait::new(),
+        devices: Default::default(),
         limits: Mutex::default(),
         yielding: Mutex::default(),
         scanned_generation: Mutex::default(),
         scanned: Condvar::new(),
         answering: Default::default(),
     }));
-    host.lock().unwrap().mailbox = Some(courier.clone());
+    host.services().set_mailbox(Some(courier.clone()));
 
     let call = |operation| {
         crate::host::client::process_request(

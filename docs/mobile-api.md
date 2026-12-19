@@ -19,7 +19,8 @@ API version 1 covers:
 Further capabilities are optional, and a computer lists those it serves in
 its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
-images, and send an image with a message.
+images, and send an image with a message; with `multiple_images`, several
+images with one message.
 
 ## Connecting
 
@@ -28,7 +29,7 @@ Restrict the phone's key to that command in `~/.ssh/authorized_keys`, so the
 key can do nothing else:
 
 ```text
-command="/home/person/.local/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA... phone
+command="/home/person/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... phone
 ```
 
 Use the absolute path of the installed `cagents`. `restrict` disables port,
@@ -39,6 +40,18 @@ holding the key can read the person's conversations, answer approvals and send
 messages. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
+
+What else the key may do is what the person agreed to, written into its
+forced command, which only the computer's own user can change:
+`--start-work` lets it also start work, as [Starting work](#starting-work)
+describes. A key without it can't, whatever its phone sends; its welcome lists
+`start_work` in `withheld` instead (see [Features](#features)). `--start-work`
+is accepted only with `--mobile`.
+
+A cagents from before `--start-work` refuses the flag, so after a downgrade
+a phone paired with it can't connect, and the older desktop doesn't list it
+to remove: remove the phone before downgrading, or remove its line from
+`authorized_keys` by hand.
 
 The bridge exits, closing the connection, whenever its daemon stops or is
 replaced; after an update, the next connection runs the updated bridge. A
@@ -96,7 +109,10 @@ Once the request is in front of the person, the computer answers:
 {"type":"pair_waiting"}
 ```
 
-and then, when the person decides, one of these, and closes the connection.
+The computer asks the person whether the phone may read their conversations,
+answer approvals, send messages and start agents in their projects, as them,
+and then, when the person decides, answers with one of these and closes the
+connection.
 The code must be used before it expires; the person then has five more
 minutes to answer.
 
@@ -115,17 +131,21 @@ the person. After `paired`, connect again with the phone's own key and run the
 bridge as described above: the computer has added
 
 ```text
-command="…/current/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA… Pixel 9
+command="…/current/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA… Pixel 9
 ```
 
-and removed the one-time key. Closing the connection before the answer
+and removed the one-time key. Pairing a phone the computer already lists
+again, with the same key, gives its line what the person allowed this time,
+keeping its name and the notifications it was set up for: this is how a
+phone paired before `--start-work` existed comes to start work. Closing the connection before the answer
 withdraws the request. The definitions are in
 `cagents_mobile_api::pairing`.
 
 ## Framing
 
 Each message is one UTF-8 JSON object on one line, ending with `\n`. A client
-line may be at most 1 MiB; a longer one ends the connection. Blank lines are
+line may be at most 4 MiB (1 MiB on a computer without
+[`multiple_images`](#features)); a longer one ends the connection. Blank lines are
 ignored.
 
 Every message has a `type`. The client sends `hello` and `request`; the server
@@ -143,6 +163,7 @@ The server chooses the newest version both speak:
 
 ```json
 {"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"]}
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"],"withheld":["start_work"]}
 ```
 
 When they share none, the server answers with an `unsupported_api` error
@@ -170,6 +191,9 @@ Decide by features, never by comparing `server_version`.
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 | `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
+| `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
+| `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
+| `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -188,6 +212,12 @@ Decide by features, never by comparing `server_version`.
 - `conversation_details: true` is also sent on its own, for apps installed
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
+- `withheld` lists features this computer serves but this phone's pairing
+  doesn't allow, so they aren't in `features`: today only `start_work`, for
+  a phone paired before the person was asked about starting work. Its ops
+  are refused with `not_allowed`. Where the person would look for the
+  control, say that pairing the phone again on the computer allows it. An
+  absent `withheld` withholds nothing.
 
 A change that adds a feature adds its name to `Feature` in
 `crates/mobile-api`, to the bridge's list once it serves all of it, to this
@@ -223,7 +253,7 @@ The error `message` is written for the person and can be shown as is. The
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
-| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. Only `request.answer` reports it. |
+| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
 
@@ -250,6 +280,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
 | `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
+| `conversation.send_images` | `session`, `text`, `mode`, `images` | Sends 1 to 5 PNGs, each `{name, png_base64}`, with a message when the conversation has `can_attach_image` set. Needs `multiple_images`. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
 | `conversation.remove_queued` | `session`, `id` | Takes a queued message back before it is sent. |
 | `conversation.send_queued_now` | `session` | Hands every queued message to the running turn now, or starts a turn with a queue held after a stop. |
@@ -261,6 +292,10 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
+| `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
+| `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -550,7 +585,54 @@ times, and a `kind` with its own fields: `text`, `command`, `changes`,
 `web_search`, `tool`, `image` or `delivery`. Command and tool output is
 clipped to its last 4 KiB and tool input to its first 2 KiB, with `clipped`
 set. A tool can additionally set `output_clipped` when its output preview
-was clipped. File changes carry paths and line counts.
+was clipped. File changes carry paths and line counts. A changed file's
+`path`, and a renamed one's `from`, are relative to the conversation's
+directory where they lie in it, without `.` or repeated separators, so one
+file is always named the same way; a path outside it is sent as written.
+
+#### Steps as the desktop names them
+
+With `step_titles`, every item but `text` and `delivery` carries a `step`:
+what the desktop's row for it says, computed by the same code. One exception:
+a step that messages or starts another agent is named here as the command or
+tool it ran, where the desktop names the agent.
+
+```json
+"step":{"verb":"Read","label":"src/report.rs","path":true,"tally":"read"}
+```
+
+- `verb` and `label` are the row's words, "Read" and "src/report.rs", "Ran"
+  and "cargo test in crates/cli", "Searched" and "for invoice in src". A
+  shell command is named by what it did, a tool call from its whole input
+  rather than the clipped one sent. `verb` is empty where the label says it
+  all. Paths are relative to the conversation's directory where they lie
+  in it, and written from `~` in the home directory.
+- `path`, when true, says the label is the path of the one file the step
+  acted on, which the desktop shows by its last components.
+- `tally` is what the step counts as in its group's one-line summary,
+  "Edited 2 files, ran 3 commands, read a file": `edit`, `preparing` (an edit
+  still describing itself), `run`, `read`, `search`, `list`, `web`, `tool`,
+  `skill`, `context` or `image`. Read an unknown one as `tool`. `count`,
+  absent for one, is how many it counts as: the files an edit changed or a
+  shell command read, and at least one. The desktop counts a file edited
+  twice in one group once, by its `path`.
+- `label` is a single line of at most 240 characters.
+
+Each changed file's `preview` is the desktop's edit card: its first four
+changed lines, each led by `+` or `-`, without context lines or the
+indentation a hunk's lines share, and an empty string between lines from
+different hunks. It is absent when the patch shows no lines.
+
+`state.finished` closes a settled conversation, as the desktop's "Finished
+5 min ago" does: `{"outcome":"finished","at":1795000000000}`, with `at` in Unix
+milliseconds. `outcome` is `finished`, `finished_with_error` (an error still
+stands), `stopped` (the person stopped it), `failed`, or `unknown` (the
+provider never said how it ended, so its work may or may not be done; read an
+unknown value as this too). It is absent while the agent works, while a
+message waits to be sent, while later items are still to load, and when the
+turn's end isn't known. The outcome is kept from when the turn ended: only the
+provider's own later account of that turn, that it was stopped or its outcome
+is unknown, changes an ordinary finish.
 
 On a slow connection, updates are combined: the bridge holds back while
 the phone is behind and then sends everything that changed since the last
@@ -640,7 +722,8 @@ conversation as it stands, and says why it refuses in words for the person:
 The `conversation_details` feature advertises these operations.
 The transcript keeps sending compact previews. Request detail when the person
 opens a row, using an item ID from the current watch. A diff's path must be
-one of the files in that item. It selects reported edits in transcript order,
+one of the files in that item, as it was sent. The full path the computer
+reports for that file is accepted too. It selects reported edits in transcript order,
 including failed or pending edits that have recorded patches.
 
 The first request omits `cursor`. For another page, echo `page.next` as
@@ -670,13 +753,27 @@ per connection. Item IDs, paths and cursors may be at most 64 KiB, 4 KiB and
 For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 2048 pixels per side in standard padded base64. `name` is a display name of
 up to 256 UTF-8 bytes, and `text` is up to 64 KiB of UTF-8 text or empty.
-The ordinary client line limit still applies. The image is stored on the
-conversation's computer and goes through the same send or queue as a desktop
-attachment. The computer numbers the stored image and appends its reference,
-such as `[Image 12]`, to `text`, even an empty one, unless `text` already
-contains it, so the phone need not know the number. Use
-`conversation.send_image` so an older server refuses the whole request with
-`unknown_op`.
+The image is stored on the conversation's computer and goes through the same
+send or queue as a desktop attachment. The computer numbers the stored image
+and appends its reference, such as `[Image 12]`, to `text`, even an empty
+one, unless `text` already contains it, so the phone need not know the
+number. `conversation.send_image` is an op of its own so that a server
+without it refuses the whole request with `unknown_op`.
+
+With `multiple_images`, `conversation.send_images` sends 1 to 5 images, in
+order, with one message. Each entry of `images` has the `name` and
+`png_base64` that `conversation.send_image` takes, on the same rules, and
+the computer appends each image's reference in turn, skipping one `text`
+already contains. A conversation that can take images refuses the message
+with `bad_request` for no images, more than 5, one that isn't a valid PNG,
+a name over 256 bytes or text over 64 KiB, before any is stored. Five
+images at their largest fit in the client line limit with the longest text.
+Send a single image with `conversation.send_image`, which every computer
+with `conversation_details` takes, and send `conversation.send_images` only
+to a computer that advertises `multiple_images`. One from before it refuses
+a small request with `unknown_op` rather than sending the message without
+its images, but closes the connection on a line over its 1 MiB limit, which
+two large images exceed.
 
 ### Terminal screens
 
@@ -710,6 +807,123 @@ shell text during that transition.
 terminal, the watch can end before the daemon observes an exit status.
 The API offers no terminal input, resizing or scrollback operations.
 Conversation commands still apply only to watched native chats.
+
+### Starting work
+
+On a computer with the `start_work` feature, from a phone paired to allow
+it (see [Connecting](#connecting)), the person can start work from the
+phone as at the desktop: add a channel to an open project, working in
+its main checkout, one of its worktrees or a new one, and start a chat or
+terminal agent in a channel with its first message. Each runs as the
+person, through the same requests the desktop and the `cagents` command
+make, and can do nothing the person couldn't do there:
+
+- The phone never names a file or folder. A project is named by the `id`
+  the `sessions` event's `projects` gives it, and only a project open on
+  the computer is found; a closed one, or any other text, is `not_found`,
+  and nothing is opened. A channel is named by its `id`, and a worktree by
+  the name a channel's `worktree` gives it.
+- A worktree must be one of that project's own, and an agent starts only in
+  a listed channel of an open project.
+- An agent starts only on a provider and in a permission mode
+  `work.options` offers: one the person hasn't turned off in Settings and
+  whose command the computer doesn't report missing, in a mode its picker
+  on the desktop offers and that policy on the computer allows, on a model
+  the provider lists.
+- A phone whose pairing doesn't allow starting work gets `not_allowed` for
+  each of these requests, before the computer is asked anything.
+
+`work.options` answers with `start`:
+
+| Field | Meaning |
+| --- | --- |
+| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). Empty when no provider can start. |
+| `default_provider` | The provider the desktop would start on. |
+| `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
+| `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
+
+Policy can differ between checkouts, so give the `worktree` the agent will
+work in, by its name in `worktrees`, to have the permission modes allowed
+there; without it, they are those of the main checkout. It can differ
+between the provider's accounts too, so the modes are those allowed for the
+account the agent would run on, as the desktop's new conversation chooses
+it: the account chosen for the project, else the one chosen for every
+project. When the person leaves the choice to automatic switching, which
+picks the account as the agent starts, they are the modes every account it
+could pick allows. Ask for it each
+time the person starts something, since what is installed, turned off or
+allowed can change.
+
+`worktree.create` makes a worktree on a new `branch`, as the desktop's New
+worktree does, in the project's managed worktree folder (`.worktrees` in its
+main checkout) under the branch's name with each `/` as `-`. The branch
+can't start with `-`, and its folder name is at most 80 letters, digits,
+dots, hyphens and underscores. If the project already has a worktree on
+that branch, it answers with that one, so repeating a request whose answer
+was lost is safe. Git may still refuse a name, or a branch that already
+exists, with `bad_request`. A repository with no main checkout, such as a
+bare one, can't have one made from the phone.
+
+`channel.create` adds a channel whose `channel` ID the phone chooses, a
+random UUID: repeating the request with the same ID and `worktree` changes
+nothing and answers `ok`, even once that worktree is gone. A `title` of at
+most 200 characters on one line names it, and keeps it named while it is
+empty; without one, it is named by its first conversation, as a channel
+from the desktop's New channel is. `worktree`, one of `work.options`'s
+`worktrees`, makes it work there; without it, it works in the main
+checkout. An ID that is another channel, in another project or checkout, is
+`not_allowed`, and the ID of a deleted channel is `not_found`.
+
+`session.start` starts an agent in a `channel`, on a `surface` (`chat`, or
+`terminal` to show it in a terminal), on one of the offered `provider`s,
+with the person's first message as `prompt` (at most 256 KiB). It works in
+the channel's worktree, or the project's main checkout; a channel whose
+worktree is gone, or whose project has no main checkout, is `not_found`.
+It runs on the account `work.options` describes. `permission_mode`, `model`
+and `reasoning` are what the phone showed the person, normally the
+provider's `default_permission_mode`, `model` and `reasoning`, or what the
+person chose instead; each one absent is the provider's own default, never
+what the computer remembers, so send what was shown. `permission_mode` must
+be one the provider offers, and a mode policy forbids is `not_allowed`.
+`model` must be one the provider lists or, while the computer doesn't know
+its list, the `model` `work.options` offered, and `reasoning` an effort that
+model (or, without `model`, the provider's default model) is known to take
+or, with no list or model to check it against, the `reasoning`
+`work.options` offered; otherwise each is `bad_request`. These are checked
+against what the computer offers now, so a retry after a lost answer can be
+refused even though the earlier request started its agent: after such a
+refusal, look for the agent in `sessions` before starting again with a new
+key.
+`idempotency_key` is a random UUID the phone chooses for this start:
+repeating the request with the same key and parameters answers with the
+agent it started rather than starting another. The same key with other
+parameters is `outcome_unknown`: the earlier start may have started its
+agent, so look for it in `sessions` before starting again with a new key.
+
+Its `ok` has `agent`, the agent's ID, which the session it starts lists as
+its `agent`'s `id`, and `session`, the session's ID, when the computer has
+started it by then; usually it hasn't, and the session appears in the next
+`sessions` event.
+
+An `outcome_unknown` error from any of these requests means the computer
+got the request and its answer was lost; repeat it the same way to find
+out. Only one `worktree.create`, `channel.create` or `session.start` is
+carried out at a time on a connection; another sent meanwhile is
+`unavailable`. A computer also makes only one worktree, channel or agent at
+a time for all its phones together, over every connection; one asked for
+meanwhile is `unavailable` too, and can be sent again shortly. Such a
+refusal says nothing about an earlier request whose answer was lost, so
+keep repeating that one as it was. `work.options` only reads: a few can be
+under way on a connection beside a change, and more are `unavailable`. A
+computer whose cagents settings can't be read answers each of them with
+`unavailable`, rather than offer a provider the person turned off.
+
+Channel titles are refused with `bad_request` when they hold a control
+character; a bidirectional mark, embedding, override or isolate (U+061C,
+U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
+separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
+any of which could make a name read otherwise than it is. Branch names take
+only ASCII letters, digits, `.`, `_`, `-` and `/`.
 
 ## Compatibility
 

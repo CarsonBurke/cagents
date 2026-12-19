@@ -51,7 +51,8 @@ pub(super) fn may_retire_in(
     if preserve_name
         && tx
             .query_row(
-                "SELECT title_source=?2 AND title<>'' FROM channels WHERE id=?1",
+                "SELECT (title_source=?2 AND title<>'') OR agent_title IS NOT NULL \
+                 FROM channels WHERE id=?1",
                 (
                     home.channel.to_string(),
                     crate::model::ChannelTitleSource::Manual as i64,

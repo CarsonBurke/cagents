@@ -74,8 +74,11 @@ impl Cagents {
             .map(|channel| channel.id)
     }
 
-    /// Opens the checkout holding `path` in its channel, creating one named
-    /// after its branch, or else its directory, when it has none. With
+    /// Opens the checkout holding `path` in its channel, creating one when it
+    /// has none: a linked worktree's is named after its branch, or else its
+    /// directory, and the main checkout's is an ordinary new channel that its
+    /// first conversation names, since the project's row already names the
+    /// checkout. With
     /// `default_pane`, an empty channel gets the pane a new one starts with.
     ///
     /// A checkout whose strip still holds panes outside every channel, or a
@@ -158,7 +161,7 @@ impl Cagents {
         let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {
             Some(id) => (id, false),
             None => {
-                let title = self.checkout_title(project_id, &root);
+                let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
                 let Some(id) = self.create_channel(
                     project_id,
                     title,
@@ -179,6 +182,54 @@ impl Cagents {
             self.persist();
         }
         (self.durable.active_channel == Some(id), scope)
+    }
+
+    /// Moves out of a legacy worktree strip into the checkout's channel when
+    /// opening a new pane, since a registered worktree's view refuses new
+    /// panes (`WORKTREE_VIEW_CLOSED`). Returns `Some(task)` when a channel was
+    /// entered, or `None` when the window is already in a channel/slots, has
+    /// no registry, or the directory belongs to no registered project checkout.
+    pub(in crate::app) fn open_checkout_channel_for_new_pane(
+        &mut self,
+        directory: &Path,
+    ) -> Option<Task<Message>> {
+        if self.durable.active_channel.is_some()
+            || self.slots_shown()
+            || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+        {
+            return None;
+        }
+        let root = self
+            .refresh_worktree_owners(Some(directory))
+            .expect("a selected directory resolves to a root");
+        let (project_id, checkout) = self.checkout_at(&root, None)?;
+        if self.awaiting_device_checkouts(project_id) {
+            return None;
+        }
+        if let Err(error) = self.worktree_protections.protect_next(&root) {
+            self.status = Some(TransientNotice::warning(format!(
+                "Cannot open this worktree yet: {error}"
+            )));
+            return None;
+        }
+        let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {
+            Some(id) => (id, false),
+            None => {
+                let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
+                let id = self.create_channel(
+                    project_id,
+                    title,
+                    crate::model::ChannelTitleSource::Manual,
+                    checkout,
+                )?;
+                (id, true)
+            }
+        };
+        let task = self.show_channel(id, DurableChange::Content);
+        if created {
+            self.persist();
+        }
+        (self.durable.active_channel == Some(id)).then_some(task)
     }
 
     /// The project listing the checkout at `root`, and which of its checkouts
@@ -305,8 +356,8 @@ impl Cagents {
     /// started. A pane only this window had, never published, is still in
     /// its strip here; left there, it would keep the strip alive and the
     /// daemon refuses it. It joins the channel the daemon would have chosen:
-    /// a worktree's oldest channel, the main checkout's oldest one named
-    /// after it, or else a new one named after the branch.
+    /// a worktree's oldest channel, or else a new one named after its branch;
+    /// for the main checkout, its oldest unnamed channel, or else a new one.
     pub(in crate::app) fn adopt_strip_cards(&mut self) {
         if self.workspace_write_held()
             || self.channel_ui.pending_worktree_owners.is_some()
@@ -356,11 +407,11 @@ impl Cagents {
                 self.channel_ui.strip_adoption_pending = true;
                 continue;
             };
-            let title = self.checkout_title(project_id, &root);
             let existing = match checkout.as_deref() {
                 Some(checkout) => self.channel_for_checkout(project_id, Some(checkout)),
-                None => self.main_checkout_channel(project_id, &title),
+                None => self.unnamed_main_checkout_channel(project_id),
             };
+            let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
             let id = match existing {
                 Some(id) => id,
                 None => {
@@ -396,20 +447,20 @@ impl Cagents {
     }
 
     /// The channel the daemon's startup repair moved the main checkout's
-    /// strip into: the oldest channel of no checkout named after it by hand,
-    /// as the daemon chooses (`checkout_channel` in the registry). Panes this
-    /// window alone kept join it rather than a second channel of that name.
-    fn main_checkout_channel(&self, project_id: ProjectId, title: &str) -> Option<ChannelId> {
-        let title =
-            crate::workspace_model::channel_title(title).unwrap_or_else(|| title.to_owned());
+    /// strip into: the oldest channel of no checkout that nothing has named
+    /// yet, as the daemon chooses (`checkout_channel` in the registry). Panes
+    /// this window alone kept join it rather than a second new channel.
+    fn unnamed_main_checkout_channel(&self, project_id: ProjectId) -> Option<ChannelId> {
+        // An automation's own channel is no place for the person's panes.
+        let internal = self.internal_channels();
         self.durable
             .channels
             .iter()
             .filter(|channel| {
                 channel.project_id == project_id
                     && channel.checkout.is_none()
-                    && channel.title == title
-                    && channel.title_source == crate::model::ChannelTitleSource::Manual
+                    && channel.title.is_empty()
+                    && !internal.contains(&channel.id)
                     && !self.channel_ui.is_deleting(channel.id)
                     && !self.channel_retiring(channel.id)
             })
@@ -417,9 +468,21 @@ impl Cagents {
             .map(|channel| channel.id)
     }
 
-    /// A new channel's name for the checkout at `root`: its branch, or the
-    /// directory's name for a detached checkout or a folder.
-    fn checkout_title(&self, project_id: ProjectId, root: &Path) -> String {
+    /// The name a channel made for the checkout at `root` starts with: a
+    /// linked worktree's branch, or its directory's name when detached. The
+    /// main checkout's channel starts unnamed, as New channel's does, and its
+    /// first conversation names it: under the project's row, a channel named
+    /// only after the checkout's branch or folder said nothing about the work
+    /// in it.
+    fn new_checkout_channel_title(
+        &self,
+        project_id: ProjectId,
+        root: &Path,
+        checkout: Option<&Path>,
+    ) -> String {
+        if checkout.is_none() {
+            return String::new();
+        }
         checkout_title(
             self.sidebar_model.project(project_id),
             &self.channel_ui.known_branches,
@@ -428,10 +491,9 @@ impl Cagents {
     }
 }
 
-/// The name a checkout's own channel is given, for the checkout at `root` of
-/// `project`: its branch, or the directory's name for a detached checkout or
-/// a folder.
-pub(super) fn checkout_title(
+/// The name a linked worktree's own channel is given, for the checkout at
+/// `root` of `project`: its branch, or the directory's name when detached.
+fn checkout_title(
     project: Option<&SidebarProject>,
     known_branches: &HashMap<PathBuf, String>,
     root: &Path,
@@ -450,22 +512,6 @@ pub(super) fn checkout_title(
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| root.display().to_string())
-}
-
-/// The name the main checkout's own channel of `project` carries, as the
-/// registry records it: the channel opening the checkout enters, and the one
-/// its startup repair moves the checkout's panes into, is the oldest of no
-/// linked checkout named this by hand.
-pub(super) fn main_checkout_channel_title(
-    project: &SidebarProject,
-    known_branches: &HashMap<PathBuf, String>,
-) -> String {
-    let title = checkout_title(
-        Some(project),
-        known_branches,
-        &super::super::worktree_ui::project_main_checkout(project),
-    );
-    crate::workspace_model::channel_title(&title).unwrap_or(title)
 }
 
 #[cfg(test)]
@@ -1130,8 +1176,11 @@ mod tests {
         );
     }
 
+    /// A linked worktree's new channel is named for its branch; the main
+    /// checkout's is an ordinary new channel, unnamed until its first
+    /// conversation names it, never a row named only after the branch (#5542).
     #[test]
-    fn a_checkout_without_a_channel_gets_one_named_for_its_branch() {
+    fn a_worktree_gets_a_branch_named_channel_and_the_main_checkout_an_unnamed_one() {
         let mut fixture = fixture();
         let linked = fixture.linked.path().to_path_buf();
 
@@ -1154,9 +1203,31 @@ mod tests {
             fixture.channels(),
             vec![
                 ("feature".to_owned(), Some(fixture.linked.path().into())),
-                ("main".to_owned(), None),
+                (String::new(), None),
             ]
         );
+        let main = fixture.app.durable.channels[1].id;
+        assert_eq!(fixture.app.durable.active_channel, Some(main));
+        assert!(!fixture.app.channel_is_named(main));
+        let row = fixture
+            .app
+            .sidebar_model
+            .project(fixture.project)
+            .unwrap()
+            .channels
+            .iter()
+            .find(|row| row.id == main)
+            .unwrap()
+            .clone();
+        assert_eq!(row.title, "New channel · main");
+        assert!(
+            row.accessible_name_for_test()
+                .starts_with("Open channel New channel · main, "),
+            "{}",
+            row.accessible_name_for_test()
+        );
+        fixture.open_project();
+        assert_eq!(fixture.app.durable.active_channel, Some(main));
         fixture.open_worktree();
         assert_eq!(fixture.app.durable.active_channel, Some(created));
         assert_eq!(fixture.app.durable.channels.len(), 2);
@@ -1192,101 +1263,6 @@ mod tests {
                 }),
             );
         }
-    }
-
-    /// The main checkout's own channel carries only its branch's name, which
-    /// read as an unlabelled channel (#5542). Its row says which checkout it
-    /// is; a channel that merely works there, a linked worktree's channel and
-    /// one the user renamed stay plain channels.
-    #[test]
-    fn the_main_checkouts_channel_row_says_it_is_the_main_checkout() {
-        let mut fixture = fixture();
-        fixture.open_worktree();
-        fixture.open_project();
-        let task = fixture.channel(3, None);
-        let checkout_channel = |fixture: &Fixture, title: &str| {
-            fixture
-                .app
-                .durable
-                .channels
-                .iter()
-                .find(|channel| channel.title == title)
-                .unwrap()
-                .id
-        };
-        let main = checkout_channel(&fixture, "main");
-        let feature = checkout_channel(&fixture, "feature");
-        let row = |fixture: &Fixture, id: ChannelId| {
-            fixture
-                .app
-                .sidebar_model
-                .project(fixture.project)
-                .unwrap()
-                .channels
-                .iter()
-                .find(|row| row.id == id)
-                .unwrap()
-                .clone()
-        };
-
-        let main_row = row(&fixture, main);
-        assert!(main_row.main_checkout);
-        assert!(
-            main_row.tooltip_for_test().starts_with("Main checkout · "),
-            "{}",
-            main_row.tooltip_for_test()
-        );
-        assert!(
-            main_row
-                .accessible_name_for_test()
-                .starts_with("Open channel main, main checkout, "),
-            "{}",
-            main_row.accessible_name_for_test()
-        );
-        for id in [task, feature] {
-            let other = row(&fixture, id);
-            assert!(!other.main_checkout, "{}", other.title);
-            assert!(!other.tooltip_for_test().contains("Main checkout"));
-        }
-
-        // A later channel the user titled the same is not the checkout's:
-        // opening the checkout still enters the oldest.
-        let namesake = fixture.channel(4, None);
-        Arc::make_mut(&mut fixture.app.durable)
-            .channels
-            .iter_mut()
-            .find(|channel| channel.id == namesake)
-            .unwrap()
-            .title = "main".into();
-        fixture.app.refresh_sidebar_channels();
-        assert!(row(&fixture, main).main_checkout);
-        assert!(!row(&fixture, namesake).main_checkout);
-
-        // Renamed, it is the user's channel and no longer the checkout's.
-        Arc::make_mut(&mut fixture.app.durable)
-            .channels
-            .iter_mut()
-            .find(|channel| channel.id == main)
-            .unwrap()
-            .title = "Release prep".into();
-        fixture.app.refresh_sidebar_channels();
-        assert!(!row(&fixture, main).main_checkout);
-
-        // A folder has no checkout to call its main one.
-        Arc::make_mut(&mut fixture.app.durable)
-            .channels
-            .retain(|channel| channel.id != namesake);
-        Arc::make_mut(&mut fixture.app.durable)
-            .channels
-            .iter_mut()
-            .find(|channel| channel.id == main)
-            .unwrap()
-            .title = "main".into();
-        fixture.app.refresh_sidebar_channels();
-        assert!(row(&fixture, main).main_checkout);
-        fixture.app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Folder;
-        fixture.app.refresh_sidebar_channels();
-        assert!(!row(&fixture, main).main_checkout);
     }
 
     #[test]
@@ -1437,10 +1413,7 @@ mod tests {
         let channel = channel.clone();
         assert_eq!(channel.project_id, project);
         assert_eq!(channel.checkout, None);
-        assert_eq!(
-            channel.title,
-            folder.path().file_name().unwrap().to_string_lossy()
-        );
+        assert_eq!(channel.title, "", "the folder's row already names it");
         assert_eq!(app.durable.active_channel, Some(channel.id));
         assert_eq!(app.active_workspace.as_deref(), Some(folder.path()));
 
@@ -1573,30 +1546,94 @@ mod tests {
         }
     }
 
-    /// A main-checkout strip pane only this window had joins the channel the
-    /// daemon's repair made for that strip, named after the checkout, rather
-    /// than a second channel of that name or an unrelated conversation.
+    /// A main-checkout strip pane only this window had joins the unnamed
+    /// channel the daemon's repair made for that strip, rather than a second
+    /// new channel or a named conversation; with none, it gets a new one.
     #[test]
-    fn a_main_checkout_strip_pane_joins_the_channel_named_after_it() {
+    fn a_main_checkout_strip_pane_joins_the_unnamed_channel_there() {
+        for repaired in [false, true] {
+            let mut fixture = fixture();
+            let main = fixture.main.path().to_path_buf();
+            let pane = strip_pane(&main);
+            Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+            let conversation = fixture.channel(1, None);
+            let repaired = repaired.then(|| {
+                let id = fixture.channel(2, None);
+                Arc::make_mut(&mut fixture.app.durable)
+                    .channels
+                    .iter_mut()
+                    .find(|channel| channel.id == id)
+                    .unwrap()
+                    .title
+                    .clear();
+                id
+            });
+            fixture.connect();
+
+            fixture.app.adopt_strip_cards();
+
+            assert_eq!(fixture.app.durable.channels.len(), 2);
+            assert!(fixture.cards(conversation).is_empty());
+            let joined = fixture
+                .app
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id != conversation)
+                .unwrap();
+            if let Some(repaired) = repaired {
+                assert_eq!(joined.id, repaired, "join the daemon's repair");
+            }
+            assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
+            assert_eq!(joined.cards, vec![pane.id]);
+        }
+    }
+
+    /// An automation's unnamed channel in the main checkout, such as the
+    /// Permission reviewer's, is never where the person's panes go, as the
+    /// daemon's repair never puts them there either.
+    #[test]
+    fn a_main_checkout_strip_pane_skips_an_automations_channel() {
         let mut fixture = fixture();
         let main = fixture.main.path().to_path_buf();
         let pane = strip_pane(&main);
         Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
-        let conversation = fixture.channel(1, None);
-        let repaired = fixture.channel(2, None);
+        let reviewer = fixture.channel(1, None);
         Arc::make_mut(&mut fixture.app.durable)
             .channels
             .iter_mut()
-            .find(|channel| channel.id == repaired)
+            .find(|channel| channel.id == reviewer)
             .unwrap()
-            .title = "main".into();
+            .title
+            .clear();
+        fixture
+            .app
+            .workspace_model
+            .channels
+            .push(crate::workspace_model::ModelChannel {
+                id: reviewer,
+                repository: fixture.main.path().join(".git"),
+                title: String::new(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                internal: true,
+                agent_title: None,
+            });
         fixture.connect();
 
         fixture.app.adopt_strip_cards();
 
-        assert_eq!(fixture.app.durable.channels.len(), 2);
-        assert_eq!(fixture.cards(repaired), vec![pane.id]);
-        assert!(fixture.cards(conversation).is_empty());
+        assert!(fixture.cards(reviewer).is_empty());
+        let joined = fixture
+            .app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id != reviewer)
+            .expect("a channel of the person's own");
+        assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
+        assert_eq!(joined.cards, vec![pane.id]);
     }
 
     /// Before the window holds the daemon's model it cannot tell its own
@@ -1650,7 +1687,7 @@ mod tests {
         drop(fixture.app.update(Message::MissingCheckout(
             super::super::missing_checkout::Action::Recreate(missing),
         )));
-        let dialog = fixture.app.worktree_dialog.as_ref().expect("the dialog");
+        let dialog = fixture.app.dialogs.worktree.as_ref().expect("the dialog");
         assert_eq!(dialog.draft.branch, "", "an unknown branch is asked for");
         assert_eq!(dialog.draft.destination, gone.display().to_string());
         assert_eq!(
@@ -1658,7 +1695,7 @@ mod tests {
             Some("feature-two"),
             "named by its folder while its branch is unknown"
         );
-        fixture.app.worktree_dialog = None;
+        fixture.app.dialogs.worktree = None;
 
         fixture
             .app
@@ -1668,7 +1705,7 @@ mod tests {
         drop(fixture.app.update(Message::MissingCheckout(
             super::super::missing_checkout::Action::Recreate(missing),
         )));
-        let dialog = fixture.app.worktree_dialog.as_ref().expect("the dialog");
+        let dialog = fixture.app.dialogs.worktree.as_ref().expect("the dialog");
         assert_eq!(dialog.draft.branch, "feat/two");
         assert_eq!(dialog.draft.recreates.as_deref(), Some("feat/two"));
     }

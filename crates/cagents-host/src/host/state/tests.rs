@@ -68,6 +68,7 @@ fn ready_deferral_requires_an_unopened_pane_even_without_a_managed_agent() {
                 id: CardId::new(),
                 title: "Still open".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
                 kind: crate::model::CardKind::Chat(source),
@@ -234,7 +235,7 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
 fn local_startup_reports_ready_only_after_public_selection() {
     let host = Arc::new(HostLock::new(test_host()));
     let mut state = host.lock().unwrap();
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     assert_eq!(
         state.startup_state_before_publication(),
         StartupState::Ready
@@ -256,17 +257,69 @@ fn local_startup_reports_ready_only_after_public_selection() {
         crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable
     );
     let mut state = host.lock().unwrap();
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     assert_eq!(state.startup_state(), StartupState::Ready);
     assert!(!state.startup_blocks_shutdown());
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     state.retain_startup_recovery("Original work remains retained".into());
     let retained = StartupState::Retained {
         detail: "Original work remains retained".into(),
     };
     assert_eq!(state.startup_state(), retained);
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     assert_eq!(state.startup_state(), retained);
+}
+
+#[test]
+fn startup_state_daemon_status_and_recovery_admission_do_not_block_on_host_mutex() {
+    use crate::terminal_ipc::{ClientRequest, ServerResponse, ShutdownState};
+
+    let host = Arc::new(HostLock::new(test_host()));
+    let client = 1;
+    host.lock().unwrap().register_client(client);
+
+    // Hold HostMutex<HostState> while serving StartupState, DaemonStatus, and
+    // recovery_admission::admit in steady state.
+    let mut guard = host.lock().unwrap();
+    assert_eq!(host.startup_state(), StartupState::Ready);
+    assert_eq!(host.shutdown_state(), ShutdownState::Running);
+    crate::host::recovery_admission::admit(&host, &ClientRequest::ChatCapacitySet { limit: 4 })
+        .expect("steady-state recovery admission must not acquire HostMutex");
+
+    let (startup_resp, _, _) =
+        crate::host::client::process_request(&host, client, ClientRequest::StartupState)
+            .expect("StartupState must not acquire HostMutex");
+    assert_eq!(
+        startup_resp,
+        ServerResponse::StartupState(StartupState::Ready)
+    );
+
+    let (status_resp, _, _) =
+        crate::host::client::process_request(&host, client, ClientRequest::DaemonStatus)
+            .expect("DaemonStatus must not acquire HostMutex");
+    let ServerResponse::DaemonStatus(status) = status_resp else {
+        panic!("expected DaemonStatus response");
+    };
+    assert_eq!(status.startup, StartupState::Ready);
+    assert_eq!(status.shutdown, Some(ShutdownState::Running));
+
+    // Mutate lifecycle under the held lock and confirm HostLock observes it immediately.
+    let custody = TerminalId::new();
+    guard.startup_custody.insert(custody);
+    assert_eq!(
+        host.startup_state(),
+        StartupState::Restoring { awaiting: 1 }
+    );
+    guard.fail_ordinary_exit_cleanup(3);
+    assert_eq!(
+        host.shutdown_state(),
+        ShutdownState::CleanupFailed { failed_attempts: 3 }
+    );
+    guard.begin_ordinary_exit_cleanup_attempt();
+    guard.set_shutting_down(true);
+    assert_eq!(host.shutdown_state(), ShutdownState::Draining);
+    guard.startup_custody.remove(&custody);
+    assert_eq!(host.startup_state(), StartupState::Ready);
 }
 
 #[test]
@@ -390,21 +443,25 @@ fn channel_title_admission_rejects_delayed_names_from_the_same_resident_actor() 
             draft_model: None,
         },
     };
-    state.chats.insert(
-        session.id,
+    state.chats.insert(session.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = session.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::super::chat::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            session: session.clone(),
-            handle: handle.clone(),
             console_recipe: None,
             paired_terminal: None,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let id = ChannelId::new();
     let card = CardId::new();
     state
@@ -439,6 +496,7 @@ fn channel_title_admission_rejects_delayed_names_from_the_same_resident_actor() 
                     id: card,
                     title: "Chat".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.,
                     scope: Some(directory.path().into()),
@@ -577,6 +635,7 @@ fn a_pane_that_has_not_recorded_its_conversation_takes_its_first_prompt_name() {
         id: card,
         title: "Chat".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.,
         scope: Some(directory.path().into()),
@@ -587,21 +646,25 @@ fn a_pane_that_has_not_recorded_its_conversation_takes_its_first_prompt_name() {
     let channel =
         |state: &mut HostState, handle: &chat::runtime::Handle, mut session: chat::Session| {
             session.id = TerminalId::new();
-            state.chats.insert(
-                session.id,
+            state.chats.insert(session.id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = session.clone();
+                let __handle = handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
                 super::super::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
-                    session: session.clone(),
-                    handle: handle.clone(),
                     console_recipe: None,
                     paired_terminal: None,
                     source_process: None,
-                    subscribers: BTreeMap::new(),
-                    observations: BTreeMap::new(),
                     completion_observed: false,
-                    returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
             let id = ChannelId::new();
             let card = CardId::new();
             state
@@ -807,6 +870,7 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
         id: crate::model::CardId::new(),
         title: "terminal".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: true,
         width_fraction: 0.5,
         scope: None,
@@ -856,6 +920,9 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
     );
     assert!(!other_recording.exists());
     let handle = {
+        // This test writes the host's own registry while holding the host.
+        let turn = host.lock().unwrap().model.as_ref().unwrap().write_turn();
+        let _turn = turn.take(std::time::Duration::from_secs(5));
         let mut state = host.lock().unwrap();
         assert_eq!(state.terminals.len(), 1);
         let view = state.read_model().unwrap().views.pop().unwrap();
@@ -1092,7 +1159,7 @@ fn mobile_watches_are_scoped_coalesced_and_do_not_register_window_presence() {
     let other = host.register_client(3);
     host.watch_mobile(1, MobileWatch::Sessions).unwrap();
     host.watch_mobile(2, MobileWatch::Notifications).unwrap();
-    assert!(host.notification_watchers.is_empty());
+    assert!(host.watchers_state.notification_watchers_empty());
     assert_eq!(
         host.watch_mobile(3, MobileWatch::Conversation(TerminalId::new()))
             .unwrap_err()
@@ -1101,16 +1168,16 @@ fn mobile_watches_are_scoped_coalesced_and_do_not_register_window_presence() {
     );
     host.inventory_changed();
     host.inventory_changed();
-    assert!(host.mobile_watchers[&1].pending.get());
+    assert!(host.watchers_state.mobile_pending(1));
     host.mobile_snapshot_started(1, MobileWatch::Notifications);
-    assert!(host.mobile_watchers[&1].pending.get());
+    assert!(host.watchers_state.mobile_pending(1));
     host.mobile_snapshot_started(1, MobileWatch::Sessions);
-    assert!(!host.mobile_watchers[&1].pending.get());
+    assert!(!host.watchers_state.mobile_pending(1));
     host.inventory_changed();
     host.notifications_changed();
     host.unregister_client(2);
     host.notifications_changed();
-    assert!(!host.mobile_watchers.contains_key(&2));
+    assert!(!host.watchers_state.has_mobile_watcher(2));
     for (delivery, topic) in [
         (&sessions, MobileWatch::Sessions),
         (&notifications, MobileWatch::Notifications),
@@ -1146,29 +1213,29 @@ fn phone_presence_belongs_only_to_the_registered_control_connection() {
     };
 
     assert_eq!(host.mobile_bridges(observer, false), (0, vec![]));
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     host.register_mobile_bridge(bridge, endpoints);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false), (1, vec![]));
     assert_eq!(host.mobile_bridges(observer, true), (1, vec![endpoints]));
 
     host.register_mobile_bridge(bridge, endpoints);
     host.unregister_client(auxiliary_watch);
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 1);
 
     host.unregister_client(bridge);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 0);
     host.register_client(replacement);
     host.register_mobile_bridge(replacement, endpoints);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 1);
     host.forget_client_delivery(replacement);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 0);
     host.unregister_client(replacement);
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     assert_eq!(test_host().mobile_bridges(observer, false).0, 0);
 
     // Edges still in the delivery slot coalesce until the observer reads it.
@@ -1191,11 +1258,11 @@ fn a_phone_can_register_its_bridge_while_the_update_restores_terminals() {
     };
 
     let mut state = test_host();
-    state.parked_update = Some(ParkedUpdate {
+    state.set_parked_update(ParkedUpdate {
         expected: BTreeSet::new(),
         promotions: BTreeMap::new(),
     });
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     let bridge = 1;
     let observer = 2;
     state.register_client(bridge);
@@ -1409,18 +1476,19 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "natural completion retains attention"
     );
-    host.close_terminal_attention(id, Some(&handle));
-    assert!(host.notification_closed.contains(&id));
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&handle));
+    assert!(host.presentation.is_notification_closed(id));
     assert!(
         host.terminals.contains_key(&id),
         "completed history remains readable"
     );
     host.retire_terminal(id);
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "fence storage follows record lifetime"
     );
     let replacement =
@@ -1428,15 +1496,42 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
     host.reserve_spawn(id).unwrap();
     host.finish_spawn(1, session, replacement.clone(), false)
         .unwrap();
-    host.close_terminal_attention(id, Some(&handle));
-    host.close_terminal_attention(id, None);
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&handle));
+    host.presentation.close_terminal_attention_fence(id, None);
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "stale closure must not fence a replacement worker"
     );
     replacement.shutdown().unwrap();
-    host.close_terminal_attention(id, Some(&replacement));
-    assert!(host.notification_closed.contains(&id));
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&replacement));
+    assert!(host.presentation.is_notification_closed(id));
+}
+
+#[test]
+fn close_terminal_attention_does_not_block_on_host_mutex() {
+    let host = crate::host::service::test_host();
+    let id = TerminalId::new();
+    let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+    let recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        state.reserve_spawn(id).unwrap();
+        state
+            .finish_spawn(
+                1,
+                TerminalDescriptor::relaunchable(id, recipe, None).session,
+                fixture.handle.clone(),
+                false,
+            )
+            .unwrap();
+    }
+
+    let _host_guard = host.lock().unwrap();
+    host.close_terminal_attention(id, Some(&fixture.handle));
+    assert!(host.presentation().is_notification_closed(id));
 }
 
 #[test]
@@ -1713,7 +1808,7 @@ for line in sys.stdin:
         )
         .unwrap();
         let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&session.id]
-            .handle
+            .handle()
             .clone();
         (session, handle)
     };
@@ -1904,7 +1999,7 @@ for line in sys.stdin:
     )
     .unwrap();
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&source.id]
-        .handle
+        .handle()
         .clone();
     let trace = executable.with_extension("trace");
     wait_for_local_fixture_identity(&handle, A, &trace);
@@ -2057,7 +2152,7 @@ for line in sys.stdin:
     assert!(launches[2].contains(&format!("--resume={B}")));
     assert!(!launches[2].iter().any(|arg| arg.contains(A)));
     let restored_handle = replacement.lock().unwrap_or_else(|p| p.into_inner()).chats[&source.id]
-        .handle
+        .handle()
         .clone();
     restored_handle.close().unwrap();
 }
@@ -2194,7 +2289,7 @@ pub(super) fn upgrade_rejects_stale_inventory_and_pending_reservations_without_s
     state.cancel_spawn(id);
     let current = state.shutdown_preflight(now).unwrap().capability;
     assert!(state.validate_upgrade_capability(&current, now).is_ok());
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
 }
 
 #[test]
@@ -2990,7 +3085,7 @@ fn hidden_output_is_per_subscriber_and_rearms_without_revealing() {
         let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
         state.acknowledge_output(1, id, 1).unwrap();
         assert_eq!(
-            state.subscriptions.by_client[&1][&id],
+            state.presentation.lock().subscriptions.by_client[&1][&id],
             TerminalVisibility::Hibernated
         );
         state
@@ -3130,6 +3225,8 @@ fn redraw_delivery_excludes_hidden_and_hibernated_subscribers() {
             let client_id = index as u64 + 1;
             let delivery = state.register_client(client_id);
             state
+                .presentation
+                .lock()
                 .subscriptions
                 .attach(client_id, terminal_id, visibility);
             delivery
@@ -3208,11 +3305,15 @@ fn a_recorded_base_turns_a_redraw_edge_into_a_pushed_repaint() {
         // Stand in for the request path that delivered this capture.
         let base = handle.snapshot();
         state
+            .presentation
+            .lock()
             .subscriptions
             .record_sent(1, id, Arc::clone(&base), true);
         // ... which the client has drawn and acknowledged.
         state.presentation_observed(1, id, base.generation);
         state
+            .presentation
+            .lock()
             .subscriptions
             .viewports
             .get_mut(&(1, id))
@@ -3303,7 +3404,7 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
             ),
             expected
         );
-        assert!(!state.shutting_down);
+        assert!(!state.shutting_down());
     }
 }
 
@@ -3494,9 +3595,10 @@ fn the_phone_hears_a_terminal_agent_renamed_by_its_title_but_not_each_spinner_fr
     let weak = Arc::downgrade(&shared);
     // Whether the phone was told the session list changed since last asked.
     let told = || {
-        let state = shared.lock().unwrap();
-        let told = state.mobile_watchers[&2].pending.get();
-        state.mobile_snapshot_started(2, MobileWatch::Sessions);
+        let told = shared.watchers().mobile_pending(2);
+        shared
+            .watchers()
+            .mobile_snapshot_started(2, MobileWatch::Sessions);
         told
     };
     let title = |title: &str| {
@@ -3926,6 +4028,20 @@ fn established_terminals_require_confirmation_and_pending_finish_is_rejected() {
 }
 
 #[test]
+fn shutdown_reaches_existing_readers_even_if_recovery_reopens_before_their_first_poll() {
+    let mut state = test_host();
+    let original = state.watch_shutdown().unwrap();
+    state.request_shutdown();
+    assert_eq!(
+        state.watch_shutdown().unwrap_err().code,
+        ProtocolErrorCode::DaemonShutdownCommitted
+    );
+    state.retain_startup_recovery("pending recovery".into());
+    assert!(original.has_changed().unwrap());
+    assert!(!state.watch_shutdown().unwrap().has_changed().unwrap());
+}
+
+#[test]
 fn shutdown_reservations_and_spawn_fence_are_atomic() {
     let now = Instant::now();
     let mut empty = test_host();
@@ -3952,7 +4068,7 @@ fn shutdown_reservations_and_spawn_fence_are_atomic() {
                 current_count: count
             }
         );
-        assert!(!state.shutting_down);
+        assert!(!state.shutting_down());
     }
 }
 
@@ -4103,21 +4219,25 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             draft_model: None,
         },
     };
-    state.chats.insert(
-        session.id,
+    state.chats.insert(session.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = session;
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::super::chat::Record {
-            execution_instance: uuid::Uuid::new_v4(),
             console_recipe: None,
             paired_terminal: None,
-            session,
-            handle: handle.clone(),
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let waiting = state.upgrade_impact(Policy::WhenIdle).unwrap();
     assert_eq!(
         waiting.sessions[0].disposition,
@@ -4162,6 +4282,9 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         use crate::agent_execution::{
             Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
         };
+        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session());
+        // The registry is written outside the host, as the daemon does.
+        drop(state);
         let mut registry =
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap();
         let repository = directory.path().to_owned();
@@ -4200,7 +4323,6 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                 1,
             )
             .unwrap();
-        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session.clone());
         registry
             .reserve_agent_launch(lead.agent.id, &hosted)
             .unwrap();
@@ -4223,9 +4345,8 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             )
             .unwrap();
         assert!(registry.agent_run_is_queued(message.run.id).unwrap());
-        state.install_model(registry);
+        host.lock().unwrap().install_model(registry);
     }
-    drop(state);
     for (policy, disposition) in [
         (Policy::Interrupt, Disposition::Interrupted),
         (Policy::WhenIdle, Disposition::WaitsForIdle),
@@ -4316,7 +4437,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         state.shutdown(ShutdownOperation::Confirm { capability }, now),
         ShutdownOutcome::InventoryChanged { current_count: 1 }
     );
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
     let capability = state.shutdown_preflight(now).unwrap().capability;
     assert_eq!(
         state.shutdown(ShutdownOperation::Confirm { capability }, now),
@@ -4765,4 +4886,348 @@ fn a_confirmed_preparation_retries_an_inventory_that_moved() {
         super::confirmed_preparation_refusal(refused.clone()),
         refused
     );
+}
+
+#[test]
+fn held_followups_queries_do_not_block_on_host_state_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let chat = TerminalId::new();
+    let other_chat = TerminalId::new();
+    assert!(!host.held_followups().is_held(chat));
+    assert!(host.held_followups().held_chats().is_empty());
+
+    // Hold HostMutex<HostState> on this thread and exercise SharedHeldFollowups
+    // concurrently from another thread to prove leaf-lock independence.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let handle = std::thread::spawn(move || {
+        assert!(worker_host.held_followups().set_held(chat, 11, true));
+        assert!(!worker_host.held_followups().set_held(chat, 11, true));
+        assert!(worker_host.held_followups().set_held(chat, 12, true));
+        assert!(worker_host.held_followups().set_held(other_chat, 11, true));
+        assert!(worker_host.held_followups().is_held(chat));
+        assert!(worker_host.held_followups().has_client(11));
+        assert_eq!(worker_host.held_followups().held_chats().len(), 2);
+        assert!(worker_host.held_followups().set_held(chat, 12, false));
+        assert!(worker_host.held_followups().is_held(chat));
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    // Unregistering client 11 clears its holds across every chat atomically.
+    let mut state = host.lock().unwrap();
+    assert!(state.held_followups.has_client(11));
+    drop(state.unregister_client(11));
+    drop(state);
+
+    assert!(!host.held_followups().is_held(chat));
+    assert!(!host.held_followups().is_held(other_chat));
+    assert!(!host.held_followups().has_client(11));
+    assert!(host.held_followups().held_chats().is_empty());
+}
+
+#[test]
+fn shared_watchers_do_not_block_on_host_mutex() {
+    use crate::notifications::{Application, Presence, Target};
+    use crate::terminal_ipc::MobileWatch;
+
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let (window_delivery, mobile_delivery) = {
+        let mut state = host.lock().unwrap();
+        let w = state.register_client(1);
+        let m = state.register_client(2);
+        state.register_client(3);
+        (w, m)
+    };
+    let session = TerminalId::new();
+    let presence = Presence {
+        application: Application::Cagents,
+        window: crate::instance::PRIMARY_WINDOW.into(),
+        sessions: vec![session],
+        focused: Some(session),
+        focused_target: None,
+    };
+    let endpoints = MobileBridgeEndpoints {
+        from: "100.64.0.1".parse().unwrap(),
+        to: "100.64.0.2".parse().unwrap(),
+    };
+
+    // Hold HostMutex<HostState> on this thread while another thread exercises
+    // notification watchers, broadcasts, activation routing, and mobile bridge
+    // operations on HostLock without acquiring HostMutex<HostState>.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let presence_for_worker = presence.clone();
+    let handle = std::thread::spawn(move || {
+        let (prev, activation) =
+            worker_host
+                .watchers()
+                .watch_notifications(1, presence_for_worker.clone(), None);
+        assert!(prev.is_none());
+        assert!(activation.is_none());
+        assert!(worker_host.watchers().command_window_open());
+        assert!(worker_host.watchers().window_claims_session(session));
+
+        let dropped = worker_host
+            .watchers()
+            .update_notification_presence(presence_for_worker, None);
+        assert!(dropped.is_empty());
+
+        worker_host
+            .watch_mobile(2, MobileWatch::Notifications)
+            .unwrap();
+        worker_host
+            .watch_mobile(3, MobileWatch::BridgePresence)
+            .unwrap();
+        worker_host.watchers().register_mobile_bridge(3, endpoints);
+        assert_eq!(
+            worker_host.watchers().mobile_bridges(3, true),
+            (1, vec![endpoints])
+        );
+
+        worker_host.watchers().notifications_changed();
+        worker_host
+            .watchers()
+            .notify_window_watchers(ServerMessage::AutomationsChanged);
+        let dest = worker_host.watchers().activate_notification_destination(
+            Target::Session(session),
+            Some(session),
+            None,
+            None,
+        );
+        assert_eq!(dest.window, crate::instance::PRIMARY_WINDOW);
+        let _ = worker_host.notification_snapshot();
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    window_delivery.close_after_drain();
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::NotificationsChanged
+    ));
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::AutomationsChanged
+    ));
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::NotificationActivated {
+            target: Target::Session(actual),
+        } if actual == session
+    ));
+    mobile_delivery.close_after_drain();
+    assert!(matches!(
+        mobile_delivery.pop().unwrap().into_message(),
+        ServerMessage::MobileChanged {
+            topic: MobileWatch::Notifications,
+        }
+    ));
+}
+
+#[test]
+fn model_and_terminal_watcher_broadcasts_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let (model_delivery, terminal_delivery) = {
+        let mut state = host.lock().unwrap();
+        let m = state.register_client(1);
+        let t = state.register_client(2);
+        (m, t)
+    };
+    let (signal, pending) = std::sync::mpsc::sync_channel(1);
+    host.history_retirement().set(Some(signal));
+
+    // Hold HostMutex<HostState> on this thread while another thread subscribes
+    // watchers, broadcasts a workspace-model edit, announces a created
+    // terminal, and nudges history retirement without touching HostMutex.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let created = crate::terminal_ipc::TerminalDescriptor::relaunchable(
+        TerminalId::new(),
+        crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+        None,
+    );
+    let created_for_worker = created.clone();
+    let handle = std::thread::spawn(move || {
+        worker_host.watchers().subscribe_model(1);
+        worker_host.watchers().watch_terminals(2);
+        assert!(worker_host.watchers().has_other_terminal_watcher(1));
+        assert!(!worker_host.watchers().has_other_terminal_watcher(2));
+        assert!(worker_host.watchers().any_model_watcher(|id| id == 1));
+
+        let mut effects = crate::workspace_model::delta::EditEffects::default();
+        effects.removed_agents.push(crate::model::AgentId::new());
+        worker_host.announce_model_edit(
+            0,
+            7,
+            &crate::workspace_model::ModelEdit::AgentsChanged,
+            &effects,
+        );
+        worker_host
+            .watchers()
+            .announce_terminal_created(1, &created_for_worker);
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    pending.try_recv().expect("history retirement nudged");
+    model_delivery.close_after_drain();
+    assert!(matches!(
+        model_delivery.pop().unwrap().into_message(),
+        ServerMessage::WorkspaceModelEdited { sequence: 7, .. }
+    ));
+    terminal_delivery.close_after_drain();
+    assert!(matches!(
+        terminal_delivery.pop().unwrap().into_message(),
+        ServerMessage::TerminalCreated { terminal } if terminal.session.id == created.session.id
+    ));
+}
+
+#[test]
+fn request_gates_and_handshake_metadata_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let _delivery = host.lock().unwrap().register_client(1);
+    let device_id: crate::device::DeviceId =
+        "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.set_device_id(Some(device_id));
+
+    // Hold HostMutex<HostState> on this thread while a worker thread runs
+    // handshake peer/device checks and request-admission gates off HostMutex.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let handle = std::thread::spawn(move || {
+        assert_eq!(worker_host.device_id(), Some(device_id));
+        assert!(!worker_host.shutting_down());
+        assert!(!worker_host.is_shutting_down());
+        assert!(worker_host.watchers().contains_client(1));
+        worker_host
+            .client_standing()
+            .record_peer(1, Some(42), false, None);
+        assert_eq!(worker_host.client_standing().peer_pid(1), Some(42));
+        assert!(crate::host::client::ensure_control_open(&worker_host).is_ok());
+        assert!(
+            crate::host::client::ensure_open(
+                &worker_host,
+                Some(&crate::terminal_ipc::ClientRequest::List),
+            )
+            .is_ok()
+        );
+        assert!(
+            worker_host
+                .lifecycle()
+                .snapshot()
+                .terminal_close_admission_open()
+        );
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    host.lock().unwrap().begin_ordinary_exit_control();
+    assert!(host.shutting_down());
+    assert!(host.is_shutting_down());
+    assert!(crate::host::client::ensure_control_open(&host).is_err());
+    assert!(
+        crate::host::client::ensure_open(
+            &host,
+            Some(&crate::terminal_ipc::ClientRequest::StartupState),
+        )
+        .is_ok()
+    );
+    assert!(
+        crate::host::client::ensure_open(
+            &host,
+            Some(&crate::terminal_ipc::ClientRequest::WatchWork),
+        )
+        .is_err()
+    );
+    assert!(crate::host::client::ensure_open(&host, None).is_err());
+}
+
+#[test]
+fn interactive_terminal_presentation_and_redraw_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let terminal_id = TerminalId::new();
+    let stream = crate::terminal::RenderStreamFixture::new(|_| {});
+    stream.publish(1);
+    let delivery = {
+        let mut state = host.lock().unwrap();
+        let delivery = state.register_client(1);
+        state.reserve_spawn(terminal_id).unwrap();
+        state
+            .finish_spawn(
+                1,
+                redraw_identity_tests::session(terminal_id),
+                stream.handle.clone(),
+                true,
+            )
+            .unwrap();
+        delivery
+    };
+    while delivery.queued() > 0 {
+        drop(delivery.pop());
+    }
+
+    // Hold HostMutex<HostState> on this thread while a worker thread runs
+    // interactive terminal presentation, input handle lookup, redraw broadcast,
+    // redraw acknowledgement, hidden output observation, snapshot, and detach
+    // entirely off HostMutex<HostState>.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let worker_handle = stream.handle.clone();
+    let thread = std::thread::spawn(move || {
+        assert!(worker_host.watchers().delivery(1).is_some());
+        assert!(
+            worker_host
+                .presentation()
+                .surface_handle(1, terminal_id)
+                .unwrap()
+                .same_worker(&worker_handle)
+        );
+        assert!(
+            worker_host
+                .presentation()
+                .history_handle(1, terminal_id)
+                .unwrap()
+                .same_worker(&worker_handle)
+        );
+        worker_host
+            .presentation()
+            .focus_client(1, terminal_id, true)
+            .unwrap();
+        worker_host
+            .presentation()
+            .resize_client(
+                1,
+                terminal_id,
+                crate::terminal::TerminalSize {
+                    columns: 80,
+                    rows: 24,
+                    cell_width_px: 8,
+                    cell_height_px: 16,
+                },
+            )
+            .unwrap();
+        broadcast_redraw(
+            &Arc::downgrade(&worker_host),
+            terminal_id,
+            2,
+            &worker_handle,
+        );
+        let revision = worker_host
+            .presentation()
+            .presentation_revision(1, terminal_id);
+        acknowledge_redraw(&worker_host, 1, terminal_id, revision).unwrap();
+        worker_host
+            .presentation()
+            .set_visibility(1, terminal_id, TerminalVisibility::Hidden)
+            .unwrap();
+        worker_host
+            .presentation()
+            .acknowledge_output(1, terminal_id, 1)
+            .unwrap();
+        broadcast_output(&Arc::downgrade(&worker_host), terminal_id, 10);
+        worker_host.presentation().detach(1, terminal_id).unwrap();
+    });
+    thread.join().unwrap();
+    drop(guard);
 }

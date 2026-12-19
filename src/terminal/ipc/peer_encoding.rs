@@ -53,6 +53,11 @@ pub const PLAN_AND_RESET_READINGS: u16 = 184;
 /// is read as an excerpt, whose numbers place nothing.
 pub const PATCH_LINE_ORIGIN: u16 = 195;
 
+/// The first protocol whose file changes, patch pages, and file summaries mark
+/// patches omitted because they exceeded the per-edit size bound (#7995). A
+/// client or source before it omits the flag (defaulting to `false`).
+pub const PATCH_TOO_LARGE: u16 = 309;
+
 /// The first protocol whose agent activity says what a waiting agent waits
 /// for. An older client is told it waits, as it was before.
 pub const WAIT_KINDS: u16 = 199;
@@ -241,6 +246,40 @@ pub const KEPT_SCHEDULES: u16 = 303;
 
 pub fn before_kept_schedules<T>(_: &T) -> bool {
     encoding_before(KEPT_SCHEDULES)
+}
+
+/// Panes and channels carry the name an agent gave them apart from the
+/// person's (`Pane::agent_title`, `ModelChannel::agent_title`), a channel
+/// shows an agent's name as `ChannelTitleSource::Agent`, and
+/// `ModelEdit::AgentRetitleChannel` names a channel as an agent. A client
+/// from before it is sent neither name field, and an agent's channel name as
+/// a manual one.
+pub const AGENT_NAMES: u16 = 304;
+
+pub fn before_agent_names<T>(_: &T) -> bool {
+    encoding_before(AGENT_NAMES)
+}
+
+/// An automation may start when an agent asks for permission, and its firing
+/// says so as `Trigger::PermissionPrompts`. A client from before it is sent
+/// such a firing as one started by hand, as the registry's downgrade keeps it.
+pub const AUTOMATION_TRIGGERS: u16 = 305;
+
+/// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
+/// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
+pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;
+
+pub fn before_terminal_minimum_contrast<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_MINIMUM_CONTRAST)
+}
+
+/// Chat snapshots carry the turn generation in which the plan last changed
+/// (`Snapshot::plan_turn`), so reopening a pane or restarting the UI never
+/// treats an earlier turn's plan as the current turn's.
+pub const PLAN_TURN: u16 = 311;
+
+pub fn before_plan_turn<T>(_: &T) -> bool {
+    encoding_before(PLAN_TURN)
 }
 
 /// Reads a struct whose last `omitted` fields a source from before the
@@ -625,6 +664,7 @@ mod tests {
             detail: crate::chat::TURN_OUTCOME_UNKNOWN.into(),
             unknown_turn_stopped_by_reader: true,
             compacting: true,
+            plan_turn: Some(4),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -669,6 +709,8 @@ mod tests {
             OWNED_SCHEDULES - 1,
             OWNED_SCHEDULES,
             KEPT_SCHEDULES,
+            PLAN_TURN - 1,
+            PLAN_TURN,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -694,6 +736,9 @@ mod tests {
             }
             if protocol < COMPACTION_STATUS {
                 expected.compacting = false;
+            }
+            if protocol < PLAN_TURN {
+                expected.plan_turn = None;
             }
             // An older peer keeps offering images; the adapter refuses them
             // at Send as it did before.
@@ -723,10 +768,10 @@ mod tests {
             snapshot
         );
         json.as_object_mut().unwrap().remove("history");
-        assert_eq!(
-            serde_json::from_value::<Snapshot>(json).unwrap().history,
-            HistoryExtent::default()
-        );
+        json.as_object_mut().unwrap().remove("plan_turn");
+        let legacy: Snapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.history, HistoryExtent::default());
+        assert_eq!(legacy.plan_turn, None);
     }
 
     /// A message already with the agent reaches a client that knows the
@@ -955,6 +1000,7 @@ mod tests {
             },
             diff: "@@ -4 +4 @@\n-a\n+b\n".into(),
             lines,
+            patch_too_large: false,
         };
         // As the older protocol has it: three fields, then the next value.
         let before = postcard::to_stdvec(&(
@@ -1019,6 +1065,7 @@ mod tests {
             total_bytes: 40,
             diff: "+b\n".into(),
             lines,
+            patch_too_large: false,
         };
         let before = postcard::to_stdvec(&(
             vec![(
@@ -1053,6 +1100,93 @@ mod tests {
             .unwrap(),
             (vec![patch(LineOrigin::Excerpt)], 7)
         );
+    }
+
+    /// `patch_too_large` crosses `PATCH_TOO_LARGE` in both directions for
+    /// `FileChange`, `FileChangePatch`, and `FileChangeSummary`.
+    #[test]
+    fn file_changes_cross_the_patch_too_large_protocol_in_both_directions() {
+        use crate::chat::{
+            ChangeKind, FileChange, FileChangeKey, FileChangePatch, FileChangeSource,
+            FileChangeSummary, LineOrigin, ToolStatus,
+        };
+        let older = PATCH_TOO_LARGE - 1;
+
+        let change = FileChange {
+            path: "src/huge.rs".into(),
+            kind: ChangeKind::Updated,
+            diff: String::new(),
+            lines: LineOrigin::File,
+            patch_too_large: true,
+        };
+        let older_change_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&change, 9u8)).unwrap());
+        let expected_before = postcard::to_stdvec(&(
+            ("src/huge.rs", ChangeKind::Updated, "", LineOrigin::File),
+            9u8,
+        ))
+        .unwrap();
+        assert_eq!(older_change_bytes, expected_before);
+        let decoded_older: (FileChange, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_change_bytes)).unwrap();
+        assert!(!decoded_older.0.patch_too_large);
+        assert_eq!(decoded_older.0.lines, LineOrigin::File);
+        assert_eq!(decoded_older.1, 9);
+        let current_bytes = postcard::to_stdvec(&(&change, 9u8)).unwrap();
+        let decoded_current: (FileChange, u8) = postcard::from_bytes(&current_bytes).unwrap();
+        assert_eq!(decoded_current, (change, 9));
+
+        let patch = FileChangePatch {
+            ownership_unverified: false,
+            item_id: "big".into(),
+            kind: ChangeKind::Added,
+            status: ToolStatus::Succeeded,
+            imported: false,
+            offset: 0,
+            total_bytes: 0,
+            diff: String::new(),
+            lines: LineOrigin::File,
+            patch_too_large: true,
+        };
+        let older_patch_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&patch, 5u8)).unwrap());
+        let decoded_older_patch: (FileChangePatch, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_patch_bytes)).unwrap();
+        assert!(!decoded_older_patch.0.patch_too_large);
+        assert_eq!(decoded_older_patch.0.lines, LineOrigin::File);
+        assert_eq!(decoded_older_patch.1, 5);
+        let current_patch_bytes = postcard::to_stdvec(&(&patch, 5u8)).unwrap();
+        let decoded_current_patch: (FileChangePatch, u8) =
+            postcard::from_bytes(&current_patch_bytes).unwrap();
+        assert_eq!(decoded_current_patch, (patch, 5));
+
+        let summary = FileChangeSummary {
+            ownership_unverified: false,
+            resolved_path: Some("/repo/src/huge.rs".into()),
+            revision: 3,
+            key: FileChangeKey {
+                source: FileChangeSource::Conversation,
+                path: "src/huge.rs".into(),
+            },
+            kind: ChangeKind::Updated,
+            succeeded: 1,
+            pending: 0,
+            failed: 0,
+            additions: None,
+            deletions: None,
+            imported: 0,
+            patch_too_large: true,
+        };
+        let older_summary_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&summary, 4u8)).unwrap());
+        let decoded_older_summary: (FileChangeSummary, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_summary_bytes)).unwrap();
+        assert!(!decoded_older_summary.0.patch_too_large);
+        assert_eq!(decoded_older_summary.1, 4);
+        let current_summary_bytes = postcard::to_stdvec(&(&summary, 4u8)).unwrap();
+        let decoded_current_summary: (FileChangeSummary, u8) =
+            postcard::from_bytes(&current_summary_bytes).unwrap();
+        assert_eq!(decoded_current_summary, (summary, 4));
     }
 
     /// A chat launch crosses the protocol that added its draft model both
@@ -1144,5 +1278,57 @@ mod tests {
         assert!(!decoding_before(PATCH_LINE_ORIGIN));
         // Encoding for an older client is a separate scope.
         encoding_for(older, || assert!(!decoding_before(PATCH_LINE_ORIGIN)));
+    }
+
+    #[test]
+    fn terminal_minimum_contrast_crosses_protocol_310_in_both_directions() {
+        use super::super::{ClientRequest, TerminalSpawnOptions};
+        use crate::model::TerminalId;
+        use crate::terminal::{TerminalMinimumContrast, TerminalTheme};
+
+        let older = TERMINAL_MINIMUM_CONTRAST - 1;
+        let options = TerminalSpawnOptions {
+            minimum_contrast: TerminalMinimumContrast::High,
+            ..TerminalSpawnOptions::default()
+        };
+        let older_bytes = encoding_for(older, || postcard::to_stdvec(&(&options, 9u8)).unwrap());
+        let current_bytes = postcard::to_stdvec(&(&options, 9u8)).unwrap();
+        assert_ne!(older_bytes, current_bytes);
+        let decoded_older: (TerminalSpawnOptions, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_bytes)).unwrap();
+        assert_eq!(
+            decoded_older.0.minimum_contrast,
+            TerminalMinimumContrast::Standard
+        );
+        assert_eq!(decoded_older.1, 9);
+        let decoded_current: (TerminalSpawnOptions, u8) =
+            postcard::from_bytes(&current_bytes).unwrap();
+        assert_eq!(
+            decoded_current.0.minimum_contrast,
+            TerminalMinimumContrast::High
+        );
+        assert_eq!(decoded_current.1, 9);
+
+        let request = ClientRequest::SetTheme {
+            terminal_id: TerminalId::new(),
+            theme: TerminalTheme::Light,
+            minimum_contrast: TerminalMinimumContrast::Off,
+        };
+        let older_req = encoding_for(older, || postcard::to_stdvec(&(&request, 5u8)).unwrap());
+        let current_req = postcard::to_stdvec(&(&request, 5u8)).unwrap();
+        assert_ne!(older_req, current_req);
+        let decoded_older_req: (ClientRequest, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_req)).unwrap();
+        assert!(matches!(
+            decoded_older_req.0,
+            ClientRequest::SetTheme {
+                theme: TerminalTheme::Light,
+                minimum_contrast: TerminalMinimumContrast::Standard,
+                ..
+            }
+        ));
+        assert_eq!(decoded_older_req.1, 5);
+        let decoded_current_req: (ClientRequest, u8) = postcard::from_bytes(&current_req).unwrap();
+        assert_eq!(decoded_current_req, (request, 5));
     }
 }

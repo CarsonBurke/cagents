@@ -109,7 +109,7 @@ fn current() -> Option<Vec<String>> {
     let mut child = Command::new("busctl")
         .env(
             "XDG_RUNTIME_DIR",
-            format!("/run/user/{}", crate::daemon::current_uid()),
+            crate::user_runtime::user_manager_runtime(),
         )
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .args([

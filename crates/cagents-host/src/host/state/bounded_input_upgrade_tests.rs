@@ -392,7 +392,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
         )
         .unwrap_err();
         assert!(refusal.message.contains("not committed"));
-        assert!(!original.lock().unwrap().shutting_down);
+        assert!(!original.lock().unwrap().shutting_down());
         assert!(owner.root.is_current());
         // Discovery is reached only AFTER the real carried reader is cut.
         // Its injected failure must drop the host-owned exact guard and wait
@@ -416,7 +416,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
                 .message
                 .contains("injected checkpoint discovery failure after reader cut")
         );
-        assert!(!original.lock().unwrap().shutting_down);
+        assert!(!original.lock().unwrap().shutting_down());
         assert!(!original.lock().unwrap().has_committed_upgrade());
         let rollback_probe = PreparedTerminalInput::prepare(handle.clone()).unwrap();
         drop(rollback_probe);
@@ -509,13 +509,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
         // Restoration detaches its internal subscriber and keeps parsing while
         // hidden. Reattach and reveal through HOST before asking for a rendered
         // grid; reading the cached snapshot alone does not request a capture.
-        assert!(
-            !successor
-                .lock()
-                .unwrap()
-                .subscriptions
-                .attached(0, source.id)
-        );
+        assert!(!successor.presentation().attached(0, source.id));
         let (response, _, _) = super::super::client::process_request(
             &successor,
             0,
@@ -766,12 +760,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
             // Successful lineage restoration detaches execution client zero.
             // Reattach through the real public route before its checked Close;
             // the unresolved original is already attached and stays parked.
-            if !successor
-                .lock()
-                .unwrap()
-                .subscriptions
-                .attached(0, source.id)
-            {
+            if !successor.presentation().attached(0, source.id) {
                 let (response, _, _) = super::super::client::process_request(
                     &successor,
                     0,

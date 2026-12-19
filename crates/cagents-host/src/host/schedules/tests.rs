@@ -438,9 +438,10 @@ mod service {
             let registry =
                 crate::host::model::Registry::at(&directory.path().join("registry.sqlite3"))
                     .unwrap();
-            host.lock().unwrap().execution_registry = Some(Arc::new(Mutex::new(registry)));
+            host.services()
+                .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
             let service = Handle::open(&host, &directory.path().join(FILE_NAME)).unwrap();
-            host.lock().unwrap().schedules = Some(service.clone());
+            host.services().set_schedules(Some(service.clone()));
             Self {
                 directory,
                 host,
@@ -606,16 +607,18 @@ mod service {
 
         // Without the service, the agent hears why.
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.schedules = None;
-            state.schedules_failed = Some("disk full".into());
+            let state = fixture.host.lock().unwrap();
+            state.services.set_schedules(None);
+            state
+                .services
+                .set_schedules_failed(Some("disk full".into()));
         }
         let error = request(&fixture.host, &authority, Request::List).unwrap_err();
         assert!(
             error.contains("could not open its schedules (disk full)"),
             "{error}"
         );
-        fixture.host.lock().unwrap().schedules_failed = None;
+        fixture.host.services().set_schedules_failed(None);
         let error = request(&fixture.host, &authority, Request::List).unwrap_err();
         assert!(error.contains("while cagents starts or stops"), "{error}");
     }
@@ -718,9 +721,9 @@ mod service {
         until("the turn never settled", || chat.handle.is_idle());
 
         // Refused while cagents takes no new work, and backed off...
-        fixture.host.lock().unwrap().shutting_down = true;
+        fixture.host.lock().unwrap().set_shutting_down(true);
         fixture.tick();
-        fixture.host.lock().unwrap().shutting_down = false;
+        fixture.host.lock().unwrap().set_shutting_down(false);
         assert_eq!(chat.provided.runs(), ["first"]);
         assert!(fixture.service.work().run_refused.contains_key(&chat.id));
         assert!(fixture.service.work().firing.is_empty());
@@ -1064,9 +1067,9 @@ mod service {
     fn a_conversation_that_changes_wakes_the_service() {
         let fixture = Fixture::new();
         let path = fixture.directory.path().join("woken.sqlite3");
-        fixture.host.lock().unwrap().schedules = None;
+        fixture.host.services().set_schedules(None);
         let _scheduler = start_at(&fixture.host, &path).unwrap();
-        let service = fixture.host.lock().unwrap().schedules.clone().unwrap();
+        let service = fixture.host.services().schedules().unwrap();
         // Its first look finds nothing, and it waits a minute to look again.
         std::thread::sleep(Duration::from_millis(200));
         let chat = fixture.chat(true, true);

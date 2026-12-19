@@ -478,6 +478,7 @@ mod tests {
             others: BTreeMap::new(),
             read: None,
             others_read: BTreeMap::new(),
+            validator: None,
         }
     }
 

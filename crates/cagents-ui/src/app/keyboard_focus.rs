@@ -1,0 +1,959 @@
+//! Keyboard navigation, shortcut dispatch, and pane focus handoff for [`Cagents`].
+
+use super::*;
+use cosmic::app::Task;
+use cosmic::iced::{keyboard, widget};
+
+/// Main-window keyboard focus handoff, hover-focus anchor, held-key repeat
+/// filtering, and latest-input trace owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct State {
+    /// A focused chat pane whose message input was not drawn when the pane
+    /// was focused, which takes the keyboard once it is; see
+    /// [`Cagents::focus_pane_keyboard`].
+    pub(super) keyboard_owed: Option<CardId>,
+    /// Whether a surface, such as an account popover or the image dialog,
+    /// has just answered an Escape on its own, so the key reaching the
+    /// window after is spent rather than answered a second time.
+    pub(super) escape_answered: bool,
+    /// The key last pressed and the surface that acted on it, so the
+    /// window's own handlers refuse the repeats of a press that reached
+    /// another surface; see [`held_key`].
+    pub(super) held_key: held_key::HeldKey,
+    /// The pane focus-follows-mouse gave focus to, and the pane the person
+    /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
+    pub(super) hover_focus: Option<HoverFocus>,
+    /// The main window's latest input, whichever widget or overlay took it;
+    /// hover activation reads it. See [`crate::input_trace`].
+    pub(super) input_trace: crate::input_trace::InputTrace,
+}
+
+impl State {
+    #[cfg(test)]
+    pub(super) fn take_escape_answered(&mut self) -> bool {
+        std::mem::take(&mut self.escape_answered)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_card_references(&mut self, card: CardId) {
+        if self.keyboard_owed == Some(card) {
+            self.keyboard_owed = None;
+        }
+        if let Some(hover) = &mut self.hover_focus {
+            if hover.card == card {
+                self.hover_focus = None;
+            } else if hover.explicit == Some(card) {
+                hover.explicit = None;
+            }
+        }
+    }
+}
+
+impl Cagents {
+    /// The id of the column title button.
+    ///
+    /// A terminal surface owns `card_focus_id` for as long as it is mounted.
+    /// Chat keeps the title id rather than taking that focus id on the frame
+    /// the surface unmounts. The runtime restores named widget state by id
+    /// before it looks at the widget type, so the title button would draw the
+    /// terminal's state and abort (`Downcast widget state`).
+    pub(super) fn card_header_widget_id(&self, card: CardId) -> widget::Id {
+        let title = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(_) | CardKind::Chat(_))
+        );
+        if let Some(chrome) = self.card_chrome.get(&card) {
+            if title {
+                chrome.title_id.clone()
+            } else {
+                chrome.focus_id.clone()
+            }
+        } else if title {
+            card_control_id(card, "title")
+        } else {
+            workspace_widget::card_focus_id(card)
+        }
+    }
+
+    /// Whether `card` is where the keyboard belongs: the focused pane, in the
+    /// widget tree, with nothing over the workspace taking input instead.
+    ///
+    /// Work that finishes behind the user's back - a terminal starting, a
+    /// chat attaching - asks this before focusing its own control. A focus
+    /// operation unfocuses every widget that is not its target, so one issued
+    /// for a pane that is not in use takes the keyboard from the one that is.
+    pub(super) fn card_holds_keyboard(&self, card: CardId) -> bool {
+        self.workspace.focused() == Some(card)
+            && self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
+            && !self.pane_content_inputs_blocked(card)
+    }
+
+    pub(super) fn handoff_pane_keyboard(
+        &self,
+        card: CardId,
+        previous: widget::Id,
+    ) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        workspace_widget::handoff_focus(previous, self.card_keyboard_focus(card))
+            .map(cosmic::Action::App)
+    }
+
+    pub(super) fn restore_repository_editor_focus(&mut self) -> Task<Message> {
+        let Some(card) = self
+            .workspace
+            .focused()
+            .filter(|card| self.card_holds_keyboard(*card))
+        else {
+            return Task::none();
+        };
+        let placeholder = self.card_header_widget_id(card);
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        runtime
+            .take_restored_editor_focus(card)
+            .map_or_else(Task::none, |target| {
+                workspace_widget::focus_after_loading(placeholder, target).map(cosmic::Action::App)
+            })
+    }
+
+    /// Whether `card` is a chat pane that owes its message input the keyboard
+    /// once that input is drawn.
+    pub(super) fn owes_chat_input(&self, card: CardId) -> bool {
+        self.is_chat_card(card) && !self.chat_input_drawn(card)
+    }
+
+    pub(super) fn is_chat_card(&self, card: CardId) -> bool {
+        matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Chat(_))
+        )
+    }
+
+    /// Gives the keyboard to the focused pane's own control: a chat's message
+    /// input, a terminal, an editor. Every path that focuses a pane hands the
+    /// keyboard over through here or through the pointer and window variants
+    /// below, so what happens while the input is not drawn yet is decided in
+    /// one place. Closing a dialog only gives the keyboard back to the pane
+    /// that already had it, and asks [`Self::card_keyboard_focus`] directly.
+    ///
+    /// A chat that is still starting or changing session has no input yet.
+    /// Its title holds the keyboard meanwhile and the debt is recorded;
+    /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
+    /// the person chose another control in between.
+    pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
+        let claim = self.claim_automation_pane(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
+        let focus = if *offscreen_keyboard == Some(card) {
+            *offscreen_keyboard = None;
+            self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
+        } else {
+            iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+        };
+        Task::batch([claim, focus])
+    }
+
+    pub(super) fn focus_pane_keyboard_unless_held_outside(
+        &mut self,
+        card: CardId,
+    ) -> Task<Message> {
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_unless_held_outside(
+            self.workspace_scroll_id.clone(),
+            self.card_keyboard_focus(card),
+            Some(Message::HoverKeyboardHeldOutside(card)),
+            None,
+        )
+        .map(cosmic::Action::App)
+    }
+
+    /// The keyboard after a press inside the focused pane `card`. A press on
+    /// a control that takes focus - a find field, transcript text being
+    /// selected, a terminal - keeps it; a press anywhere else in a chat,
+    /// terminal or editor puts the keyboard in that pane's own control,
+    /// with the draft and caret as they were.
+    pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
+        if !self.card_holds_keyboard(card)
+            || !matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_))
+            )
+        {
+            return Task::none();
+        }
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_card_if_outside(
+            self.card_container_id(card),
+            self.card_keyboard_focus(card),
+        )
+        .map(cosmic::Action::App)
+    }
+
+    /// The keyboard after the pointer moved into `card` and focused it. It
+    /// comes from another pane or from nowhere; a field outside the strip,
+    /// such as sidebar search, keeps what is being typed into it.
+    pub(super) fn focus_pane_keyboard_after_entry(&mut self, card: CardId) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        if !self.automation_pane_needs_open(card) {
+            return self.focus_pane_keyboard_unless_held_outside(card);
+        }
+        workspace_widget::focus_unless_held_outside(
+            self.workspace_scroll_id.clone(),
+            self.card_keyboard_focus(card),
+            Some(Message::HoverKeyboardHeldOutside(card)),
+            Some(Message::AutomationPaneHoverReady(card)),
+        )
+        .map(cosmic::Action::App)
+    }
+
+    /// The keyboard after the window is activated: the focused pane's own
+    /// control, unless some control kept focus while the window was away.
+    pub(super) fn focus_pane_keyboard_on_activation(&mut self) -> Task<Message> {
+        let Some(card) = self.workspace.focused() else {
+            return Task::none();
+        };
+        if !self.card_holds_keyboard(card) || self.automation_pane_needs_open(card) {
+            return Task::none();
+        }
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+    }
+
+    /// Pays a debt [`Self::focus_pane_keyboard`] recorded once the chat's
+    /// input is drawn. The pane's title held the keyboard in its place, so a
+    /// control the person chose meanwhile keeps it. A debt for a pane that is
+    /// no longer focused lapses.
+    pub(super) fn settle_owed_keyboard(&mut self) -> Task<Message> {
+        let Some(card) = self.input_focus.keyboard_owed else {
+            return Task::none();
+        };
+        if self.workspace.focused() != Some(card) || !self.is_chat_card(card) {
+            self.input_focus.keyboard_owed = None;
+            return Task::none();
+        }
+        if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        self.input_focus.keyboard_owed = None;
+        workspace_widget::focus_after_loading(
+            self.card_header_widget_id(card),
+            self.card_keyboard_focus(card),
+        )
+        .map(cosmic::Action::App)
+    }
+
+    /// Typing in the pane the pointer focused chooses it: from then on it is
+    /// where a new pane opens, and its update is read. A shortcut, or a
+    /// modifier pressed on its way to one, chooses nothing. Returns whether
+    /// this key chose the pane.
+    pub(super) fn note_typing(&mut self, event: &keyboard::Event) -> bool {
+        let keyboard::Event::KeyPressed { key, .. } = event else {
+            return false;
+        };
+        if self.input_focus.hover_focus.is_none()
+            || self.workspace_inputs_blocked()
+            || matches!(
+                key,
+                keyboard::Key::Named(
+                    keyboard::key::Named::Shift
+                        | keyboard::key::Named::Control
+                        | keyboard::key::Named::Alt
+                        | keyboard::key::Named::Super
+                        | keyboard::key::Named::Meta
+                        | keyboard::key::Named::Hyper
+                        | keyboard::key::Named::AltGraph
+                )
+            )
+            || self.offered_global_shortcut(event).is_some()
+        {
+            return false;
+        }
+        let chosen = self.input_focus.hover_focus.is_some_and(|hover| {
+            !hover.keyboard_outside && self.workspace.focused() == Some(hover.card)
+        });
+        if chosen {
+            self.input_focus.hover_focus = None;
+        }
+        chosen
+    }
+
+    /// Records whether a pane event's focus was chosen. The pointer entering
+    /// a pane focuses it without choosing it, keeping the pane chosen before;
+    /// a press in a pane chooses it.
+    pub(super) fn note_viewport_focus(
+        &mut self,
+        event: WorkspaceViewportEvent,
+        previous: Option<CardId>,
+    ) {
+        match event {
+            WorkspaceViewportEvent::PointerEntered(card)
+                if self.workspace.focused() == Some(card) && previous != Some(card) =>
+            {
+                let (explicit, remembered) = match self.input_focus.hover_focus {
+                    Some(hover) if Some(hover.card) == previous => (
+                        hover.explicit,
+                        if hover.rested {
+                            previous
+                        } else {
+                            hover.remembered
+                        },
+                    ),
+                    _ => (previous, previous),
+                };
+                // Coming back to the pane last chosen leaves it chosen.
+                self.input_focus.hover_focus = (explicit != Some(card)).then_some(HoverFocus {
+                    card,
+                    explicit,
+                    keyboard_outside: false,
+                    rested: false,
+                    remembered,
+                });
+            }
+            WorkspaceViewportEvent::PointerFocused { .. } => self.input_focus.hover_focus = None,
+            // Parking the pointer on a pane while typing elsewhere, such
+            // as in sidebar search, is not stopping there to read it.
+            WorkspaceViewportEvent::PointerRested(card) => {
+                let focused = self.workspace.focused();
+                if let Some(hover) = &mut self.input_focus.hover_focus
+                    && hover.card == card
+                    && focused == Some(card)
+                    && !hover.keyboard_outside
+                {
+                    hover.rested = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `card` holds the focus only because the pointer passed over
+    /// it. Such a pane is neither where a new pane opens nor read.
+    pub(super) fn hover_focused(&self, card: CardId) -> bool {
+        self.input_focus
+            .hover_focus
+            .is_some_and(|hover| hover.card == card)
+    }
+
+    /// The pane whose rest would change what is remembered: the one holding
+    /// focus only because the pointer entered it, while the keyboard is in
+    /// it and it has not been rested on yet.
+    pub(super) fn rest_wanted(&self) -> Option<CardId> {
+        self.input_focus
+            .hover_focus
+            .filter(|hover| {
+                !hover.rested
+                    && !hover.keyboard_outside
+                    && self.workspace.focused() == Some(hover.card)
+            })
+            .map(|hover| hover.card)
+    }
+
+    /// The pane a new pane opens after when nothing more specific opened it:
+    /// the pane last clicked, typed in or focused by a command, never one
+    /// the pointer only passed over.
+    pub(super) fn placement_anchor(&self) -> Option<CardId> {
+        let focused = self.workspace.focused();
+        match self.input_focus.hover_focus {
+            Some(hover) if Some(hover.card) == focused => hover.explicit,
+            _ => focused,
+        }
+    }
+
+    /// The pane to come back to in the strip shown now: the one last
+    /// clicked, typed in, focused by a command or rested on. A pane the
+    /// pointer only crossed, such as on its way to the sidebar, is not where
+    /// the person was. The focused pane stands in for a chosen one that is
+    /// closing or has been scrolled out of sight, provided the window still
+    /// holds it open. The strip can retain focus on a pane already closed
+    /// in the durable state.
+    pub(super) fn remembered_focus(&self) -> Option<CardId> {
+        let focused = self.workspace.focused();
+        let is_open = |&card: &CardId| {
+            self.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        };
+        self.input_focus
+            .hover_focus
+            .filter(|hover| Some(hover.card) == focused && !hover.rested)
+            .and_then(|hover| hover.remembered)
+            .filter(|&card| {
+                self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && !self.closes_out_of_sight(card)
+            })
+            .filter(is_open)
+            .or_else(|| focused.filter(is_open))
+    }
+
+    /// Answers a key, with the projection its answer needs. A key that
+    /// does something projects everything, as the rest of `update` does:
+    /// what it did may move the focus, close a surface or change what any
+    /// part of the workspace shows, and nothing after it is relied on to
+    /// project that. Only an answer that changed nothing a projection
+    /// reads projects nothing: a key nothing took, a key a dialog's or the
+    /// palette's own field answers, a step with nowhere to go. Typing
+    /// reaches those at input rate.
+    pub(super) fn key_event(
+        &mut self,
+        event: keyboard::Event,
+        captured: bool,
+    ) -> (Task<Message>, Projection) {
+        self.input_focus.held_key.note(&event);
+        // The palette's search field marks the Enter it answers just before
+        // that press arrives here; whatever answers the press spends the
+        // mark, so no later Enter, such as a focused row's, inherits it.
+        let palette_field_entered = matches!(
+            event,
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                ..
+            }
+        ) && self.palette.take_query_entered();
+        // A surface answered this Escape before the window saw it: running
+        // the chain too would answer it twice, such as by closing the menu
+        // whose question an account popover withdrew, or the Files dialog
+        // the image viewer just closed back to.
+        if std::mem::take(&mut self.input_focus.escape_answered) && is_escape_press(&event) {
+            return (Task::none(), Projection::Unchanged);
+        }
+        // An open page menu has every key until it closes.
+        #[cfg(target_os = "linux")]
+        if let Some(task) = self.browser_menu_key(&event) {
+            return (task, Projection::Unchanged);
+        }
+        // Text typed into the palette or a rename before its surface has the
+        // keyboard goes into its field.
+        #[cfg(target_os = "linux")]
+        if let Some(task) = self.window_overlay_type_ahead(&event) {
+            return (task, Projection::Full);
+        }
+        if let Some(task) = self.automation_approval_key(&event, captured) {
+            return (task, Projection::Full);
+        }
+        #[cfg(target_os = "linux")]
+        if is_escape_press(&event) && self.browser_import_on_top() {
+            return (
+                self.update_browser_import(self.browser_import.escape_action()),
+                Projection::Full,
+            );
+        }
+        if let Some(task) = self.session_recovery_key_event(&event, captured) {
+            return (task, Projection::Full);
+        }
+        if let Some(task) = self.daemon_health_key_event(&event, captured) {
+            return (task, Projection::Full);
+        }
+        if let keyboard::Event::ModifiersChanged(modifiers) = &event {
+            self.keyboard_modifiers = *modifiers;
+        }
+        if self.note_typing(&event) {
+            let read = self.acknowledge_active_pane();
+            let (task, _) = self.answer_key(event, captured, palette_field_entered);
+            return (Task::batch([read, task]), Projection::Full);
+        }
+        self.answer_key(event, captured, palette_field_entered)
+    }
+
+    /// Answers a key that no dialog took first; see [`Self::key_event`].
+    /// `palette_field_entered` when the widget that captured it was the
+    /// palette's search field, which leaves Enter to the palette.
+    pub(super) fn answer_key(
+        &mut self,
+        event: keyboard::Event,
+        captured: bool,
+        palette_field_entered: bool,
+    ) -> (Task<Message>, Projection) {
+        // Letting go of a dictation shortcut held down ends push-to-talk,
+        // whatever has the keyboard now.
+        if let keyboard::Event::KeyReleased { physical_key, .. } = &event
+            && let Some(task) = self.dictation_key_released(*physical_key)
+        {
+            return (task, Projection::Full);
+        }
+        // The viewer dialog, a modal, takes every key. Its own Escape and an
+        // open context menu's are answered in `Gallery::dialog_view`.
+        if self.chat_ui.image_dialog.is_some() {
+            return self
+                .image_key(chat_ui::images::ViewerHost::Dialog, &event)
+                .unwrap_or((Task::none(), Projection::Unchanged));
+        }
+        if !captured
+            && !self.workspace_inputs_blocked()
+            && workspace_widget::global_shortcut(
+                &event,
+                &self.settings.keyboard_shortcuts,
+                self.focused_pane(),
+            )
+            .is_none()
+            && let keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = &event
+            && settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
+            && modifiers.shift()
+            && crate::interaction::latin_key(key, *physical_key) == Some('s')
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+        {
+            let stage = runtime.selected_staging_selection(true).is_some();
+            if stage || runtime.selected_staging_selection(false).is_some() {
+                return (
+                    self.dispatch(Message::Repository(RepositoryAction::StageSelected {
+                        card,
+                        stage,
+                    })),
+                    Projection::Full,
+                );
+            }
+        }
+        if crate::tab_history::released(&event) {
+            self.tab_history.finish(self.workspace.focused());
+        }
+        if crate::tab_history::modifiers_released(&event, self.workspace_cycle_modifiers)
+            && let Some(since) = self.chrome_ui.workspace_preview_since
+        {
+            // A window losing focus is told its modifiers are released
+            // just before it is told about the focus. Deciding one
+            // message later lets that cancel instead of commit.
+            self.workspace_cycle_modifiers = keyboard::Modifiers::empty();
+            return (
+                cosmic::task::message(Message::WorkspaceSwitcherReleased(since)),
+                Projection::Full,
+            );
+        }
+        // Modal key capture must not swallow the modifier release
+        // that commits an already active navigation cycle.
+        if let Some(answer) =
+            self.palette_key_event_captured(&event, captured && !palette_field_entered)
+        {
+            return answer;
+        }
+        if self.chrome_ui.workspace_preview.is_some() {
+            return (self.workspace_switcher_key(&event), Projection::Full);
+        }
+        if !self.workspace_inputs_blocked()
+            && !self.focused_repository_is_saving()
+            && let Some(backwards) = crate::tab_history::step_direction(&event)
+        {
+            // A pane hidden while it closes is not a place to step to.
+            let available: Vec<_> = self.workspace.shown().collect();
+            self.tab_history.retain(|id| {
+                self.durable
+                    .cards
+                    .iter()
+                    .any(|card| card.id == id && card.existence.is_open())
+            });
+            if let Some(id) = self
+                .tab_history
+                .step(&available, self.workspace.focused(), backwards)
+                && let Ok(update) = self.workspace.focus(id)
+            {
+                return (
+                    self.apply_viewport(update, true, DurableChange::None),
+                    Projection::Full,
+                );
+            }
+            // No other pane to step to: only the history's cycle changed.
+            return (Task::none(), Projection::Unchanged);
+        }
+        if let Some(answer) = self.chrome_key_event(&event) {
+            return answer;
+        }
+        if is_escape_press(&event)
+            && let Some(dismiss) = self.account_question_escape(captured)
+        {
+            return (self.dispatch(dismiss), Projection::Full);
+        }
+        if let Some(task) = self.account_key_event(&event) {
+            return (task, Projection::Full);
+        }
+        // A widget that consumed Escape has already answered it - a
+        // focused terminal clearing its selection, for one. Running the
+        // chain anyway would close the inspector behind it in the same
+        // keystroke. Global shortcuts below are deliberately exempt:
+        // `WorkspaceSurface` captures those chords itself, before any
+        // child sees them, and relies on this message to act on them.
+        // Modal dismissal follows `ModalLayer::ALL` mount precedence via
+        // `dismiss_top_modal_on_escape` so what is painted on top is always
+        // what answers Escape.
+        if is_escape_press(&event)
+            && let Some(answer) = self.dismiss_top_modal_on_escape(captured)
+        {
+            return answer;
+        }
+        if self.form_dialog_on_top()
+            && let Some(task) = self.resume_key_event(&event)
+        {
+            return (task, Projection::Full);
+        }
+        // The pickers answer Escape on their own surfaces, back where they
+        // opened from; this answers it while a surface is not drawn. The
+        // composer's menus return to the composer.
+        if is_escape_press(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && let Some(opener) = runtime.open_picker_opener()
+        {
+            let target = runtime.target;
+            return (
+                self.handle_chat_ui(chat_ui::Action::DismissPicker(target, opener)),
+                Projection::Full,
+            );
+        }
+        if is_escape_press(&event)
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| !self.pane_content_inputs_blocked(card))
+            && self.dismiss_chat_picker()
+        {
+            return (
+                self.workspace.focused().map_or_else(Task::none, |card| {
+                    iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                        .map(cosmic::Action::App)
+                }),
+                Projection::Full,
+            );
+        }
+        if is_escape_press(&event) && !captured && !self.modal_is_open() {
+            // Ahead of the inspector and the sidebar because the find
+            // bar is the innermost thing the user is looking at, and
+            // behind any open modal layer above.
+            if let Some(card) = self.focused_repository_card_with_find() {
+                return (
+                    self.dispatch(Message::Repository(RepositoryAction::CloseFind { card })),
+                    Projection::Full,
+                );
+            }
+            if self.sidebar_state.controls_expanded() {
+                return (
+                    self.dispatch(Message::Sidebar(SidebarAction::ToggleControls)),
+                    Projection::Full,
+                );
+            }
+            // An inspector covering a narrow pane's content closes
+            // like the other surfaces over it.
+            if let Some(card) = self.workspace.focused()
+                && self.pane_inspectors.is_open(card)
+                && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
+            {
+                return (self.close_pane_inspector_overlay(card), Projection::Full);
+            }
+            // Last, behind everything drawn in front of the pane.
+            if let Some(dismiss) = self.pane_escape() {
+                return (self.dispatch(dismiss), Projection::Full);
+            }
+        }
+        if let Some(backwards) = is_tab_press(&event)
+            && self.dialogs.dirty_repository_close.is_some()
+        {
+            return (self.cycle_dirty_close_focus(backwards), Projection::Full);
+        }
+        // A chord typed at a dialog is not the workspace's to act on:
+        // the close chord must not close the card behind the dialog.
+        // The dialog is an overlay, so it has already seen the
+        // keystroke by the time this runs, and what it does with one
+        // is its own affair.
+        if self.workspace_inputs_blocked() {
+            // The dialog's own fields answer what is typed at it, as their own
+            // messages: this changed nothing.
+            return (Task::none(), Projection::Unchanged);
+        }
+        if let Some(task) = self.chat_picker_key(&event) {
+            return (task, Projection::Full);
+        }
+        // Behind every popup, question and overlay in front of the pane.
+        if let Some(answer) = self.pane_image_key(&event, captured) {
+            return answer;
+        }
+        // Behind an image open over it, a subagent's transcript goes back to
+        // the conversation's.
+        if let Some(answer) = self.pane_subagent_key(&event, captured) {
+            return answer;
+        }
+        if let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && self
+                .terminal_ui
+                .find
+                .get(&card)
+                .is_some_and(|find| find.open)
+            && let keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                ..
+            } = &event
+            && *key == keyboard::key::Named::Escape
+            && !captured
+        {
+            return (
+                self.handle_terminal_find(terminal_ui::Action::Close(card)),
+                Projection::Full,
+            );
+        }
+        // The focused Find field also captures F3. Consult the binding so
+        // the workspace keeps both the initial press and repeats of its chord.
+        if let Some(card) = self.focused_repository_card_with_find()
+            && let Some(action) = editor_assistance::find_next_key_action(card, &event)
+            && !workspace_widget::is_global_shortcut_press(
+                &event,
+                &self.settings.keyboard_shortcuts,
+                self.focused_pane(),
+            )
+        {
+            return (self.dispatch(Message::Repository(action)), Projection::Full);
+        }
+        #[cfg(target_os = "linux")]
+        if !captured
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))
+            && let Some(message) = browser_shortcut(card, &event)
+        {
+            return (self.dispatch(message), Projection::Full);
+        }
+        if !captured && let Some(task) = self.chat_scroll_key(&event) {
+            return (task, Projection::Full);
+        }
+        // The candidates list walks with j and k and opens with Enter; a
+        // page goes back with Escape and writes feedback with c.
+        if !captured
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.work_ui.shows_candidates()
+            && let Some(action) = self.candidates_ui.key(&event)
+        {
+            return (self.update_candidates_ui(action), Projection::Full);
+        }
+        if is_save_press(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)))
+        {
+            return (
+                self.dispatch(Message::Repository(RepositoryAction::Save {
+                    card,
+                    overwrite: false,
+                })),
+                Projection::Full,
+            );
+        }
+        let focused = self.focused_pane();
+        match self
+            .offered_global_shortcut(&event)
+            .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
+        {
+            Some(workspace_widget::GlobalShortcut::Dictate) => {
+                let held = match event {
+                    keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
+                    _ => None,
+                };
+                let task = if self.dialogs.pull_request.is_some() {
+                    self.pull_request_dictation_toggle(held)
+                } else if self.workspace_inputs_blocked() {
+                    Task::none()
+                } else {
+                    self.dictate_focused(held)
+                };
+                (task, Projection::Full)
+            }
+            Some(
+                command @ (workspace_widget::GlobalShortcut::CommandPalette
+                | workspace_widget::GlobalShortcut::RunSavedCommand),
+            ) => {
+                let modifiers = match event {
+                    keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
+                    _ => keyboard::Modifiers::empty(),
+                };
+                let projection = self.palette_projection();
+                (self.run_workspace_command(command, modifiers), projection)
+            }
+            Some(command) => {
+                let modifiers = match event {
+                    keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
+                    _ => keyboard::Modifiers::empty(),
+                };
+                (
+                    self.run_workspace_command(command, modifiers),
+                    Projection::Full,
+                )
+            }
+            None => match (!captured)
+                .then(|| self.type_into_chat_input(&event))
+                .flatten()
+            {
+                Some(typed) => (typed, Projection::Full),
+                // Nothing answered the key: a key a text field took,
+                // a release or a modifier change. What it changed on
+                // the way here, the held modifiers, the tab history's
+                // cycle and a copy's intent, is read by no projection.
+                // Typing comes this way at input rate.
+                None => (Task::none(), Projection::Unchanged),
+            },
+        }
+    }
+
+    /// Text typed while a chat pane is focused but nothing took the key -
+    /// its transcript, a button or nothing at all holding the keyboard -
+    /// goes into its message input at the caret, which then keeps the
+    /// keyboard. Chords stay with whatever they belong to, such as copying a
+    /// transcript selection. `None` when the key typed nothing, and so
+    /// changed nothing.
+    pub(super) fn type_into_chat_input(
+        &mut self,
+        event: &keyboard::Event,
+    ) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if modifiers.control()
+            || modifiers.alt()
+            || modifiers.logo()
+            || text.is_empty()
+            || text.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let card = self.workspace.focused()?;
+        if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
+            return None;
+        }
+        // An open picker's search field stands in for the input, and is
+        // where the keyboard already belongs.
+        let target = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.focus_control() == "chat-composer" => {
+                runtime.target
+            }
+            _ => return None,
+        };
+        let mut tasks: Vec<Task<Message>> = text
+            .chars()
+            .map(|character| {
+                self.handle_chat_ui(chat_ui::Action::Composer(
+                    target,
+                    iced::widget::text_editor::Action::Edit(
+                        iced::widget::text_editor::Edit::Insert(character),
+                    ),
+                ))
+            })
+            .collect();
+        self.input_focus.keyboard_owed = None;
+        tasks.push(
+            iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                .map(cosmic::Action::App),
+        );
+        Some(Task::batch(tasks))
+    }
+
+    pub(super) fn card_container_id(&self, card: CardId) -> widget::Id {
+        self.card_chrome.get(&card).map_or_else(
+            || workspace_widget::card_widget_id(card),
+            |chrome| chrome.container_id.clone(),
+        )
+    }
+
+    /// Where keyboard focus for `card` lands.
+    pub(super) fn card_keyboard_focus(&self, card: CardId) -> widget::Id {
+        if self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay) {
+            return card_control_id(card, "inspector.toggle");
+        }
+        match self.cards.get(&card) {
+            Some(CardRuntime::Terminal(_)) => self
+                .card_chrome
+                .get(&card)
+                .map(|chrome| chrome.focus_id.clone())
+                .unwrap_or_else(|| workspace_widget::card_focus_id(card)),
+            // Until its input is drawn the pane's title holds the keyboard
+            // in its place: a focus aimed at a control that is not in the
+            // tree blurs every widget instead. See `focus_pane_keyboard`.
+            // An image viewer over the transcript holds the pane's keyboard
+            // in the composer's place, so a press on the image or a return
+            // to the pane leaves the arrows browsing. What is typed still
+            // reaches the composer (`type_into_chat_input`).
+            Some(CardRuntime::Chat(runtime))
+                if self.chat_input_drawn(card)
+                    && runtime.image_viewer.is_some()
+                    && runtime.focus_control() == "chat-composer" =>
+            {
+                chat_ui::images::viewer_focus(card)
+            }
+            Some(CardRuntime::Chat(runtime)) if self.chat_input_drawn(card) => {
+                card_control_id(card, runtime.focus_control())
+            }
+            // A rendered preview takes the keyboard to page through it, as
+            // the buffer does to edit; either yields to an open find strip.
+            Some(CardRuntime::Repository(runtime)) => match runtime
+                .editor_focus_target(card)
+                .or_else(|| runtime.preview_focus_target(card))
+            {
+                Some(_) if runtime.find_is_open() => repository_widget::find_focus_id(card),
+                Some(target) => target,
+                None => self.card_header_widget_id(card),
+            },
+            // Arriving at settings means looking for one, so the keyboard
+            // lands in its search field.
+            Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
+            Some(CardRuntime::Accounts) => self
+                .account_ui
+                .link_home_input()
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
+            // An ended card without its final screen answers the keyboard
+            // with its primary action, which Enter then presses.
+            Some(CardRuntime::Completed) if self.ended_terminal(card).is_some() => {
+                card_control_id(card, "ended.relaunch")
+            }
+            _ => self.card_header_widget_id(card),
+        }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn state_tracks_escape_consumption_and_card_cleanup() {
+        let mut state = State::default();
+        let hovered = CardId::new();
+        let explicit = CardId::new();
+        state.keyboard_owed = Some(hovered);
+        state.escape_answered = true;
+        state.hover_focus = Some(HoverFocus {
+            card: hovered,
+            explicit: Some(explicit),
+            keyboard_outside: false,
+            rested: false,
+            remembered: None,
+        });
+
+        assert!(state.take_escape_answered());
+        assert!(!state.take_escape_answered());
+
+        state.clear_card_references(explicit);
+        assert_eq!(state.keyboard_owed, Some(hovered));
+        assert_eq!(
+            state.hover_focus.as_ref().and_then(|hover| hover.explicit),
+            None
+        );
+
+        state.clear_card_references(hovered);
+        assert_eq!(state.keyboard_owed, None);
+        assert!(state.hover_focus.is_none());
+    }
+}

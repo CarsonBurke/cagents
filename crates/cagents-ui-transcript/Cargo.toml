@@ -18,7 +18,7 @@ workspace = true
 # neither the application's state nor its messages, so they build beneath
 # the application (`cagents-ui`) and beside the kit: editing them, or running
 # their tests, compiles neither the application nor its test harness, and
-# editing the application does not recheck them. Never Ghostty or Servo.
+# editing the application does not recheck them. Never Ghostty or CEF.
 [features]
 default = []
 # Test helpers the application's tests also use.
@@ -58,6 +58,7 @@ unicase = "2.9"
 unicode-casefold = "0.2"
 unicode-linebreak = "0.1"
 unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 

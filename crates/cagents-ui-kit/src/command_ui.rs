@@ -10,11 +10,10 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::AccountChoice,
+    automation_ui::{AccountChoice, PendingRequests, Section},
     commands::{
-        Accepts, Accounts, Change, Command, CreatedBy, Definition, Proposal, ProposalState,
-        ProposalSummary, Request, Response, RoutingDecision, RoutingReason, RunSummary, Session,
-        Summary, Variant,
+        Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
+        Response, RoutingDecision, RoutingReason, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS},
@@ -41,13 +40,6 @@ const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Issue),
 ];
 
-/// The other views of the pane, which the application shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leave {
-    Automations,
-    RunHistory,
-}
-
 /// How far the window's copy of the command list has been read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Catalog {
@@ -66,7 +58,8 @@ pub enum Field {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Leave(Leave),
+    /// Shows another of the pane's views, which the application draws.
+    Show(Section),
     /// Returns to the list, closing what is open beside it.
     Browse,
     Reload,
@@ -99,8 +92,6 @@ pub enum Action {
     Remove,
     ConfirmRemove,
     CancelRemove,
-    Approve,
-    Decline,
     Received {
         sequence: u64,
         result: std::sync::Arc<Result<Response, String>>,
@@ -122,9 +113,15 @@ pub enum Effect {
     /// Runs the command, as read, through the palette, which asks for what
     /// it needs.
     Run(Box<Command>),
-    Leave(Leave),
+    /// Shows another of the pane's views, which the application draws.
+    Show(Section),
     /// Reads the command list again after a failed read.
     Reload,
+    /// Opens the shared proposal approval dialog for a pending command request.
+    ReviewProposal {
+        id: Uuid,
+        revision: u64,
+    },
     Focus(widget::Id),
 }
 
@@ -132,17 +129,15 @@ pub enum Effect {
 enum Pending {
     Show,
     History,
-    Proposal,
     Save,
     Remove,
-    Resolve(bool),
 }
 
 impl Pending {
     /// A change the reader asked for, which holds the controls until it
     /// settles.
     fn changes(self) -> bool {
-        matches!(self, Self::Save | Self::Remove | Self::Resolve(_))
+        matches!(self, Self::Save | Self::Remove)
     }
 }
 
@@ -152,8 +147,6 @@ enum Open {
     Nothing,
     Reading(Uuid),
     Command(Box<Command>),
-    ReadingProposal(Uuid),
-    Proposal(Box<Proposal>),
 }
 
 #[derive(Debug, Default)]
@@ -408,6 +401,7 @@ pub struct State {
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
+    automation_requests: usize,
     open: Open,
     history: History,
     draft: Option<Draft>,
@@ -472,16 +466,11 @@ impl State {
         }
     }
 
-    /// The commands agents asked to save, still waiting.
-    pub fn set_proposals(&mut self, proposals: &[ProposalSummary]) {
+    /// The commands agents asked to save, still waiting, and how many
+    /// automation proposals are waiting so the shared view tabs stay in sync.
+    pub fn set_proposals(&mut self, proposals: &[ProposalSummary], automation_requests: usize) {
         self.proposals = proposals.to_vec();
-        if let Open::Proposal(open) = &self.open
-            && !proposals.iter().any(|proposal| proposal.id == open.id)
-            && self.pending.is_none_or(|(_, pending)| !pending.changes())
-        {
-            self.open = Open::Nothing;
-            self.notice = Some("That request was answered elsewhere.".into());
-        }
+        self.automation_requests = automation_requests;
     }
 
     /// The command whose page is open or being read, if one is.
@@ -586,11 +575,11 @@ impl State {
                 self.error = None;
             }
         }
-        if self.busy() && !action.background() && !matches!(action, Action::Leave(_)) {
+        if self.busy() && !action.background() && !matches!(action, Action::Show(_)) {
             return None;
         }
         match action {
-            Action::Leave(leave) => Some(Effect::Leave(leave)),
+            Action::Show(section) => Some(Effect::Show(section)),
             Action::Reload => Some(Effect::Reload),
             Action::Browse => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -613,13 +602,11 @@ impl State {
                 self.request(Pending::Show, Request::Show { id })
             }
             Action::SelectProposal(id) => {
-                if let Some(ask) = self.ask_before_leaving(&action) {
-                    return ask;
-                }
-                self.draft = None;
-                self.removing = false;
-                self.open = Open::ReadingProposal(id);
-                self.request(Pending::Proposal, Request::Proposal { id })
+                let proposal = self.proposals.iter().find(|proposal| proposal.id == id)?;
+                Some(Effect::ReviewProposal {
+                    id: proposal.id,
+                    revision: proposal.revision,
+                })
             }
             Action::New => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -708,18 +695,6 @@ impl State {
                     revision: command.revision,
                 };
                 self.request(Pending::Remove, request)
-            }
-            Action::Approve | Action::Decline => {
-                let Open::Proposal(proposal) = &self.open else {
-                    return None;
-                };
-                let approved = matches!(action, Action::Approve);
-                let request = Request::ResolveProposal {
-                    id: proposal.id,
-                    revision: proposal.revision,
-                    approved,
-                };
-                self.request(Pending::Resolve(approved), request)
             }
             Action::ToggleInstructions => {
                 self.show_instructions = !self.show_instructions;
@@ -826,10 +801,6 @@ impl State {
                         self.open = Open::Nothing;
                         self.error = Some(message);
                     }
-                    Pending::Proposal => {
-                        self.open = Open::Nothing;
-                        self.error = Some(message);
-                    }
                     Pending::History => self.history = History::Failed(message),
                     _ => self.error = Some(message),
                 }
@@ -839,8 +810,8 @@ impl State {
             Err(error) => {
                 match pending {
                     Pending::History => self.history = History::Failed(error.clone()),
-                    Pending::Show | Pending::Proposal => {
-                        if matches!(self.open, Open::Reading(_) | Open::ReadingProposal(_)) {
+                    Pending::Show => {
+                        if matches!(self.open, Open::Reading(_)) {
                             self.open = Open::Nothing;
                         }
                         self.error = Some(error.clone());
@@ -869,10 +840,6 @@ impl State {
             }
             (Pending::History, Response::History(runs)) => {
                 self.history = History::Read(runs.clone());
-                None
-            }
-            (Pending::Proposal, Response::Proposal(proposal)) => {
-                self.open = Open::Proposal(proposal.clone());
                 None
             }
             (Pending::Save, Response::Command(command)) => {
@@ -912,23 +879,6 @@ impl State {
                 self.open = Open::Nothing;
                 self.notice = Some("Command removed. Its past runs keep their history.".into());
                 None
-            }
-            (Pending::Resolve(approved), Response::Proposal(proposal)) => {
-                self.proposals
-                    .retain(|candidate| candidate.id != proposal.id);
-                match &proposal.state {
-                    ProposalState::Approved { command, .. } if approved => {
-                        self.notice = Some("Approved and saved.".into());
-                        self.open = Open::Reading(*command);
-                        self.history = History::Unread;
-                        self.request(Pending::Show, Request::Show { id: *command })
-                    }
-                    _ => {
-                        self.open = Open::Nothing;
-                        self.notice = Some("Request declined.".into());
-                        None
-                    }
-                }
             }
             _ => {
                 self.error = Some("The daemon answered with something unexpected.".into());
@@ -1001,6 +951,41 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
         ),
         RoutingReason::MissingUsage { .. } => "no usage reported yet to compare".into(),
         RoutingReason::UserOverride => "chosen for this run".into(),
+        RoutingReason::Capacity {
+            remaining_basis_points,
+            committed_basis_points,
+            risk_basis_points,
+            risk_window,
+            safe,
+            ..
+        } => {
+            let percent = |basis_points: &u16| (basis_points + 50) / 100;
+            let mut reason = if *safe {
+                format!(
+                    "most allowance likely to go unused: {}% left",
+                    percent(remaining_basis_points)
+                )
+            } else {
+                format!(
+                    "every account may run out; this one stalls the least work: {}% left",
+                    percent(remaining_basis_points)
+                )
+            };
+            if *committed_basis_points >= 50 {
+                reason.push_str(&format!(
+                    ", about {}% expected for work in progress",
+                    percent(committed_basis_points)
+                ));
+            }
+            if !*safe {
+                reason.push_str(&format!(
+                    ", {}% likely to run out before {} resets",
+                    percent(risk_basis_points),
+                    risk_window.allowance()
+                ));
+            }
+            reason
+        }
     }
 }
 
@@ -1100,45 +1085,19 @@ impl State {
         widget::responsive(|size| self.view_layout(size)).into()
     }
 
+    /// The pane's view switcher, with Commands selected. Leaving for another
+    /// view stays available while a request is in flight.
     fn view_tabs(&self) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
-        let count = self.proposals.len();
-        vec![
-            crate::ui_controls::ViewTab {
-                label: "Automations".into(),
-                description: "Show automations".into(),
-                count: None,
-                selected: false,
-                id: None,
-                on_press: Some(Action::Leave(Leave::Automations)),
+        crate::automation_ui::section_tabs(
+            Section::Commands,
+            PendingRequests {
+                automations: self.automation_requests,
+                commands: self.proposals.len(),
             },
-            crate::ui_controls::ViewTab {
-                label: "Run history".into(),
-                description: "Show every automation run".into(),
-                count: None,
-                selected: false,
-                id: None,
-                on_press: Some(Action::Leave(Leave::RunHistory)),
-            },
-            crate::ui_controls::ViewTab {
-                label: "Commands".into(),
-                description: if self.is_open() {
-                    "Back to commands".into()
-                } else if count > 0 {
-                    format!("Commands, {count} waiting for approval").into()
-                } else {
-                    "Saved commands".into()
-                },
-                count: (count > 0).then(|| {
-                    (
-                        count.to_string().into(),
-                        crate::ui_controls::CountTone::Warning,
-                    )
-                }),
-                selected: true,
-                id: None,
-                on_press: self.is_open().then_some(Action::Browse),
-            },
-        ]
+            self.is_open().then_some(Action::Browse),
+            false,
+            Action::Show,
+        )
     }
 
     fn is_open(&self) -> bool {
@@ -1158,21 +1117,21 @@ impl State {
                 .on_press_maybe(new)
                 .into()
         };
-        let mut row = widget::row::with_capacity(3)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .height(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE))
-            .push(crate::ui_controls::nested_view_tabs(
-                self.view_tabs(),
-                compact,
-            ));
+        // Tabs that need the room keep it: the controls move beneath.
+        let mut toolbar = crate::ui_controls::pane_toolbar(crate::ui_controls::nested_view_tabs(
+            self.view_tabs(),
+            compact,
+        ))
+        .spacing(space::S)
+        .line_spacing(space::XS)
+        .line_height(crate::design::PRIMARY_CONTROL_SIZE);
         if busy {
-            row = row.push(crate::ui_controls::activity_spinner(
+            toolbar = toolbar.push(crate::ui_controls::activity_spinner(
                 14.0,
                 crate::design::muted_color,
             ));
         }
-        widget::container(row.push(button))
+        widget::container(toolbar.push(button))
             .padding([space::S, space::L])
             .width(Length::Fill)
             .into()
@@ -1227,8 +1186,6 @@ impl State {
                 ]),
             );
             for proposal in &self.proposals {
-                let selected = matches!(&self.open, Open::Proposal(open) if open.id == proposal.id)
-                    || matches!(&self.open, Open::ReadingProposal(id) if *id == proposal.id);
                 let detail = match proposal.change {
                     Change::Create => "An agent asked to save this command".to_owned(),
                     Change::Edit { command, .. } => {
@@ -1241,7 +1198,7 @@ impl State {
                 column = column.push(row_button(
                     proposal.name.clone(),
                     detail,
-                    selected,
+                    false,
                     Action::SelectProposal(proposal.id),
                     !busy,
                 ));
@@ -1327,11 +1284,8 @@ impl State {
                     "Choose a command to see how it runs."
                 })
                 .into(),
-                Open::Reading(_) | Open::ReadingProposal(_) => {
-                    crate::design::caption("Loading…").into()
-                }
+                Open::Reading(_) => crate::design::caption("Loading…").into(),
                 Open::Command(command) => self.command_view(command, width),
-                Open::Proposal(proposal) => self.proposal_view(proposal),
             }
         };
         let mut page = column.push(content);
@@ -1556,52 +1510,6 @@ impl State {
             .into(),
         };
         fact("Recent runs", rows)
-    }
-
-    fn proposal_view<'a>(&'a self, proposal: &'a Proposal) -> Element<'a, Action> {
-        let busy = self.busy();
-        let definition = &proposal.definition;
-        let asked = match proposal.change {
-            Change::Create => "An agent asked to save this command.".to_owned(),
-            Change::Edit { command, .. } => match self.rows.iter().find(|row| row.id == command) {
-                Some(row) => format!("An agent asked to change {} to this.", row.name),
-                None => "An agent asked to change a command that is gone.".to_owned(),
-            },
-        };
-        let mut column = widget::column::with_capacity(8).spacing(space::L);
-        let mut heading = vec![
-            crate::design::title(&definition.name).into(),
-            crate::design::body(asked).into(),
-        ];
-        if !definition.description.is_empty() {
-            heading.push(crate::design::caption(&definition.description).into());
-        }
-        if proposal.requested.variants != definition.variants {
-            heading.push(
-                crate::design::caption(
-                    "Its permissions are limited to what the agent that asked may do.",
-                )
-                .class(cosmic::theme::Text::Custom(crate::design::warning_text))
-                .into(),
-            );
-        }
-        column = column
-            .push(widget::column::with_children(heading).spacing(space::XS))
-            .push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::button::primary("Approve and save")
-                        .on_press_maybe((!busy).then_some(Action::Approve))
-                        .into(),
-                    crate::ui_controls::button::secondary("Decline")
-                        .on_press_maybe((!busy).then_some(Action::Decline))
-                        .into(),
-                ])
-                .spacing(space::S)
-                .wrap(),
-            )
-            .push(self.definition_facts(definition))
-            .push(fact("Instructions", instructions(&definition.prompt)));
-        column.into()
     }
 
     fn draft_view<'a>(&'a self, draft: &'a Draft, width: f32) -> Element<'a, Action> {

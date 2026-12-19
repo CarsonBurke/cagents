@@ -15,13 +15,15 @@ The app also uses an accessibility-preserving copy of Iced Responsive in
 crates/cagents-ui/src/ui_controls/responsive.rs and forwards transcript wrapper nodes. Remove
 these backports when the pinned dependency provides equivalent behavior.
 
-The hot-patch callback also wakes the native event loop after queuing its existing
-reload action. The callback runs outside the normal proxy worker, whose wake-up
-would otherwise be bypassed, leaving an idle window unchanged until another
-native event arrives. This change is confined to `debug::on_hotpatch`; ordinary
-proxy traffic retains the pinned implementation. The callback is inactive when
-Iced's hot feature is disabled. Remove this backport when the pinned dependency
-provides the equivalent wake-up.
+`Proxy::send_action` wakes the native event loop (`EventLoopProxy::wake_up`)
+after queuing a direct `UserEvent`. Callers outside the backpressured proxy
+worker — `Shell::request_redraw` and `Shell::invalidate_layout` (used by
+`iced_wgpu`'s background raster-image upload worker once an image over 2 MiB
+finishes uploading), `Proxy::send`, and `debug::on_hotpatch` — otherwise left
+queued actions unread while the event loop slept in `ControlFlow::Wait` until
+an unrelated native event arrived (#3518). The `proxy_wakeup` contract in
+`cagents-iced-contracts` covers this. Remove this backport when the pinned
+dependency wakes the event loop from `Proxy::send_action`.
 
 The pinned window_clipboard revision returns no raw MIME data on X11. The
 clipboard bridge therefore uses its existing public X11 Context for bounded
@@ -219,3 +221,99 @@ the reader saw an opaque near-black backdrop. A popup's state is now marked
 as an overlay, and `State::background_color` returns transparent for it;
 the toplevel keeps the application's style. Remove this backport when the
 pinned dependency styles surfaces separately.
+
+The pinned shell drew and presented a window that the platform reported as
+occluded: minimized, fully covered, or on another desktop or space. On macOS
+and X11, where no frame callback throttles such a window, an activity spinner
+kept presenting frames nobody could see, every streamed update drew and
+presented the whole window. Once a window has presented, it now skips its
+frames while occluded or hidden and lets its animations and timed redraws
+lapse rather than waking the event loop; when it goes from occluded or hidden
+to visible it draws in full, and its widgets renew their requests. Program
+updates and window-state synchronization (such as OS window titles) still run
+while a window is occluded or hidden, while rebuilding its `UserInterface`
+(`program.view`, `UserInterface::build`, and drag-destination registration) is
+deferred by parking its `user_interface::Cache` until the window becomes
+visible again or receives an event, accessibility request, or `Action::Widget`
+operation (#8171). A window that has never presented draws and builds
+regardless, because first-frame observers such as the update probe wait for a
+present even when the app opens hidden, behind a locked screen or on another
+space.
+
+On X11, compositing window managers redirect even depth-24 windows offscreen
+and withhold `VisibilityNotify`, and `winit-x11` ignores `_NET_WM_STATE`
+property changes and `UnmapNotify`. `x11_visibility` lazily starts one
+event-driven `x11rb` watcher thread on the first X11 window, selects
+`PROPERTY_CHANGE | STRUCTURE_NOTIFY` on each watched window ID, blocks in
+`poll(2)` with zero timers or UI-thread X11 roundtrips, and reports
+`_NET_WM_STATE_HIDDEN` and unmapped transitions into `visibility::Visibility`
+(`set_hidden`). On Wayland, macOS, and Windows no watcher thread starts.
+`platform_specific::is_x11` records whether winit's active event loop
+connected to X11 so the application can create depth-24 opaque X11 windows
+(which receive `VisibilityNotify`) without disturbing Wayland's transparent
+surfaces. The rules are `visibility::Visibility` and
+`visibility::X11HiddenState`, covered by the `window_visibility` contract in
+`cagents-iced-contracts`. Remove this backport when the pinned dependency
+stops drawing occluded and X11-hidden windows.
+
+## Trackpad scroll deltas are logical (#7915)
+
+winit's macOS, Wayland and web backends report a precise (trackpad) scroll
+delta in physical pixels, scaled up from the platform's logical delta; its X11
+and Windows backends report only line deltas. The pinned shell passed the
+physical value through as iced's `ScrollDelta::Pixels`, which widgets treat as
+logical, like every position iced reports. On a 2x display, such as every
+Mac's built-in display, content scrolled twice as far as the fingers moved.
+`conversion::scroll_delta` now divides a pixel delta by the window's scale
+factor, the one pointer positions use; line deltas pass through unchanged.
+The SCTK popup and layer-surface path already reported the compositor's
+logical delta. Consumers that need device pixels, such as the embedded
+browser, multiply by their own scale factor. The `scroll_delta` contract in
+`cagents-iced-contracts` covers the conversion. Remove this backport when the
+pinned dependency converts pixel deltas to logical ones.
+
+## Animation frames follow the display
+
+An animation that asks for every frame requested its next redraw as soon as
+a frame was presented. Only Wayland's frame callbacks and the web's
+animation frames hold such a request until the display can show it. The application's surfaces do
+not wait for the display either: `vsync` is off, so wgpu presents with
+`AutoNoVsync`, and on macOS the `CAMetalLayer` has `displaySyncEnabled`
+off. Elsewhere the animation therefore ran as fast as the window could draw.
+An activity spinner on a 60 Hz MacBook display presented about 250 frames a
+second, and the UI and WindowServer each spent about half a core on frames
+the display never showed. X11 and Windows windows take the same path.
+
+`frame_pacing` now decides how a window's frames wait. Wayland and the web
+keep the immediate request. Everywhere else, including macOS, X11 and
+Windows, the window's `Pacer` admits at most one frame per refresh on a grid
+of the display's refresh intervals, plus one more for input and one more again for its answer.
+Every redraw a window asks for (animation frames, timed widget redraws,
+application updates such as streamed content, input and resizes) goes
+through `Window::request_frame`, so none presents between refreshes. A frame the
+pacer holds back is due at the next refresh on the grid. The window
+schedules it with its timed redraws and asks winit for it when it is due.
+Frames due on the grid keep its phase, so wake-up latency does not
+accumulate. A frame asked for an interval or more after the last one, the
+first after a pause or after a slow frame, starts at once and starts a new
+grid. Input is a key press, IME, click, scroll, gesture, drag, drop or resize.
+Hovering, moving the window and focus changes keep the display's pace. The
+first input in each refresh therefore still presents at the next refresh,
+beside at most one other frame; later input in the same refresh, such as a
+scroll reporting faster than the display, waits one refresh. For 100 ms
+after a key, IME text or a click is handled, frames asked for may also take
+the answer frame, until two have started: the input's own, and one for an
+answer that arrives later, such as a terminal's echo of a key or a key the
+application handles in its update. Animation frames never count; other
+frames asked for in that time do. Releasing a key is not input. The interval is looked up again when the window moves,
+changes scale, gains focus or becomes visible. Presentation is unchanged.
+
+The grid is kept by the clock, not by a `CADisplayLink`. With display sync
+off, WindowServer composites each present as it arrives, and the link's
+callbacks follow those composites rather than the display. On a 60 Hz
+MacBook they came 8 to 25 ms apart, so frames paced by the link kept about
+68 a second unevenly spaced. Turning display sync on instead made the next
+drawable's acquire block the UI thread for most of a refresh.
+`window::State::update` returns whether a theme change must redraw the
+window instead of asking winit directly. Remove this backport when the
+pinned dependency paces frames itself.

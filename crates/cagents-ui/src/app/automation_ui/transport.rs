@@ -45,7 +45,7 @@ impl Connection {
         self.client.automation(self.authority.clone(), request)
     }
 
-    pub(super) fn request_with_visibility(
+    pub(in crate::app) fn request_with_visibility(
         &mut self,
         request: Request,
     ) -> Result<Response, crate::control::ControlError> {
@@ -75,14 +75,6 @@ impl Connection {
         request: crate::commands::Request,
     ) -> Result<crate::commands::Response, crate::control::ControlError> {
         self.client.command(self.authority.clone(), request)
-    }
-
-    pub(in crate::app) fn permission_reviewer(
-        &mut self,
-        request: crate::permission_review::Request,
-    ) -> Result<crate::permission_review::Response, crate::control::ControlError> {
-        self.client
-            .permission_reviewer(self.authority.clone(), request)
     }
 
     /// Every live session the captured caller may list, with the lineage
@@ -126,6 +118,17 @@ impl Context {
         let scoped = self.is_scoped();
         self.connect(activity)?
             .request(request)
+            .map_err(|error| super::super::request_failure::message(error, activity, scoped))
+    }
+
+    pub(in crate::app) fn command(
+        self,
+        request: crate::commands::Request,
+    ) -> Result<crate::commands::Response, String> {
+        let activity = Activity::command(&request);
+        let scoped = self.is_scoped();
+        self.connect(activity)?
+            .command(request)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 

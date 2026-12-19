@@ -21,20 +21,26 @@ impl dropdown::menu::StyleSheet for Theme {
             border_color: Color::TRANSPARENT,
 
             hovered_text_color: cosmic.on_bg_color().into(),
-            // The row states come from the container the menu is drawn on,
-            // as a context menu's do: the primary container's hover was made
-            // for a different fill, so it was too strong on a light menu and
-            // barely showed on a dark one.
-            hovered_background: Background::Color(
-                cosmic.background(self.transparent).component.hover.into(),
-            ),
+            // The highlighted row, where a click or Enter lands, is the
+            // menu's hover state under the accent, as a menu row the pointer
+            // or keyboard is on is (see `menu_row_tint` in `button.rs`), so it
+            // differs from a neutral hover elsewhere in hue.
+            hovered_background: Background::Color(super::button::menu_row_tint(
+                self,
+                cosmic.background(self.transparent).component.hover,
+            )),
 
             selected_text_color: cosmic.accent_text_color().into(),
-            // A step past hover, so the item under the pointer never reads
-            // as the chosen one.
-            selected_background: Background::Color(
-                cosmic.background(self.transparent).component.selected.into(),
-            ),
+            // The current choice's fill: the single menu paints it only
+            // while that row is highlighted, where its check and accent text
+            // already mark it, and the multiple-choice menu paints it on
+            // every chosen row, so it takes the `selected` state, a step past
+            // hover, under the same accent, and a chosen row never reads as
+            // the highlighted one.
+            selected_background: Background::Color(super::button::menu_row_tint(
+                self,
+                cosmic.background(self.transparent).component.selected,
+            )),
 
             description_color: cosmic
                 .primary(self.transparent)

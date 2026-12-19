@@ -1,5 +1,8 @@
 //! Cron matches civil time; cagents owns the explicit gap/fold policy.
 
+mod cadence;
+pub use cadence::cadence;
+
 use croner::{
     Cron,
     parser::{CronParser, Seconds},

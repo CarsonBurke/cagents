@@ -887,7 +887,7 @@ impl SctkEvent {
                             .ceil() as u32;
                         let p_h = (configure.new_size.1.max(1) as f64 * scale)
                             .ceil() as u32;
-                        w.state.update(
+                        let _ = w.state.update(
                             program,
                             w.raw.as_ref(),
                             &WindowEvent::SurfaceResized(PhysicalSize::new(
@@ -1138,7 +1138,7 @@ impl SctkEvent {
                                     )
                                 };
 
-                            w.state.update(
+                            let _ = w.state.update(
                                 program,
                                 w.raw.as_ref(),
                                 &WindowEvent::SurfaceResized(
@@ -1389,7 +1389,7 @@ impl SctkEvent {
                         .round() as u32;
                     let p_h = (configure.new_size.1.max(1) as f64 * scale)
                         .round() as u32;
-                    w.state.update(
+                    let _ = w.state.update(
                         program,
                         w.raw.as_ref(),
                         &WindowEvent::SurfaceResized(PhysicalSize::new(
@@ -1733,7 +1733,7 @@ impl SctkEvent {
                     {
                         let scale = w.state.scale_factor();
                         let physical_size = size.to_physical(scale);
-                        w.state.update(
+                        let _ = w.state.update(
                             program,
                             w.raw.as_ref(),
                             &WindowEvent::SurfaceResized(PhysicalSize::new(

@@ -114,10 +114,13 @@ fn nearby(line: &str, column: usize) -> impl Iterator<Item = (Range<usize>, u64)
 }
 
 /// Counts duplicate references so that editing one occurrence does not
-/// detach an image still named elsewhere. The draft seeds these counts once;
-/// subsequent edits need only their changed bytes and the two edges.
+/// detach an image still named elsewhere, and keeps the order in which the
+/// draft first names each, which the composer numbers its chips by. The
+/// draft seeds these once; subsequent edits need only their changed bytes
+/// and the two edges, and read the draft again only to reorder when they
+/// add, remove or rearrange a reference.
 #[derive(Default)]
-pub struct ReferenceCounts(HashMap<u64, usize>);
+pub struct ReferenceCounts(HashMap<u64, usize>, Vec<u64>);
 
 impl ReferenceCounts {
     pub fn read(content: &Content) -> Self {
@@ -125,15 +128,29 @@ impl ReferenceCounts {
         for index in 0..content.line_count() {
             content.with_line(index, |line| {
                 for (_, number) in numbered_spans(&line.text) {
-                    *counts.0.entry(number).or_default() += 1;
+                    let count = counts.0.entry(number).or_default();
+                    if *count == 0 {
+                        counts.1.push(number);
+                    }
+                    *count += 1;
                 }
             });
         }
         counts
     }
 
+    /// The numbers the draft names, in the order it first names each.
+    pub fn order(&self) -> &[u64] {
+        &self.1
+    }
+
     pub fn contains(&self, number: u64) -> bool {
         self.0.contains_key(&number)
+    }
+
+    /// How many times the draft names `number`.
+    pub fn count(&self, number: u64) -> usize {
+        self.0.get(&number).copied().unwrap_or(0)
     }
 
     /// Returns the previous presence of each number that appeared or
@@ -142,7 +159,7 @@ impl ReferenceCounts {
     pub fn update(&mut self, content: &Content, change: &TextChange) -> HashMap<u64, bool> {
         let start = change.start;
         let end = change.inserted_end();
-        content
+        let changed = content
             .with_line(start.line, |line| {
                 let first = line
                     .text
@@ -158,15 +175,24 @@ impl ReferenceCounts {
                     })
                     .expect("native edit's end line")
             })
-            .expect("native edit's start line")
+            .expect("native edit's start line");
+        match changed {
+            Some(previous) => {
+                self.1 = Self::read(content).1;
+                previous
+            }
+            None => HashMap::new(),
+        }
     }
 
+    /// The previous presence of each number whose count changed, or `None`
+    /// when the edit added, removed and reordered no reference.
     fn replace_window(
         &mut self,
         left: &str,
         change: &TextChange,
         right: &str,
-    ) -> HashMap<u64, bool> {
+    ) -> Option<HashMap<u64, bool>> {
         // An ordinary keystroke in prose or JSON usually cannot change an
         // image reference. Check for its opening bracket before allocating
         // either window.
@@ -174,10 +200,14 @@ impl ReferenceCounts {
             .into_iter()
             .any(|part| part.contains('['))
         {
-            return HashMap::new();
+            return None;
         }
 
         let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        // Each window's references in order: an edit that only reorders
+        // them, as a paste of the same references swapped over them does,
+        // changes no count but still the order the chips count in.
+        let mut sequences: [Vec<u64>; 2] = Default::default();
         let mut window = String::new();
         for (text, inserted) in [(&change.removed, false), (&change.inserted, true)] {
             window.clear();
@@ -185,6 +215,7 @@ impl ReferenceCounts {
             window.push_str(text);
             window.push_str(right);
             for (_, number) in numbered_spans(&window) {
+                sequences[usize::from(inserted)].push(number);
                 let (old, new) = counts.entry(number).or_default();
                 if inserted {
                     *new += 1;
@@ -193,12 +224,13 @@ impl ReferenceCounts {
                 }
             }
         }
-        counts
+        if sequences[0] == sequences[1] {
+            return None;
+        }
+        counts.retain(|_, (old, new)| old != new);
+        let previous = counts
             .into_iter()
             .filter_map(|(number, (old, new))| {
-                if old == new {
-                    return None;
-                }
                 let total = self.0.entry(number).or_default();
                 let before = *total != 0;
                 *total = total
@@ -211,7 +243,8 @@ impl ReferenceCounts {
                 }
                 (before != after).then_some((number, before))
             })
-            .collect()
+            .collect();
+        Some(previous)
     }
 }
 
@@ -464,23 +497,18 @@ pub fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool {
 /// reference was in the draft before the edit (`before`) and is not now
 /// leaves; a detached image whose reference is back returns. An image whose
 /// reference was never in the draft, such as an image-only message brought
-/// back from history, stays: no edit removed anything of it. No image comes
-/// back past `capacity` attachments; one that would stays detached, and its
-/// reference stays text. `before` also holds the detached images whose
-/// references the text held, and only an edit that brings a reference back
-/// returns its image. So an image refused once is reported once, and does
-/// not slip in later through an unrelated edit, such as removing another
-/// tile, which an undo of that edit would then fail to reverse.
+/// back from history, stays: no edit removed anything of it. `before` also
+/// holds the detached images whose references the text held, and only an
+/// edit that brings a reference back returns its image.
 #[cfg(test)]
 pub(crate) fn reconcile(
     text: &str,
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
     detached: &mut Vec<Detached>,
-    capacity: usize,
 ) -> Reconciled {
     let present = tokens(text);
-    reconcile_by(before, attachments, detached, capacity, |reference| {
+    reconcile_by(before, attachments, detached, |reference| {
         present.contains(&reference.number)
     })
 }
@@ -489,7 +517,6 @@ pub fn reconcile_by(
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
     detached: &mut Vec<Detached>,
-    capacity: usize,
     contains: impl Fn(&crate::chat::ImageReference) -> bool,
 ) -> Reconciled {
     let holds = |attachment: &Attachment| attachment.reference.as_ref().is_some_and(&contains);
@@ -525,7 +552,6 @@ pub fn reconcile_by(
         }
         !back
     });
-    let mut refused = Vec::new();
     let mut restored = Vec::new();
     for entry in returning.into_iter().rev() {
         let Some(reference) = entry.attachment.reference.as_ref() else {
@@ -538,31 +564,14 @@ pub fn reconcile_by(
         {
             continue;
         }
-        if attachments.len() >= capacity {
-            refused.push(entry);
-            continue;
-        }
         attachments.insert(entry.place(attachments), entry.attachment);
         restored.push(id);
         changed = true;
     }
-    let refused = refused
-        .into_iter()
-        .rev()
-        .map(|entry| {
-            let label = entry.attachment.label();
-            detached.push(entry);
-            label
-        })
-        .collect();
     if detached.len() > MAX_DETACHED {
         detached.drain(..detached.len() - MAX_DETACHED);
     }
-    Reconciled {
-        changed,
-        refused,
-        restored,
-    }
+    Reconciled { changed, restored }
 }
 
 /// Where an image returns to the tray when an edit brings its reference back.
@@ -637,36 +646,11 @@ pub fn place_restored(
     }
 }
 
-/// Keeps `refused` images, whose references the draft holds as text, as
-/// detached at the end of `attachments`: like an image whose reference was
-/// taken out, one returns when an edit brings its reference back with room.
-pub fn wait(
-    detached: &mut Vec<Detached>,
-    attachments: &[Attachment],
-    refused: impl IntoIterator<Item = Attachment>,
-) {
-    let id = |attachment: &Attachment| attachment.reference.as_ref().map(|r| r.id);
-    for attachment in refused {
-        if !detached
-            .iter()
-            .any(|entry| id(&entry.attachment) == id(&attachment))
-        {
-            detached.push(Detached::new(attachments, attachments.len(), attachment));
-        }
-    }
-    if detached.len() > MAX_DETACHED {
-        detached.drain(..detached.len() - MAX_DETACHED);
-    }
-}
-
 /// What [`reconcile`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Reconciled {
     /// Whether the attachments changed.
     pub changed: bool,
-    /// The labels of images whose references this edit brought back while
-    /// the draft was full, in the order they were detached.
-    pub refused: Vec<String>,
     /// The images the edit brought back to the tray.
     pub restored: Vec<uuid::Uuid>,
 }
@@ -734,10 +718,6 @@ pub struct Draft<'a> {
     /// next.
     pub followers: Vec<&'a mut Bookmark>,
     pub attachments: &'a mut Vec<Attachment>,
-    /// The most attachments a tile coming back may make.
-    pub capacity: usize,
-    /// The labels of tiles that could not come back for the limit.
-    pub refused: Vec<String>,
     /// Whether the attachments changed.
     pub changed: bool,
 }
@@ -783,9 +763,6 @@ impl EditBuffer<Removed> for Draft<'_> {
             .iter()
             .position(|attachment| same(attachment, &entry.attachment));
         match (undone, held) {
-            (true, None) if self.attachments.len() >= self.capacity => {
-                self.refused.push(entry.attachment.label());
-            }
             (true, None) => {
                 let index = entry.place(self.attachments);
                 self.attachments.insert(index, entry.attachment.clone());
@@ -923,7 +900,65 @@ mod tests {
             );
             assert_eq!(indexed.0, HashMap::from([(number, count)]));
             assert_eq!(indexed.0, ReferenceCounts::read(&content).0);
+            assert_eq!(indexed.order(), ReferenceCounts::read(&content).order());
         }
+    }
+
+    /// The order the draft first names its references follows edits that
+    /// move, drop or swap them, with or without changing how many there
+    /// are, as a fresh read of the draft does.
+    #[test]
+    fn the_order_references_are_named_in_follows_edits() {
+        // Selects `range` of the single-line draft and applies `edit`.
+        fn apply(
+            content: &mut Content,
+            indexed: &mut ReferenceCounts,
+            range: Range<usize>,
+            edit: text_editor::Edit,
+        ) {
+            let position = |column| Position { line: 0, column };
+            super::super::attachment_draft::move_to(
+                content,
+                Cursor {
+                    position: position(range.end),
+                    selection: (!range.is_empty()).then(|| position(range.start)),
+                },
+            );
+            let change = super::super::attachment_draft::edit(content, edit).unwrap();
+            indexed.update(content, &change);
+            assert_eq!(indexed.order(), ReferenceCounts::read(content).order());
+        }
+        let paste = |text: &str| text_editor::Edit::Paste(Arc::new(text.to_owned()));
+
+        // A reference cut and pasted after another.
+        let mut content = Content::with_text("[Image 1] a [Image 2] b");
+        let mut indexed = ReferenceCounts::read(&content);
+        assert_eq!(indexed.order(), [1, 2]);
+        apply(&mut content, &mut indexed, 0..9, text_editor::Edit::Delete);
+        assert_eq!(indexed.order(), [2]);
+        let end = content.text().len();
+        apply(&mut content, &mut indexed, end..end, paste("[Image 1]"));
+        assert_eq!(indexed.order(), [2, 1]);
+
+        // The first of a duplicate deleted.
+        let mut content = Content::with_text("[Image 1] [Image 2] [Image 1]");
+        let mut indexed = ReferenceCounts::read(&content);
+        assert_eq!(indexed.order(), [1, 2]);
+        apply(&mut content, &mut indexed, 0..9, text_editor::Edit::Delete);
+        assert_eq!(indexed.order(), [2, 1]);
+
+        // The same references pasted over themselves, swapped: no count
+        // changes, but the order does.
+        let mut content = Content::with_text("[Image 1] x [Image 2]");
+        let mut indexed = ReferenceCounts::read(&content);
+        apply(
+            &mut content,
+            &mut indexed,
+            0..21,
+            paste("[Image 2] x [Image 1]"),
+        );
+        assert_eq!(indexed.order(), [2, 1]);
+        assert_eq!(indexed.0, HashMap::from([(1, 1), (2, 1)]));
     }
 
     #[test]
@@ -938,19 +973,10 @@ mod tests {
             let mut detached = Vec::new();
             let before = inline(&full, &attachments);
             let without = format!("{} {}", token(&first), token(&third));
-            assert!(
-                reconcile(
-                    &without,
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(reconcile(&without, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, [first.clone(), third.clone()]);
             let before = inline(&without, &attachments);
-            assert!(reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
             assert_eq!(ids(&attachments), ids(&all), "same receipts, same labels");
             assert!(detached.is_empty());
         });
@@ -967,17 +993,11 @@ mod tests {
             let mut attachments = vec![first.clone(), second.clone(), third.clone()];
             let mut detached = Vec::new();
             let before = inline(&full, &attachments);
-            reconcile(
-                &without,
-                &before,
-                &mut attachments,
-                &mut detached,
-                usize::MAX,
-            );
+            reconcile(&without, &before, &mut attachments, &mut detached);
             // Something else reorders the tray while the second image is out.
             attachments.reverse();
             let before = inline(&without, &attachments);
-            reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX);
+            reconcile(&full, &before, &mut attachments, &mut detached);
             assert_eq!(ids(&attachments), ids(&[third, first, second]));
         });
     }
@@ -1003,84 +1023,16 @@ mod tests {
 
             let before = inline(&full, &attachments);
             let typed = format!("{full}and one more sentence");
-            assert!(
-                !reconcile(&typed, &before, &mut attachments, &mut detached, usize::MAX).changed
-            );
+            assert!(!reconcile(&typed, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, all, "an edit elsewhere keeps every image");
 
             let without = draft(Some(4));
-            assert!(
-                reconcile(
-                    &without,
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(reconcile(&without, &before, &mut attachments, &mut detached).changed);
             let mut expected = all.clone();
             let removed = expected.remove(4);
             assert_eq!(attachments, expected);
             assert_eq!(detached.len(), 1);
             assert_eq!(detached[0].attachment, removed);
-        });
-    }
-
-    #[test]
-    fn a_reference_brought_back_to_a_full_draft_stays_text_until_brought_back_with_room() {
-        attachment_assets::with_test_image(|first| {
-            let second = attachment_assets::test_image("second.png");
-            let third = attachment_assets::test_image("third.png");
-            let token = |a: &Attachment| a.reference.as_ref().unwrap().token();
-            let mut attachments = vec![first.clone(), second.clone()];
-            let mut detached = Vec::new();
-            let full = format!("{} {}", token(&first), token(&second));
-            let cut = token(&first);
-            let reconciled =
-                |text: &str, before: &str, attachments: &mut Vec<_>, detached: &mut Vec<_>| {
-                    let present = tokens(before);
-                    let before = references(attachments, detached)
-                        .filter(|reference| present.contains(&reference.number))
-                        .map(|reference| reference.id)
-                        .collect();
-                    reconcile(text, &before, attachments, detached, 2)
-                };
-            assert!(reconciled(&cut, &full, &mut attachments, &mut detached).changed);
-            // A third image takes the freed place, at the provider's limit.
-            attachments.push(third.clone());
-
-            // Pasting the reference back leaves it text and says so once.
-            let back = format!("{full} {}", token(&third));
-            let pasted = reconciled(&back, &cut, &mut attachments, &mut detached);
-            assert_eq!(
-                pasted,
-                Reconciled {
-                    changed: false,
-                    refused: vec![second.label()],
-                    restored: Vec::new(),
-                }
-            );
-            assert_eq!(attachments, [first.clone(), third.clone()]);
-            let typed = format!("{back}.");
-            let later = reconciled(&typed, &back, &mut attachments, &mut detached);
-            assert_eq!(
-                later,
-                Reconciled::default(),
-                "a later edit says nothing new"
-            );
-
-            // Freeing a place doesn't slip it in through an unrelated edit,
-            // which the edit's undo could not then reverse; bringing the
-            // reference back again does return it.
-            attachments.pop();
-            let freed = reconciled(&typed, &typed, &mut attachments, &mut detached);
-            assert_eq!(freed, Reconciled::default());
-            let deleted = typed.replacen(&token(&second), "", 1);
-            assert!(!reconciled(&deleted, &typed, &mut attachments, &mut detached).changed);
-            assert!(reconciled(&typed, &deleted, &mut attachments, &mut detached).changed);
-            assert_eq!(attachments, [first.clone(), second.clone()]);
-            assert!(detached.is_empty());
         });
     }
 
@@ -1097,10 +1049,10 @@ mod tests {
             // One cut takes the first two.
             let before = inline(&full, &attachments);
             let cut = token(&third);
-            assert!(reconcile(&cut, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&cut, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, [third.clone()]);
             let before = inline(&cut, &attachments);
-            assert!(reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, all);
         });
     }
@@ -1124,16 +1076,11 @@ mod tests {
                 for image in gone {
                     let before = inline(&text, &attachments);
                     text = text.replacen(&token(image), "", 1);
-                    assert!(
-                        reconcile(&text, &before, &mut attachments, &mut detached, usize::MAX)
-                            .changed
-                    );
+                    assert!(reconcile(&text, &before, &mut attachments, &mut detached).changed);
                 }
                 assert_eq!(attachments.len(), 1);
                 let before = inline(&text, &attachments);
-                assert!(
-                    reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed
-                );
+                assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
                 assert_eq!(attachments, all);
                 assert!(detached.is_empty());
             }
@@ -1191,16 +1138,7 @@ mod tests {
             let mut attachments = vec![image.clone(), Attachment::file("/notes.txt")];
             let mut detached = Vec::new();
             let before = inline("", &attachments);
-            assert!(
-                !reconcile(
-                    "typed",
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(!reconcile("typed", &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments.len(), 2);
         });
     }

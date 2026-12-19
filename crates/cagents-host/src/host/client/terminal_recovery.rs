@@ -53,8 +53,7 @@ impl Inventory for RecoveryInventory<'_> {
     }
 
     fn require_ready(&mut self) -> Result<(), String> {
-        let state = self.host.lock().unwrap_or_else(|error| error.into_inner());
-        recovery::admitted(state.startup_state())
+        recovery::admitted(self.host.startup_state())
     }
 }
 

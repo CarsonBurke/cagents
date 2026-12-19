@@ -81,6 +81,8 @@ if (process.argv[2] === 'agents' && process.argv.includes('--json')) {
             cwd: record.cwd,
             kind: 'interactive',
             status: record.status || 'idle',
+            // Like Claude Code, list the name but omit its source.
+            name: record.name,
             startedAt: record.startedAt,
         });
     }
@@ -266,6 +268,8 @@ function publish() {
         pid: process.pid,
         sessionId: session,
         cwd,
+        name: `${path.basename(cwd)}-98`,
+        nameSource: 'derived',
         startedAt: started,
         procStart: processStart(),
         kind: 'interactive',

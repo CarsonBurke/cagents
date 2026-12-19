@@ -1,0 +1,249 @@
+//! Desktop activations of retained notices. Tasks that could contact a daemon
+//! are left unpolled; a typed read completion stands in for the daemon's.
+use super::*;
+
+fn automation(index: u128) -> uuid::Uuid {
+    uuid::Uuid::from_u128(index + 1001)
+}
+
+fn notice(index: u128) -> crate::notifications::Notice {
+    crate::notifications::Notice {
+        id: uuid::Uuid::from_u128(index + 1),
+        delivered: false,
+        acknowledged: false,
+        window: None,
+        event: crate::notifications::Event {
+            target: Target::Automation {
+                id: automation(index),
+                sequence: 42,
+            },
+            source_session: None,
+            provider: None,
+            directory: None,
+            destination: None,
+            content: None,
+            evidence: crate::notifications::Evidence {
+                key: format!("automation:{}:lifecycle:42", automation(index)),
+                kind: crate::notifications::Kind::AutomationPaused,
+            },
+        },
+    }
+}
+
+fn proof(name: &str) -> HostSessionProof {
+    HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new(name),
+        boot_id: crate::model::BootId::new(name),
+        host_incarnation: crate::model::HostIncarnation::new(name),
+    }
+}
+
+fn no_ack(app: &Cagents, id: uuid::Uuid) {
+    assert!(!app.notification_ui.acknowledged.contains(&id));
+    assert!(
+        !app.notification_ui
+            .pending
+            .lock()
+            .unwrap()
+            .acknowledged
+            .contains(&id)
+    );
+    assert!(
+        !app.notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .acknowledged
+    );
+}
+
+fn page(id: uuid::Uuid, sequence: u64) -> crate::automations::LifecyclePage {
+    crate::automations::LifecyclePage {
+        events: vec![crate::automations::LifecycleEvent {
+            automation: id,
+            sequence,
+            revision: 3,
+            occurred_ms: 600,
+            cause: crate::automations::LifecycleCause::ProjectClosed,
+            actor: crate::automations::LifecycleActor::System,
+            enabled: false,
+            blocked: false,
+            firing: None,
+        }],
+        next: None,
+        earlier_events_unavailable: false,
+    }
+}
+
+/// A desktop click on a lifecycle notice reads its exact receipt before
+/// mounting Automations, opens no conversation, and leaves the notice unread,
+/// whether or not the automation still exists.
+#[test]
+fn automation_activation_reads_exact_receipt_without_acknowledging() {
+    for available in [true, false] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.update_notifications(Action::HostBound(proof("automation-activation"))));
+        drop(app.update_notifications(Action::Snapshot(Snapshot {
+            notices: vec![notice(0)],
+            diagnostic: None,
+        })));
+        let original = app.durable.cards.clone();
+        drop(
+            app.update_notifications(Action::Activated(Target::Automation {
+                id: automation(0),
+                sequence: 42,
+            })),
+        );
+        assert_eq!(
+            app.durable.cards, original,
+            "read must precede mounting a utility"
+        );
+        let activation = app.notification_ui.lifecycle_activation.as_ref().unwrap();
+        assert_eq!((activation.id, activation.sequence), (automation(0), 42));
+        let generation = activation.generation;
+        no_ack(&app, notice(0).id);
+        drop(app.update_notifications(Action::LifecycleResolved {
+            generation,
+            result: if available {
+                Ok(page(automation(0), 42))
+            } else {
+                Err(LifecycleReadError::Unavailable)
+            },
+        }));
+        assert!(
+            app.durable
+                .cards
+                .iter()
+                .any(|card| card.kind == CardKind::Automations)
+        );
+        assert!(
+            app.durable
+                .cards
+                .iter()
+                .all(|card| !matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_)))
+        );
+        assert!(app.notification_ui.lifecycle_read.is_none());
+        no_ack(&app, notice(0).id);
+    }
+}
+
+/// Marking a pane read keeps its notice out of the sidebar's unread news
+/// even when the broker's unchanged snapshot arrives before its
+/// acknowledgement, and acknowledges nothing else.
+#[test]
+fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_automation() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let card = app.workspace.focused().unwrap();
+    let session = card_session(&app.durable.cards[0]).unwrap();
+    let local = crate::notifications::Notice {
+        id: uuid::Uuid::new_v4(),
+        event: crate::notifications::Event::session(
+            session,
+            crate::agent::Provider::Claude,
+            "/tmp".into(),
+            crate::notifications::Evidence {
+                key: "read-before-broker-ack".into(),
+                kind: crate::notifications::Kind::Succeeded,
+            },
+        ),
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+    let automation = notice(0);
+    let stale = Snapshot {
+        notices: vec![local.clone(), automation.clone()],
+        diagnostic: None,
+    };
+    drop(app.update(Message::NotificationUi(Action::HostBound(proof(
+        "attention-local-ack",
+    )))));
+    drop(app.update(Message::NotificationUi(Action::Snapshot(stale.clone()))));
+    let (unread, _) = app.notification_attention_updates(&app.notification_ui.snapshot);
+    assert!(unread.contains(&card), "the notice is the pane's news");
+
+    drop(app.mark_cards_read(vec![card]));
+    assert!(app.notification_ui.acknowledged_for_test(local.id));
+    no_ack(&app, automation.id);
+
+    drop(app.update(Message::NotificationUi(Action::Snapshot(stale))));
+    assert!(app.notification_ui.acknowledged_for_test(local.id));
+    let (unread, _) = app.notification_attention_updates(&app.notification_ui.snapshot);
+    assert!(
+        !unread.contains(&card),
+        "a stale snapshot never revives read news"
+    );
+    no_ack(&app, automation.id);
+    assert_eq!(
+        app.notification_ui.pending.lock().unwrap().acknowledged,
+        BTreeSet::from([local.id]),
+    );
+}
+
+/// Automations counts unread automation notices, which no channel row can
+/// show, once each, and stops counting one the daemon acknowledges.
+#[test]
+fn automations_counts_unread_automation_notices() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update_notifications(Action::HostBound(proof("automation-count"))));
+    let snapshot = |app: &mut Cagents, notices| {
+        drop(app.update_notifications(Action::Snapshot(Snapshot {
+            notices,
+            diagnostic: None,
+        })));
+    };
+    snapshot(&mut app, vec![notice(0), notice(0), notice(1)]);
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+    let mut resolved = notice(1);
+    resolved.acknowledged = true;
+    snapshot(&mut app, vec![notice(0), resolved]);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    snapshot(&mut app, Vec::new());
+    assert_eq!(app.sidebar_state.automation_attention(), 0);
+}
+
+/// Opening a paused automation in the Automations list is the user seeing
+/// its pause: every notice of it stops counting at once, and stays
+/// acknowledged while the daemon's snapshot catches up. Others still count.
+#[test]
+fn opening_a_paused_automation_acknowledges_its_pauses() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update_notifications(Action::HostBound(proof("automation-opened"))));
+    let mut again = notice(0);
+    again.id = uuid::Uuid::from_u128(100);
+    again.event.target = Target::Automation {
+        id: automation(0),
+        sequence: 43,
+    };
+    let notices = vec![notice(0), again.clone(), notice(1)];
+    let snapshot = |app: &mut Cagents, notices: Vec<crate::notifications::Notice>| {
+        drop(app.update_notifications(Action::Snapshot(Snapshot {
+            notices,
+            diagnostic: None,
+        })));
+    };
+    snapshot(&mut app, notices.clone());
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    for id in [notice(0).id, again.id] {
+        assert!(app.notification_ui.acknowledged_for_test(id));
+    }
+    no_ack(&app, notice(1).id);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    assert_eq!(
+        app.notification_ui.pending.lock().unwrap().acknowledged,
+        BTreeSet::from([notice(0).id, again.id]),
+    );
+    // The daemon's next snapshot may still predate the acknowledgement.
+    snapshot(&mut app, notices);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+
+    // Opening one with nothing unseen acknowledges nothing else.
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
+    no_ack(&app, notice(1).id);
+}

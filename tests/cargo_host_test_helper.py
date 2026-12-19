@@ -1,8 +1,6 @@
 #!/usr/bin/python3
 """HOST helper preparation contracts using fake Cargo; no compiler is launched."""
 import json
-import importlib.machinery
-import importlib.util
 import fcntl
 import os
 from pathlib import Path
@@ -15,6 +13,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
@@ -78,9 +78,25 @@ if arguments[0] == "metadata":
             "manifest_path": str(root / "Cargo.toml"), "targets": [{"name": "cagentsd",
             "kind": ["bin"]}], "features": features}]
     if layout == "chat-split":
-        # The daemon's native chat, a library the daemon depends on by path.
+        # The daemon's native chat, a library the daemon depends on by path,
+        # plus external normal/dev dependencies covering forwarded features
+        # (including renamed deps) and exclusions (path, dev-only, optional,
+        # target-scoped, and mismatched rename).
         packages[1]["dependencies"] = [{"name": "cagents", "path": str(root)},
-            {"name": "cagents-chat-host", "path": str(root / "crates/cagents-chat-host")}]
+            {"name": "cagents-chat-host", "path": str(root / "crates/cagents-chat-host")},
+            {"name": "cagents-chat-host", "kind": "dev", "path": str(root / "crates/cagents-chat-host"), "features": ["dev-extra"]},
+            {"name": "tokio", "kind": None, "features": ["rt-multi-thread"]},
+            {"name": "tokio", "kind": "dev", "features": ["test-util"]},
+            {"name": "dev-only", "kind": "dev", "features": ["extra"]},
+            {"name": "tokio", "kind": "dev", "target": 'cfg(target_os = "linux")', "features": ["signal"]},
+            {"name": "opt-dep", "kind": None, "optional": True, "features": []},
+            {"name": "opt-dep", "kind": "dev", "features": ["opt-feat"]},
+            {"name": "target-dep", "kind": None, "target": 'cfg(target_os = "linux")', "features": []},
+            {"name": "target-dep", "kind": "dev", "features": ["target-feat"]},
+            {"name": "real-pkg", "rename": "aliased-pkg", "kind": None, "features": []},
+            {"name": "real-pkg", "rename": "aliased-pkg", "kind": "dev", "features": ["alias-feat"]},
+            {"name": "other-pkg", "rename": "renamed-normal", "kind": None, "features": []},
+            {"name": "other-pkg", "kind": "dev", "features": ["mismatched-feat"]}]
         packages.append({"name": "cagents-chat-host", "version": "0.0.0", "id": "cagents-chat-host-id",
             "manifest_path": str(root / "crates/cagents-chat-host/Cargo.toml"), "targets": [
             {"name": "cagents_chat_host", "kind": ["lib"]}], "features": {"test-support": ["cagents/test-support"]}})
@@ -270,7 +286,8 @@ elif arguments[0] in ("test", "t"):
         self.assertEqual(compiled(events)[0]["args"], ["build", "--locked", "--no-default-features",
             "--features", "cagents/host", "--profile", "test", "--features", "cagents/test-support",
             "--features", "cagents-chat-host/test-support", "--features", "cagents-terminal-host/test-support",
-            "--features", "cagents-git-watch/test-support",
+            "--features", "cagents-git-watch/test-support", "--features", "aliased-pkg?/alias-feat",
+            "--features", "tokio?/test-util",
             "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
             "--bin", "cagents", "--message-format=json-render-diagnostics"])
 
@@ -458,10 +475,7 @@ elif arguments[0] in ("test", "t"):
                     pass
 
     def test_actual_offload_agent_prepares_helper_inside_its_slot(self):
-        loader = importlib.machinery.SourceFileLoader("offload", str(ROOT / "scripts/cargo-offload"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        offload = importlib.util.module_from_spec(spec)
-        loader.exec_module(offload)
+        offload = script_loader.load_repo_script(ROOT, "scripts/cargo-offload", name="offload", register=False)
         slot = self.root / "slot-0"
         slot.mkdir()
         (slot / "src").symlink_to(self.root, target_is_directory=True)

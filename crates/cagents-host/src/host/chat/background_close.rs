@@ -66,10 +66,8 @@ struct Receipt {
 }
 
 pub(in crate::host) fn journal(host: &SharedHost) -> Result<Arc<Journal>, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .background_chat_closes
-        .clone()
+    host.services()
+        .background_chat_closes()
         .ok_or_else(|| store_error("chat close storage is unavailable"))
 }
 
@@ -423,7 +421,7 @@ fn capture(host: &SharedHost, source: &Session) -> Result<Option<CloseTarget>, S
     let Some(record) = state.chats.get(&source.id) else {
         return Ok(None);
     };
-    if record.session != *source && record.current_session() != *source {
+    if record.session() != *source && record.current_session() != *source {
         return Err("The hosted chat changed before close. Its replacement was kept.".into());
     }
     CloseTarget::capture(&state, record)
@@ -491,10 +489,10 @@ mod tests {
             boot_id: BootId::new("boot"),
             host_incarnation: HostIncarnation::new("incarnation"),
         };
-        let mut state = HostState::new(proof.clone());
+        let state = HostState::new(proof.clone());
         let (journal, retry) =
             Journal::start(root.join("receipts"), Arc::clone(&state.control_gate));
-        state.background_chat_closes = Some(journal);
+        state.services.set_background_chat_closes(Some(journal));
         let source = Session {
             id: TerminalId::new(),
             native_continuity: Default::default(),
@@ -518,21 +516,25 @@ mod tests {
     }
 
     fn install(host: &SharedHost, session: Session, handle: Handle) {
-        host.lock().unwrap().chats.insert(
-            session.id,
+        host.lock().unwrap().chats.insert(session.id, {
+            let __exec_instance = Uuid::new_v4();
+            let __session = session;
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             Record {
-                execution_instance: Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
 
     fn connect(host: &SharedHost, id: ClientId) -> (ControlClient, thread::JoinHandle<()>) {

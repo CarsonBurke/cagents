@@ -640,22 +640,121 @@ fn fail_queued_after_interruption(
     Ok(())
 }
 
+type AcceptanceRow = (String, String, Option<String>);
+
+/// The run `origin` accepted for the caller key an owner run key ends in
+/// `tail`: one sent under it from another session of the same lineage, such
+/// as a relaunch of the one asking now, or one accepted before runs kept the
+/// session that asked, under the key as the caller gave it. Either is the
+/// same request, as the caller's key was all that told them apart before.
+///
+/// A key kept as it came is also what the person's own follow-up is kept
+/// under, so an agent of the lineage that reuses a key the person gave finds
+/// the person's run, as any two callers of one lineage sharing a key did
+/// before. Keys are random unless a caller chooses one, and a different
+/// request under a found key is refused, never merged.
+fn same_callers_acceptance(
+    db: &Connection,
+    origin_json: &str,
+    tail: &str,
+) -> Result<Option<AcceptanceRow>, String> {
+    use crate::agent_execution::{OWNER_RUN_KEY, OWNER_RUN_SESSION_LEN, owner_run_tail_of};
+    // An owner run key's prefix and session are ASCII, so SQLite's character
+    // positions are its byte offsets there.
+    let tail_at = OWNER_RUN_KEY.len() + OWNER_RUN_SESSION_LEN + 1;
+    // Owner run keys sort together, after the prefix and before the prefix
+    // with its last character's successor, so the unique index on (origin,
+    // key) reads only the origin's owner runs.
+    let prefix_end = format!("{}{}", &OWNER_RUN_KEY[..OWNER_RUN_KEY.len() - 1], ';');
+    let found = db
+        .query_row(
+            &format!(
+                "SELECT r.request, r.record, c.interrupted FROM agent_runs r
+                 LEFT JOIN agent_run_continuations c ON c.continuation = r.id
+                 WHERE r.origin = ?1 AND r.idempotency_key > ?3 AND r.idempotency_key < ?4
+                   AND substr(r.idempotency_key, {tail_at}, 1) = ':'
+                   AND substr(r.idempotency_key, {}) = ?2
+                 ORDER BY r.rowid LIMIT 1",
+                tail_at + 1
+            ),
+            params![origin_json, tail, OWNER_RUN_KEY, prefix_end],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let found = match found {
+        Some(found) => Some(found),
+        None => db
+            .query_row(
+                "SELECT r.request, r.record, c.interrupted FROM agent_runs r
+                 LEFT JOIN agent_run_continuations c ON c.continuation = r.id
+                 WHERE r.origin = ?1 AND r.idempotency_key = ?2",
+                params![origin_json, tail],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?,
+    };
+    if found.is_some() || !tail.starts_with("sha256:") {
+        return Ok(found);
+    }
+    // A key too long to keep beside a session is kept by its digest; one an
+    // older daemon kept as it came is found by digesting it. Such keys are
+    // rare, and only a lookup that missed every other way reads them.
+    let mut query = db
+        .prepare_cached(
+            "SELECT r.idempotency_key, r.request, r.record, c.interrupted FROM agent_runs r
+             LEFT JOIN agent_run_continuations c ON c.continuation = r.id
+             WHERE r.origin = ?1 AND length(CAST(r.idempotency_key AS BLOB)) > ?2
+               AND substr(r.idempotency_key, 1, ?3) != ?4
+             ORDER BY r.rowid",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = query
+        .query(params![
+            origin_json,
+            256 - tail_at,
+            OWNER_RUN_KEY.len(),
+            OWNER_RUN_KEY
+        ])
+        .map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let key: String = row.get(0).map_err(|error| error.to_string())?;
+        if owner_run_tail_of(&key) == tail {
+            return Ok(Some((
+                row.get(1).map_err(|error| error.to_string())?,
+                row.get(2).map_err(|error| error.to_string())?,
+                row.get(3).map_err(|error| error.to_string())?,
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn previous_acceptance(
     db: &Connection,
     origin: &Origin,
     request: &Submit,
     acknowledge_interrupted: Option<RunId>,
 ) -> Result<Option<Accepted>, String> {
-    let row: Option<(String, String, Option<String>)> = db
+    let origin_json = encode(origin)?;
+    let row: Option<AcceptanceRow> = db
         .query_row(
             "SELECT r.request, r.record, c.interrupted FROM agent_runs r
              LEFT JOIN agent_run_continuations c ON c.continuation = r.id
              WHERE r.origin = ?1 AND r.idempotency_key = ?2",
-            params![encode(origin)?, request.idempotency_key],
+            params![origin_json, request.idempotency_key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|error| error.to_string())?;
+    let row = match (
+        row,
+        crate::agent_execution::owner_run_tail(&request.idempotency_key),
+    ) {
+        (None, Some(tail)) => same_callers_acceptance(db, &origin_json, tail)?,
+        (row, _) => row,
+    };
     row.map(|(stored, run, interrupted)| {
         let mut stored: Submit = decode(&stored)?;
         // The message's identity is its key. The daemon's framing can
@@ -666,6 +765,9 @@ fn previous_acceptance(
         {
             stored.prompt.clone_from(&request.prompt);
         }
+        // A run found under the caller's key as another of its lineage's
+        // sessions, or an older daemon, kept it is this request's own.
+        stored.idempotency_key.clone_from(&request.idempotency_key);
         if stored != *request || interrupted != acknowledge_interrupted.map(|id| id.to_string()) {
             return Err("The idempotency key already identifies a different agent request".into());
         }
@@ -778,6 +880,6 @@ fn worktree_channel(
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| checkout.display().to_string());
-    worktree_repair::checkout_channel(tx, repository, Some(&checkout), &title)
+    worktree_repair::checkout_channel(tx, repository, Some((&checkout, &title)))
         .map(|(channel, _)| Some(channel))
 }

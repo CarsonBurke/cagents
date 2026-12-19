@@ -15,14 +15,16 @@ zig = "0.17.1"
 # the cagents-ui package, which holds the application, cagents-ui-kit, its
 # widgets and views, cagents-ui-settings, the Settings pane, and
 # cagents-ui-transcript, the chat pane's rendering leaves; `ui` also selects the shared library, so one invocation covers every
-# package's targets in that graph.
+# package's targets in that graph. Every workspace member is in a check lane
+# and a test lane, the one whose graph links it; see
+# docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client"
-host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --features cagents/ui"
-# The integrated browser with its Wayland registry test server, which the
-# browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --features cagents-ui/browser-protocol-fixture"
+cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
+host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --features cagents/ui"
+# The browser's profile import with the desktop keyring it ships with, which
+# the Linux UI links.
+browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
 accounts = "--locked --no-default-features --package cagents-ui-accounts"
 composer = "--locked --no-default-features --package cagents-ui-composer"
 editor = "--locked --package ceditor"
@@ -65,20 +67,24 @@ depends_post = ["doctor"]
 description = "Report missing prerequisites and whether the build host answers"
 run = "scripts/doctor"
 
+[tasks."prune:worktrees"]
+description = "Preview or safely prune clean merged Git worktrees and local branches (pass --apply to remove)"
+run = "scripts/prune-worktrees"
+
 # Development ----------------------------------------------------------------
 # The runner builds the matched CLI, UI and daemon through the build gate and
 # runs them as the isolated development instance. `raw` keeps the terminal
 # attached so Ctrl+C and the runner's prompts reach it.
 
 [tasks.dev]
-description = "Run the browserless development UI (pass -- --dictation to build speech recognition)"
-raw = true
-run = "scripts/run-development --browserless"
-
-[tasks."dev:browser"]
-description = "Run the development UI with the embedded Servo browser (pass -- --dictation to build speech recognition)"
+description = "Run the development UI (pass -- --browser for the CEF browser host, or -- --dictation for speech recognition)"
 raw = true
 run = "scripts/run-development"
+
+[tasks."dev:browser"]
+description = "Run the development UI with the embedded CEF browser host (pass -- --dictation for speech recognition)"
+raw = true
+run = "scripts/run-development --browser"
 
 # Checks ---------------------------------------------------------------------
 # Every compiling command goes through scripts/cargo-gate, which admits it to a
@@ -102,9 +108,9 @@ usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-t
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
 
 [tasks."check:ui"]
-description = "Type-check and lint the browserless UI lane"
+description = "Type-check and lint the UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
 
 [tasks."check:settings"]
 description = "Type-check and lint the Settings pane without building the application"
@@ -121,11 +127,6 @@ description = "Type-check and lint the chat composer without building the applic
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.composer}} "$@"'
 
-[tasks."check:browser"]
-description = "Type-check and lint the integrated-browser UI lane"
-usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.browser}} "$@"'
-
 [tasks."check:editor"]
 description = "Type-check and lint the standalone ceditor package"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--bin=ceditor" help="Cargo arguments, after --; they replace the default --bin=ceditor"'
@@ -135,6 +136,11 @@ run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.ed
 description = "Type-check and lint the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.dictate}} "$@"'
+
+[tasks."check:browser-import"]
+description = "Type-check and lint the browser profile import without the browser"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.browser_import}} "$@"'
 
 [tasks."check:cef"]
 description = "Type-check and lint the CEF browser host lane"
@@ -152,7 +158,7 @@ usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-t
 run = 'eval "set -- $usage_cargo_args"; exec scripts/check-macos {{vars.host}} "$@"'
 
 [tasks."check:macos:ui"]
-description = "Type-check and lint the browserless UI lane for Apple Silicon macOS on the build host, without a Mac"
+description = "Type-check and lint the UI lane for Apple Silicon macOS on the build host, without a Mac"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/check-macos {{vars.ui}} "$@"'
 
@@ -199,7 +205,7 @@ run = "scripts/check-bundled-assets"
 description = "Test the control CLI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.cli}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.cli}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.cli}} --lib --bins --examples ;; esac',
 ]
 
@@ -207,7 +213,7 @@ run = [
 description = "Test the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.host}} --lib --bins --examples ;; esac',
 ]
 
@@ -215,28 +221,44 @@ run = [
 description = "Test the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.dictate}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.dictate}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.dictate}} --lib --bins --examples ;; esac',
+]
+
+[tasks."test:editor"]
+description = "Test the standalone ceditor package"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.editor}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.editor}} --bins ;; esac',
+]
+
+[tasks."test:browser-import"]
+description = "Test the browser profile import without the browser"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.browser_import}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.browser_import}} --lib --bins --examples ;; esac',
 ]
 
 [tasks."test:cef"]
 description = "Test the CEF browser host lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.cef}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.cef}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.cef}} --lib --bins --examples ;; esac',
 ]
 
 [tasks."test:ui"]
-description = "Test the browserless UI lane"
+description = "Test the UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.ui}} --lib --bins --examples ;; esac',
 ]
 
 [tasks."test:contracts"]
-description = "Test the focused vendored-crate contract packages"
+description = "Test the focused vendored-crate contract packages alone, which test:ui also runs"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" help="Additional Cargo arguments, after --"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-gate test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
 

@@ -218,6 +218,7 @@ struct Row {
     position: i64,
     title: String,
     user_title: Option<String>,
+    agent_title: Option<String>,
     width_fraction: f64,
     pending_terminal_start: bool,
     filing: Option<String>,
@@ -228,7 +229,30 @@ struct Row {
 }
 
 const ROW_COLUMNS: &str = "id, position, title, user_title, width_fraction, \
-    pending_terminal_start, filing, kind, resource, descriptor_format, descriptor";
+    pending_terminal_start, filing, kind, resource, descriptor_format, descriptor, agent_title";
+/// [`ROW_COLUMNS`] of a published schema from before agents named panes
+/// (59), as a reopening daemon reads its predecessor's.
+const ROW_COLUMNS_BEFORE_AGENT_NAMES: &str = "id, position, title, user_title, width_fraction, \
+    pending_terminal_start, filing, kind, resource, descriptor_format, descriptor, NULL";
+
+/// Whether the store has agents' names (schema 59). A reopening daemon reads
+/// its predecessor's store, and one converted from schema 22 lacks them
+/// until schema 59 adds them.
+fn has_agent_names(db: &Connection) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('panes') WHERE name = 'agent_title')",
+    )?
+    .query_row([], |row| row.get(0))
+}
+
+/// The [`row`] columns this store has.
+fn row_columns(db: &Connection) -> rusqlite::Result<&'static str> {
+    Ok(if has_agent_names(db)? {
+        ROW_COLUMNS
+    } else {
+        ROW_COLUMNS_BEFORE_AGENT_NAMES
+    })
+}
 
 fn row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -243,6 +267,7 @@ fn row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Row> {
         resource: row.get(offset + 8)?,
         descriptor_format: row.get(offset + 9)?,
         descriptor: row.get(offset + 10)?,
+        agent_title: row.get(offset + 11)?,
     })
 }
 
@@ -270,6 +295,7 @@ impl Row {
                 .map_err(|error| format!("saved pane id `{}` is unreadable: {error}", self.id))?,
             title: self.title,
             user_title: self.user_title,
+            agent_title: self.agent_title,
             pending_terminal_start: self.pending_terminal_start,
             width_fraction: self.width_fraction as f32,
             kind,
@@ -418,9 +444,10 @@ fn retired_of(db: &Connection, scope: i64) -> Result<Vec<CardId>, String> {
 }
 
 fn panes_of(db: &Connection, scope: i64) -> Result<Vec<(i64, Pane)>, String> {
+    let columns = row_columns(db).map_err(sql)?;
     let mut statement = db
         .prepare_cached(&format!(
-            "SELECT {ROW_COLUMNS} FROM panes WHERE scope = ?1 ORDER BY position, id"
+            "SELECT {columns} FROM panes WHERE scope = ?1 ORDER BY position, id"
         ))
         .map_err(sql)?;
     let rows = statement
@@ -653,9 +680,10 @@ fn collect_for_start(
             chat_pane_successions: Vec::new(),
         });
     }
+    let columns = row_columns(db).map_err(read_error)?;
     let mut panes = db
         .prepare_cached(&format!(
-            "SELECT scope, {ROW_COLUMNS} FROM panes ORDER BY scope, position, id"
+            "SELECT scope, {columns} FROM panes ORDER BY scope, position, id"
         ))
         .map_err(read_error)?;
     let rows = panes
@@ -878,8 +906,9 @@ pub(in crate::host::model) fn saved_chat_pane(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<Pane>, String> {
+    let columns = row_columns(db).map_err(sql)?;
     db.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM panes p WHERE p.kind = 'chat' AND p.resource = ?1
+        "SELECT {columns} FROM panes p WHERE p.kind = 'chat' AND p.resource = ?1
          AND NOT EXISTS (
              SELECT 1 FROM retired_panes r WHERE r.scope = p.scope AND r.pane = p.id
          )"
@@ -898,17 +927,16 @@ pub(in crate::host::model) fn saved_pane(
     db: &Connection,
     id: CardId,
 ) -> Result<Option<Pane>, String> {
-    db.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM panes p WHERE p.id = ?1"
-    ))
-    .and_then(|mut statement| {
-        statement
-            .query_row([id.to_string()], |r| row(r, 0))
-            .optional()
-    })
-    .map_err(sql)?
-    .map(Row::pane)
-    .transpose()
+    let columns = row_columns(db).map_err(sql)?;
+    db.prepare_cached(&format!("SELECT {columns} FROM panes p WHERE p.id = ?1"))
+        .and_then(|mut statement| {
+            statement
+                .query_row([id.to_string()], |r| row(r, 0))
+                .optional()
+        })
+        .map_err(sql)?
+        .map(Row::pane)
+        .transpose()
 }
 
 /// Whether a pane presents chat `id` without its provider's conversation ID:
@@ -1117,6 +1145,36 @@ fn put(db: &Connection, scope: i64, position: i64, pane: &Pane) -> Result<(), St
 
 /// [`put`] without validation, for panes an earlier schema already accepted.
 fn insert(db: &Connection, scope: i64, position: i64, pane: &Pane) -> Result<(), String> {
+    let agent_names = has_agent_names(db).map_err(sql)?;
+    insert_columns(db, scope, position, pane, agent_names)
+}
+
+/// Saves every column of `pane` the store has: its agent's name only with
+/// `agent_names`, which a store converted from schema 22 lacks until
+/// schema 59 adds it.
+fn insert_columns(
+    db: &Connection,
+    scope: i64,
+    position: i64,
+    pane: &Pane,
+    agent_names: bool,
+) -> Result<(), String> {
+    const SAVE: &str = "INSERT INTO panes(id, scope, position, title, user_title, width_fraction,
+             pending_terminal_start, filing, kind, resource, provider, provider_session,
+             descriptor_format, descriptor, agent_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, position = excluded.position,
+             title = excluded.title, user_title = excluded.user_title,
+             agent_title = excluded.agent_title,
+             width_fraction = excluded.width_fraction,
+             pending_terminal_start = excluded.pending_terminal_start,
+             filing = excluded.filing, kind = excluded.kind, resource = excluded.resource,
+             provider = excluded.provider, provider_session = excluded.provider_session,
+             descriptor_format = excluded.descriptor_format, descriptor = excluded.descriptor";
+    const SAVE_BEFORE_AGENT_NAMES: &str = "INSERT INTO panes(id, scope, position, title,
+             user_title, width_fraction, pending_terminal_start, filing, kind, resource,
+             provider, provider_session, descriptor_format, descriptor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
     let derived = Derived::of(&pane.kind)?;
     let filing = pane
         .scope
@@ -1128,38 +1186,34 @@ fn insert(db: &Connection, scope: i64, position: i64, pane: &Pane) -> Result<(),
         })
         .transpose()?;
     let descriptor = serde_json::to_string(&pane.kind).map_err(|error| error.to_string())?;
-    db.prepare_cached(
-        "INSERT INTO panes(id, scope, position, title, user_title, width_fraction,
-             pending_terminal_start, filing, kind, resource, provider, provider_session,
-             descriptor_format, descriptor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, position = excluded.position,
-             title = excluded.title, user_title = excluded.user_title,
-             width_fraction = excluded.width_fraction,
-             pending_terminal_start = excluded.pending_terminal_start,
-             filing = excluded.filing, kind = excluded.kind, resource = excluded.resource,
-             provider = excluded.provider, provider_session = excluded.provider_session,
-             descriptor_format = excluded.descriptor_format, descriptor = excluded.descriptor",
-    )
-    .and_then(|mut statement| {
-        statement.execute(params![
-            pane.id.to_string(),
-            scope,
-            position,
-            pane.title,
-            pane.user_title,
-            pane.width_fraction as f64,
-            pane.pending_terminal_start as i64,
-            filing,
-            derived.kind,
-            derived.resource,
-            derived.provider,
-            derived.provider_session,
-            DESCRIPTOR_FORMAT,
-            descriptor,
-        ])
-    })
-    .map_err(sql)?;
+    let id = pane.id.to_string();
+    let width_fraction = pane.width_fraction as f64;
+    let pending_terminal_start = pane.pending_terminal_start as i64;
+    let values: [&dyn rusqlite::ToSql; 15] = [
+        &id,
+        &scope,
+        &position,
+        &pane.title,
+        &pane.user_title,
+        &width_fraction,
+        &pending_terminal_start,
+        &filing,
+        &derived.kind,
+        &derived.resource,
+        &derived.provider,
+        &derived.provider_session,
+        &DESCRIPTOR_FORMAT,
+        &descriptor,
+        &pane.agent_title,
+    ];
+    let (statement, values) = if agent_names {
+        (SAVE, &values[..])
+    } else {
+        (SAVE_BEFORE_AGENT_NAMES, &values[..14])
+    };
+    db.prepare_cached(statement)
+        .and_then(|mut statement| statement.execute(values))
+        .map_err(sql)?;
     Ok(())
 }
 
@@ -1495,7 +1549,7 @@ pub(in crate::host::model) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<
                 continue;
             }
             position += POSITION_STEP;
-            insert(tx, id, position, pane).map_err(|error| {
+            insert_columns(tx, id, position, pane, false).map_err(|error| {
                 format!(
                     "saved pane {} cannot be converted; the store was not converted: {error}",
                     pane.id
@@ -1694,6 +1748,7 @@ mod tests {
             id: CardId::new(),
             title: String::new(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Browser(crate::model::BrowserSession {

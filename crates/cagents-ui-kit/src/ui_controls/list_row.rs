@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use cosmic::{
     Element,
-    iced::{Alignment, Length},
+    iced::{Alignment, Length, Padding},
     widget,
 };
 
@@ -30,8 +30,10 @@ pub struct ListRow<'a, Message> {
         fn(&cosmic::Theme) -> cosmic::iced::Color,
     )>,
     name: Option<Cow<'a, str>>,
+    description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
     selected: bool,
+    menu: bool,
     on_press: Option<Message>,
     height: f32,
 }
@@ -46,6 +48,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
     ListRow {
         icon: icon.map(|icon| icon.handle().icon().size(design::ROW_ICON_SIZE).into()),
         name: Some(label.clone()),
+        description: None,
         label: row_label(label),
         caption: None,
         trailing: Vec::new(),
@@ -53,6 +56,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
         actions: None,
         id: None,
         selected: false,
+        menu: false,
         on_press: None,
         height: design::ROW_HEIGHT,
     }
@@ -145,6 +149,19 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self
     }
 
+    /// The row's accessible description, for secondary detail such as a raw
+    /// schedule expression that hover reveals to pointer users.
+    pub fn description(mut self, description: impl Into<Cow<'a, str>>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets the row's accessible description when `description` is `Some`.
+    pub fn description_maybe(mut self, description: Option<impl Into<Cow<'a, str>>>) -> Self {
+        self.description = description.map(Into::into);
+        self
+    }
+
     /// The row's widget ID, for moving focus to it.
     pub fn id(mut self, id: widget::Id) -> Self {
         self.id = Some(id);
@@ -153,6 +170,15 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Draws the row as a menu's or a picker's: filled while the keyboard is
+    /// on it rather than ringed, and not filled for being selected, so mark
+    /// a picker's current choice with a check mark. See
+    /// [`crate::sidebar::menu_row_style`].
+    pub fn menu(mut self) -> Self {
+        self.menu = true;
         self
     }
 
@@ -181,9 +207,11 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     ) -> (
         Element<'a, Message>,
         Option<Cow<'a, str>>,
+        Option<Cow<'a, str>>,
         Option<widget::Id>,
         bool,
         Option<Message>,
+        bool,
     ) {
         let centred = |element: Element<'a, Message>, width: Length| -> Element<'a, Message> {
             widget::container(element)
@@ -209,8 +237,14 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
                 .into(),
             None => self.label,
         };
+        let flush_actions = self.actions.is_some() && self.trailing.is_empty();
         let text = if self.marks.is_some() || self.actions.is_some() {
-            let mut end = super::row_end(text, self.marks).gap(list::GAP);
+            let mut end = super::row_end(text, self.marks)
+                .gap(list::GAP)
+                .height(Length::Fill);
+            if flush_actions {
+                end = end.end_inset(list::INSET);
+            }
             if let Some((actions, region, ground)) = self.actions {
                 end = end.actions(
                     actions,
@@ -234,23 +268,48 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .height(Length::Fixed(self.height));
-        (row.into(), self.name, self.id, self.selected, self.on_press)
+        (
+            row.into(),
+            self.name,
+            self.description,
+            self.id,
+            self.selected,
+            self.on_press,
+            flush_actions,
+        )
     }
 }
 
 impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message> {
     fn from(row: ListRow<'a, Message>) -> Self {
-        let height = row.height;
-        let (content, name, id, selected, on_press) = row.content();
+        let (height, menu) = (row.height, row.menu);
+        let (content, name, description, id, selected, on_press, flush_actions) = row.content();
+        let padding = if flush_actions {
+            Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: list::INSET,
+            }
+        } else {
+            Padding::from([0.0, list::INSET])
+        };
         let mut button = widget::button::custom(content)
-            .class(crate::sidebar::sidebar_button_style(selected))
+            .class(if menu {
+                crate::sidebar::menu_row_style()
+            } else {
+                crate::sidebar::sidebar_button_style(selected)
+            })
             .selected(selected)
-            .padding([0.0, list::INSET])
+            .padding(padding)
             .height(Length::Fixed(height))
             .width(Length::Fill)
             .on_press_maybe(on_press);
         if let Some(name) = name {
             button = button.name(name);
+        }
+        if let Some(description) = description {
+            button = button.description(description);
         }
         if let Some(id) = id {
             button = button.id(id);
@@ -367,5 +426,43 @@ mod tests {
             assert!(part.x + part.width <= 120.0 - list::INSET + 0.5, "{part:?}");
             assert!(part.y >= 0.0 && part.y + part.height <= design::ROW_HEIGHT);
         }
+    }
+
+    #[test]
+    fn hover_actions_without_trailing_sit_flush_with_the_rows_right_edge() {
+        let region = super::super::hover_reveal::Region::new();
+        let width = 220.0;
+        let action_width = 28.0;
+        let row = list_row::<()>(Some(Icon::Settings), "Pull request title")
+            .marks(widget::Space::new().width(16).height(12))
+            .hover_actions(
+                widget::Space::new().width(action_width).height(28),
+                &region,
+                |_| cosmic::iced::Color::BLACK,
+            )
+            .dense()
+            .on_press(());
+        let node = layout_row(row.into(), width);
+        assert_eq!(node.size(), Size::new(width, design::DENSE_ROW_HEIGHT));
+        let mut parts = Vec::new();
+        leaves(&node, cosmic::iced::Point::ORIGIN, &mut parts);
+        let mark = parts
+            .iter()
+            .find(|part| (part.width - 16.0).abs() < 0.5 && (part.height - 12.0).abs() < 0.5)
+            .expect("resting mark");
+        let action = parts
+            .iter()
+            .find(|part| {
+                (part.width - action_width).abs() < 0.5 && (part.height - 28.0).abs() < 0.5
+            })
+            .expect("hover action");
+        assert!(
+            ((mark.x + mark.width) - (width - list::INSET)).abs() < 0.5,
+            "resting marks stay inset by list::INSET: {mark:?}"
+        );
+        assert!(
+            ((action.x + action.width) - width).abs() < 0.5,
+            "hover action sits flush with row right edge: {action:?}"
+        );
     }
 }

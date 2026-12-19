@@ -3,14 +3,15 @@
 use super::automation_ui::transport;
 use super::request_failure::{self, Activity};
 use super::*;
-use crate::automations::{Proposal, ProposalState, Request, Response};
+use crate::automations::{Request, Response};
 use crate::control::ControlError;
+use crate::proposals::{Proposal, ProposalState};
 
 #[derive(Default)]
 pub(super) struct State {
     proposal: Option<Proposal>,
-    /// The pending requests of every project this window lists, as last
-    /// read, oldest first.
+    /// The pending requests (automations of listed projects and saved
+    /// commands) as last read, oldest first.
     available: Vec<Proposal>,
     /// The pane each offered request shows in: the one holding the
     /// conversation that asked for it. A request whose conversation no pane
@@ -26,8 +27,13 @@ pub(super) struct State {
     /// than having the daemon accept and authenticate one per read.
     reader: Arc<std::sync::Mutex<Option<transport::Connection>>>,
     /// How many times the daemon has said the pending requests of a project
-    /// this window lists changed, or that it may have missed saying so.
+    /// this window lists or of saved commands changed, or that it may have
+    /// missed saying so.
     changes: u64,
+    /// How many times saved-command proposals changed since this window
+    /// started watching. Non-zero tells the reader to include saved commands
+    /// even when no project is listed yet.
+    command_changes: u64,
     /// The projects the read in flight is for, and `changes` when it began.
     reading_for: Option<(Vec<PathBuf>, u64)>,
     /// The projects the offered requests were last read for, and `changes`
@@ -71,6 +77,12 @@ const READ_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(16);
 
 impl State {
+    /// Whether this window has completed at least one unified proposal read
+    /// (which always includes saved-command proposals).
+    pub(super) fn has_read_commands(&self) -> bool {
+        self.read_for.is_some()
+    }
+
     /// Reads of `repositories` in a row that failed.
     fn failed_reads(&self, repositories: &[PathBuf]) -> u32 {
         match &self.failed_reads {
@@ -91,7 +103,7 @@ impl State {
     fn requests_in(&self, card: CardId) -> impl Iterator<Item = &Proposal> {
         self.available
             .iter()
-            .filter(move |proposal| self.request_cards.get(&proposal.id) == Some(&card))
+            .filter(move |proposal| self.request_cards.get(&proposal.id()) == Some(&card))
     }
 }
 
@@ -148,6 +160,9 @@ pub struct Pending {
     /// The listed projects whose requests the daemon refused to read this
     /// time. Their requests as last read stay offered.
     unread: Vec<PathBuf>,
+    /// Whether saved-command requests could not be read this time. Previously
+    /// read command requests stay offered.
+    commands_unread: bool,
     /// The live sessions continuing each asking conversation, which a
     /// relaunch or recovery gives a new ID.
     askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
@@ -162,9 +177,18 @@ impl From<Vec<Proposal>> for Pending {
     }
 }
 
-/// The pending requests of `repositories` a window offers for review. One
-/// project's refusal leaves the others readable; when every project refuses,
-/// the read fails with the first refusal.
+impl From<Vec<crate::automations::Proposal>> for Pending {
+    fn from(proposals: Vec<crate::automations::Proposal>) -> Self {
+        Self {
+            proposals: proposals.into_iter().map(Proposal::from).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The pending requests of `repositories` and saved commands a window offers
+/// for review. One source's refusal leaves the others readable; when every
+/// source refuses, the read fails with the first refusal.
 fn pending_proposals(
     client: &mut transport::Connection,
     repositories: &[PathBuf],
@@ -191,27 +215,133 @@ fn pending_proposals(
             }
             Err(error) => return Err(error),
         };
+        let mut repo_proposals = Vec::with_capacity(proposals.len());
+        let mut repo_refused = false;
         for visible in proposals {
-            let Response::Proposal(proposal) =
-                client.request(Request::Proposal { id: visible.id })?
-            else {
-                return Err(unexpected("another automation response"));
-            };
-            pending.proposals.push(*proposal);
+            match client.request(Request::Proposal { id: visible.id }) {
+                Ok(Response::Proposal(proposal)) => {
+                    repo_proposals.push(Proposal::Automation(proposal));
+                }
+                Ok(_) => return Err(unexpected("another automation response")),
+                Err(error @ ControlError::Remote { .. }) => {
+                    pending.unread.push(repository.clone());
+                    refusal.get_or_insert(error);
+                    repo_refused = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !repo_refused {
+            pending.proposals.extend(repo_proposals);
         }
     }
+    let mut after = None;
+    let mut command_ids = Vec::new();
+    let mut commands_denied = false;
+    loop {
+        let listed = client.command(crate::commands::Request::Proposals {
+            after,
+            limit: crate::commands::MAX_PAGE as u32,
+        });
+        let page = match listed {
+            Ok(crate::commands::Response::Proposals(rows)) => rows,
+            // Only the user approves; a window an agent runs in has none.
+            Ok(crate::commands::Response::Refused(
+                crate::commands::RunError::PermissionDenied(_),
+            )) => {
+                commands_denied = true;
+                command_ids.clear();
+                break;
+            }
+            Ok(crate::commands::Response::Refused(error)) => {
+                pending.commands_unread = true;
+                refusal.get_or_insert(ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+                    message: error.to_string(),
+                    retryable: false,
+                });
+                command_ids.clear();
+                break;
+            }
+            Ok(_) => {
+                return Err(ControlError::UnexpectedResponse {
+                    expected: "command approval listing",
+                    actual: "another command response",
+                });
+            }
+            Err(error @ ControlError::Remote { .. }) => {
+                pending.commands_unread = true;
+                refusal.get_or_insert(error);
+                command_ids.clear();
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let full = page.len() >= crate::commands::MAX_PAGE;
+        after = page.last().map(|row| row.id);
+        command_ids.extend(page.into_iter().map(|row| row.id));
+        if !full || after.is_none() {
+            break;
+        }
+    }
+    let mut command_proposals = Vec::with_capacity(command_ids.len());
+    for id in command_ids {
+        match client.command(crate::commands::Request::Proposal { id }) {
+            Ok(crate::commands::Response::Proposal(proposal)) => {
+                command_proposals.push(Proposal::Command(proposal));
+            }
+            // Disappeared between listing and reading detail.
+            Ok(crate::commands::Response::Refused(crate::commands::RunError::InvalidRequest(
+                _,
+            ))) => {}
+            Ok(crate::commands::Response::Refused(
+                crate::commands::RunError::PermissionDenied(_),
+            )) => {
+                commands_denied = true;
+                command_proposals.clear();
+                break;
+            }
+            Ok(crate::commands::Response::Refused(error)) => {
+                pending.commands_unread = true;
+                refusal.get_or_insert(ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+                    message: error.to_string(),
+                    retryable: false,
+                });
+                command_proposals.clear();
+                break;
+            }
+            Ok(_) => {
+                return Err(ControlError::UnexpectedResponse {
+                    expected: "command proposal detail",
+                    actual: "another command response",
+                });
+            }
+            Err(error @ ControlError::Remote { .. }) => {
+                pending.commands_unread = true;
+                refusal.get_or_insert(error);
+                command_proposals.clear();
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !pending.commands_unread && !commands_denied {
+        pending.proposals.extend(command_proposals);
+    }
+    let all_repos_refused = pending.unread.len() == repositories.len();
+    let commands_failed = pending.commands_unread || commands_denied;
     if let Some(error) = refusal
-        && pending.unread.len() == repositories.len()
+        && all_repos_refused
+        && commands_failed
     {
         return Err(error);
     }
     let lineages: HashSet<_> = pending
         .proposals
         .iter()
-        .filter_map(|proposal| match &proposal.owner {
-            crate::agent_execution::Origin::Child { parent } => Some(*parent),
-            _ => None,
-        })
+        .filter_map(Proposal::asker_lineage)
         .collect();
     if !lineages.is_empty() {
         match client.directory() {
@@ -287,7 +417,7 @@ fn closed(error: &ControlError) -> bool {
 /// saved account's label; the account is named by its ID only when no saved
 /// account answers to it.
 fn approval_summary(
-    proposal: &Proposal,
+    proposal: &crate::automations::Proposal,
     account: Option<String>,
     calendar: &crate::ui_controls::Calendar,
 ) -> String {
@@ -325,22 +455,21 @@ fn approval_summary(
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
         },
-        match definition.session_mode {
-            crate::automations::SessionMode::Fresh => "Starts a new conversation",
-            crate::automations::SessionMode::Reuse => "Continues the same conversation",
+        match (definition.session_mode, definition.reuse_minutes) {
+            (crate::automations::SessionMode::Fresh, _) => "Starts a new conversation".to_owned(),
+            (crate::automations::SessionMode::Reuse, None) => {
+                "Continues the same conversation".to_owned()
+            }
+            (crate::automations::SessionMode::Reuse, minutes) => format!(
+                "Continues the same conversation, starting a new one after {} idle",
+                crate::automation_ui::reuse_time_label(minutes)
+            ),
         },
-        crate::automation_ui::schedule_description(
-            &definition.schedule,
-            jiff::tz::db()
-                .get(&definition.schedule.timezone)
-                .ok()
-                .as_ref(),
-            calendar,
-        ),
+        crate::automation_ui::when_description(&definition.when, calendar),
     )
 }
 
-fn placement_description(proposal: &Proposal) -> String {
+fn placement_description(proposal: &crate::automations::Proposal) -> String {
     match &proposal.definition.agent.target.placement {
         Some(crate::agent_execution::Placement::Worktree { path, .. }) => {
             format!("Worktree {}", display_path(path))
@@ -357,20 +486,18 @@ fn placement_description(proposal: &Proposal) -> String {
 }
 
 /// When a request's work would run, as its card says it.
-fn request_schedule(proposal: &Proposal) -> String {
-    let schedule = &proposal.definition.schedule;
+fn request_schedule(proposal: &crate::automations::Proposal) -> String {
     format!(
         "Schedule: {}",
-        crate::automation_ui::schedule_description(
-            schedule,
-            jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
+        crate::automation_ui::when_description(
+            &proposal.definition.when,
             &crate::ui_controls::Calendar::now(),
         )
     )
 }
 
 /// What a request's work would run as, and where, as its card says it.
-fn request_runs(proposal: &Proposal) -> String {
+fn request_runs(proposal: &crate::automations::Proposal) -> String {
     let agent = &proposal.definition.agent;
     format!(
         "{} {} · {}",
@@ -381,6 +508,181 @@ fn request_runs(proposal: &Proposal) -> String {
         },
         placement_description(proposal),
     )
+}
+
+fn command_change_summary(
+    proposal: &crate::commands::Proposal,
+    existing: &[crate::commands::Summary],
+    catalog_ready: bool,
+) -> String {
+    match proposal.change {
+        crate::commands::Change::Create => "An agent asked to save this command.".to_owned(),
+        crate::commands::Change::Edit { command, .. } => {
+            match existing.iter().find(|row| row.id == command) {
+                Some(row) => format!("An agent asked to change {} to this.", row.name),
+                None if catalog_ready => {
+                    "An agent asked to change a command that is gone.".to_owned()
+                }
+                None => "An agent asked to change a command.".to_owned(),
+            }
+        }
+    }
+}
+
+fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
+    let mut providers = Vec::new();
+    for variant in &proposal.definition.variants {
+        let label = variant.provider.label();
+        if !providers.contains(&label) {
+            providers.push(label);
+        }
+    }
+    let providers = if providers.is_empty() {
+        "No provider".to_owned()
+    } else {
+        providers.join(", ")
+    };
+    format!(
+        "Runs on: {} · {providers}",
+        crate::command_ui::accepts_label(proposal.definition.accepts),
+    )
+}
+
+fn command_approval_summary(
+    proposal: &crate::commands::Proposal,
+    accounts: &[crate::automation_ui::AccountChoice],
+) -> String {
+    let definition = &proposal.definition;
+    let mut lines = vec![
+        definition.name.clone(),
+        format!(
+            "Runs on: {}",
+            crate::command_ui::accepts_label(definition.accepts)
+        ),
+    ];
+    if let Some(label) = &definition.input_label {
+        lines.push(format!("Asks for: {label}"));
+    }
+    lines.push(match definition.session {
+        crate::commands::Session::Foreground => "Session: Opens as a pane in its project".into(),
+        crate::commands::Session::Background => {
+            "Session: Runs in the background and notifies when done".into()
+        }
+    });
+    let account_label = match &definition.accounts {
+        crate::commands::Accounts::Auto => "Automatic".to_owned(),
+        crate::commands::Accounts::Pinned(ids) if ids.is_empty() => "No pinned accounts".to_owned(),
+        crate::commands::Accounts::Pinned(ids) => ids
+            .iter()
+            .map(|id| crate::command_ui::account_label(accounts, id))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    lines.push(format!("Accounts: {account_label}"));
+    for (index, variant) in definition.variants.iter().enumerate() {
+        let prefix = if definition.variants.len() == 1 {
+            "Agent".to_owned()
+        } else {
+            format!("Option {}", index + 1)
+        };
+        lines.push(format!(
+            "{prefix}: {} · Model: {} · Reasoning effort: {} · Permissions: {}",
+            variant.provider.label(),
+            variant.model.as_deref().unwrap_or("Provider default"),
+            variant
+                .reasoning_effort
+                .as_deref()
+                .unwrap_or("Provider default"),
+            variant
+                .permission_mode
+                .as_deref()
+                .unwrap_or("Provider default"),
+        ));
+    }
+    lines.join("\n")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AutomationRequestProps {
+    pub(super) id: uuid::Uuid,
+    pub(super) revision: u64,
+    pub(super) heading: String,
+    pub(super) review_name: String,
+    pub(super) schedule: String,
+    pub(super) runs: String,
+    pub(super) can_review: bool,
+}
+
+pub(super) fn automation_request_heads_view<'a>(
+    requests: &[AutomationRequestProps],
+) -> Option<Element<'a, Message>> {
+    if requests.is_empty() {
+        return None;
+    }
+    let cards: Vec<Element<'a, Message>> =
+        requests.iter().map(automation_request_card_view).collect();
+    Some(
+        widget::container(crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(cards)
+                    .spacing(space::S)
+                    .padding(space::S),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .height(Length::Shrink),
+            design::base,
+        ))
+        .max_height(TERMINAL_REQUEST_CEILING)
+        .into(),
+    )
+}
+
+fn automation_request_card_view<'a>(props: &AutomationRequestProps) -> Element<'a, Message> {
+    let heading = widget::row::with_children(vec![
+        // The mark the sidebar shows on this conversation while the
+        // request waits, so the two read as the same thing.
+        crate::sidebar::attention_mark(
+            crate::sidebar::AttentionState::Approval,
+            design::ROW_ICON_SIZE,
+        ),
+        design::heading(props.heading.clone())
+            .live(iced_accessibility::accesskit::Live::Polite)
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center);
+    let review =
+        crate::ui_controls::button::primary("Review request")
+            .name(props.review_name.clone())
+            .on_press_maybe(props.can_review.then_some(Message::AutomationApproval(
+                Action::Open {
+                    id: props.id,
+                    revision: props.revision,
+                },
+            )));
+    widget::container(
+        widget::column::with_children(vec![
+            heading.into(),
+            design::body(props.schedule.clone()).into(),
+            design::caption(props.runs.clone())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            review.into(),
+        ])
+        .spacing(space::S)
+        .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::raised),
+        [design::RADIUS_M; 4],
+        true,
+    ))
+    .padding(space::M)
+    .width(Length::Fill)
+    .into()
 }
 
 impl Cagents {
@@ -422,14 +724,47 @@ impl Cagents {
     }
 
     /// Whether `proposal` may be reviewed from this window: it is still
-    /// pending, and for a project the window lists.
+    /// pending, and either workspace-wide (command) or for a listed project.
     fn offers(&self, proposal: &Proposal) -> bool {
-        proposal.state == ProposalState::Pending
-            && self
+        if !proposal.is_pending() {
+            return false;
+        }
+        match proposal.repository() {
+            Some(repository) => self
                 .sidebar_model
                 .projects
                 .iter()
-                .any(|project| project.repository == proposal.definition.agent.target.repository)
+                .any(|project| project.repository == repository),
+            None => true,
+        }
+    }
+
+    /// Synchronizes the Commands and Automations panes' waiting lists and
+    /// shared section-tab badges from the single `available` proposal list.
+    pub(super) fn sync_pending_proposal_views(&mut self) {
+        let mut automation_summaries = Vec::new();
+        let mut command_summaries = Vec::new();
+        for proposal in &self.automation_approval.available {
+            match proposal {
+                Proposal::Automation(automation) => {
+                    automation_summaries.push(crate::automations::ProposalSummary::from(
+                        automation.as_ref(),
+                    ));
+                }
+                Proposal::Command(_) => {
+                    if let Some(summary) = proposal.command_summary() {
+                        command_summaries.push(summary);
+                    }
+                }
+            }
+        }
+        let automation_count = automation_summaries.len();
+        let command_count = command_summaries.len();
+        self.commands
+            .pane
+            .set_proposals(&command_summaries, automation_count);
+        self.automation_ui
+            .set_pending_requests(&automation_summaries, command_count);
     }
 
     /// Finds the pane each offered request shows in, the one holding the
@@ -437,27 +772,42 @@ impl Cagents {
     /// as waiting for the user's approval. Called after each read and after
     /// the workspace's panes or their conversations change.
     pub(super) fn reproject_automation_requests(&mut self) {
+        if self
+            .automation_approval
+            .available
+            .iter()
+            .any(|proposal| !self.offers(proposal))
+        {
+            let retained: Vec<_> = self
+                .automation_approval
+                .available
+                .iter()
+                .filter(|proposal| self.offers(proposal))
+                .cloned()
+                .collect();
+            self.automation_approval.available = retained;
+        }
         let mut request_cards = HashMap::new();
         if !self.automation_approval.available.is_empty() {
             let cards = self.request_attention_cards();
             let state = &self.automation_approval;
             let mut unfound = false;
             for proposal in &state.available {
-                let crate::agent_execution::Origin::Child { parent } = &proposal.owner else {
+                let Some(parent) = proposal.asker_lineage() else {
                     continue;
                 };
                 // The live sessions continuing the conversation that asked,
                 // then the session it began as.
                 match state
                     .askers
-                    .get(parent)
+                    .get(&parent)
                     .into_iter()
                     .flatten()
                     .chain(std::iter::once(&parent.0))
                     .find_map(|session| cards.get(session).copied().flatten())
                 {
                     Some(card) => {
-                        request_cards.insert(proposal.id, card);
+                        request_cards.insert(proposal.id(), card);
                     }
                     None => unfound = true,
                 }
@@ -478,6 +828,7 @@ impl Cagents {
         }
         let marked = request_cards.values().copied().collect();
         self.automation_approval.request_cards = request_cards;
+        self.sync_pending_proposal_views();
         if self.sidebar_state.set_approval_requests(marked) {
             self.refresh_sidebar_channels();
         }
@@ -528,111 +879,110 @@ impl Cagents {
             .collect()
     }
 
-    /// The requests a terminal pane shows above its terminal. Past one
-    /// request they scroll, so they never take the terminal's room, and
-    /// with it the running agent's rows.
-    pub(super) fn automation_request_heads<'a>(
+    fn proposal_request_props(
         &self,
-        card: CardId,
-    ) -> Option<Element<'a, Message>> {
-        let requests = self.automation_request_cards(card);
-        if requests.is_empty() {
-            return None;
+        proposal: &Proposal,
+        can_review: bool,
+    ) -> AutomationRequestProps {
+        match proposal {
+            Proposal::Automation(automation) => AutomationRequestProps {
+                id: automation.id,
+                revision: automation.revision,
+                heading: format!("Approve scheduled work: {}", automation.definition.name),
+                review_name: format!(
+                    "Review the request to schedule {}",
+                    automation.definition.name
+                ),
+                schedule: request_schedule(automation),
+                runs: request_runs(automation),
+                can_review,
+            },
+            Proposal::Command(command) => AutomationRequestProps {
+                id: command.id,
+                revision: command.revision,
+                heading: format!("Approve saved command: {}", command.definition.name),
+                review_name: format!(
+                    "Review the request to save command {}",
+                    command.definition.name
+                ),
+                schedule: command_change_summary(
+                    command,
+                    &self.commands.rows,
+                    self.commands.catalog == crate::command_ui::Catalog::Read,
+                ),
+                runs: command_request_runs(command),
+                can_review,
+            },
         }
-        Some(
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::column::with_children(requests)
-                        .spacing(space::S)
-                        .padding(space::S),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Shrink),
-                design::base,
-            ))
-            .max_height(TERMINAL_REQUEST_CEILING)
-            .into(),
-        )
+    }
+
+    pub(super) fn automation_request_props(&self, card: CardId) -> Vec<AutomationRequestProps> {
+        if self.automation_approval.available.is_empty() {
+            return Vec::new();
+        }
+        let can_review = !self.modal_is_open() && !self.window_exit.update_prepared;
+        self.automation_approval
+            .requests_in(card)
+            .map(|proposal| self.proposal_request_props(proposal, can_review))
+            .collect()
     }
 
     fn automation_request_card<'a>(&self, proposal: &Proposal) -> Element<'a, Message> {
-        let definition = &proposal.definition;
-        let heading = widget::row::with_children(vec![
-            // The mark the sidebar shows on this conversation while the
-            // request waits, so the two read as the same thing.
-            crate::sidebar::attention_mark(
-                crate::sidebar::AttentionState::Approval,
-                design::ROW_ICON_SIZE,
-            ),
-            design::heading(format!("Approve scheduled work: {}", definition.name))
-                .live(iced_accessibility::accesskit::Live::Polite)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
-        let review = crate::ui_controls::button::primary("Review request")
-            .name(format!(
-                "Review the request to schedule {}",
-                definition.name
-            ))
-            .on_press_maybe(self.review_message(proposal));
-        widget::container(
-            widget::column::with_children(vec![
-                heading.into(),
-                design::body(request_schedule(proposal)).into(),
-                design::caption(request_runs(proposal))
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-                review.into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
-        )
-        .class(design::surface(
-            Some(design::raised),
-            [design::RADIUS_M; 4],
-            true,
-        ))
-        .padding(space::M)
-        .width(Length::Fill)
-        .into()
+        let can_review = !self.modal_is_open() && !self.window_exit.update_prepared;
+        automation_request_card_view(&self.proposal_request_props(proposal, can_review))
     }
 
     /// What opens the review of `proposal`, while one may open.
     fn review_message(&self, proposal: &Proposal) -> Option<Message> {
-        (!self.modal_is_open() && !self.update_prepared).then_some(Message::AutomationApproval(
-            Action::Open {
-                id: proposal.id,
-                revision: proposal.revision,
-            },
-        ))
+        (!self.modal_is_open() && !self.window_exit.update_prepared).then_some(
+            Message::AutomationApproval(Action::Open {
+                id: proposal.id(),
+                revision: proposal.revision(),
+            }),
+        )
     }
 
-    /// A request of the project the workspace shows whose conversation no
-    /// pane here holds, such as one closed since it asked: a notice heading
-    /// the workspace, since there is no conversation to show it in.
+    /// A request whose conversation no pane here holds, such as one closed
+    /// since it asked: a notice heading the workspace, since there is no
+    /// conversation to show it in.
     pub(super) fn automation_request_notice(&self) -> Element<'_, Message> {
         let Some(proposal) = self.unplaced_automation_request() else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
         let severity = NoticeSeverity::Warning;
+        let (title, detail, review_name) = match proposal {
+            Proposal::Automation(automation) => (
+                format!("Scheduled work requested: {}", automation.definition.name),
+                format!(
+                    "Asked by a conversation that isn't open here. {}",
+                    request_schedule(automation)
+                ),
+                format!(
+                    "Review the request to schedule {}",
+                    automation.definition.name
+                ),
+            ),
+            Proposal::Command(command) => (
+                format!("Saved command requested: {}", command.definition.name),
+                format!(
+                    "Asked by a conversation that isn't open here. {}",
+                    command_change_summary(
+                        command,
+                        &self.commands.rows,
+                        self.commands.catalog == crate::command_ui::Catalog::Read,
+                    )
+                ),
+                format!(
+                    "Review the request to save command {}",
+                    command.definition.name
+                ),
+            ),
+        };
         notice_surface(
             severity,
             widget::column::with_children(vec![
-                notice_body(format!(
-                    "Scheduled work requested: {}",
-                    proposal.definition.name
-                )),
-                notice_surface_details(
-                    severity,
-                    format!(
-                        "Asked by a conversation that isn't open here. {}",
-                        request_schedule(proposal)
-                    ),
-                ),
+                notice_body(title),
+                notice_surface_details(severity, detail),
             ])
             .spacing(space::XXS)
             .width(Length::Fill)
@@ -640,10 +990,7 @@ impl Cagents {
             Some(
                 widget::button::text("Review request")
                     .id(widget::Id::new("automation-request.review"))
-                    .name(format!(
-                        "Review the request to schedule {}",
-                        proposal.definition.name
-                    ))
+                    .name(review_name)
                     .class(notice_surface_button(severity))
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
@@ -652,16 +999,20 @@ impl Cagents {
         )
     }
 
-    /// The oldest request of the project the workspace shows that no pane
-    /// here shows.
+    /// The oldest pending request that no open pane here shows (matching the
+    /// active project for automations, or any workspace for saved commands).
     fn unplaced_automation_request(&self) -> Option<&Proposal> {
-        let repository = self.approval_repository()?;
+        let active_repository = self.approval_repository();
         self.automation_approval.available.iter().find(|proposal| {
-            proposal.definition.agent.target.repository == repository
+            let scope_matches = match proposal.repository() {
+                Some(repository) => active_repository == Some(repository),
+                None => true,
+            };
+            scope_matches
                 && !self
                     .automation_approval
                     .request_cards
-                    .get(&proposal.id)
+                    .get(&proposal.id())
                     .and_then(|card| self.card_state(*card))
                     .is_some_and(|card| card.existence.is_open())
         })
@@ -670,7 +1021,7 @@ impl Cagents {
     /// A timer runs only while a focused window owes a read it could not
     /// make at once. Otherwise the daemon says when there is something new.
     pub(super) fn automation_approval_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.focused && self.automation_approval_read_owed() {
+        if self.refresh_ui.watching() && self.automation_approval_read_owed() {
             cosmic::iced::time::every(
                 self.automation_approval
                     .retry_interval(&self.approval_repositories()),
@@ -682,14 +1033,14 @@ impl Cagents {
     }
 
     /// Whether what this window offers may be out of date: it has not read
-    /// the projects it lists since the daemon last said their requests
-    /// changed.
+    /// the projects it lists (and saved commands once watched) since the daemon
+    /// last said their requests changed.
     fn automation_approval_read_owed(&self) -> bool {
         let state = &self.automation_approval;
         // Runs after every update, so it compares in place rather than
         // gathering the listed projects again.
         let projects = &self.sidebar_model.projects;
-        !projects.is_empty()
+        (!projects.is_empty() || state.command_changes > 0)
             && !state.read_for.as_ref().is_some_and(|(read, changes)| {
                 *changes == state.changes
                     && projects
@@ -701,6 +1052,16 @@ impl Cagents {
                             .any(|project| project.repository == *repository)
                     })
             })
+    }
+
+    /// The daemon said saved-command proposals changed, or this window just
+    /// started watching them.
+    pub(super) fn command_requests_changed(&mut self) -> Task<Message> {
+        self.automation_approval.failed_reads = None;
+        self.automation_approval.command_changes =
+            self.automation_approval.command_changes.wrapping_add(1);
+        self.automation_approval.changes = self.automation_approval.changes.wrapping_add(1);
+        self.read_owed_automation_requests()
     }
 
     /// The daemon said the pending requests of the project at `repository`
@@ -725,6 +1086,10 @@ impl Cagents {
         if repository.is_some() {
             // The daemon was just heard from.
             self.automation_approval.failed_reads = None;
+        } else if self.automation_approval.command_changes == 0 {
+            // An unscoped refresh (watch start or reconnect) covers saved
+            // commands too, even before a project is listed.
+            self.automation_approval.command_changes = 1;
         }
         self.automation_approval.changes = self.automation_approval.changes.wrapping_add(1);
         self.read_owed_automation_requests()
@@ -735,7 +1100,7 @@ impl Cagents {
     /// what held a read off, or made one owed. Reads that keep failing are
     /// left to the subscription's slower retries.
     pub(super) fn read_owed_automation_requests(&mut self) -> Task<Message> {
-        if self.refresh_ui.focused
+        if self.refresh_ui.watching()
             && self.automation_approval_read_owed()
             && self
                 .automation_approval
@@ -761,8 +1126,8 @@ impl Cagents {
             return Task::none();
         };
         let action = Action::Dismiss {
-            id: proposal.id,
-            revision: proposal.revision,
+            id: proposal.id(),
+            revision: proposal.revision(),
             generation: self.automation_approval.generation,
         };
         self.update_automation_approval(action)
@@ -773,7 +1138,7 @@ impl Cagents {
     }
 
     fn approval_action_is_current(&self, id: uuid::Uuid, revision: u64, generation: u64) -> bool {
-        !self.update_prepared
+        !self.window_exit.update_prepared
             && self.update_ui.confirmation.is_none()
             && !self.automation_approval.deciding
             && self.automation_approval.generation == generation
@@ -781,7 +1146,7 @@ impl Cagents {
                 .automation_approval
                 .proposal
                 .as_ref()
-                .is_some_and(|proposal| proposal.id == id && proposal.revision == revision)
+                .is_some_and(|proposal| proposal.id() == id && proposal.revision() == revision)
     }
 
     fn close_automation_approval(&mut self) -> Task<Message> {
@@ -791,7 +1156,7 @@ impl Cagents {
         if let Some(restore) = state.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        if self.update_prepared || self.update_ui.confirmation.is_some() {
+        if self.window_exit.update_prepared || self.update_ui.confirmation.is_some() {
             return Task::none();
         }
         iced::widget::operation::focus(
@@ -813,7 +1178,7 @@ impl Cagents {
                     return Task::none();
                 }
                 let repositories = self.approval_repositories();
-                if repositories.is_empty() {
+                if repositories.is_empty() && self.automation_approval.command_changes == 0 {
                     return Task::none();
                 }
                 self.automation_approval.reading_for =
@@ -869,16 +1234,16 @@ impl Cagents {
                 };
                 // Not offered now, so still owed for when it can be.
                 if self.modal_is_open()
-                    || !self.refresh_ui.focused
+                    || !self.refresh_ui.watching()
                     || self.chrome_ui.workspace_preview_since.is_some()
                 {
                     return Task::none();
                 }
-                if pending.unread.is_empty() {
+                if pending.unread.is_empty() && !pending.commands_unread {
                     self.automation_approval.failed_reads = None;
                     self.automation_approval.read_for = read_for;
                 } else if let Some((repositories, _)) = read_for {
-                    // A project that refused stays owed, tried again less
+                    // A source that refused stays owed, tried again less
                     // often; what was read of it before stays offered.
                     let failed = self
                         .automation_approval
@@ -890,32 +1255,35 @@ impl Cagents {
                     .automation_approval
                     .available
                     .iter()
-                    .filter(|proposal| {
-                        pending
+                    .filter(|proposal| match proposal.repository() {
+                        Some(repository) => pending
                             .unread
-                            .contains(&proposal.definition.agent.target.repository)
+                            .iter()
+                            .any(|unread| unread.as_path() == repository),
+                        None => pending.commands_unread,
                     });
+                let mut seen = HashSet::new();
                 let mut available: Vec<Proposal> = pending
                     .proposals
                     .iter()
                     .chain(kept)
-                    .filter(|proposal| self.offers(proposal))
+                    .filter(|proposal| self.offers(proposal) && seen.insert(proposal.id()))
                     .cloned()
                     .collect();
-                // A request kept from a project that refused keeps the
+                // A request kept from a source that refused keeps the
                 // sessions its conversation was last found under.
                 let previous = std::mem::take(&mut self.automation_approval.askers);
                 let mut askers = pending.askers.clone();
                 for proposal in &available {
-                    if let crate::agent_execution::Origin::Child { parent } = &proposal.owner
-                        && !askers.contains_key(parent)
-                        && let Some(sessions) = previous.get(parent)
+                    if let Some(parent) = proposal.asker_lineage()
+                        && !askers.contains_key(&parent)
+                        && let Some(sessions) = previous.get(&parent)
                     {
-                        askers.insert(*parent, sessions.clone());
+                        askers.insert(parent, sessions.clone());
                     }
                 }
                 self.automation_approval.askers = askers;
-                available.sort_by_key(|proposal| (proposal.created_ms, proposal.id));
+                available.sort_by_key(|proposal| (proposal.created_ms(), proposal.id()));
                 self.automation_approval.available = available;
                 self.automation_approval.sessions_read = None;
                 self.reproject_automation_requests();
@@ -923,7 +1291,7 @@ impl Cagents {
                 self.read_owed_automation_requests()
             }
             Action::Open { id, revision } => {
-                if self.update_prepared
+                if self.window_exit.update_prepared
                     || self.modal_is_open()
                     || self.chrome_ui.workspace_preview_since.is_some()
                 {
@@ -934,7 +1302,9 @@ impl Cagents {
                     .available
                     .iter()
                     .find(|proposal| {
-                        proposal.id == id && proposal.revision == revision && self.offers(proposal)
+                        proposal.id() == id
+                            && proposal.revision() == revision
+                            && self.offers(proposal)
                     })
                     .cloned()
                 else {
@@ -964,7 +1334,7 @@ impl Cagents {
                     let available = &mut self.automation_approval.available;
                     match available
                         .iter_mut()
-                        .find(|offered| offered.id == proposal.id)
+                        .find(|offered| offered.id() == proposal.id())
                     {
                         Some(offered) => *offered = proposal,
                         None => available.push(proposal),
@@ -984,19 +1354,34 @@ impl Cagents {
                     return Task::none();
                 }
                 let state = &mut self.automation_approval;
+                let is_command = state.proposal.as_ref().is_some_and(Proposal::is_command);
                 state.deciding = true;
                 state.error = None;
                 let generation = state.generation;
                 let context = transport::Context::capture();
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        match context.request(Request::ResolveProposal {
-                            id,
-                            revision,
-                            approved,
-                        })? {
-                            Response::Proposal(proposal) => Ok(*proposal),
-                            _ => Err("Unexpected automation approval result".into()),
+                        if is_command {
+                            match context.command(crate::commands::Request::ResolveProposal {
+                                id,
+                                revision,
+                                approved,
+                            })? {
+                                crate::commands::Response::Proposal(proposal) => {
+                                    Ok(Proposal::Command(proposal))
+                                }
+                                crate::commands::Response::Refused(error) => Err(error.to_string()),
+                                _ => Err("Unexpected command approval result".into()),
+                            }
+                        } else {
+                            match context.request(Request::ResolveProposal {
+                                id,
+                                revision,
+                                approved,
+                            })? {
+                                Response::Proposal(proposal) => Ok(Proposal::Automation(proposal)),
+                                _ => Err("Unexpected automation approval result".into()),
+                            }
                         }
                     })
                     .await
@@ -1021,9 +1406,9 @@ impl Cagents {
                         let mut expected = state
                             .proposal
                             .clone()
-                            .ok_or_else(|| "No automation proposal is being reviewed".to_owned())?;
-                        expected.state = receipt.state.clone();
-                        if receipt.state == ProposalState::Pending || &expected != receipt {
+                            .ok_or_else(|| "No proposal is being reviewed".to_owned())?;
+                        expected.set_state(receipt.state());
+                        if receipt.state().is_pending() || &expected != receipt {
                             Err(
                                 "The daemon did not return the exact resolved approval receipt"
                                     .to_owned(),
@@ -1034,24 +1419,45 @@ impl Cagents {
                     });
                 match verified {
                     Ok(receipt) => {
-                        self.status = Some(match receipt.state {
-                            ProposalState::Approved { .. } => TransientNotice::success(format!(
-                                "Enabled automation {}",
-                                receipt.definition.name
-                            )),
-                            _ => TransientNotice::warning(
+                        let refresh_commands =
+                            receipt.is_command() && receipt.state().approved().is_some();
+                        self.status = Some(match (receipt, receipt.state()) {
+                            (Proposal::Automation(automation), ProposalState::Approved { .. }) => {
+                                TransientNotice::success(format!(
+                                    "Enabled automation {}",
+                                    automation.definition.name
+                                ))
+                            }
+                            (Proposal::Automation(_), _) => TransientNotice::warning(
                                 "Automation request declined; no schedule was created",
                             ),
+                            (Proposal::Command(command), ProposalState::Approved { .. }) => {
+                                TransientNotice::success(format!(
+                                    "Saved command {}",
+                                    command.definition.name
+                                ))
+                            }
+                            (Proposal::Command(_), _) => TransientNotice::warning(
+                                "Command request declined; no command was saved",
+                            ),
                         });
-                        let id = receipt.id;
-                        state.available.retain(|offered| offered.id != id);
+                        let id = receipt.id();
+                        state.available.retain(|offered| offered.id() != id);
                         self.reproject_automation_requests();
-                        self.close_automation_approval()
+                        let close = self.close_automation_approval();
+                        if refresh_commands {
+                            Task::batch([
+                                close,
+                                self.update_commands(super::command_ui::Action::Changed),
+                            ])
+                        } else {
+                            close
+                        }
                     }
                     Err(error) => {
                         // An Enter held on the decision does not dismiss
                         // the failure it reports.
-                        self.held_key.forget();
+                        self.input_focus.held_key.forget();
                         state.error = Some(error.to_string());
                         state.focus = 0;
                         approval_focus(state.generation, 0)
@@ -1074,8 +1480,8 @@ impl Cagents {
             return Some(Task::none());
         };
         if !self.approval_action_is_current(
-            proposal.id,
-            proposal.revision,
+            proposal.id(),
+            proposal.revision(),
             self.automation_approval.generation,
         ) {
             return Some(Task::none());
@@ -1102,21 +1508,21 @@ impl Cagents {
                 && !modifiers.logo()
                 // Only an Enter pressed on this approval answers it, not
                 // one held from the approval it replaced.
-                && self.held_key.admits(
+                && self.input_focus.held_key.admits(
                     event,
                     held_key::Surface::AutomationApproval(self.automation_approval.generation),
                 ))
         {
             let action = if *key == Named::Escape || self.automation_approval.focus == 0 {
                 Action::Dismiss {
-                    id: proposal.id,
-                    revision: proposal.revision,
+                    id: proposal.id(),
+                    revision: proposal.revision(),
                     generation: self.automation_approval.generation,
                 }
             } else {
                 Action::Decide {
-                    id: proposal.id,
-                    revision: proposal.revision,
+                    id: proposal.id(),
+                    revision: proposal.revision(),
                     generation: self.automation_approval.generation,
                     approved: self.automation_approval.focus == 2,
                 }
@@ -1129,36 +1535,76 @@ impl Cagents {
     pub(super) fn automation_approval_dialog(&self) -> Option<Element<'_, Message>> {
         let state = &self.automation_approval;
         let proposal = state.proposal.as_ref()?;
-        let definition = &proposal.definition;
-        let account = self
-            .automation_account_choices()
-            .into_iter()
-            .find(|account| Some(&account.id) == definition.agent.account.as_ref())
-            .map(|account| account.label);
-        let description = approval_summary(proposal, account, &crate::ui_controls::Calendar::now());
-        let mut content = widget::column::with_children(vec![design::title("Approve scheduled work?").into(),
-            notice_body("A hosted conversation requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
-            notice_body(description), notice_body(&definition.prompt)]).spacing(space::M);
-        if let Some(precheck) = &definition.precheck {
-            content = content.push(notice_body(format!(
-                "Shell precheck ({} seconds):\n{}",
-                precheck.timeout_seconds, precheck.command
-            )));
-        }
+        let accounts = self.automation_account_choices();
+        let (mut content, approve_label) = match proposal {
+            Proposal::Automation(automation) => {
+                let definition = &automation.definition;
+                let account = accounts
+                    .iter()
+                    .find(|account| Some(&account.id) == definition.agent.account.as_ref())
+                    .map(|account| account.label.clone());
+                let description =
+                    approval_summary(automation, account, &crate::ui_controls::Calendar::now());
+                let mut content = widget::column::with_children(vec![
+                    design::title("Approve scheduled work?").into(),
+                    notice_body("A hosted conversation requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
+                    notice_body(description),
+                    notice_body(&definition.prompt),
+                ])
+                .spacing(space::M);
+                if let Some(precheck) = &definition.precheck {
+                    content = content.push(notice_body(format!(
+                        "Shell precheck ({} seconds):\n{}",
+                        precheck.timeout_seconds, precheck.command
+                    )));
+                }
+                (content, "Approve and enable")
+            }
+            Proposal::Command(command) => {
+                let definition = &command.definition;
+                let asked = command_change_summary(
+                    command,
+                    &self.commands.rows,
+                    self.commands.catalog == crate::command_ui::Catalog::Read,
+                );
+                let mut rows = vec![
+                    design::title("Approve saved command?").into(),
+                    notice_body(asked),
+                ];
+                if !definition.description.is_empty() {
+                    rows.push(notice_body(&definition.description));
+                }
+                if command.requested.variants != definition.variants {
+                    rows.push(
+                        design::caption(
+                            "Its permissions are limited to what the agent that asked may do.",
+                        )
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
+                    );
+                }
+                rows.push(notice_body(command_approval_summary(command, &accounts)));
+                rows.push(notice_body(&definition.prompt));
+                (
+                    widget::column::with_children(rows).spacing(space::M),
+                    "Approve and save",
+                )
+            }
+        };
         if let Some(error) = &state.error {
             content = content.push(notice_detail(error));
         }
         let decision = |approved| {
             Message::AutomationApproval(Action::Decide {
-                id: proposal.id,
-                revision: proposal.revision,
+                id: proposal.id(),
+                revision: proposal.revision(),
                 generation: state.generation,
                 approved,
             })
         };
         let dismiss = Message::AutomationApproval(Action::Dismiss {
-            id: proposal.id,
-            revision: proposal.revision,
+            id: proposal.id(),
+            revision: proposal.revision(),
             generation: state.generation,
         });
         let controls = dialog_ui::confirmation_actions(
@@ -1170,7 +1616,7 @@ impl Cagents {
                     .id(approval_control_id(state.generation, "decline"))
                     .on_press_maybe((!state.deciding).then(|| decision(false)))
                     .into(),
-                crate::ui_controls::button::primary("Approve and enable")
+                crate::ui_controls::button::primary(approve_label)
                     .id(approval_control_id(state.generation, "approve"))
                     .on_press_maybe((!state.deciding).then(|| decision(true)))
                     .into(),
@@ -1219,10 +1665,12 @@ mod tests {
     use crate::{
         agent::Provider,
         agent_execution::{Origin, Spec, Surface, Target},
-        automations::{Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode},
+        automations::{
+            Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode, When,
+        },
     };
 
-    fn proposal() -> Proposal {
+    fn proposal() -> crate::automations::Proposal {
         let definition = Definition {
             name: "Weekday recap".into(),
             prompt: "Review only the approved project".into(),
@@ -1239,18 +1687,20 @@ mod tests {
                 reasoning_effort: Some("low".into()),
                 permission_mode: None,
             },
-            schedule: Schedule {
+            when: When::Schedule(Schedule {
                 timezone: "America/Vancouver".into(),
                 pattern: SchedulePattern::Weekdays {
                     hour: 9,
                     minute: 30,
                 },
-            },
+            }),
             visibility: None,
             session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: None,
+            builtin: None,
         };
-        Proposal {
+        crate::automations::Proposal {
             id: uuid::Uuid::new_v4(),
             revision: 1,
             owner: Origin::User,
@@ -1262,6 +1712,34 @@ mod tests {
             },
             channel_title: None,
             created_ms: 1,
+            state: ProposalState::Pending,
+        }
+    }
+
+    fn command_proposal(owner: crate::agent_execution::Lineage) -> crate::commands::Proposal {
+        let definition = crate::commands::Definition {
+            name: "Ship checklist".into(),
+            description: "Verify release checklist before tagging".into(),
+            accepts: crate::commands::Accepts::Nothing,
+            prompt: "Check formatting, tests, and changelog.".into(),
+            input_label: None,
+            variants: vec![crate::commands::Variant {
+                provider: Provider::Codex,
+                model: Some("offline".into()),
+                reasoning_effort: Some("low".into()),
+                permission_mode: Some("full-access".into()),
+            }],
+            accounts: crate::commands::Accounts::Auto,
+            session: crate::commands::Session::Foreground,
+        };
+        crate::commands::Proposal {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+            owner,
+            change: crate::commands::Change::Create,
+            requested: definition.clone(),
+            definition,
+            created_ms: 5,
             state: ProposalState::Pending,
         }
     }
@@ -1435,14 +1913,17 @@ mod tests {
         }
         app.active_workspace = Some("/fixture".into());
         app.refresh_ui.focused = true;
-        let finish = |app: &mut Cagents, result: Result<Vec<Proposal>, String>| {
-            assert!(app.automation_approval.reading, "a read is in flight");
-            let generation = app.automation_approval.generation;
-            drop(app.update_automation_approval(Action::Read {
-                generation,
-                result: Arc::new(result.map(Pending::from)),
-            }));
-        };
+        let finish =
+            |app: &mut Cagents, result: Result<Vec<crate::automations::Proposal>, String>| {
+                assert!(app.automation_approval.reading, "a read is in flight");
+                let generation = app.automation_approval.generation;
+                drop(app.update_automation_approval(Action::Read {
+                    generation,
+                    result: Arc::new(result.map(|items| {
+                        Pending::from(items.into_iter().map(Proposal::from).collect::<Vec<_>>())
+                    })),
+                }));
+            };
         let reads = |app: &mut Cagents| {
             let generation = app.automation_approval.generation;
             drop(app.read_owed_automation_requests());
@@ -1471,7 +1952,10 @@ mod tests {
         let mut second = proposal();
         second.definition.agent.target.repository = "/second".into();
         finish(&mut app, Ok(vec![second.clone()]));
-        assert_eq!(app.automation_approval.available, vec![second]);
+        assert_eq!(
+            app.automation_approval.available,
+            vec![Proposal::from(second)]
+        );
         assert!(!app.automation_approval_read_owed());
 
         // A change during a read is read again as soon as it lands.
@@ -1566,7 +2050,7 @@ mod tests {
         let generation = app.automation_approval.generation;
         drop(app.update_automation_approval(Action::Read {
             generation,
-            result: Arc::new(Ok(vec![offered.clone()].into())),
+            result: Arc::new(Ok(vec![Proposal::from(offered.clone())].into())),
         }));
         assert!(!app.automation_approval.available.is_empty());
 
@@ -1654,13 +2138,13 @@ mod tests {
         drop(app.read_owed_automation_requests());
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![unrelated].into())),
+            result: Arc::new(Ok(vec![Proposal::from(unrelated)].into())),
         }));
         assert!(app.automation_approval.available.is_empty());
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         let task = app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![proposal.clone()].into())),
+            result: Arc::new(Ok(vec![Proposal::from(proposal.clone())].into())),
         });
         assert!(
             iced::runtime::task::into_stream(task).is_none(),
@@ -1668,7 +2152,10 @@ mod tests {
         );
         assert!(!app.modal_is_open());
         assert!(app.core.keyboard_nav());
-        assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
+        assert_eq!(
+            app.automation_approval.available,
+            vec![Proposal::from(proposal.clone())]
+        );
         drop(app.update_automation_approval(Action::Open {
             id: uuid::Uuid::new_v4(),
             revision: 1,
@@ -1692,14 +2179,14 @@ mod tests {
         declined.state = ProposalState::Declined;
         drop(app.update_automation_approval(Action::Finished {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(declined)),
+            result: Arc::new(Ok(Proposal::from(declined))),
         }));
         assert!(!app.automation_approval_open());
         assert!(app.core.keyboard_nav());
         // A read begun before the review is set aside.
         drop(app.update_automation_approval(Action::Read {
             generation: 0,
-            result: Arc::new(Ok(vec![proposal].into())),
+            result: Arc::new(Ok(vec![Proposal::from(proposal)].into())),
         }));
         assert!(!app.automation_approval_open());
         assert!(app.automation_approval.available.is_empty());
@@ -1726,14 +2213,20 @@ mod tests {
             parent: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
         };
         drop(app.read_owed_automation_requests());
-        drop(app.update_automation_approval(Action::Read {
-            generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![unplaced.clone(), asked.clone()].into())),
-        }));
+        drop(
+            app.update_automation_approval(Action::Read {
+                generation: app.automation_approval.generation,
+                result: Arc::new(Ok(vec![
+                    Proposal::from(unplaced.clone()),
+                    Proposal::from(asked.clone()),
+                ]
+                .into())),
+            }),
+        );
         assert_eq!(
             app.automation_approval
                 .requests_in(card)
-                .map(|proposal| proposal.id)
+                .map(Proposal::id)
                 .collect::<Vec<_>>(),
             [asked.id]
         );
@@ -1743,8 +2236,7 @@ mod tests {
             Some(crate::sidebar::AttentionState::Approval)
         );
         assert_eq!(
-            app.unplaced_automation_request()
-                .map(|proposal| proposal.id),
+            app.unplaced_automation_request().map(Proposal::id),
             Some(unplaced.id)
         );
         // Another project shown: its unplaced request does not head it.
@@ -1762,12 +2254,12 @@ mod tests {
         app.automation_approval.deciding = true;
         let mut approved = asked.clone();
         approved.state = ProposalState::Approved {
-            automation: uuid::Uuid::new_v4(),
-            execution_revision: 1,
+            target: uuid::Uuid::new_v4(),
+            revision: 1,
         };
         drop(app.update_automation_approval(Action::Finished {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(approved)),
+            result: Arc::new(Ok(Proposal::from(approved))),
         }));
         assert!(!app.automation_approval_open());
         assert!(app.automation_request_cards(card).is_empty());
@@ -1775,7 +2267,10 @@ mod tests {
             app.sidebar_state.card_attention(card).state(),
             Some(crate::sidebar::AttentionState::Approval)
         );
-        assert_eq!(app.automation_approval.available, vec![unplaced]);
+        assert_eq!(
+            app.automation_approval.available,
+            vec![Proposal::from(unplaced)]
+        );
     }
 
     /// A conversation relaunched or recovered since it asked continues under
@@ -1800,15 +2295,19 @@ mod tests {
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
             result: Arc::new(Ok(Pending {
-                proposals: vec![asked.clone(), elsewhere.clone()],
+                proposals: vec![
+                    Proposal::from(asked.clone()),
+                    Proposal::from(elsewhere.clone()),
+                ],
                 unread: Vec::new(),
+                commands_unread: false,
                 askers: HashMap::from([(first, vec![current])]),
             })),
         }));
         assert_eq!(
             app.automation_approval
                 .requests_in(card)
-                .map(|proposal| proposal.id)
+                .map(Proposal::id)
                 .collect::<Vec<_>>(),
             [asked.id]
         );
@@ -1822,8 +2321,9 @@ mod tests {
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
             result: Arc::new(Ok(Pending {
-                proposals: vec![asked.clone()],
+                proposals: vec![Proposal::from(asked.clone())],
                 unread: vec!["/second".into()],
+                commands_unread: false,
                 askers: HashMap::from([(first, vec![current])]),
             })),
         }));
@@ -1831,7 +2331,7 @@ mod tests {
             app.automation_approval
                 .available
                 .iter()
-                .any(|proposal| proposal.id == elsewhere.id)
+                .any(|proposal| proposal.id() == elsewhere.id)
         );
         assert!(app.automation_approval_read_owed());
         assert!(!app.automation_approval.reading);
@@ -1864,7 +2364,9 @@ mod tests {
         drop(app.read_owed_automation_requests());
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![asked.clone(), unfound].into())),
+            result: Arc::new(Ok(
+                vec![Proposal::from(asked.clone()), Proposal::from(unfound)].into(),
+            )),
         }));
         assert!(!app.automation_approval_read_owed());
         let relaunch = |app: &mut Cagents, predecessor: Option<crate::model::TerminalId>| {
@@ -1881,7 +2383,7 @@ mod tests {
         assert_eq!(
             app.automation_approval
                 .requests_in(card)
-                .map(|proposal| proposal.id)
+                .map(Proposal::id)
                 .collect::<Vec<_>>(),
             [asked.id]
         );
@@ -1893,7 +2395,7 @@ mod tests {
         assert_eq!(app.automation_approval.changes, changes, "owed once");
     }
 
-    fn reviewing() -> (Cagents, Proposal) {
+    fn reviewing() -> (Cagents, crate::automations::Proposal) {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.sidebar_model.projects.push(
             SidebarProject::new(
@@ -1910,7 +2412,7 @@ mod tests {
         app.refresh_ui.focused = true;
         app.core.set_keyboard_nav(true);
         let proposal = proposal();
-        app.automation_approval.available = vec![proposal.clone()];
+        app.automation_approval.available = vec![Proposal::from(proposal.clone())];
         drop(app.update(Message::AutomationApproval(Action::Open {
             id: proposal.id,
             revision: proposal.revision,
@@ -2026,12 +2528,12 @@ mod tests {
     #[test]
     fn approval_decisions_stay_in_reach_at_the_scaled_minimum_window() {
         let (mut app, _) = reviewing();
-        app.automation_approval
-            .proposal
-            .as_mut()
-            .unwrap()
-            .definition
-            .prompt = "Read all of the saved request before deciding.\n".repeat(80);
+        let Proposal::Automation(automation) = app.automation_approval.proposal.as_mut().unwrap()
+        else {
+            panic!("reviewing() opens an automation proposal");
+        };
+        automation.definition.prompt =
+            "Read all of the saved request before deciding.\n".repeat(80);
         let generation = app.automation_approval.generation;
         for role in ["dismiss", "decline", "approve"] {
             let geometry = |window| {
@@ -2087,7 +2589,10 @@ mod tests {
                 captured: false,
             }));
             assert!(!app.automation_approval_open());
-            assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
+            assert_eq!(
+                app.automation_approval.available,
+                vec![Proposal::from(proposal.clone())]
+            );
             drop(app.update(Message::AutomationApproval(Action::Open {
                 id: proposal.id,
                 revision: proposal.revision,
@@ -2182,13 +2687,19 @@ mod tests {
             }));
             assert!(!app.automation_approval_open());
             assert!(!app.automation_approval.deciding);
-            assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
+            assert_eq!(
+                app.automation_approval.available,
+                vec![Proposal::from(proposal.clone())]
+            );
             assert!(app.core.keyboard_nav());
             drop(app.update(Message::AutomationApproval(Action::Open {
                 id: proposal.id,
                 revision: proposal.revision,
             })));
-            assert_eq!(app.automation_approval.proposal, Some(proposal));
+            assert_eq!(
+                app.automation_approval.proposal,
+                Some(Proposal::from(proposal))
+            );
             assert_eq!(app.automation_approval.focus, 0);
         }
     }
@@ -2253,7 +2764,10 @@ mod tests {
             }
             assert!(!app.automation_approval_open());
             assert!(!app.automation_approval.deciding);
-            assert_eq!(app.automation_approval.available, vec![proposal]);
+            assert_eq!(
+                app.automation_approval.available,
+                vec![Proposal::from(proposal)]
+            );
         }
     }
 
@@ -2295,15 +2809,15 @@ mod tests {
                 let mut receipt = proposal;
                 receipt.state = if approved {
                     ProposalState::Approved {
-                        automation: uuid::Uuid::new_v4(),
-                        execution_revision: 1,
+                        target: uuid::Uuid::new_v4(),
+                        revision: 1,
                     }
                 } else {
                     ProposalState::Declined
                 };
                 drop(app.update(Message::AutomationApproval(Action::Finished {
                     generation,
-                    result: Arc::new(Ok(receipt)),
+                    result: Arc::new(Ok(Proposal::from(receipt))),
                 })));
                 assert!(!app.automation_approval_open());
                 assert!(app.automation_approval.available.is_empty());
@@ -2316,7 +2830,10 @@ mod tests {
         let (mut app, proposal) = reviewing();
         let old = app.automation_approval.generation;
         drop(app.update(Message::CancelDialog));
-        assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
+        assert_eq!(
+            app.automation_approval.available,
+            vec![Proposal::from(proposal.clone())]
+        );
         drop(app.update(Message::AutomationApproval(Action::Open {
             id: proposal.id,
             revision: proposal.revision,
@@ -2324,7 +2841,7 @@ mod tests {
         let current = app.automation_approval.generation;
         assert_ne!(old, current);
         for generation in [old, current] {
-            app.update_prepared = generation == current;
+            app.window_exit.update_prepared = generation == current;
             for action in [
                 Action::Dismiss {
                     id: proposal.id,
@@ -2339,11 +2856,14 @@ mod tests {
                 },
             ] {
                 drop(app.update(Message::AutomationApproval(action)));
-                assert_eq!(app.automation_approval.proposal, Some(proposal.clone()));
+                assert_eq!(
+                    app.automation_approval.proposal,
+                    Some(Proposal::from(proposal.clone()))
+                );
                 assert!(!app.automation_approval.deciding);
             }
         }
-        app.update_prepared = false;
+        app.window_exit.update_prepared = false;
         for (id, revision) in [
             (uuid::Uuid::new_v4(), proposal.revision),
             (proposal.id, proposal.revision + 1),
@@ -2367,19 +2887,22 @@ mod tests {
         stale.state = ProposalState::Declined;
         drop(app.update(Message::AutomationApproval(Action::Finished {
             generation: old,
-            result: Arc::new(Ok(stale)),
+            result: Arc::new(Ok(Proposal::from(stale))),
         })));
         assert!(
             app.automation_approval.deciding,
             "an old completion cannot retire the new decision"
         );
-        assert_eq!(app.automation_approval.proposal, Some(proposal));
+        assert_eq!(
+            app.automation_approval.proposal,
+            Some(Proposal::from(proposal))
+        );
     }
 
     #[test]
     fn approval_failure_returns_focus_to_not_now_and_leaves_the_request_unresolved() {
         let mut app = super::super::tests::context_inspector_test_app(false);
-        app.automation_approval.proposal = Some(proposal());
+        app.automation_approval.proposal = Some(Proposal::from(proposal()));
         app.automation_approval.deciding = true;
         app.automation_approval.focus = 1;
         let task = app.update_automation_approval(Action::Finished {
@@ -2405,17 +2928,220 @@ mod tests {
             app.automation_approval_open(),
             "a pending reply proves no decision"
         );
-        let mut wrong = unresolved;
+        let mut wrong = match unresolved {
+            Proposal::Automation(inner) => *inner,
+            Proposal::Command(_) => panic!("expected automation proposal"),
+        };
         wrong.id = uuid::Uuid::new_v4();
         wrong.state = ProposalState::Declined;
         app.automation_approval.deciding = true;
         drop(app.update_automation_approval(Action::Finished {
             generation: 0,
-            result: Arc::new(Ok(wrong)),
+            result: Arc::new(Ok(Proposal::from(wrong))),
         }));
         assert!(
             app.automation_approval_open(),
             "another proposal's receipt cannot dismiss this review"
+        );
+    }
+
+    /// Saved-command proposals flow through the same pending-proposal state,
+    /// inline conversation card, unplaced workspace notice, sidebar approval
+    /// mark, modal review dialog, and partial-refusal retention as automation
+    /// proposals.
+    #[test]
+    fn command_proposals_share_the_unified_approval_surface_and_pending_counts() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        list_project(&mut app, "/fixture");
+        app.active_workspace = Some("/fixture".into());
+        app.refresh_ui.focused = true;
+        let card = app.durable.cards[0].id;
+        let session = super::super::notification_ui::card_session(&app.durable.cards[0]).unwrap();
+
+        let asked = command_proposal(crate::agent_execution::Lineage(session));
+        let unplaced = command_proposal(crate::agent_execution::Lineage(
+            crate::model::TerminalId::new(),
+        ));
+        let automation = proposal();
+
+        drop(app.command_requests_changed());
+        assert!(app.automation_approval.reading);
+        let generation = app.automation_approval.generation;
+        drop(app.update_automation_approval(Action::Read {
+            generation,
+            result: Arc::new(Ok(Pending {
+                proposals: vec![
+                    Proposal::from(automation.clone()),
+                    Proposal::from(asked.clone()),
+                    Proposal::from(unplaced.clone()),
+                ],
+                unread: Vec::new(),
+                commands_unread: false,
+                askers: HashMap::new(),
+            })),
+        }));
+
+        // Inline card and sidebar mark attach to the asking conversation.
+        let card_props = app.automation_request_props(card);
+        assert_eq!(card_props.len(), 1);
+        assert_eq!(card_props[0].id, asked.id);
+        assert_eq!(
+            card_props[0].heading,
+            "Approve saved command: Ship checklist"
+        );
+        assert_eq!(
+            card_props[0].review_name,
+            "Review the request to save command Ship checklist"
+        );
+        assert_eq!(
+            app.sidebar_state.card_attention(card).state(),
+            Some(crate::sidebar::AttentionState::Approval)
+        );
+        // Command list receives pending summaries automatically.
+        assert_eq!(app.commands.pane.pending_proposals(), 2);
+
+        // Partial refusal for commands preserves previously read command proposals
+        // while keeping a retry owed.
+        drop(app.command_requests_changed());
+        let generation = app.automation_approval.generation;
+        drop(app.update_automation_approval(Action::Read {
+            generation,
+            result: Arc::new(Ok(Pending {
+                proposals: vec![Proposal::from(automation.clone())],
+                unread: Vec::new(),
+                commands_unread: true,
+                askers: HashMap::new(),
+            })),
+        }));
+        assert!(app.automation_approval_read_owed());
+        assert!(
+            app.automation_approval
+                .available
+                .iter()
+                .any(|proposal| proposal.id() == asked.id)
+        );
+
+        // Selecting a command proposal opens the shared modal review dialog.
+        let task = app.update_automation_approval(Action::Open {
+            id: asked.id,
+            revision: asked.revision,
+        });
+        assert!(app.automation_approval_open());
+        assert_eq!(
+            super::super::tests::focused_element(app.automation_approval_dialog().unwrap(), task),
+            Some(approval_control_id(
+                app.automation_approval.generation,
+                "dismiss"
+            ))
+        );
+
+        // Approving retires the command proposal and clears the conversation's mark.
+        let review_generation = app.automation_approval.generation;
+        drop(app.update(Message::AutomationApproval(Action::Decide {
+            id: asked.id,
+            revision: asked.revision,
+            generation: review_generation,
+            approved: true,
+        })));
+        assert!(app.automation_approval.deciding);
+        let mut receipt = asked.clone();
+        receipt.state = ProposalState::Approved {
+            target: uuid::Uuid::new_v4(),
+            revision: 1,
+        };
+        drop(app.update(Message::AutomationApproval(Action::Finished {
+            generation: review_generation,
+            result: Arc::new(Ok(Proposal::from(receipt))),
+        })));
+        assert!(!app.automation_approval_open());
+        assert!(app.automation_request_props(card).is_empty());
+        assert_ne!(
+            app.sidebar_state.card_attention(card).state(),
+            Some(crate::sidebar::AttentionState::Approval)
+        );
+        // The unplaced command proposal remains available and surfaces as workspace notice.
+        assert_eq!(
+            app.unplaced_automation_request().map(Proposal::id),
+            Some(automation.id)
+        );
+        // Remove the automation proposal so the unplaced command proposal heads the workspace.
+        app.automation_approval
+            .available
+            .retain(|proposal| proposal.id() != automation.id);
+        assert_eq!(
+            app.unplaced_automation_request().map(Proposal::id),
+            Some(unplaced.id)
+        );
+
+        // Removing the last listed project prunes its automation proposals from available.
+        app.automation_approval
+            .available
+            .push(Proposal::from(automation));
+        app.sidebar_model.projects.clear();
+        app.reproject_automation_requests();
+        assert!(
+            app.automation_approval
+                .available
+                .iter()
+                .all(Proposal::is_command)
+        );
+    }
+
+    #[test]
+    fn command_approval_summary_describes_settings_without_internal_identifiers() {
+        let owner = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let mut proposal = command_proposal(owner);
+        let account_uuid = uuid::Uuid::from_u128(0xdead_beef);
+        let hidden_account: crate::account::AccountId =
+            format!("claude/{account_uuid}").parse().unwrap();
+        let known_account: crate::account::AccountId = "codex/system".parse().unwrap();
+        proposal.definition.accepts = crate::commands::Accepts::PullRequest;
+        proposal.definition.input_label = Some("Focus area".into());
+        proposal.definition.session = crate::commands::Session::Background;
+        proposal.definition.accounts =
+            crate::commands::Accounts::Pinned(vec![known_account.clone(), hidden_account]);
+        let accounts = vec![crate::automation_ui::AccountChoice {
+            id: known_account,
+            provider: Provider::Codex,
+            label: "Work Codex".into(),
+        }];
+        let summary = command_approval_summary(&proposal, &accounts);
+        assert!(summary.contains("Ship checklist\n"), "{summary}");
+        assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
+        assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
+        assert!(
+            summary.contains("Session: Runs in the background and notifies when done\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Accounts: Work Codex, another Claude Code account\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "Agent: Codex · Model: offline · Reasoning effort: low · Permissions: full-access"
+            ),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains(&account_uuid.to_string()),
+            "raw account UUID must not leak into approval summary: {summary}"
+        );
+
+        // Before the command catalog loads, an Edit proposal does not falsely
+        // say the command is gone.
+        let mut edit = proposal;
+        edit.change = crate::commands::Change::Edit {
+            command: uuid::Uuid::new_v4(),
+            revision: 2,
+        };
+        assert_eq!(
+            command_change_summary(&edit, &[], false),
+            "An agent asked to change a command."
+        );
+        assert_eq!(
+            command_change_summary(&edit, &[], true),
+            "An agent asked to change a command that is gone."
         );
     }
 }

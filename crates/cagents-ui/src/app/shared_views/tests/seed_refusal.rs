@@ -277,7 +277,6 @@ fn late_seed_receipts_cannot_settle_a_new_worktree_cleanup_seed() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn refused_scope_cannot_use_the_settled_presentation_projection() {
     let (mut app, source, _, _) = presentation_fixture();
     let scope = Scope::Channel(source);
@@ -301,4 +300,70 @@ fn refused_scope_cannot_use_the_settled_presentation_projection() {
         app.presentation_projection_ready(&before, &after, None),
         Err("scope admission is unsettled")
     );
+}
+
+#[test]
+fn transient_seed_failure_retries_automatically_on_same_registry_reconnect() {
+    let (mut app, scope, pane, rx) = seeding_window();
+    // Simulate a transient connection failure during a daemon swap.
+    refuse(&mut app, &scope, "The workspace connection is unavailable");
+    assert!(app.shared_views.seed_failures.contains_key(&scope));
+    assert!(app.shared_views.transient_seed_failures.contains(&scope));
+
+    // Reconnecting to the SAME registry identity clears transient failures and
+    // automatically retries seeding instead of permanently poisoning the scope.
+    drop(app.apply_workspace_model_update(test_server::connected(app.workspace_model.clone())));
+    assert_eq!(seeds_for(&rx, &scope), 1);
+    assert!(app.shared_views.seeding.contains(&scope));
+    assert!(!app.shared_views.seed_failures.contains_key(&scope));
+    assert!(!app.shared_views.transient_seed_failures.contains(&scope));
+
+    succeed(&mut app, &scope, pane);
+    assert!(app.shared_views.initialized.contains(&scope));
+    assert!(!app.has_refused_view_seeds());
+}
+
+#[test]
+fn reopening_completion_publishes_deferred_seeds_immediately() {
+    let (mut app, channel, _, _) = channel_move_fixture();
+    let scope = Scope::Channel(channel);
+    let model = WorkspaceModel {
+        identity: app.workspace_model.identity,
+        sequence: 1,
+        views: Vec::new(),
+        ..app.workspace_model.clone()
+    };
+    app.shared_views = State::for_workspace(&app.durable);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(model.identity);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let proof = crate::model::HostSessionProof {
+        host_session_id: "reopen-host".into(),
+        boot_id: "reopen-boot".into(),
+        host_incarnation: "reopen-inc".into(),
+    };
+
+    // During ConnectedReopening, writes are fenced so no SeedView is sent.
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+            model: model.clone(),
+            closed: Vec::new(),
+            proof: proof.clone(),
+        }),
+    );
+    assert!(app.workspace_write_held());
+    assert_eq!(seeds_for(&rx, &scope), 0);
+
+    // As soon as reopening finishes with ConnectedClosed, reconciled views
+    // publish immediately and queue SeedView for the unadmitted scope.
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model,
+            closed: Vec::new(),
+            proof: Some(proof),
+        }),
+    );
+    assert!(!app.workspace_write_held());
+    assert_eq!(seeds_for(&rx, &scope), 1);
+    assert!(app.shared_views.seeding.contains(&scope));
 }

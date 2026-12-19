@@ -231,17 +231,14 @@ fn a_proof_answers_one_challenge_and_its_capability_ends_with_the_connection() {
         Origin::Child { parent: expected }
     );
 
-    assert_eq!(
-        host.lock().unwrap().agent_clients.get(&client),
-        Some(&expected)
-    );
+    assert_eq!(host.client_standing().acting_for(client), Some(expected));
     assert_eq!(
         peer_ceiling(&host, &authority).unwrap().unwrap(),
         Ceiling::from_stated(&claim(session).ceiling).unwrap()
     );
     assert_eq!(
-        host.lock().unwrap().agent_client_authorities.get(&client),
-        Some(&authority)
+        host.client_standing().authority(client),
+        Some(authority.clone())
     );
 
     // The nonce was spent: the same proof cannot be presented again.
@@ -289,13 +286,7 @@ fn a_proof_answers_one_challenge_and_its_capability_ends_with_the_connection() {
         super::super::agent_execution::terminals::authenticate(&host, client + 1, &authority)
             .unwrap_err();
     assert_eq!(elsewhere.code, ProtocolErrorCode::PermissionDenied);
-    assert!(
-        !host
-            .lock()
-            .unwrap()
-            .agent_clients
-            .contains_key(&(client + 1))
-    );
+    assert!(!host.client_standing().is_agent(client + 1));
     super::super::agent_execution::terminals::authenticate(&host, client, &authority).unwrap();
 
     // Proving the connection again replaces its capability.
@@ -304,9 +295,9 @@ fn a_proof_answers_one_challenge_and_its_capability_ends_with_the_connection() {
     let again = authenticate_at(&path, &host, client, peer, &claim(session), &proof).unwrap();
     assert!(peer_origin(&host, &authority).unwrap().is_err());
     assert!(peer_origin(&host, &again).unwrap().is_ok());
-    assert_eq!(host.lock().unwrap().peers.connections.len(), 1);
+    assert_eq!(host.peers().lock().connections.len(), 1);
 
-    host.lock().unwrap().peers.disconnect(client);
+    host.peers().disconnect(client);
     assert!(peer_origin(&host, &again).unwrap().is_err());
     assert!(peer_ceiling(&host, &again).unwrap().is_err());
 }
@@ -333,7 +324,7 @@ fn a_proof_whose_ceiling_was_raised_or_cannot_be_read_is_refused() {
     let proof = crate::device_trust::proof(&key(5), &nonce, peer, &unreadable);
     let error = authenticate_at(&path, &host, 1, peer, &unreadable, &proof).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
-    assert!(host.lock().unwrap().peers.connections.is_empty());
+    assert!(host.peers().lock().connections.is_empty());
 }
 
 #[test]
@@ -396,15 +387,14 @@ fn a_connection_acting_for_another_session_cannot_prove_a_peer() {
     let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
     register(&path, peer, key(5));
     let local = Lineage(TerminalId::new());
-    host.lock().unwrap().agent_clients.insert(4, local);
+    host.client_standing().lock().agent_clients.insert(4, local);
 
     let nonce = challenge(&host, 4).unwrap();
     let proof = crate::device_trust::proof(&key(5), &nonce, peer, &claim(session));
     let error = authenticate_at(&path, &host, 4, peer, &claim(session), &proof).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
-    let state = host.lock().unwrap();
-    assert_eq!(state.agent_clients.get(&4), Some(&local));
-    assert!(state.peers.connections.is_empty());
+    assert_eq!(host.client_standing().acting_for(4), Some(local));
+    assert!(host.peers().lock().connections.is_empty());
 }
 
 #[test]
@@ -469,20 +459,20 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
         super::super::agent_execution::terminals::authenticate(&host, client, &lowered).is_err()
     );
     // Still bound to the session until it closes, never a person's connection.
-    assert!(host.lock().unwrap().agent_clients.contains_key(&client));
+    assert!(host.client_standing().is_agent(client));
     assert!(closes(&delivery), "the lapsed connection must be closed");
 
     // With nothing live, the watcher stops; the next proof starts another.
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while host.lock().unwrap().peers.reaper.is_some() {
+    while host.peers().lock().reaper.is_some() {
         assert!(Instant::now() < deadline, "the watcher must stop when idle");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    host.lock().unwrap().peers.disconnect(client);
+    host.peers().disconnect(client);
     let other = host.lock().unwrap().register_client(8);
     prove(&path, &host, 8, peer, &key(5), &claim(session)).unwrap();
-    assert!(host.lock().unwrap().peers.reaper.is_some());
-    host.lock().unwrap().peers.lapse_now(8);
+    assert!(host.peers().lock().reaper.is_some());
+    host.peers().lapse_now(8);
     assert!(closes(&other));
 
     // Nor does a proof already on its way when the capability lapsed revive it.
@@ -490,10 +480,10 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
     prove(&path, &host, 9, peer, &key(5), &claim(session)).unwrap();
     let nonce = challenge(&host, 9).unwrap();
     let proof = crate::device_trust::proof(&key(5), &nonce, peer, &claim(session));
-    host.lock().unwrap().peers.lapse_now(9);
+    host.peers().lapse_now(9);
     let error = authenticate_at(&path, &host, 9, peer, &claim(session), &proof).unwrap_err();
     assert!(error.message.contains("capability has ended"), "{error:?}");
-    assert!(host.lock().unwrap().peers.ended(9));
+    assert!(host.peers().ended(9));
     assert!(closes(&late));
 }
 
@@ -505,8 +495,7 @@ fn a_capability_lasts_its_lifetime_from_the_latest_proof() {
     register(&path, peer, key(5));
     let before = Instant::now();
     prove(&path, &host, 1, peer, &key(5), &claim(session)).unwrap();
-    let state = host.lock().unwrap();
-    let expires = state.peers.connections[&1].expires;
+    let expires = host.peers().lock().connections[&1].expires;
     assert!(expires >= before + CAPABILITY_LIFETIME);
     assert!(expires <= Instant::now() + CAPABILITY_LIFETIME);
     assert!(crate::device_trust::CAPABILITY_RENEWAL < CAPABILITY_LIFETIME);
@@ -620,4 +609,47 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "{request:?}"
         );
     }
+}
+
+#[test]
+fn peer_checks_and_challenges_do_not_block_on_host_mutex() {
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 41;
+    let authority = prove(&path, &host, client, peer, &key(5), &claim(session)).unwrap();
+
+    // Hold HostMutex<HostState> on this thread while verifying that peer
+    // challenges, capability lookups, and relay checks never acquire it.
+    let _guard = host.lock().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let host_clone = std::sync::Arc::clone(&host);
+    let authority_clone = authority.clone();
+    std::thread::spawn(move || {
+        let _nonce = challenge(&host_clone, 42).unwrap();
+        assert!(peer_ceiling(&host_clone, &authority_clone).unwrap().is_ok());
+        assert!(peer_origin(&host_clone, &authority_clone).unwrap().is_ok());
+        assert!(!host_clone.peers().relays(client));
+        assert!(
+            host_clone
+                .peers()
+                .issued_to(authority_clone.token().unwrap(), client)
+        );
+        // Client standing reads and peer authentication must also never block on HostMutex.
+        assert_eq!(
+            host_clone.client_standing().acting_for(client),
+            Some(crate::device_trust::peer_lineage(peer, session))
+        );
+        assert_eq!(
+            host_clone.client_standing().authority(client),
+            Some(authority_clone.clone())
+        );
+        assert_eq!(host_clone.client_standing().peer_pid(client), None);
+        assert!(host_clone.client_standing().presenter(client).is_none());
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("peer checks and challenges must not block on HostMutex");
 }

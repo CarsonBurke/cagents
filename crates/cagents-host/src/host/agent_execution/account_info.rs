@@ -37,14 +37,14 @@ pub(super) fn read(
         Missing,
     }
     let resident = caller_id.map(|id| {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let resident = if let Some(record) = state.chats.get(&id) {
-            Resident::Chat(record.session.launch.provider, record.handle.clone())
-        } else if let Some(record) = state.terminals.get(&id) {
-            Resident::Terminal(record.handle.clone())
-        } else {
-            Resident::Missing
-        };
+        let resident =
+            if let Some((provider, handle)) = host.chat_presentation().provider_and_handle(id) {
+                Resident::Chat(provider, handle)
+            } else if let Some(handle) = host.presentation().worker_handle(id) {
+                Resident::Terminal(handle)
+            } else {
+                Resident::Missing
+            };
         (id, resident)
     });
     // The host only selects exact live handles. Actor metadata locks and all
@@ -455,7 +455,7 @@ impl Candidates {
         canonical
     }
 
-    fn select_running(
+    pub(super) fn select_running(
         &self,
         provider: crate::agent::Provider,
         handle: &crate::chat::runtime::Handle,

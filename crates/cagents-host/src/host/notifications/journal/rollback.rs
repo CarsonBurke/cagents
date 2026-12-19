@@ -1,22 +1,23 @@
 //! The v3 tables are a bounded projection for daemons that can globally
 //! prune them. Current daemons operate on the durable tables.
 
-use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use rusqlite::{Connection, params};
 
 use super::{HAS_PREVIEW, KEYS_PER_SESSION, MAX_SESSIONS};
 
 const NOTICE_COLUMNS: &str = "session, id, event, delivered, acknowledged, ordinal";
 
-pub(super) fn has_durable_notices(db: &mut SqliteConnection) -> QueryResult<bool> {
-    diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
-        "EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'attention_notices')",
-    ))
-    .get_result(db)
+pub(super) fn has_durable_notices(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'attention_notices')",
+        [],
+        |row| row.get(0),
+    )
 }
 
-pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
+pub(super) fn install(db: &Connection) -> rusqlite::Result<()> {
     let migrate = !has_durable_notices(db)?;
-    db.batch_execute(&format!(
+    db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS notices_ordinal ON notices(ordinal);
          CREATE INDEX IF NOT EXISTS notices_id ON notices(id);
          CREATE TABLE IF NOT EXISTS attention_notices (
@@ -115,7 +116,7 @@ pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
     ))?;
 
     for operation in ["INSERT", "UPDATE"] {
-        db.batch_execute(&format!(
+        db.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS attention_legacy_{operation} AFTER {operation} ON notices
                 WHEN NOT EXISTS (SELECT 1 FROM attention_projecting)
              BEGIN
@@ -129,7 +130,7 @@ pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
     }
 
     if migrate {
-        db.batch_execute(&format!(
+        db.execute_batch(&format!(
             "INSERT INTO attention_notices ({NOTICE_COLUMNS}) SELECT {NOTICE_COLUMNS} FROM notices;
              INSERT INTO attention_evidence SELECT * FROM seen;
              DELETE FROM seen;",
@@ -142,7 +143,7 @@ pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
     // The older daemon owns its projection while running and writes through
     // the persistent triggers above.
     for operation in ["INSERT", "UPDATE"] {
-        db.batch_execute(&format!(
+        db.execute_batch(&format!(
             "CREATE TEMP TRIGGER attention_project_{operation} AFTER {operation} ON main.attention_notices
                 WHEN NOT EXISTS (SELECT 1 FROM attention_projecting)
                 AND NEW.ordinal >= coalesce(
@@ -162,7 +163,7 @@ pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
             projection_offset = MAX_SESSIONS - 1,
         ))?;
     }
-    db.batch_execute(&format!(
+    db.execute_batch(&format!(
         "CREATE TEMP TRIGGER attention_project_delete AFTER DELETE ON main.attention_notices
             WHEN EXISTS (SELECT 1 FROM notices WHERE session = OLD.session)
          BEGIN
@@ -177,27 +178,27 @@ pub(super) fn install(db: &mut SqliteConnection) -> QueryResult<()> {
     ))
 }
 
-fn populate_desktop_groups(db: &mut SqliteConnection) -> QueryResult<()> {
-    use super::schema::notices;
-
+fn populate_desktop_groups(db: &Connection) -> rusqlite::Result<()> {
     // Existing v3 previews need a group before the first projection trim.
     // Notices written by v0.2.4 have no stored group until this daemon opens.
-    let missing = notices::table
-        .filter(notices::desktop_group.is_null())
-        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(HAS_PREVIEW))
-        .select(notices::session)
-        .load::<String>(db)?;
+    let missing = {
+        let mut statement = db.prepare(&format!(
+            "SELECT session FROM attention_notices WHERE desktop_group IS NULL AND ({HAS_PREVIEW})"
+        ))?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut update =
+        db.prepare("UPDATE attention_notices SET desktop_group = ?1 WHERE session = ?2")?;
     for session in missing {
         let group = super::super::batching::desktop_id_for_key(&session);
-        diesel::update(notices::table.find(session))
-            .set(notices::desktop_group.eq(group.to_string()))
-            .execute(db)?;
+        update.execute(params![group.to_string(), session])?;
     }
     Ok(())
 }
 
-fn refresh_projection(db: &mut SqliteConnection) -> QueryResult<()> {
-    db.batch_execute(&format!(
+fn refresh_projection(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(&format!(
         "INSERT INTO attention_projecting VALUES (1);
          DELETE FROM notices WHERE ordinal <
             (SELECT ordinal FROM attention_notices ORDER BY ordinal DESC LIMIT 1 OFFSET {offset});

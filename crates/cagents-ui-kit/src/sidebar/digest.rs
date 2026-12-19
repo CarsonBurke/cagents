@@ -340,6 +340,14 @@ pub fn changes_digest<S: std::borrow::Borrow<HashSet<PathBuf>>>(
     edited_under: impl FnOnce(&Path) -> Option<S>,
 ) -> Option<ChangesDigest> {
     let source = bound_source_control(model, state)?;
+    changes_digest_for(source, edited_under)
+}
+
+/// A specific worktree's digest; see [`changes_digest`].
+pub fn changes_digest_for<S: std::borrow::Borrow<HashSet<PathBuf>>>(
+    source: &SourceControlModel,
+    edited_under: impl FnOnce(&Path) -> Option<S>,
+) -> Option<ChangesDigest> {
     let edited = edited_under(&source.key.canonical_path);
     digest_of(source, edited.as_ref().map(std::borrow::Borrow::borrow))
 }
@@ -447,78 +455,29 @@ pub(super) fn destination(target: &PushTarget) -> String {
     }
 }
 
-/// The control that takes the branch's next step once nothing is
-/// uncommitted: push, or publish. The commit step is the summary's own.
-pub fn next_step_control<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
-    modal_open: bool,
-    inspector_width: f32,
-) -> Option<Element<'a, SidebarAction>> {
-    let source = bound_source_control(model, state)?;
-    let branch = source.branch.as_ref()?;
-    let button = match branch_step(source) {
-        NextStep::Push { ahead, .. } if ahead > 0 => {
-            let target = source.upstream.as_ref()?;
-            crate::ui_controls::button::secondary(format!("Push {}", commits(ahead)))
-                .icon(Icon::Push.handle())
-                .name(push_label(branch.as_str(), target, &source.tracking))
-                .on_press_maybe(
-                    (source.can_push() && !modal_open).then(|| SidebarAction::Push {
-                        key: source.key.clone(),
-                        branch: branch.clone(),
-                        target: target.clone(),
-                    }),
-                )
-        }
-        NextStep::Publish => crate::ui_controls::button::secondary("Publish branch")
-            .icon(Icon::Push.handle())
-            .on_press_maybe((source.can_publish() && !modal_open).then(|| {
-                SidebarAction::OpenPublish {
-                    key: source.key.clone(),
-                    branch: branch.clone(),
-                    remotes: source.remotes.clone(),
-                }
-            })),
-        _ => return None,
-    };
-    let button = if stack_summary_controls(inspector_width) {
-        button.compact()
-    } else {
-        button
-    };
-    Some(button.into())
-}
-
-fn stack_summary_controls(inspector_width: f32) -> bool {
-    // Keep the controls beside the headline at the default inspector width.
-    // Moving them below at narrower widths gives the headline and counts room.
-    inspector_width < 352.0
-}
-
 /// What the summary offers.
 pub struct SummaryActions<'a, M> {
     /// Inline: pressing the summary shows or hides the list beneath it,
     /// with whether it is shown.
     pub disclosure: Option<(bool, M)>,
-    /// A review in an editor pane: the button's label and what it sends.
+    /// A review in an editor pane: the icon button's tooltip/accessible label
+    /// and what it sends.
     pub review: Option<(Cow<'a, str>, M)>,
-    /// What takes the branch's next step once nothing is uncommitted; see
-    /// [`next_step_control`].
-    pub next: Option<Element<'a, M>>,
     pub enabled: bool,
 }
 
-/// The inspector's summary of a worktree's changes: how many files and
-/// lines, who made them, where the branch stands, and the one step that
-/// comes next. A row of text a reader takes in at a glance; the file list
-/// is the disclosure or review behind it.
+/// The inspector's summary of a worktree's changes: one compact row showing
+/// how many files and lines changed (with optional chat provenance beneath),
+/// clicking the row toggles the file list beneath, and a dense diff icon
+/// button opens the first change in an editor pane.
+///
+/// Remote/upstream divergence stays in tooltips (and the header's quiet push
+/// icon when commits are ahead) rather than cluttering the summary.
 pub fn changes_summary<'a, M: Clone + 'a>(
     digest: &ChangesDigest,
-    inspector_width: f32,
     actions: SummaryActions<'a, M>,
 ) -> Element<'a, M> {
-    let mut first: Vec<Element<'a, M>> = Vec::with_capacity(4);
+    let mut first: Vec<Element<'a, M>> = Vec::with_capacity(3);
     first.push(
         design::body(digest.headline())
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
@@ -546,7 +505,7 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             .align_y(Alignment::Center)
             .into(),
     ];
-    let mut details = Vec::with_capacity(2);
+    let mut details = Vec::with_capacity(3);
     if digest.files > 0 {
         if let Some(provenance) = digest.provenance() {
             details.push(provenance);
@@ -569,32 +528,26 @@ pub fn changes_summary<'a, M: Clone + 'a>(
     let text = widget::column::with_children(lines)
         .spacing(space::XXS)
         .width(Length::Fill);
-    let stacked = stack_summary_controls(inspector_width);
     let enabled = actions.enabled;
     let what = if digest.files > 0 { "files" } else { "details" };
-    let mut controls: Vec<Element<'a, M>> = Vec::with_capacity(3);
-    let headline = match actions.disclosure {
-        Some((shown, message)) if !stacked => {
-            let chevron = crate::ui_controls::passive_icon(
+    let headline: Element<'a, M> = match actions.disclosure {
+        Some((shown, message)) => {
+            let chevron = widget::container(crate::ui_controls::passive_icon(
                 if shown {
                     Icon::ChevronDown
                 } else {
                     Icon::ChevronRight
                 }
                 .handle(),
-                design::COMPACT_ICON_SIZE,
-            );
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    text.into(),
-                    design::caption(format!("{} {what}", if shown { "Hide" } else { "Show" }))
-                        .class(theme::Text::Custom(design::muted_text))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                        .into(),
-                    chevron,
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
+                design::LEADING_ICON_SIZE,
+            ))
+            .center_x(Length::Fixed(design::list::ICON))
+            .center_y(Length::Shrink);
+            let tip = format!("{} {what}", if shown { "Hide" } else { "Show" });
+            let button = widget::button::custom(
+                widget::row::with_children(vec![chevron.into(), text.into()])
+                    .spacing(design::list::GAP)
+                    .align_y(Alignment::Center),
             )
             .name(format!(
                 "{}, {what} {}",
@@ -604,82 +557,29 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             .class(crate::ui_controls::control_style(false, None))
             .padding([space::XS, design::list::INSET])
             .width(Length::Fill)
-            .on_press_maybe(enabled.then_some(message))
-            .into()
+            .on_press_maybe(enabled.then_some(message));
+            crate::interaction::tooltip(button, tip)
         }
-        disclosure => {
-            if let Some((shown, message)) = disclosure {
-                controls.push(
-                    crate::ui_controls::button::disclosure(
-                        format!("Show {what}"),
-                        format!("Hide {what}"),
-                        shown,
-                    )
-                    .compact()
-                    .description(digest.spoken())
-                    .on_press_maybe(enabled.then_some(message))
-                    .into(),
-                );
-            }
-            widget::container(text)
-                .padding([space::XS, design::list::INSET])
-                .width(Length::Fill)
-                .into()
-        }
+        None => widget::container(text)
+            .padding([space::XS, design::list::INSET])
+            .width(Length::Fill)
+            .into(),
     };
+    let mut row: Vec<Element<'a, M>> = Vec::with_capacity(2);
+    row.push(headline);
     if let Some((label, message)) = actions.review.filter(|_| digest.files > 0) {
-        let review =
-            crate::ui_controls::button::secondary(label).on_press_maybe(enabled.then_some(message));
-        controls.push(if stacked { review.compact() } else { review }.into());
-    }
-
-    let mut next = actions.next;
-    let caption = digest.branch_caption(next.is_some());
-    let mut column = widget::column::with_capacity(3);
-    if stacked {
-        controls.extend(next.take());
-        column = column.push(headline);
-        if !controls.is_empty() {
-            column = column.push(
-                widget::container(
-                    widget::row::with_children(controls)
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center)
-                        .wrap(),
-                )
-                .padding([0.0, design::list::INSET])
-                .width(Length::Fill),
-            );
-        }
-    } else {
-        column = column.push(
-            widget::row::with_children(std::iter::once(headline).chain(controls))
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
+        row.push(
+            crate::ui_controls::icon_button(Icon::Diff, label)
+                .dense()
+                .on_press_maybe(enabled.then_some(message))
+                .into(),
         );
     }
-    if let Some(state) = caption {
-        let caption = |text| crate::ui_controls::FadeText::caption(text).width(Length::Fill);
-        let label = if stacked {
-            crate::interaction::tooltip(
-                caption(state.clone()).edge(crate::ui_controls::FadeEdge::Middle),
-                state,
-            )
-        } else {
-            caption(state).into()
-        };
-        column = column.push(
-            widget::container(
-                widget::row::with_children(std::iter::once(label).chain(next))
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-            )
-            .padding([0.0, design::list::INSET])
-            .width(Length::Fill),
-        );
-    }
-    column.spacing(space::XXS).width(Length::Fill).into()
+    widget::row::with_children(row)
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -688,8 +588,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_controls_and_caption_fit_the_inspector_width() {
-        use crate::ui_controls::{accessibility_probe::headless_renderer, button};
+    fn summary_stays_single_row_with_icon_review_and_no_divergence_noise() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
         use cosmic::iced::{
             Size,
             advanced::{Layout, layout, widget::Tree},
@@ -698,95 +598,68 @@ mod tests {
 
         let renderer = headless_renderer();
         let mut digest = digest_of(&source_control(), None).unwrap();
-        let destination = "origin/feature/some-long-branch-name-for-cache-settings";
-        for with_push in [false, true] {
-            digest.branch = if with_push {
-                NextStep::Push {
-                    ahead: 1,
-                    behind: 0,
-                    destination: destination.into(),
-                }
-            } else {
-                NextStep::UpToDate {
-                    destination: destination.into(),
-                }
+        digest.branch = NextStep::Push {
+            ahead: 5,
+            behind: 401,
+            destination: "origin/fix/very-long-branch-name".into(),
+        };
+        for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
+            let mut summary = changes_summary(
+                &digest,
+                SummaryActions {
+                    disclosure: Some((false, ())),
+                    review: Some((Cow::Borrowed("Review changes"), ())),
+                    enabled: true,
+                },
+            );
+            let mut tree = Tree::new(&summary);
+            let width = inspector_width - 2.0 * design::list::GUTTER;
+            let root = summary.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
+            );
+            let accessible = summary.as_widget().a11y_nodes(
+                Layout::new(&root),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let labels: Vec<String> = accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect();
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label.contains("to pull") || label.contains("Push")),
+                "divergence and push clutter must stay out of the summary: {labels:?}"
+            );
+            let bounds = |label: &str| {
+                accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .find(|node| node.node().label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing {label} at {width}px in {labels:?}"))
+                    .node()
+                    .bounds()
+                    .unwrap()
             };
-            let caption = digest.branch_caption(with_push).unwrap();
-            for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
-                let mut summary = changes_summary(
-                    &digest,
-                    inspector_width,
-                    SummaryActions {
-                        disclosure: Some((false, ())),
-                        review: Some((Cow::Borrowed("Review"), ())),
-                        next: with_push.then(|| {
-                            let push = button::secondary("Push 1 commit")
-                                .icon(Icon::Push.handle())
-                                .on_press(());
-                            if inspector_width == design::INSPECTOR_MIN_WIDTH {
-                                push.compact().into()
-                            } else {
-                                push.into()
-                            }
-                        }),
-                        enabled: true,
-                    },
-                );
-                let mut tree = Tree::new(&summary);
-                let width = inspector_width - 2.0 * design::list::GUTTER;
-                let root = summary.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
-                );
-                let accessible = summary.as_widget().a11y_nodes(
-                    Layout::new(&root),
-                    &tree,
-                    mouse::Cursor::Unavailable,
-                );
-                let bounds = |label: &str| {
-                    accessible
-                        .root()
-                        .iter()
-                        .chain(accessible.children())
-                        .find(|node| node.node().label() == Some(label))
-                        .unwrap_or_else(|| panic!("missing {label} at {width}px"))
-                        .node()
-                        .bounds()
-                        .unwrap()
-                };
-                let same_line =
-                    |a: iced_accessibility::accesskit::Rect,
-                     b: iced_accessibility::accesskit::Rect| {
-                        (a.y0 + a.y1 - b.y0 - b.y1).abs() < 2.0
-                    };
-                let review = bounds("Review");
-                let branch = bounds(&caption);
-                assert!(review.x1 <= f64::from(width));
-                assert!(branch.x1 <= f64::from(width));
-                if inspector_width == design::INSPECTOR_MIN_WIDTH {
-                    let headline = bounds("4 files changed");
-                    let disclosure = bounds("Show files");
-                    assert!(headline.y1 <= disclosure.y0);
-                    assert!(disclosure.x1 <= review.x0);
-                    assert!(same_line(disclosure, review));
-                    assert!(review.y1 <= branch.y0);
-                    if with_push {
-                        let push = bounds("Push 1 commit");
-                        assert!(review.x1 <= push.x0 && push.x1 <= f64::from(width));
-                        assert!(same_line(push, review));
-                    }
-                } else {
-                    let disclosure = bounds(&format!("{}, files hidden", digest.spoken()));
-                    assert!(disclosure.x1 <= review.x0);
-                    assert!(same_line(disclosure, review));
-                    if with_push {
-                        let push = bounds("Push 1 commit");
-                        assert!(branch.x1 <= push.x0 && push.x1 <= f64::from(width));
-                        assert!(same_line(push, branch));
-                    }
-                }
-            }
+            let disclosure = bounds(&format!("{}, files hidden", digest.spoken()));
+            let review = bounds("Review changes");
+            assert!(review.x1 <= f64::from(width));
+            assert!(disclosure.x1 <= review.x0);
+            assert!(
+                ((disclosure.y0 + disclosure.y1) - (review.y0 + review.y1)).abs() < 2.0,
+                "disclosure and review icon stay aligned on one row at {inspector_width}px"
+            );
+            assert!(
+                (review.width() - f64::from(design::DENSE_ROW_HEIGHT)).abs() < 0.5
+                    && (review.height() - f64::from(design::DENSE_ROW_HEIGHT)).abs() < 0.5,
+                "review control uses dense icon sizing: {review:?}"
+            );
         }
     }
 
@@ -977,5 +850,142 @@ mod tests {
                 .as_deref(),
             Some("Up to date with origin/main")
         );
+    }
+
+    #[test]
+    fn inspector_header_push_is_quiet_icon_and_hidden_when_only_behind() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        let renderer = headless_renderer();
+
+        // Ahead and behind: inspector header shows a quiet icon-only Push button
+        // (tooltip/name names the destination, no "↑5 ↓401" text clutter).
+        let mut ahead = snapshot();
+        ahead.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 5,
+            behind: 401,
+        };
+        let ahead_source = SourceControlModel::ready(main_key(), &ahead);
+        let model = panel_model().with_source_control(Some(ahead_source));
+        let state = panel_state(&model);
+        let panel = git_inspector_panel_for(
+            &model,
+            &state,
+            model.source_control.as_ref(),
+            PanelScope::Pane(CardId::new()),
+            false,
+        );
+        let mut upload = panel
+            .upload
+            .expect("ahead branch keeps a quiet push icon in header");
+        let names = {
+            use cosmic::iced::{
+                Size,
+                advanced::{Layout, layout, widget::Tree},
+                mouse,
+            };
+            let mut tree = Tree::new(&upload);
+            let root = upload.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
+            );
+            let accessible = upload.as_widget().a11y_nodes(
+                Layout::new(&root),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names.len(),
+            1,
+            "inspector push must be icon-only with no divergence text beside it: {names:?}"
+        );
+        assert!(names[0].starts_with("Push 5 commits"), "{names:?}");
+
+        // Behind only (ahead == 0, behind == 401): inspector header hides Push entirely.
+        let mut behind_only = snapshot();
+        behind_only.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 0,
+            behind: 401,
+        };
+        let behind_source = SourceControlModel::ready(main_key(), &behind_only);
+        let behind_model = panel_model().with_source_control(Some(behind_source));
+        let behind_panel = git_inspector_panel_for(
+            &behind_model,
+            &state,
+            behind_model.source_control.as_ref(),
+            PanelScope::Pane(CardId::new()),
+            false,
+        );
+        assert!(
+            behind_panel.upload.is_none(),
+            "behind-only branch should not show push clutter in inspector header"
+        );
+    }
+
+    #[test]
+    fn commit_drafts_and_confirmations_isolate_primary_and_secondary_worktrees() {
+        let model = panel_model();
+        let mut state = panel_state(&model);
+        let primary = state.active_worktree().unwrap().clone();
+        let secondary = ActiveWorktreeKey {
+            project_id: primary.project_id,
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/other-worktree"),
+        };
+        state.set_secondary_worktrees(HashSet::from([secondary.clone()]));
+
+        // Typing in the secondary worktree's commit box does not overwrite the
+        // primary worktree's draft, and each settles its own submitted revision.
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: primary.clone(),
+            message: "Primary commit".into(),
+        });
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: secondary.clone(),
+            message: "Secondary commit".into(),
+        });
+        assert_eq!(state.commit_message_for(&primary), "Primary commit");
+        assert_eq!(state.commit_message_for(&secondary), "Secondary commit");
+
+        let rev = state
+            .submitted_commit_revision(&secondary, "Secondary commit", false)
+            .expect("secondary worktree commit tracks its own revision");
+        state.clear_submitted_commit(&secondary, rev);
+        assert_eq!(state.commit_message_for(&secondary), "");
+        assert_eq!(
+            state.commit_message_for(&primary),
+            "Primary commit",
+            "clearing the secondary draft must leave the primary draft intact"
+        );
+
+        // Secondary worktrees accept abort and conflict-marker confirmations,
+        // while unknown/closed worktrees are still rejected.
+        state.apply(&SidebarAction::RequestAbortOperation {
+            key: secondary.clone(),
+            kind: OperationKind::Rebase,
+        });
+        assert!(state.pending_git_confirmation().is_some());
+        state.apply(&SidebarAction::CancelGitConfirmation);
+        assert!(state.pending_git_confirmation().is_none());
+
+        let unknown = ActiveWorktreeKey {
+            project_id: primary.project_id,
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/closed-worktree"),
+        };
+        state.apply(&SidebarAction::RequestAbortOperation {
+            key: unknown,
+            kind: OperationKind::Rebase,
+        });
+        assert!(state.pending_git_confirmation().is_none());
     }
 }

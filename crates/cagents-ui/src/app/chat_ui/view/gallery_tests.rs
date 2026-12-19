@@ -59,7 +59,7 @@ fn decoded(runtime: &mut Runtime, shapes: &[(u32, u32)]) {
         .map(|item| item.id.clone())
         .collect();
     for (id, &(width, height)) in ids.iter().zip(shapes.iter().cycle()) {
-        let cached = runtime.cache.get_mut(id).unwrap();
+        let cached = runtime.cache.edit().get_mut(id).unwrap();
         cached.image = Some(iced::widget::image::Handle::from_rgba(
             width,
             height,

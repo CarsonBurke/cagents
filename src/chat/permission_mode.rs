@@ -3,6 +3,63 @@
 
 use crate::agent::Provider;
 
+/// The mode that has the agent explore and plan before it changes anything.
+pub const PLAN: &str = "plan";
+
+/// The permission modes a new conversation of `provider` can start in, in
+/// the order its picker lists them, before the conversation lists its own:
+/// what the desktop's draft offers and what the phone may start an agent in.
+/// Policy on the machine may still forbid some
+/// ([`super::managed_permission::forbids_mode`]).
+pub fn draft_modes(provider: Provider) -> Vec<String> {
+    match provider {
+        Provider::Claude => vec![
+            "manual".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            PLAN.into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ],
+        Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
+        // An ACP agent's own modes, by what they mean, until its
+        // session lists the ones it offers.
+        Provider::Antigravity | Provider::Muse => provider
+            .acp()
+            .into_iter()
+            .flat_map(|acp| acp.mode_meanings())
+            .map(str::to_owned)
+            // Antigravity takes bypass as a switch of its launch.
+            .chain(
+                (provider == Provider::Antigravity).then(|| super::ANTIGRAVITY_BYPASS.to_owned()),
+            )
+            .collect(),
+        Provider::Omp => Vec::new(),
+    }
+}
+
+/// What a new agent's launch spec ([`crate::agent_execution::Spec`]) names
+/// the draft mode `mode` of `provider`, which [`draft_modes`] lists: the
+/// mode the desktop's draft launches. Codex's draft names its approval and
+/// sandbox pairs, which its launch spells separately; every other provider's
+/// draft mode is already its launch's.
+pub fn spec_mode(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Codex, "readOnly") => "on-request/read-only",
+        (Provider::Codex, "workspaceWrite") => "on-request/workspace-write",
+        (Provider::Codex, "yolo") => "never/danger-full-access",
+        _ => mode,
+    }
+}
+
+/// Whether a new agent's launch spec can start `provider` in its draft mode
+/// `mode`, translated by [`spec_mode`], as the phone's start does.
+pub fn spec_takes(provider: Provider, mode: &str) -> bool {
+    provider
+        .check_permission_mode(spec_mode(provider, mode))
+        .is_ok()
+}
+
 /// Whether `provider` takes a change of permission mode only between turns:
 /// Codex applies one to an idle thread alone.
 pub fn changes_between_turns(provider: Provider) -> bool {
@@ -22,6 +79,11 @@ pub fn between_turns_refusal(provider: Provider) -> String {
 /// what it means. Muse's modes correspond only roughly to Claude's: they
 /// work by Muse's permission rules, so they keep Muse's own names, shortened.
 pub fn label(provider: Provider, mode: &str) -> &str {
+    if provider == Provider::Codex
+        && let Some((label, _)) = codex_pair(mode)
+    {
+        return label;
+    }
     match (provider, mode) {
         (Provider::Muse, "manual") => "Ask before unmatched",
         (Provider::Muse, "auto") => "Ask on request",
@@ -49,6 +111,11 @@ fn generic_label(mode: &str) -> &str {
 
 /// What permission mode `mode` of `provider` lets the agent do, in a line.
 pub fn description(provider: Provider, mode: &str) -> &str {
+    if provider == Provider::Codex
+        && let Some((_, description)) = codex_pair(mode)
+    {
+        return description;
+    }
     match (provider, mode) {
         // Antigravity's own descriptions of its modes.
         (Provider::Antigravity, "default") => "Ask before edits and commands",
@@ -85,9 +152,85 @@ fn generic_description(mode: &str) -> &str {
     }
 }
 
+/// Whether `mode` is an approval policy and sandbox pair, as a Codex launch
+/// spells it.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn is_codex_pair(mode: &str) -> bool {
+    codex_pair(mode).is_some()
+}
+
+/// The name and description of a Codex approval and sandbox pair, such as
+/// `never/workspace-write`, which a thread or an agent's launch can run in
+/// beside the draft's named modes: the sandbox, then when Codex asks.
+/// `untrusted` asks before any command it doesn't know to be safe,
+/// `on-request` when the agent asks to leave the sandbox, `on-failure` when
+/// a sandboxed command fails, and `never` asks at all.
+fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
+    Some(match mode {
+        "untrusted/read-only" => (
+            "Read only, ask before unknown commands",
+            "Read files; ask before any command not known to be safe",
+        ),
+        "on-request/read-only" => ("Read only", "Read files without changing the workspace"),
+        "on-failure/read-only" => (
+            "Read only, ask on failure",
+            "Read files; ask to retry a failed command outside the sandbox",
+        ),
+        "never/read-only" => (
+            "Read only, never ask",
+            "Read files; refuse anything else without asking",
+        ),
+        "untrusted/workspace-write" => (
+            "Workspace write, ask before unknown commands",
+            "Allow changes inside the workspace; ask before any command not known to be safe",
+        ),
+        "on-request/workspace-write" => ("Workspace write", "Allow changes inside the workspace"),
+        "on-failure/workspace-write" => (
+            "Workspace write, ask on failure",
+            "Allow changes inside the workspace; ask to retry a failed command outside it",
+        ),
+        "never/workspace-write" => (
+            "Workspace write, never ask",
+            "Allow changes inside the workspace; refuse anything outside it without asking",
+        ),
+        "untrusted/danger-full-access" => (
+            "Full access, ask before unknown commands",
+            "No sandbox; ask before any command not known to be safe",
+        ),
+        "on-request/danger-full-access" => (
+            "Full access",
+            "No sandbox; ask only when the agent requests approval",
+        ),
+        "on-failure/danger-full-access" => (
+            "Full access, ask on failure",
+            "No sandbox; ask after a command fails",
+        ),
+        "never/danger-full-access" => ("YOLO", "Skip approval checks"),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mode a draft offers is one a new agent's launch spec takes, so the
+    /// phone and the daemon start an agent in what the desktop's picker
+    /// named, Antigravity's bypass switch included (#7753).
+    #[test]
+    fn every_draft_mode_names_a_mode_a_launch_spec_takes() {
+        for provider in Provider::ALL {
+            for mode in draft_modes(provider) {
+                let spec = spec_mode(provider, &mode);
+                assert!(spec_takes(provider, &mode), "{provider:?} {mode}");
+                assert_eq!(
+                    provider.check_permission_mode(spec),
+                    Ok(()),
+                    "{provider:?} {mode} as {spec}"
+                );
+            }
+        }
+    }
 
     /// Muse's modes mean what Claude's of the same names do only roughly: they
     /// keep Muse's own words rather than Claude's (#3380).
@@ -106,5 +249,31 @@ mod tests {
             label(Provider::Antigravity, "acceptEdits"),
             "Auto-accept edits"
         );
+    }
+
+    /// Every approval and sandbox pair a Codex thread or launch runs in has
+    /// a name of its own, and one the named modes share reads the same.
+    #[test]
+    fn every_codex_pair_reads_as_a_mode() {
+        for approval in ["untrusted", "on-request", "on-failure", "never"] {
+            for sandbox in ["read-only", "workspace-write", "danger-full-access"] {
+                let pair = format!("{approval}/{sandbox}");
+                assert_ne!(label(Provider::Codex, &pair), pair);
+                assert_ne!(
+                    description(Provider::Codex, &pair),
+                    "Provider permission policy"
+                );
+            }
+        }
+        for mode in draft_modes(Provider::Codex) {
+            assert_eq!(
+                label(Provider::Codex, spec_mode(Provider::Codex, &mode)),
+                label(Provider::Codex, &mode)
+            );
+            assert_eq!(
+                description(Provider::Codex, spec_mode(Provider::Codex, &mode)),
+                description(Provider::Codex, &mode)
+            );
+        }
     }
 }

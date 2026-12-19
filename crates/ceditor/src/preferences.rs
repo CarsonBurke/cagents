@@ -224,9 +224,16 @@ pub struct EditorShortcuts {
     pub close_tab: String,
     #[serde(alias = "search_files")]
     pub find_in_file: String,
+    pub replace_in_file: String,
     pub filter_files: String,
     pub quick_open: String,
+    pub go_to_line: String,
     pub toggle_sidebar: String,
+    pub back: String,
+    pub forward: String,
+    pub reopen_closed_tab: String,
+    pub next_tab: String,
+    pub previous_tab: String,
     pub review_toggle_viewed: String,
     pub review_next_file: String,
     pub review_previous_file: String,
@@ -244,9 +251,16 @@ impl Default for EditorShortcuts {
             save_file: "Ctrl+S".into(),
             close_tab: "Ctrl+W".into(),
             find_in_file: "Ctrl+F".into(),
+            replace_in_file: "Ctrl+H".into(),
             filter_files: "Ctrl+Shift+F".into(),
             quick_open: "Ctrl+P".into(),
+            go_to_line: "Ctrl+G".into(),
             toggle_sidebar: "Ctrl+B".into(),
+            back: "Alt+Left".into(),
+            forward: "Alt+Right".into(),
+            reopen_closed_tab: "Ctrl+Shift+T".into(),
+            next_tab: "Ctrl+PageDown".into(),
+            previous_tab: "Ctrl+PageUp".into(),
             review_toggle_viewed: "Alt+V".into(),
             review_next_file: "Alt+Down".into(),
             review_previous_file: "Alt+Up".into(),
@@ -291,9 +305,16 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
     .into_iter()
     .map(|value| canonical_chord(value))
     .collect();
-    // Explicit review keys are taken as written and claim their chord
+    // Explicit keys are taken as written and claim their chord
     // before the defaulted ones are resolved.
-    let review = [
+    let optional = [
+        ("go_to_line", &mut shortcuts.go_to_line),
+        ("replace_in_file", &mut shortcuts.replace_in_file),
+        ("back", &mut shortcuts.back),
+        ("forward", &mut shortcuts.forward),
+        ("reopen_closed_tab", &mut shortcuts.reopen_closed_tab),
+        ("next_tab", &mut shortcuts.next_tab),
+        ("previous_tab", &mut shortcuts.previous_tab),
         ("review_toggle_viewed", &mut shortcuts.review_toggle_viewed),
         ("review_next_file", &mut shortcuts.review_next_file),
         ("review_previous_file", &mut shortcuts.review_previous_file),
@@ -304,7 +325,7 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
             &mut shortcuts.review_previous_change,
         ),
     ];
-    let (explicit, defaulted): (Vec<_>, Vec<_>) = review
+    let (explicit, defaulted): (Vec<_>, Vec<_>) = optional
         .into_iter()
         .partition(|(key, _)| table.contains_key(*key));
     taken.extend(
@@ -343,6 +364,45 @@ pub fn save_shortcuts(settings: &Path, shortcuts: &EditorShortcuts) -> Result<()
 #[cfg(test)]
 mod tests {
     #[test]
+    fn navigation_defaults_yield_to_existing_file_and_review_bindings() {
+        let shortcuts = super::parse_shortcuts(
+            r#"quick_open = "alt+left"
+               review_previous_file = "Alt+Right""#,
+        )
+        .unwrap();
+        assert!(shortcuts.back.is_empty());
+        assert!(shortcuts.forward.is_empty());
+        assert_eq!(shortcuts.quick_open, "alt+left");
+        assert_eq!(shortcuts.review_previous_file, "Alt+Right");
+        let saved = toml::to_string(&shortcuts).unwrap();
+        assert_eq!(super::parse_shortcuts(&saved).unwrap(), shortcuts);
+    }
+
+    #[test]
+    fn tab_defaults_yield_to_chords_an_older_table_binds() {
+        let shortcuts =
+            super::parse_shortcuts("open_folder = \"Ctrl+Shift+T\"\nback = \"ctrl+pagedown\"\n")
+                .unwrap();
+        assert!(shortcuts.reopen_closed_tab.is_empty());
+        assert!(shortcuts.next_tab.is_empty());
+        assert_eq!(shortcuts.previous_tab, "Ctrl+PageUp");
+        assert_eq!(
+            super::parse_shortcuts("").unwrap(),
+            EditorShortcuts::default()
+        );
+    }
+
+    #[test]
+    fn replace_in_file_default_yields_to_a_table_that_already_uses_ctrl_h() {
+        let shortcuts = super::parse_shortcuts("toggle_sidebar = \"ctrl+h\"\n").unwrap();
+        assert!(shortcuts.replace_in_file.is_empty());
+        assert_eq!(shortcuts.toggle_sidebar, "ctrl+h");
+
+        let older = super::parse_shortcuts("quick_open = \"Ctrl+P\"\n").unwrap();
+        assert_eq!(older.replace_in_file, "Ctrl+H");
+    }
+
+    #[test]
     fn new_review_navigation_defaults_do_not_steal_existing_chords() {
         let shortcuts =
             super::parse_shortcuts("quick_open = \"Alt+J\"\nfilter_files = \"Alt+Shift+Down\"\n")
@@ -377,7 +437,7 @@ mod tests {
             "an unclaimed default is kept"
         );
 
-        // Explicit review keys are taken as written, conflicts and all, and
+        // Explicit keys are taken as written, conflicts and all, and
         // they claim their chord from the defaulted review keys.
         std::fs::write(
             settings.with_file_name("shortcuts.toml"),
@@ -388,6 +448,29 @@ mod tests {
         assert_eq!(shortcuts.review_toggle_viewed, "Alt+V");
         assert_eq!(shortcuts.review_previous_file, "Alt+Down");
         assert_eq!(shortcuts.review_next_file, "", "Alt+Down was claimed");
+    }
+
+    /// A table that already gives Ctrl+G to another action keeps it there,
+    /// and Go to line stays unbound until the reader picks a chord.
+    #[test]
+    fn go_to_line_gives_way_to_an_older_table_that_binds_ctrl_g() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        std::fs::write(
+            settings.with_file_name("shortcuts.toml"),
+            "find_in_file = \"ctrl+g\"\n",
+        )
+        .unwrap();
+        let shortcuts = load_shortcuts(&settings).unwrap();
+        assert_eq!(shortcuts.find_in_file, "ctrl+g");
+        assert_eq!(shortcuts.go_to_line, "");
+
+        std::fs::write(
+            settings.with_file_name("shortcuts.toml"),
+            "find_in_file = \"Ctrl+F\"\n",
+        )
+        .unwrap();
+        assert_eq!(load_shortcuts(&settings).unwrap().go_to_line, "Ctrl+G");
     }
 
     #[test]

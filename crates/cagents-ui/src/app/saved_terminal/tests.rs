@@ -986,7 +986,7 @@ fn startup_qualification_keeps_saved_readiness_separate_from_unresolved_and_live
     assert_eq!(app.startup_pane_check(), Ok(true));
     for _ in 0..3 {
         drop(app.qualify_startup_terminals());
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_eq!(app.terminal_starts_in_flight(), 0);
     }
 
@@ -1025,7 +1025,7 @@ fn startup_qualification_keeps_saved_readiness_separate_from_unresolved_and_live
     assert!(!app.terminal_start_in_flight(card));
     assert!(!app.terminal_start_in_flight(unresolved.id));
     assert!(
-        app.restored_agent_attaches.is_empty(),
+        app.terminal_adoption.restored_agent_attaches.is_empty(),
         "saved entries never enter the legacy attachment queue"
     );
     assert_eq!(app.startup_pane_check(), Ok(false));
@@ -1041,7 +1041,7 @@ fn startup_qualification_keeps_saved_readiness_separate_from_unresolved_and_live
     assert_eq!(app.startup_pane_check(), Ok(false));
     for _ in 0..3 {
         drop(app.qualify_startup_terminals());
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_eq!(app.terminal_starts_in_flight(), 0);
     }
     Arc::make_mut(&mut app.durable)
@@ -1139,7 +1139,7 @@ fn a_saved_pane_waiting_its_turn_closes_from_its_own_close() {
         request,
         command: Command::Close,
     }));
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert_eq!(
         app.workspace
             .pending_close()

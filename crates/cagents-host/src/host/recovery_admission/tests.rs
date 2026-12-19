@@ -399,7 +399,7 @@ fn a_fresh_conversation_sends_and_reopens_while_recovery_holds_retained_owners()
         wait_for(
             "the fresh conversation never confirmed its identity",
             || {
-                conversation = host.lock().unwrap().chats[&fresh.id].handle.session_id();
+                conversation = host.lock().unwrap().chats[&fresh.id].handle().session_id();
                 conversation.is_some()
             },
         );
@@ -442,7 +442,7 @@ fn a_fresh_conversation_sends_and_reopens_while_recovery_holds_retained_owners()
     .unwrap();
 
     // It closes, then reopens from its saved conversation.
-    let handle = host.lock().unwrap().chats[&fresh.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&fresh.id].handle();
     process_request(&host, user, ClientRequest::ChatClose { chat_id: fresh.id }).unwrap();
     wait_for("Close did not retire the fresh provider", || {
         handle.is_completed()
@@ -504,7 +504,7 @@ fn a_fresh_conversation_sends_and_reopens_while_recovery_holds_retained_owners()
     });
     let shell_handle = {
         let state = host.lock().unwrap();
-        assert!(state.chats[&reopened.id].handle.owns_work());
+        assert!(state.chats[&reopened.id].handle().owns_work());
         let shell = state.terminals[&shell.id].handle.clone();
         assert!(!shell.is_completed());
         // Neither does the terminal started beside it.

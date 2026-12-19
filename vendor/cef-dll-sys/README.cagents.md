@@ -5,7 +5,7 @@ Source: `cef-dll-sys` 158.0.0+158.0.6 from crates.io, from
 license is included; the crate is also offered under Apache-2.0.
 
 Only `cagents-browser` with its `engine` feature links it; see
-`docs/browser-cef.md`.
+`docs/browser.md`.
 
 ## The build script
 

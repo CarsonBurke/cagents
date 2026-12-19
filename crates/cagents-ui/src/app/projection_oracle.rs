@@ -227,8 +227,13 @@ impl Snapshot {
                 .map(|(card, owner)| (*card, owner.clone()))
                 .collect(),
             protections: app.projected_protections.clone(),
-            terminal_directories: app.terminal_working_directories.keys().copied().collect(),
-            terminal_finds: app.terminal_find.keys().copied().collect(),
+            terminal_directories: app
+                .terminal_ui
+                .working_directories
+                .keys()
+                .copied()
+                .collect(),
+            terminal_finds: app.terminal_ui.find.keys().copied().collect(),
             source_reads: format!(
                 "source {} running {}; {}; {}",
                 app.refresh_ui.source_generation,
@@ -374,7 +379,7 @@ impl Cagents {
         if differences.is_empty() {
             return (running, task);
         }
-        let message = crate::performance::ui_trace::label(message);
+        let message = crate::ui_trace::label(message);
         let differences = differences.join("\n");
         match skipped {
             Some(skipped) => report(&format!(
@@ -409,6 +414,7 @@ impl Cagents {
                 Message::ReplicaCaptureDue(_)
                     | Message::NavigationSaveDue(_)
                     | Message::DeviceLoad(_)
+                    | Message::DeviceLoadTransition
                     | Message::AcknowledgeVisiblePane { .. }
                     | Message::TerminalWake { .. }
                     | Message::WorkspaceModelObserved(_)
@@ -425,7 +431,25 @@ impl Cagents {
                     | Message::Viewport { .. }
                     | Message::Lsp(_)
                     | Message::ContextInspector(inspector::InspectorAction::Resize { .. })
-                    | Message::Palette(palette_ui::Action::Query(_))
+                    | Message::Palette(
+                        palette_ui::Action::Open
+                            | palette_ui::Action::OpenCommands
+                            | palette_ui::Action::MovePane(_)
+                            | palette_ui::Action::MovePaneElsewhere(_)
+                            | palette_ui::Action::PickSlotPane(_)
+                            | palette_ui::Action::Close
+                            | palette_ui::Action::Dismiss
+                            | palette_ui::Action::KeyboardLeft
+                            | palette_ui::Action::Record(_)
+                            | palette_ui::Action::FilterKey
+                            | palette_ui::Action::Query(_)
+                            | palette_ui::Action::QueryEntered
+                            | palette_ui::Action::Scrolled { .. }
+                    )
+                    | Message::RunCommand(
+                        workspace_widget::GlobalShortcut::CommandPalette
+                            | workspace_widget::GlobalShortcut::RunSavedCommand
+                    )
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)
@@ -436,7 +460,6 @@ impl Cagents {
                         RepositoryAction::EditorAction { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
-                            | RepositoryAction::PreviewViewport { .. }
                             | RepositoryAction::DiskComparisonViewport { .. }
                             | RepositoryAction::Language {
                                 action: repository_widget::EditorLspAction::Hover(_)

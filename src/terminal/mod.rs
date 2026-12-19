@@ -18,7 +18,10 @@ pub use search::SearchMatch;
 mod startup;
 mod theme;
 mod types;
-pub use theme::{TerminalPalette, TerminalTheme, ThemeColor};
+pub use theme::{
+    ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
+    TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,
+};
 
 /// Raw PTY bytes retained per terminal transcript. Full-screen apps repaint
 /// constantly, so an unbounded log turns one animated pane into endless writes.

@@ -459,9 +459,20 @@ fn runs_bridge(words: &[String], mode: &[&str]) -> bool {
         && words[3..].iter().zip(mode).all(|(word, mode)| word == mode)
 }
 
+/// The forced command's flags after `--mobile` that a phone's line can
+/// carry, each a scope the person allowed when pairing it.
+const START_WORK: &str = "--start-work";
+
 fn is_phone_line(line: &Line<'_>) -> bool {
+    line.command().is_some_and(|words| {
+        runs_bridge(&words, &["--mobile"]) || runs_bridge(&words, &["--mobile", START_WORK])
+    })
+}
+
+/// Whether a phone's line lets it start work: see [`bridge_command`].
+fn starts_work(line: &Line<'_>) -> bool {
     line.command()
-        .is_some_and(|words| runs_bridge(&words, &["--mobile"]))
+        .is_some_and(|words| runs_bridge(&words, &["--mobile", START_WORK]))
 }
 
 // This suffix cannot be produced by a device name. Keep it on the SSH key
@@ -485,6 +496,9 @@ pub struct Phone {
     pub restricted: bool,
     /// The `cagents` the line runs, when it no longer exists.
     pub missing_executable: Option<String>,
+    /// Whether the person allowed it to start work, which phones paired
+    /// before it could were not; pairing it again allows it.
+    pub starts_work: bool,
 }
 
 /// The phones `contents` authorizes, in file order.
@@ -504,6 +518,7 @@ pub fn phones(contents: &str) -> Vec<Phone> {
                 },
                 restricted: line.restricted(),
                 missing_executable: executable.filter(|path| !Path::new(path).exists()),
+                starts_work: starts_work(&line),
                 key: line.key,
             }
         })
@@ -528,10 +543,13 @@ fn appended(contents: &str, line: &str) -> String {
     next
 }
 
-/// The forced command a paired phone's key runs.
+/// The forced command a paired phone's key runs: the mobile bridge, with
+/// every scope the pairing prompt names. `--start-work` lets the phone start
+/// work, which a phone paired before the prompt named it can't; cagents from
+/// before it refuses the flag, so such a phone can't connect to it at all.
 pub fn bridge_command(executable: &Path) -> Result<String, String> {
     Ok(format!(
-        "{} daemon bridge --mobile",
+        "{} daemon bridge --mobile {START_WORK}",
         shell_word(executable)?
     ))
 }
@@ -576,6 +594,10 @@ pub enum Added {
     Added,
     /// The key was already paired; nothing changed.
     AlreadyPaired,
+    /// The key was paired to run another command, such as one from before
+    /// the pairing prompt named starting work; it now runs this one, under
+    /// its existing name and notification consent.
+    Renewed,
 }
 
 /// Why the saved relay selection cannot be used.
@@ -755,23 +777,8 @@ impl AuthorizedKeys {
     /// else, under `name`.
     pub fn add_phone(&self, key: &PublicKey, name: &str, command: &str) -> Result<Added, String> {
         self.edit(|current| {
-            for line in current.lines().filter_map(parse_line) {
-                if line.key != *key {
-                    continue;
-                }
-                if is_phone_line(&line) {
-                    return Ok((None, Added::AlreadyPaired));
-                }
-                if !is_pairing_line(&line) {
-                    return Err(
-                        "This phone's key already has other access in authorized_keys; \
-                         remove that line first."
-                            .into(),
-                    );
-                }
-            }
-            let line = phone_line(key, name, command);
-            Ok((Some(appended(current, &line)), Added::Added))
+            let (next, added) = authorize_phone(current, key, name, command, true)?;
+            Ok(((added != Added::AlreadyPaired).then_some(next), added))
         })
     }
 
@@ -999,6 +1006,99 @@ impl AuthorizedKeys {
 /// How many times [`AuthorizedKeys::edit`] starts over when another tool
 /// changes the file under it.
 const EDIT_ATTEMPTS: usize = 3;
+
+/// `contents` with `key` authorized to run `command` alone, as `name`: a new
+/// line, or its phone line rewritten to run `command` if it runs another
+/// ([`renewed_line`]). A key with other access is refused; so is a one-time
+/// pairing key, unless `beside_pairing_lines`.
+fn authorize_phone(
+    contents: &str,
+    key: &PublicKey,
+    name: &str,
+    command: &str,
+    beside_pairing_lines: bool,
+) -> Result<(String, Added), String> {
+    let mut start = 0;
+    for text in contents.split_inclusive('\n') {
+        let at = start;
+        start += text.len();
+        let Some(line) = parse_line(text) else {
+            continue;
+        };
+        if line.key != *key {
+            continue;
+        }
+        if is_phone_line(&line) {
+            if line.command() == shell_words(command) && line.restricted() {
+                return Ok((contents.to_owned(), Added::AlreadyPaired));
+            }
+            let replacement = renewed_line(text, command)
+                .filter(|renewed| {
+                    parse_line(renewed).is_some_and(|line| {
+                        line.key == *key
+                            && line.command() == shell_words(command)
+                            && line.restricted()
+                    })
+                })
+                .ok_or("This phone's line in authorized_keys can't be updated; remove it first.")?;
+            let mut next = contents.to_owned();
+            next.replace_range(at..at + text.len(), &replacement);
+            return Ok((next, Added::Renewed));
+        }
+        if !(beside_pairing_lines && is_pairing_line(&line)) {
+            return Err(
+                "This phone's key already has other access in authorized_keys; \
+                 remove that line first."
+                    .into(),
+            );
+        }
+    }
+    Ok((
+        appended(contents, &phone_line(key, name, command)),
+        Added::Added,
+    ))
+}
+
+/// The phone's line `text` running `command` instead of its own, and
+/// restricted if it wasn't, with every other option, its key, its name and
+/// notification generation, and its line ending, as they were: what the
+/// person added by hand, such as `from=`, still holds.
+fn renewed_line(text: &str, command: &str) -> Option<String> {
+    let body = text.trim_start();
+    let indent = &text[..text.len() - body.len()];
+    let end = options_end(body)?;
+    let mut options = Vec::new();
+    let (mut quoted, mut escaped, mut from) = (false, false, 0);
+    for (index, character) in body[..end].char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                options.push(&body[from..index]);
+                from = index + 1;
+            }
+            _ => {}
+        }
+    }
+    options.push(&body[from..end]);
+    let forced = format!("command=\"{command}\"");
+    let mut renewed: Vec<&str> = options
+        .into_iter()
+        .map(|option| {
+            let name = option.split_once('=').map_or(option, |(name, _)| name);
+            if name.eq_ignore_ascii_case("command") {
+                forced.as_str()
+            } else {
+                option
+            }
+        })
+        .collect();
+    if !parse_line(text)?.restricted() {
+        renewed.push("restrict");
+    }
+    Some(format!("{indent}{}{}", renewed.join(","), &body[end..]))
+}
 
 fn phone_line(key: &PublicKey, name: &str, command: &str) -> String {
     format!(
@@ -1263,20 +1363,9 @@ impl Pairing {
         }
         let added = self.keys.edit(|current| {
             let without = self.without_own_line(current);
-            for line in without.lines().filter_map(parse_line) {
-                if line.key == request.key {
-                    if is_phone_line(&line) {
-                        return Ok((Some(without), Added::AlreadyPaired));
-                    }
-                    return Err(
-                        "This phone's key already has other access in authorized_keys; \
-                         remove that line first."
-                            .into(),
-                    );
-                }
-            }
-            let next = appended(&without, &phone_line(&request.key, &request.name, command));
-            Ok((Some(next), Added::Added))
+            let (next, added) =
+                authorize_phone(&without, &request.key, &request.name, command, false)?;
+            Ok((Some(next), added))
         })?;
         self.decide(Outcome::Allowed);
         Ok(added)

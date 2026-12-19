@@ -115,6 +115,7 @@ fn removal_retires_only_completed_missing_providers_from_a_proven_previous_boot(
                     },
                     None,
                     true,
+                    None,
                     300,
                 )
                 .unwrap()

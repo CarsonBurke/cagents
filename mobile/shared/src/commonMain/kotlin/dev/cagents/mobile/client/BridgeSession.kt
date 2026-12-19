@@ -1,7 +1,6 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
-import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.RemoteError
@@ -32,8 +31,12 @@ class RequestFailed(val error: RemoteError) : Exception(error.message) {
     val code: ErrorCode get() = error.code
 }
 
-/** The connection ended while a request waited for its answer. */
-class ConnectionLost(message: String) : Exception(message)
+/** The connection ended while a request waited for its answer, or there was none to send it on. */
+class ConnectionLost(
+    message: String,
+    /** Whether the request was never sent: there was no connection to send it on. */
+    val unsent: Boolean = false,
+) : Exception(message)
 
 /**
  * One connection's protocol: the handshake, numbered requests and their
@@ -57,7 +60,7 @@ class BridgeSession(
 
     private val lock = Mutex()
     private var nextId = 1L
-    private val pending = HashMap<Long, CompletableDeferred<DetailPage?>>()
+    private val pending = HashMap<Long, CompletableDeferred<ServerLine.Ok>>()
     private var ended: String? = null
 
     /** Sends `hello` and reads `welcome`, or throws [ConnectFailure.Refused] or [ConnectFailure.Network]. */
@@ -79,13 +82,13 @@ class BridgeSession(
     }
 
     /**
-     * Sends [call] and waits for its answer. Throws [RequestFailed] for an
+     * Sends [call] and waits for its `ok`. Throws [RequestFailed] for an
      * `error` answer and [ConnectionLost] when the connection ends first.
      */
-    suspend fun call(call: Call): DetailPage? {
-        val answer = CompletableDeferred<DetailPage?>()
+    suspend fun call(call: Call): ServerLine.Ok {
+        val answer = CompletableDeferred<ServerLine.Ok>()
         val id = lock.withLock {
-            ended?.let { throw ConnectionLost(it) }
+            ended?.let { throw ConnectionLost(it, unsent = true) }
             val id = nextId++
             pending[id] = answer
             id
@@ -146,10 +149,10 @@ class BridgeSession(
                 continue
             }
             when (decoded) {
-                is ServerLine.Ok -> resolve(decoded.id, null, decoded.page)
+                is ServerLine.Ok -> resolve(decoded.id) { it.complete(decoded) }
                 is ServerLine.Error -> {
                     val id = decoded.id
-                    if (id != null) resolve(id, decoded.error)
+                    if (id != null) resolve(id) { it.completeExceptionally(RequestFailed(decoded.error)) }
                 }
                 is ServerLine.EventLine -> {
                     val event = decoded.event
@@ -178,9 +181,8 @@ class BridgeSession(
         session to ((data["reset"] as? JsonPrimitive)?.booleanOrNull ?: false)
     }.getOrNull()
 
-    private suspend fun resolve(id: Long, error: RemoteError?, page: DetailPage? = null) {
-        val answer = lock.withLock { pending.remove(id) } ?: return
-        if (error == null) answer.complete(page) else answer.completeExceptionally(RequestFailed(error))
+    private suspend fun resolve(id: Long, settle: (CompletableDeferred<ServerLine.Ok>) -> Unit) {
+        lock.withLock { pending.remove(id) }?.let(settle)
     }
 
     private suspend fun end(reason: String) = withContext(NonCancellable) {

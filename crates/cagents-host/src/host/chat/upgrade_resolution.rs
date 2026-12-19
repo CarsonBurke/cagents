@@ -131,7 +131,7 @@ pub(in crate::host) struct Grant {
 
 impl Grant {
     fn current(&self, state: &HostState, client: ClientId) -> bool {
-        !state.shutting_down
+        !state.shutting_down()
             && Instant::now() < self.expires
             && state.clients.contains_key(&client)
             && state.proof() == &self.proof
@@ -140,9 +140,9 @@ impl Grant {
                 .get(&client)
                 .is_some_and(|attempt| attempt.id() == self.attempt)
             && state.chats.get(&self.record.id).is_some_and(|record| {
-                record.session == self.record
-                    && record.execution_instance == self.execution_instance
-                    && record.handle.same_attachment(&self.handle)
+                record.session() == self.record
+                    && record.execution_instance() == self.execution_instance
+                    && record.handle().same_attachment(&self.handle)
             })
     }
 
@@ -158,10 +158,7 @@ impl Grant {
         expected.native_continuity = resolved.native_continuity.clone();
         if resolved != expected
             || resolved.proof.as_ref() != Some(&self.proof)
-            || !matches!(
-                resolved.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !resolved.native_continuity.is_supported_retained_actor()
         {
             return Err(unavailable(
                 "The retained helper changed its exact published recovery descriptor",
@@ -225,7 +222,7 @@ fn resolve_with_policy(
             state
                 .chats
                 .get(&source.id)
-                .is_some_and(|record| record.handle.is_close_only()),
+                .is_some_and(|record| record.handle().is_close_only()),
         )
     };
     if cleanup {
@@ -312,22 +309,19 @@ fn resolve_with_policy(
             .chats
             .get(&source.id)
             .ok_or_else(|| unavailable("Resolved native actor is no longer hosted"))?;
-        if record.handle.actor_identity().is_none() {
+        if record.handle().actor_identity().is_none() {
             // Existing local/Codex resolution keeps its ordinary attachment
             // contract. It cannot mint the retained-Claude transition witness.
-            if matches!(
-                resolved.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { .. }
-            ) {
+            if resolved.native_continuity.is_retained_actor() {
                 return Err(unavailable("Retained recovery lost its exact remote actor"));
             }
-            if record.handle.is_read_only_history() {
+            if record.handle().is_read_only_history() {
                 if state.chat_spawning.contains_key(&source.id) {
                     return Err(retryable_unavailable(
                         "Native history ownership is changing; retry after the transition finishes",
                     ));
                 }
-                let execution = record.execution_instance;
+                let execution = record.execution_instance();
                 state.chat_resolutions.insert(
                     client,
                     Attempt::History {
@@ -347,9 +341,9 @@ fn resolve_with_policy(
             attempt,
             source: source.clone(),
             resolved,
-            record: record.session.clone(),
-            handle: record.handle.clone(),
-            execution_instance: record.execution_instance,
+            record: record.session(),
+            handle: record.handle(),
+            execution_instance: record.execution_instance(),
             proof: state.proof().clone(),
             expires: Instant::now() + LIFETIME,
         }
@@ -408,21 +402,7 @@ pub(in crate::host) fn attach(
             .chats
             .get_mut(&grant.record.id)
             .expect("checked actor");
-        let newly_subscribed = if let std::collections::btree_map::Entry::Vacant(entry) =
-            record.subscribers.entry(client)
-        {
-            entry.insert(false);
-            record.observations.insert(
-                client,
-                Observation {
-                    after_generation: record.handle.observe_next_update(),
-                    ..Observation::default()
-                },
-            );
-            true
-        } else {
-            false
-        };
+        let newly_subscribed = record.stream().subscribe(client);
         (grant, newly_subscribed)
     };
     let mut subscription = ProvisionalSubscription {
@@ -459,6 +439,7 @@ pub(in crate::host) fn attach(
             "Native recovery attachment changed while its snapshot was loading",
         ));
     }
+    state.sync_claude_settings_watch(grant.record.id);
     subscription.rollback = false;
     Ok(Some(response))
 }
@@ -477,11 +458,14 @@ impl Drop for ProvisionalSubscription<'_> {
         }
         let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(record) = state.chats.get_mut(&self.grant.record.id)
-            && record.execution_instance == self.grant.execution_instance
-            && record.handle.same_attachment(&self.grant.handle)
+            && record.execution_instance() == self.grant.execution_instance
+            && record.handle().same_attachment(&self.grant.handle)
         {
-            record.subscribers.remove(&self.client);
-            record.observations.remove(&self.client);
+            {
+                let mut stream = record.stream();
+                stream.subscribers.remove(&self.client);
+                stream.observations.remove(&self.client);
+            }
         }
     }
 }

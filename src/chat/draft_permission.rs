@@ -4,205 +4,11 @@
 //! A launch's own arguments are read wherever it is shown; the provider's
 //! configuration is read on the machine that runs the agent, which for a
 //! device window is the device's daemon.
+pub use super::managed_permission::forbids_mode;
+use super::managed_permission::{CODEX_REQUIREMENTS, codex_allowlist, codex_requirements};
 use crate::agent::Provider;
 use crate::model::LaunchRecipe;
-use serde_json::Value;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-
-const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
-
-fn claude_managed_directory() -> &'static Path {
-    if cfg!(target_os = "macos") {
-        Path::new("/Library/Application Support/ClaudeCode")
-    } else {
-        Path::new("/etc/claude-code")
-    }
-}
-
-/// Whether the provider's on-disk policy forbids a mode in a new draft.
-/// The provider still checks the actual launch, including organization policy
-/// it can only obtain after signing in.
-pub fn forbids_mode(recipe: &LaunchRecipe, provider: Provider, mode: &str) -> bool {
-    match provider {
-        Provider::Claude if matches!(mode, "auto" | "bypassPermissions") => {
-            ClaudeManagedPermissions::read(claude_managed_directory()).forbids(recipe, mode)
-        }
-        Provider::Codex => codex_forbids_mode(Path::new(CODEX_REQUIREMENTS), mode),
-        Provider::Claude | Provider::Antigravity | Provider::Muse | Provider::Omp => false,
-    }
-}
-
-#[derive(Default)]
-struct ClaudeManagedPermissions {
-    default_mode: Option<String>,
-    disable_auto: bool,
-    permissions_disable_auto: bool,
-    disable_bypass: bool,
-}
-
-impl ClaudeManagedPermissions {
-    fn read(directory: &Path) -> Self {
-        let mut drop_ins = std::fs::read_dir(directory.join("managed-settings.d"))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect::<Vec<_>>();
-        drop_ins.sort_unstable();
-        let mut managed = Self::default();
-        for path in std::iter::once(directory.join("managed-settings.json")).chain(drop_ins) {
-            let Some(settings) = claude_policy_file(&path) else {
-                continue;
-            };
-            if let Some(lock) = settings.get("disableAutoMode") {
-                managed.disable_auto = !lock.is_null();
-            }
-            let Some(permissions) = settings.get("permissions") else {
-                continue;
-            };
-            if permissions.is_null() {
-                managed.default_mode = None;
-                managed.permissions_disable_auto = false;
-                managed.disable_bypass = false;
-                continue;
-            }
-            if let Some(mode) = permissions.get("defaultMode") {
-                managed.default_mode = (!mode.is_null()).then(|| {
-                    mode.as_str()
-                        .filter(|mode| {
-                            matches!(
-                                *mode,
-                                "manual"
-                                    | "auto"
-                                    | "acceptEdits"
-                                    | "plan"
-                                    | "dontAsk"
-                                    | "bypassPermissions"
-                            )
-                        })
-                        .unwrap_or("manual")
-                        .to_owned()
-                });
-            }
-            // Managed locks fail closed on invalid non-null values.
-            if let Some(lock) = permissions.get("disableAutoMode") {
-                managed.permissions_disable_auto = !lock.is_null();
-            }
-            if let Some(lock) = permissions.get("disableBypassPermissionsMode") {
-                managed.disable_bypass = !lock.is_null();
-            }
-        }
-        managed
-    }
-
-    fn forbids(&self, recipe: &LaunchRecipe, mode: &str) -> bool {
-        let setting = match mode {
-            "auto" if self.disable_auto || self.permissions_disable_auto => return true,
-            "bypassPermissions" if self.disable_bypass => return true,
-            "auto" => "disableAutoMode",
-            "bypassPermissions" => "disableBypassPermissionsMode",
-            _ => return false,
-        };
-        let disables = |path: &Path| {
-            claude_policy_file(path).is_some_and(|settings| {
-                settings
-                    .get("permissions")
-                    .and_then(|permissions| permissions.get(setting))
-                    .and_then(Value::as_str)
-                    == Some("disable")
-                    || (mode == "auto"
-                        && settings.get(setting).and_then(Value::as_str) == Some("disable"))
-            })
-        };
-        let Some((user_home, root)) = super::claude_launch_homes(recipe) else {
-            return false;
-        };
-        disables(&root.join("settings.json"))
-            || super::claude_project_setting(
-                recipe,
-                user_home.as_deref(),
-                &root,
-                &["settings.local.json", "settings.json"],
-                disables,
-            )
-    }
-
-    fn configured(
-        &self,
-        recipe: &LaunchRecipe,
-        fallback: impl FnOnce() -> Option<String>,
-    ) -> Option<String> {
-        let mode = self.default_mode.clone().or_else(fallback)?;
-        if self.forbids(recipe, &mode) {
-            return Some("manual".into());
-        }
-        Some(mode)
-    }
-}
-
-fn claude_policy_file(path: &Path) -> Option<Value> {
-    read_policy(path).and_then(|bytes| serde_json::from_slice(&bytes).ok())
-}
-
-pub(super) fn claude_configured_mode(
-    recipe: &LaunchRecipe,
-    fallback: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    ClaudeManagedPermissions::read(claude_managed_directory()).configured(recipe, fallback)
-}
-
-fn codex_forbids_mode(requirements: &Path, mode: &str) -> bool {
-    let (approval, sandbox) = match mode {
-        "yolo" => ("never", "danger-full-access"),
-        "workspaceWrite" => ("on-request", "workspace-write"),
-        "readOnly" => ("on-request", "read-only"),
-        _ => return false,
-    };
-    let Some(requirements) = codex_requirements(requirements) else {
-        return false;
-    };
-    let excludes = |key, requested| {
-        codex_allowlist(&requirements, key).is_some_and(|allowed| {
-            !allowed
-                .iter()
-                .any(|value| value.as_str() == Some(requested))
-        })
-    };
-    excludes("allowed_approval_policies", approval) || excludes("allowed_sandbox_modes", sandbox)
-}
-
-fn codex_requirements(path: &Path) -> Option<toml::Table> {
-    let bytes = read_policy(path)?;
-    str::from_utf8(&bytes).ok()?.parse::<toml::Table>().ok()
-}
-
-fn codex_allowlist<'a>(requirements: &'a toml::Table, key: &str) -> Option<&'a [toml::Value]> {
-    requirements
-        .get(key)
-        .and_then(toml::Value::as_array)
-        .filter(|values| !values.is_empty() && values.iter().all(toml::Value::is_str))
-        .map(Vec::as_slice)
-}
-
-fn read_policy(path: &Path) -> Option<Vec<u8>> {
-    const MAX_POLICY_BYTES: u64 = 8 * 1024 * 1024;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let bytes = crate::fs_safety::read_bounded(&mut file, MAX_POLICY_BYTES).ok()?;
-    (bytes.len() as u64 <= MAX_POLICY_BYTES).then_some(bytes)
-}
 
 /// The mode the provider's own configuration starts `recipe` in, for a launch
 /// whose arguments leave it to that configuration
@@ -292,7 +98,7 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
             })
         }
         Provider::Codex => match codex_recipe_policy(recipe) {
-            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode.map(str::to_owned)),
+            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode),
             CodexRecipePolicy::Config { .. } => PermissionPreview::ReadConfig,
         },
         Provider::Antigravity => {
@@ -310,7 +116,7 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
 }
 
 enum CodexRecipePolicy<'a> {
-    Known(Option<&'static str>),
+    Known(Option<String>),
     Config {
         approval: Option<&'a str>,
         sandbox: Option<&'a str>,
@@ -325,7 +131,7 @@ fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox"
         )
     }) {
-        return CodexRecipePolicy::Known(Some("yolo"));
+        return CodexRecipePolicy::Known(Some("yolo".into()));
     }
     // These recipes are not supported for new native threads. Do not guess
     // which profile or config override a resumed provider thread uses.
@@ -374,12 +180,17 @@ fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
     }
 }
 
-fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static str> {
-    match (approval, sandbox) {
-        (Some("never"), Some("danger-full-access")) => Some("yolo"),
-        (Some("on-request"), Some("workspace-write")) => Some("workspaceWrite"),
-        (Some("on-request"), Some("read-only")) => Some("readOnly"),
-        _ => None,
+/// The mode a thread with this approval policy and sandbox reports: one of
+/// the named modes, or else the pair as a launch spells it.
+fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<String> {
+    match (approval?, sandbox?) {
+        ("never", "danger-full-access") => Some("yolo".into()),
+        ("on-request", "workspace-write") => Some("workspaceWrite".into()),
+        ("on-request", "read-only") => Some("readOnly".into()),
+        (approval, sandbox) => {
+            let pair = format!("{approval}/{sandbox}");
+            super::permission_mode::is_codex_pair(&pair).then_some(pair)
+        }
     }
 }
 
@@ -387,7 +198,7 @@ fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static 
 /// connected, the thread's own reported policy replaces this preview.
 fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) -> Option<String> {
     let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
-        CodexRecipePolicy::Known(mode) => return mode.map(str::to_owned),
+        CodexRecipePolicy::Known(mode) => return mode,
         CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
     };
     let environment = |name: &str| {
@@ -475,7 +286,7 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         sandbox_modes,
         |_| Some("read-only"),
     );
-    codex_mode(approval, sandbox).map(str::to_owned)
+    codex_mode(approval, sandbox)
 }
 
 fn codex_configured_policy<'a>(
@@ -508,126 +319,6 @@ fn allows(allowed: &[toml::Value], mode: &str) -> bool {
 mod tests {
     use super::*;
     use std::fs;
-
-    #[test]
-    fn claude_restrictions_follow_the_selected_home_and_managed_policy() {
-        let fixture = tempfile::tempdir().unwrap();
-        let project = fixture.path().join("project");
-        let account = fixture.path().join("account");
-        let other = fixture.path().join("other");
-        let managed = fixture.path().join("managed");
-        for directory in [&project, &account, &other, &managed] {
-            fs::create_dir(directory).unwrap();
-        }
-        let forbids = |recipe: &LaunchRecipe, mode: &str| {
-            ClaudeManagedPermissions::read(&managed).forbids(recipe, mode)
-        };
-        let mut recipe = LaunchRecipe {
-            program: "claude".into(),
-            arguments: Vec::new(),
-            working_directory: project.clone(),
-            environment: [("CLAUDE_CONFIG_DIR".into(), account.display().to_string())].into(),
-            unset_environment: Default::default(),
-        };
-        fs::write(
-            account.join("settings.json"),
-            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
-        )
-        .unwrap();
-        assert!(forbids(&recipe, "bypassPermissions"));
-        assert!(!forbids(&recipe, "auto"));
-        recipe
-            .environment
-            .insert("CLAUDE_CONFIG_DIR".into(), other.display().to_string());
-        assert!(!forbids(&recipe, "bypassPermissions"));
-
-        fs::create_dir(project.join(".claude")).unwrap();
-        fs::write(
-            project.join(".claude/settings.local.json"),
-            r#"{"permissions":{"disableAutoMode":"disable"}}"#,
-        )
-        .unwrap();
-        assert!(forbids(&recipe, "auto"));
-        fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
-        assert!(!forbids(&recipe, "auto"));
-
-        let drop_ins = managed.join("managed-settings.d");
-        fs::create_dir(&drop_ins).unwrap();
-        fs::write(
-            drop_ins.join("policy.json"),
-            r#"{"disableAutoMode":"disable"}"#,
-        )
-        .unwrap();
-        assert!(forbids(&recipe, "auto"));
-        assert!(!forbids(&recipe, "acceptEdits"));
-    }
-
-    #[test]
-    fn claude_managed_defaults_and_locks_follow_drop_in_order() {
-        let fixture = tempfile::tempdir().unwrap();
-        let managed = fixture.path().join("managed");
-        let drop_ins = managed.join("managed-settings.d");
-        fs::create_dir_all(&drop_ins).unwrap();
-        fs::write(
-            managed.join("managed-settings.json"),
-            r#"{"disableAutoMode":"disable","permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":true}}"#,
-        )
-        .unwrap();
-        fs::write(
-            drop_ins.join("20-local.json"),
-            r#"{"disableAutoMode":null}"#,
-        )
-        .unwrap();
-        let recipe = LaunchRecipe {
-            program: "claude".into(),
-            arguments: Vec::new(),
-            working_directory: fixture.path().into(),
-            environment: [(
-                "CLAUDE_CONFIG_DIR".into(),
-                fixture.path().join("account").display().to_string(),
-            )]
-            .into(),
-            unset_environment: Default::default(),
-        };
-        let policy = ClaudeManagedPermissions::read(&managed);
-        assert!(!policy.forbids(&recipe, "auto"));
-        assert!(policy.forbids(&recipe, "bypassPermissions"));
-        assert_eq!(
-            policy.configured(&recipe, || Some("bypassPermissions".into())),
-            Some("acceptEdits".into())
-        );
-
-        fs::write(
-            drop_ins.join("30-tighten.json"),
-            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
-        )
-        .unwrap();
-        let policy = ClaudeManagedPermissions::read(&managed);
-        assert_eq!(
-            policy.configured(&recipe, || Some("acceptEdits".into())),
-            Some("manual".into())
-        );
-    }
-
-    #[test]
-    fn codex_requirements_check_approval_and_sandbox_independently() {
-        let fixture = tempfile::tempdir().unwrap();
-        let requirements = fixture.path().join("requirements.toml");
-        assert!(!codex_forbids_mode(&requirements, "yolo"));
-
-        fs::write(&requirements, "allowed_approval_policies = ['on-request']").unwrap();
-        assert!(codex_forbids_mode(&requirements, "yolo"));
-        assert!(!codex_forbids_mode(&requirements, "workspaceWrite"));
-
-        fs::write(
-            &requirements,
-            "allowed_approval_policies = ['on-request', 'never']\nallowed_sandbox_modes = ['read-only']",
-        )
-        .unwrap();
-        assert!(codex_forbids_mode(&requirements, "yolo"));
-        assert!(codex_forbids_mode(&requirements, "workspaceWrite"));
-        assert!(!codex_forbids_mode(&requirements, "readOnly"));
-    }
 
     #[test]
     fn codex_previews_the_default_pair_required_by_policy() {
@@ -694,6 +385,46 @@ mod tests {
         );
 
         fs::write(&requirements, "allowed_sandbox_modes = ['workspace-write']").unwrap();
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+    }
+
+    /// A launch or configuration that pairs a policy and sandbox no named
+    /// mode does previews as that pair, which the thread then reports.
+    #[test]
+    fn codex_previews_a_pair_that_names_no_mode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let requirements = fixture.path().join("requirements.toml");
+        fs::write(
+            fixture.path().join("config.toml"),
+            "approval_policy = 'untrusted'\nsandbox_mode = 'workspace-write'",
+        )
+        .unwrap();
+        let mut recipe = LaunchRecipe {
+            program: "codex".into(),
+            arguments: vec![
+                "-a".into(),
+                "never".into(),
+                "--sandbox=workspace-write".into(),
+            ],
+            working_directory: fixture.path().into(),
+            environment: [("CODEX_HOME".into(), fixture.path().display().to_string())].into(),
+            unset_environment: Default::default(),
+        };
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("never/workspace-write")
+        );
+        recipe.arguments.clear();
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("untrusted/workspace-write")
+        );
+        recipe.arguments = vec![
+            "-a".into(),
+            "sometimes".into(),
+            "-s".into(),
+            "read-only".into(),
+        ];
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
     }
 }

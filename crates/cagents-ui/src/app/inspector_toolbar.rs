@@ -309,7 +309,8 @@ mod tests {
                 name: "Zed".into(),
                 icon: "zed".into(),
             },
-        ];
+        ]
+        .into();
         let entries = app.inspector_toolbar_entries(card, false);
         assert_eq!(kinds(&entries), ORDER);
         assert_eq!(reasons(&entries), [None, None, None]);

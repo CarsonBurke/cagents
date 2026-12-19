@@ -57,7 +57,7 @@ require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-frames.jsonl"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-run-once"
 require_fixture_home 'fixture proposal' "$fixture/proposal.json"
 # Never create a provider directory except inside an existing evidence fixture.
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'raw-id-scene: start native-evidence first' >&2
     exit 2
 }
@@ -93,7 +93,7 @@ await() {
 
 # A channel titled $1 in the fixture project, by its ID.
 channel() {
-    evidence cli channel spawn --repository "$fixture/project" --title "$1" | cut -f1
+    evidence cli channel spawn --repository "$fixture/home/project" --title "$1" | cut -f1
 }
 
 # Click the sidebar row of the channel titled $1, once it is listed.
@@ -110,7 +110,7 @@ open_channel_row() {
 # channel by its title $3.
 converse() {
     evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --channel "$1" --prompt "$2" >/dev/null
+        --repository "$fixture/home/project" --channel "$1" --prompt "$2" >/dev/null
     # The channel's sidebar row opens it; the command palette is the
     # fallback, since a session that has only just started can miss a
     # shortcut. The row's accessible name goes on with the channel's
@@ -141,7 +141,7 @@ converse() {
 }
 
 # A fresh fixture has no project open yet; opening one again is harmless.
-evidence cli project open "$fixture/project" >/dev/null
+evidence cli project open "$fixture/home/project" >/dev/null
 sleep 2
 
 if [ "$scene" = cli-send ]; then
@@ -199,7 +199,7 @@ if [ "$scene" = terminal-hook ]; then
     flag=$config/fixture-terminal-mailbox
     require_fixture_home CLAUDE_CONFIG_DIR "$flag"
     touch "$flag"
-    terminal=$(evidence cli --json terminal spawn --cwd "$fixture/project" -- claude --model haiku |
+    terminal=$(evidence cli --json terminal spawn --cwd "$fixture/home/project" -- claude --model haiku |
         jq -er '.data.terminal.session.id')
     agy=''
     trap '
@@ -217,7 +217,7 @@ if [ "$scene" = terminal-hook ]; then
     agy_config=$fixture/home/.gemini/config
     require_fixture_home 'Antigravity configuration' "$agy_config"
     mkdir -p "$agy_config"
-    agy=$(evidence cli --json terminal spawn --cwd "$fixture/project" -- agy |
+    agy=$(evidence cli --json terminal spawn --cwd "$fixture/home/project" -- agy |
         jq -er '.data.terminal.session.id')
     evidence cli terminal wait "$agy" --text 'Antigravity CLI' --timeout 20 >/dev/null
     evidence cli terminal write "$agy" $'/mailbox-work\r' >/dev/null
@@ -281,7 +281,7 @@ rm -f "$config/fixture-frames.jsonl"
 printf '%s\n' 'I asked you to approve the weekly release check.' >"$config/fixture-reply.md"
 id=$(channel 'Releases')
 definition=$fixture/proposal.json
-/usr/bin/python3 -I - "$fixture/project" "$id" "$definition" <<'PY'
+/usr/bin/python3 -I - "$fixture/home/project" "$id" "$definition" <<'PY'
 import json, sys
 project, channel, path = sys.argv[1:]
 definition = {

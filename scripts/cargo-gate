@@ -248,7 +248,7 @@ else
 fi
 
 # The memory shares a build takes: two for a build that links the host's
-# Ghostty or the UI's libcosmic, Servo and iced graphs, whose compile peaks at
+# Ghostty or the UI's libcosmic and iced graphs, whose compile peaks at
 # 6 to 9 GiB, and one for a check, which generates no code, or the CLI lane.
 # A script of builds, such as the development runner's, may build any lane.
 build_shares() {
@@ -285,7 +285,7 @@ build_shares() {
         esac
         case ,$names, in
             # A feature may be named with its package, as in cagents/ui.
-            *[,\ /]ui[,\ ]*|*integrated-browser*|*cagents-ui*) lane=ui ;;
+            *[,\ /]ui[,\ ]*|*cagents-ui*) lane=ui ;;
             *[,\ /]host[,\ ]*|*cagentsd*|*cagents-host*|*cagents-chat-host*|*cagents-terminal-host*) [ "$lane" = ui ] || lane=host ;;
         esac
     done

@@ -105,6 +105,94 @@ pub struct ModelChannel {
     /// the daemon from the agents placed in the channel; never edited.
     #[serde(default)]
     pub internal: bool,
+    /// The name an agent gave the channel, kept apart from the person's so
+    /// each ranks as who gave it. [`Self::title`] shows it, as
+    /// [`ChannelTitleSource::Agent`], unless the person named the channel;
+    /// clearing the person's name shows it again. Appended in
+    /// [`AGENT_NAMES`].
+    ///
+    /// [`ChannelTitleSource::Agent`]: crate::model::ChannelTitleSource::Agent
+    /// [`AGENT_NAMES`]: crate::terminal_ipc::AGENT_NAMES
+    #[serde(default, deserialize_with = "agent_title")]
+    pub agent_title: Option<String>,
+}
+
+/// Reads an agent's name, which a source from before
+/// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) never encodes.
+pub(crate) fn agent_title<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::AGENT_NAMES) {
+        return Ok(None);
+    }
+    Option::deserialize(deserializer)
+}
+
+impl ModelChannel {
+    /// A channel as `CreateChannel` makes it, before the registry ranks it.
+    /// A title from an agent is the agent's name, under which the channel
+    /// still awaits its conversation's first title.
+    pub fn created(
+        id: ChannelId,
+        repository: PathBuf,
+        title: String,
+        title_source: crate::model::ChannelTitleSource,
+        checkout: Option<PathBuf>,
+    ) -> Self {
+        let mut channel = Self {
+            id,
+            repository,
+            title: String::new(),
+            title_source,
+            ordinal: PENDING_ORDINAL,
+            checkout,
+            internal: false,
+            agent_title: None,
+        };
+        if title_source == crate::model::ChannelTitleSource::Agent {
+            channel.title_source = crate::model::ChannelTitleSource::Manual;
+            channel.set_agent_title((!title.is_empty()).then_some(title));
+        } else {
+            channel.title = title;
+        }
+        channel
+    }
+
+    /// Applies the person's name, or with an empty one removes it, which
+    /// shows an agent's name again if one gave the channel a name.
+    pub fn retitle(&mut self, title: String) {
+        match &self.agent_title {
+            Some(agent) if title.is_empty() => {
+                self.title = agent.clone();
+                self.title_source = crate::model::ChannelTitleSource::Agent;
+            }
+            _ => {
+                self.title = title;
+                self.title_source = crate::model::ChannelTitleSource::Manual;
+            }
+        }
+    }
+
+    /// Applies the name an agent gave the channel, or with `None` removes
+    /// it, as the registry does. A person's name stays shown over it; an
+    /// agent's name the channel showed gives way to the conversation's name,
+    /// which only the registry knows and sends with the change.
+    pub fn set_agent_title(&mut self, title: Option<String>) {
+        let shown_by_person =
+            self.title_source == crate::model::ChannelTitleSource::Manual && !self.title.is_empty();
+        match &title {
+            Some(title) if !shown_by_person => {
+                self.title = title.clone();
+                self.title_source = crate::model::ChannelTitleSource::Agent;
+            }
+            None if self.title_source == crate::model::ChannelTitleSource::Agent => {
+                self.title.clear();
+                self.title_source = crate::model::ChannelTitleSource::Manual;
+            }
+            _ => {}
+        }
+        self.agent_title = title;
+    }
 }
 
 /// As derived, except that a client from before channels had a checkout is
@@ -112,7 +200,30 @@ pub struct ModelChannel {
 impl Serialize for ModelChannel {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::INTERNAL_CHANNELS) {
-            return Self::serialize(self, serializer);
+            if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::AGENT_NAMES) {
+                return Self::serialize(self, serializer);
+            }
+            #[derive(Serialize)]
+            #[serde(rename = "ModelChannel")]
+            struct BeforeAgentNames<'a> {
+                id: ChannelId,
+                repository: &'a Path,
+                title: &'a str,
+                title_source: crate::model::ChannelTitleSource,
+                ordinal: u32,
+                checkout: &'a Option<PathBuf>,
+                internal: bool,
+            }
+            return BeforeAgentNames {
+                id: self.id,
+                repository: &self.repository,
+                title: &self.title,
+                title_source: self.title_source,
+                ordinal: self.ordinal,
+                checkout: &self.checkout,
+                internal: self.internal,
+            }
+            .serialize(serializer);
         }
         if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::CHANNEL_CHECKOUT) {
             #[derive(Serialize)]
@@ -221,6 +332,29 @@ pub struct PaneMove {
         skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
     )]
     pub opened: bool,
+}
+
+/// What a `Rename` request names. `None` names the calling agent session's
+/// own pane, or the channel that shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenameTarget {
+    Pane(Option<crate::model::CardId>),
+    Channel(Option<ChannelId>),
+}
+
+/// What a `Rename` request did. A person's connection gives the person's
+/// name; an agent's gives the agent's, which shows only while the person
+/// has given none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Renamed {
+    /// The pane as it now is, when a pane was named.
+    pub pane: Option<views::Pane>,
+    /// The channel as it now is, when a channel was named.
+    pub channel: Option<ModelChannel>,
+    /// The name is the agent's rather than the person's.
+    pub by_agent: bool,
+    /// The model sequence that includes the change.
+    pub sequence: u64,
 }
 
 mod conversation_titles;
@@ -620,15 +754,13 @@ impl WorkspaceModel {
                 checkout,
             } => {
                 if self.channel(*id).is_none() {
-                    self.channels.push(ModelChannel {
-                        title_source: *title_source,
-                        id: *id,
-                        repository: repository.clone(),
-                        title: title.clone(),
-                        ordinal: PENDING_ORDINAL,
-                        checkout: checkout.clone(),
-                        internal: false,
-                    });
+                    self.channels.push(ModelChannel::created(
+                        *id,
+                        repository.clone(),
+                        title.clone(),
+                        *title_source,
+                        checkout.clone(),
+                    ));
                 }
             }
             ModelEdit::ResetNavigation { repository } => {
@@ -665,8 +797,12 @@ impl WorkspaceModel {
             }
             ModelEdit::RetitleChannel { id, title } => {
                 if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == *id) {
-                    channel.title = title.clone();
-                    channel.title_source = crate::model::ChannelTitleSource::Manual;
+                    channel.retitle(title.clone());
+                }
+            }
+            ModelEdit::AgentRetitleChannel { id, title } => {
+                if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == *id) {
+                    channel.set_agent_title((!title.is_empty()).then(|| title.clone()));
                 }
             }
             ModelEdit::SuggestChannelTitle { id, title, source } => {
@@ -836,6 +972,34 @@ pub enum ModelEdit {
         home: ChannelIncarnation,
         expected_view_revision: u64,
     },
+    /// The name an agent gives a channel, or with an empty title removes
+    /// that name. It ranks below the person's: it shows only while the
+    /// person has not named the channel, and never changes their name. A
+    /// no-op on an unknown id. Appended in
+    /// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES): a client
+    /// from before it is not sent one (see `agent_name_for_peer`).
+    AgentRetitleChannel {
+        id: ChannelId,
+        #[serde(serialize_with = "agent_name_for_peer")]
+        title: String,
+    },
+}
+
+/// An agent's name, which a client from before
+/// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) has no edit to read:
+/// there it refuses to encode, and the daemon withholds the message holding
+/// it.
+fn agent_name_for_peer<S: serde::Serializer>(
+    title: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if crate::terminal_ipc::encoding_before(crate::terminal_ipc::AGENT_NAMES) {
+        return Err(serde::ser::Error::custom(format!(
+            "a client before protocol {} cannot read an agent's name",
+            crate::terminal_ipc::AGENT_NAMES
+        )));
+    }
+    serializer.serialize_str(title)
 }
 
 impl ModelEdit {
@@ -953,7 +1117,8 @@ impl ModelEdit {
             | Self::AgentsChanged
             | Self::RetiredChannelWorkChanged
             | Self::RetireEmptyChannel { .. }
-            | Self::RetireUnnamedChannel { .. }) => edit,
+            | Self::RetireUnnamedChannel { .. }
+            | Self::AgentRetitleChannel { .. }) => edit,
         })
     }
 
@@ -1165,6 +1330,26 @@ pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<
         })
 }
 
+/// The linked worktrees of `repository` (a project's common Git directory)
+/// that are on disk, read from Git's administrative directories as
+/// `git worktree list` reads them. Each is checked both ways, as a channel's
+/// checkout is ([`canonical_checkout`]), and given canonical. A folder, or a
+/// repository without linked worktrees, has none.
+pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(repository.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut checkouts = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| gitdir_line(&entry.path().join("gitdir")))
+        .filter_map(|marker| marker.parent().map(Path::to_path_buf))
+        .filter_map(|checkout| canonical_checkout(repository, &checkout).ok().flatten())
+        .collect::<Vec<_>>();
+    checkouts.sort();
+    checkouts.dedup();
+    checkouts
+}
+
 /// The path a small Git pointer file names: a checkout's `.git` file
 /// (`gitdir: PATH`) or a worktree's administrative `gitdir` file (`PATH`).
 /// A relative path is relative to the checkout or administrative directory
@@ -1257,6 +1442,38 @@ impl CheckoutFixture {
 mod tests {
     use super::*;
     use crate::model::ChannelTitleSource;
+
+    #[test]
+    fn linked_worktrees_are_only_those_whose_checkout_names_the_repository_back() {
+        let fixture = CheckoutFixture::new();
+        assert_eq!(
+            linked_worktrees(&fixture.repository),
+            [fixture.linked.clone()]
+        );
+        // An administrative entry naming a directory that doesn't name it
+        // back, or names another repository, isn't one of its worktrees.
+        let other = CheckoutFixture::new();
+        for (name, outside) in [
+            ("stranger", fixture.directory.path().join("stranger")),
+            ("borrowed", other.linked.clone()),
+        ] {
+            let administrative = fixture.repository.join("worktrees").join(name);
+            std::fs::create_dir_all(&administrative).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(
+                administrative.join("gitdir"),
+                format!("{}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            linked_worktrees(&fixture.repository),
+            [fixture.linked.clone()]
+        );
+        assert!(linked_worktrees(&fixture.main).is_empty());
+        std::fs::remove_dir_all(&fixture.linked).unwrap();
+        assert!(linked_worktrees(&fixture.repository).is_empty());
+    }
 
     #[test]
     fn creating_a_channel_keeps_a_removed_checkout_without_admitting_it_for_execution() {
@@ -1403,6 +1620,7 @@ mod tests {
             ordinal: 3,
             checkout: Some("/repo/worktrees/feature".into()),
             internal: true,
+            agent_title: None,
         };
         #[derive(Deserialize)]
         struct OlderChannel {
@@ -1826,6 +2044,7 @@ mod tests {
             id,
             title: "Mailbox lead".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Chat(session),

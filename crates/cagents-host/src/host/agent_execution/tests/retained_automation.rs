@@ -85,6 +85,57 @@ fn isolated_retained_case(console_cli: bool) -> bool {
     false
 }
 
+/// A conversation an update just handed this daemon, as the update's census
+/// and its recovered lineage describe it.
+pub(in crate::host) struct HandedOver {
+    _directory: tempfile::TempDir,
+    store: std::sync::Arc<crate::upgrade::handoff::Store>,
+    census: chat::Session,
+    serving: crate::model::HostSessionProof,
+}
+
+impl HandedOver {
+    /// Records `current`, which this daemon serves, as the replacement an
+    /// update issued for the conversation the daemon before it listed.
+    pub(in crate::host) fn record(host: &SharedHost, current: &chat::Session) -> Self {
+        let serving = host.lock().unwrap().proof().clone();
+        let mut census = current.clone();
+        census.proof.as_mut().unwrap().host_incarnation = "replaced".into();
+        let mut replacement = current.clone();
+        replacement.proof = Some(serving.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            std::sync::Arc::new(crate::upgrade::handoff::Store::open(directory.path()).unwrap());
+        store
+            .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
+                evidence: crate::upgrade::handoff::Chat {
+                    source: census.clone(),
+                    launch: census.launch.clone(),
+                    previous_sources: vec![],
+                },
+                replacement,
+                aliases: vec![],
+            }])
+            .unwrap();
+        host.set_upgrade_evidence(Some(store.clone()));
+        Self {
+            _directory: directory,
+            store,
+            census,
+            serving,
+        }
+    }
+
+    /// Whether the update's verifier would account for the conversation
+    /// as closed on purpose by the daemon serving it.
+    pub(in crate::host) fn closed_on_purpose(&self) -> bool {
+        self.store
+            .recovered_chats()
+            .unwrap()
+            .proves_retired(&self.census, &self.serving)
+    }
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -114,7 +165,8 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
     assert_eq!(
@@ -135,7 +187,7 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
     else {
         panic!("automation did not establish its native source");
     };
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     let identity = handle
         .actor_identity()
         .expect("this regression must execute the real retained helper");
@@ -163,6 +215,9 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
         host: host.clone(),
         id: source.id,
     };
+    // An update handed this conversation over just before its run finished.
+    let current = host.lock().unwrap().chats[&source.id].current_session();
+    let handed = HandedOver::record(&host, &current);
     let capacity = || crate::host::chat::capacity::status(&host);
     assert_eq!(capacity().used, 1);
     assert!(identity.record.holder.is_current());
@@ -186,10 +241,11 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
 
     let idle = handle.snapshot(None).unwrap();
     assert!(idle.ready && !idle.busy && !idle.waiting && idle.requests.is_empty());
-    assert!(
-        !handle
+    assert_eq!(
+        handle
             .try_close_if_idle(idle.generation.wrapping_add(1))
             .unwrap(),
+        crate::chat::runtime::IdleCloseOutcome::Changed,
         "a typed stale-generation response must retain this exact idle owner",
     );
     assert!(!handle.is_completed());
@@ -233,6 +289,10 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
         reconcile_agent_run(&host, &done, true).unwrap(),
         Reconciliation::Busy
     );
+    assert!(
+        !handed.closed_on_purpose(),
+        "a provider that stayed busy was not closed, so nothing accounts for losing it"
+    );
     assert!(!handle.is_completed());
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     assert!(identity.record.holder.is_current());
@@ -260,6 +320,10 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
         Reconciliation::Closed
     );
     assert!(handle.is_completed());
+    assert!(
+        handed.closed_on_purpose(),
+        "the update accounts for the conversation its run's release closed"
+    );
     assert!(!identity.record.root.is_current());
     assert!(identity.record.holder.reaped());
     let registry = registry(&host).unwrap();
@@ -308,7 +372,8 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let store = registry(&host).unwrap();
 
     let automation = automation_fixture(&host, &request);
@@ -346,11 +411,13 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
     let Some(HostedSession::Chat(source)) = &authoritative.session else {
         panic!("expected the exact hosted conversation");
     };
-    let original = host.lock().unwrap().chats[&source.id].handle.clone();
+    let original = host.lock().unwrap().chats[&source.id].handle();
     let conversation = original
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
     save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    let current = host.lock().unwrap().chats[&source.id].current_session();
+    let handed = HandedOver::record(&host, &current);
     let control = host.lock().unwrap().control_gate.clone();
     {
         let _admission = control.shared();
@@ -359,6 +426,16 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
             Reconciliation::Idle
         );
     }
+    assert!(
+        handed.closed_on_purpose(),
+        "the update accounts for the conversation a finished fresh run stopped"
+    );
+    assert!(
+        !crate::host::chat::chat_list_inventory(&host.lock().unwrap())
+            .iter()
+            .any(|listed| listed.id == source.id),
+        "the stopped conversation is no longer listed, so only the record accounts for it"
+    );
     assert_eq!(crate::host::chat::capacity::status(&host).used, 0);
     assert!(original.is_completed());
     {
@@ -517,7 +594,7 @@ fn a_hidden_fresh_automation_reopens_its_saved_conversation_from_history() {
         (firing, source.id())
     };
     let card = CardId::from_uuid(accepted.agent.id.as_uuid());
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     let conversation = handle.confirmed_session_id().unwrap();
     save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
     let control = host.lock().unwrap().control_gate.clone();
@@ -613,7 +690,8 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let session = || {
@@ -655,7 +733,7 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
     assert_eq!(directories(), [nested.as_path()]);
 
     // Its provider stops while the agent stays open.
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     handle
         .actor_identity()
         .expect("this regression must execute the real retained helper");
@@ -686,7 +764,8 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
                     && !idle.busy
                     && !idle.waiting
                     && idle.requests.is_empty()
-                    && handle.try_close_if_idle(idle.generation).unwrap_or(false)
+                    && handle.try_close_if_idle(idle.generation).ok()
+                        == Some(crate::chat::runtime::IdleCloseOutcome::Granted)
             })
         },
         "the idle provider did not stop",

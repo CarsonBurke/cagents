@@ -72,6 +72,7 @@ fn slot_wait_claim(registry: &mut Registry, automation: Uuid, now_ms: u64) -> Cl
             },
             None,
             true,
+            None,
             now_ms,
         )
         .unwrap()
@@ -398,6 +399,7 @@ fn a_scheduled_firing_waiting_for_a_slot_keeps_its_schedule_and_skips_what_overl
                 },
                 Some(next.clone()),
                 false,
+                None,
                 now_ms,
             )
             .unwrap()

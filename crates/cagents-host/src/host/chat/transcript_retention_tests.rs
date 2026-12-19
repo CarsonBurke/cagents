@@ -28,13 +28,13 @@ fn a_busy_or_unready_host_has_no_transcript_roster() {
     let host = super::super::service::test_host();
     let mut state = host.lock().unwrap();
     assert!(hosted_transcript_sessions(&host).is_none());
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     drop(state);
     assert!(hosted_transcript_sessions(&host).is_none());
 
     let mut state = host.lock().unwrap();
-    state.publishing_startup = false;
-    state.shutting_down = true;
+    state.set_publishing_startup(false);
+    state.set_shutting_down(true);
     drop(state);
     assert!(hosted_transcript_sessions(&host).is_none());
 }
@@ -163,21 +163,25 @@ fn the_antigravity_roster_keeps_both_session_ids_across_home_overrides() {
         )
         .unwrap();
         let id = session.id;
-        host.lock().unwrap().chats.insert(
-            id,
+        host.lock().unwrap().chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = session;
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
 
         let (roster, mut guard) = crate::test_timing::wait_for("idle transcript roster", || {
             hosted_transcript_sessions(&host)

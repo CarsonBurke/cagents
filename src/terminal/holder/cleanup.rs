@@ -178,6 +178,38 @@ pub fn confirmed_owner(expected: &Record, proof: &HostSessionProof) -> Result<bo
     confirmed_receipt(expected, proof, None, None)
 }
 
+/// The exact pinned holder exited and its terminal cleanup finished, yet no
+/// close receipt exists on disk. Once the holder's discovery record and socket
+/// are absent and both the holder and original PTY root are gone, the dead
+/// holder can never publish a receipt, so retirement is settled. A present (but
+/// mismatched or obstructed) receipt or lingering discovery still refuses.
+pub fn dead_holder_missing_receipt_settled(
+    expected: &Record,
+    proof: &HostSessionProof,
+) -> Result<bool, String> {
+    authorize(proof)?;
+    let directory = super::directory()?;
+    if crate::daemon::holder_registry::recovery_candidate(
+        &super::socket(&directory, expected.terminal),
+        Kind::Terminal,
+    )?
+    .is_some()
+    {
+        return Ok(false);
+    }
+    let path = receipt_path(&directory, expected);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(expected.kind == Kind::Terminal
+        && matches!(expected.version, 4 | 5)
+        && expected.boot == proof.boot_id
+        && holder_exited(&expected.holder)?
+        && !expected.root.is_current())
+}
+
 /// The parent native holder authenticated this exact paired Record. Its
 /// retained role capability remains necessary even after the terminal exits.
 pub fn confirmed_owner_with_role(

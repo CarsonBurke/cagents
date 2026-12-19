@@ -25,6 +25,7 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
 - Agent attention journal: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/agent-attention.sqlite3`
+- Speech models for local dictation (shared across production and development instances; override with `CAGENTS_DICTATION_MODELS`): `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
 - Terminal transcripts: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/transcripts/`
 - Cache, when present: `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/`
 - Diagnostics and the GitHub status cache: `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
@@ -106,6 +107,7 @@ editor_wrap_prose = true
 editor_syntax_theme = "auto"
 confirm_terminal_close = true
 chat_enter_sends = true
+dictation_sends = false
 show_status_bar = true
 relaunch_agents_on_upgrade = true
 resume_sessions_after_reboot = false
@@ -113,6 +115,7 @@ check_for_updates = true
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
+candidates_enabled = true
 shortcut_defaults_revision = 10
 preference_defaults_revision = 4
 
@@ -122,6 +125,7 @@ new_native_thread = ["Ctrl+T", "Ctrl+Shift+N"]
 chat_account = ["Ctrl+E"]
 chat_model = ["Ctrl+M"]
 chat_permissions = ["Ctrl+O"]
+dictate = ["Ctrl+Shift+Space"]
 new_channel = ["Ctrl+Shift+G"]
 clone_pane = ["Ctrl+Shift+D"]
 close_focused_column = ["Ctrl+W"]
@@ -129,6 +133,7 @@ search_projects = ["Ctrl+Shift+F"]
 find_in_pane = ["Ctrl+F"]
 filter_attention = ["Alt+A"]
 open_project = ["Ctrl+Shift+O"]
+open_candidates = ["Ctrl+Shift+K"]
 run_command = ["Ctrl+P"]
 previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
@@ -166,14 +171,14 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `max_hot_cards` | integer | `6` | `1` through `9223372036854775807`. The number of panes kept live; extra background panes can hibernate |
 | `hibernation_delay_ms` | integer | `30000` | `0` through `9223372036854775807` milliseconds before a background pane hibernates |
 | `focus_follows_mouse` | boolean | `true` | Activates a pane, and puts the keyboard in its message input, terminal or editor, as soon as the pointer crosses into it. Passing over a pane does not mark it read. An open chat menu or picker, dialog or palette suppresses it. `false` activates panes only on click or keyboard navigation |
-| `app_theme` | string | `"system"` | `"system"`, `"dark"`, `"light"`, `"catppuccin_mocha"`, `"catppuccin_latte"`, `"dracula"`, `"nord"`, `"tokyo_night"`, `"gruvbox_dark"`, or `"solarized_light"`. Colors the application; terminal and syntax colors are set separately |
+| `app_theme` | string | `"system"` | `"system"`, `"dark"`, `"light"`, `"catppuccin_mocha"`, `"catppuccin_latte"`, `"dracula"`, `"nord"`, `"tokyo_night"`, `"gruvbox_dark"`, or `"solarized_light"`. Colors the application. Terminals and syntax colors left on `"auto"` use a named theme's own palette; for `"system"`, `"dark"` and `"light"`, terminals use the Dark or Light preset and syntax colors a light or dark palette by tone |
 | `ui_scale` | float | `1.0` | `0.8` through `1.5`. Multiplies display scaling |
 | `terminal_line_height` | float | `1.286` | `1.0` through `2.0`, relative to the font size |
 | `terminal_scroll_speed` | float | `1.0` | `0.25` through `4.0`. Multiplies wheel and trackpad scrolling. Mouse wheel events sent to applications that track the mouse are not scaled |
 | `terminal_padding` | float | `8.0` | `0.0` through `24.0` logical pixels |
 | `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |
-| `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application's light/dark theme, or choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |
+| `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application theme: a named app theme such as `"dracula"` uses its own palette, and `"system"`, `"dark"` or `"light"` use the Dark or Light preset to match. Otherwise choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |
 | `terminal_font_size` | float | `14.0` | `8.0` through `40.0` logical pixels |
 | `terminal_font_family` | string | `""` | Empty for the system monospace font, or a family name of up to 128 bytes that is not only whitespace. The terminal grid needs one character width. A family whose glyph widths differ falls back to the system monospace font |
 | `editor_font_family` | optional string | absent | Follows the terminal family when absent; otherwise a font family of up to 128 bytes |
@@ -190,7 +195,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `pull_request_open_target` | string | `"review"` | What opening a pull request in the sidebar does: `"review"` opens the in-app review pane, and `"link"` opens the pull request's web page as a link, using the settings above |
 | `managed_worktree_directory` | string | `".worktrees/"` | A path that is not blank and has no control characters. It can be absolute or relative to the repository root; an in-checkout destination is excluded clone-locally on creation |
 | `worktree_sort` | string | `"newest"` | `"newest"`, `"oldest"`, or `"alphabetical"`. The main worktree always comes first. Imported worktrees with no known creation date come after dated ones, sorted by path |
-| `sidebar_worktrees` | string | `"hidden"` | How the sidebar shows each project's checkouts: `"grouped"`, `"expanded"`, or `"hidden"`. Hidden lists each open pane under its project instead, and applies to every project whatever its own mode. The sidebar header's **Show checkouts** button switches between hidden and the visible mode last used |
+| `sidebar_worktrees` | string | `"hidden"` | How the sidebar shows each project's checkouts: `"grouped"`, `"expanded"`, or `"hidden"`. Hidden lists each open pane under its project instead, and applies to every project whatever its own mode. The sidebar header's **Show checkouts** button switches between hidden and the visible mode last used. Takes effect only with the `sidebar_checkouts` experiment on; while it is off the sidebar lists panes and keeps this value for later |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
@@ -199,14 +204,17 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_find_options.regex` | boolean | `false` | Interpret Find queries as bounded regular expressions |
 | `editor_find_options.whole_word` | boolean | `false` | Require word boundaries outside each Find match |
 | `editor_replace_preserve_case` | boolean | `false` | Preserve upper, lower and title case in plain-text replacements |
-| `editor_syntax_theme` | string | `"auto"` | Syntax colors for editors and diffs: `"auto"` (follows the app theme), `"solarized_dark"`, `"mocha"`, `"ocean"`, `"eighties"`, or `"inspired_github"` (`"inspired_git_hub"`, written by earlier versions, is also read) |
+| `editor_syntax_theme` | string | `"auto"` | Syntax colors for editors, diffs and chat code blocks: `"auto"` (follows the app theme: a named theme's palette colors keywords magenta, functions blue, types and builtins cyan, numbers and constants yellow, strings green, invalid code red, and comments in a muted italic; `"system"`, `"dark"` and `"light"` take a light or dark palette by tone), `"solarized_dark"`, `"mocha"`, `"ocean"`, `"eighties"`, or `"inspired_github"` (`"inspired_git_hub"`, written by earlier versions, is also read) |
 | `confirm_terminal_close` | boolean | `true` | Asks before closing a terminal that has a foreground program or background jobs. An idle shell closes without asking |
 | `chat_enter_sends` | boolean | `true` | When on, Enter sends a chat message and Shift+Enter starts a new line. When off, Enter starts a new line and Ctrl+Enter sends |
+| `dictation_model` | optional string | absent (`"parakeet-tdt-0.6b-v3"`) | Catalog ID of the local speech model for [dictation](user-guide.md#dictation) (`"parakeet-tdt-0.6b-v3"` for 25 European languages, or `"parakeet-tdt-0.6b-v2"` for English). Set under **Settings → Native chat → Dictation** |
+| `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Native chat → Dictation** |
 | `show_status_bar` | boolean | `true` | Shows the bottom status bar with the usage limits left on each signed-in provider account. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose conversation cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh conversation, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message. One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **Failure or cancellation** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Set it under **Settings → Terminal → Restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
-| `work_stale_after_days` | integer | `7` | Days without a commit, file change or agent activity after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → General → Work board**. The daemon reads it from this file too |
-| `check_for_updates` | boolean | `true` | Looks for a new release at startup and every six hours. A background check that cannot reach the release server is logged and retried with backoff rather than reported; **Settings → About → Check for updates** always runs and reports its result |
+| `work_stale_after_days` | integer | `7` | Days without a commit, file change or agent activity after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → General → Work**. The daemon reads it from this file too |
+| `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), the work agents file for review with `cagents candidates create`. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request conversations, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → General → Work** |
+| `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
 | `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
@@ -215,7 +223,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `shortcut_defaults_revision` | integer | `10` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
-| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window` or `workspace_view`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
+| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
+| `chat_model_preferences.<harness>` | table | absent | The model (`model`) and reasoning effort (`reasoning`) last chosen in a chat of that harness, which its new agents start with. A model the harness no longer lists starts on its default instead |
+| `chat_permission_modes.<harness>` | string | absent | The permission mode last chosen in a chat of that harness, as its picker names it, which its new agents start in. One the harness no longer offers, or that policy forbids, starts in the harness's own default |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
 | `notifications.failure` | boolean | `true` | Alerts for failures and cancellations |

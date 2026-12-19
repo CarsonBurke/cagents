@@ -1,0 +1,1541 @@
+/// A device that isn't connected fails a start as unreached, naming
+/// the device's absence.
+#[test]
+fn an_unconnected_device_fails_a_start_as_unreached() {
+    let away = crate::device::DeviceUnavailable(crate::device::DeviceKey::Device(
+        "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap(),
+    ));
+    let failure = super::StartFailure::from(away);
+    assert_eq!(failure.message, away.to_string());
+    assert_eq!(failure.recovery, super::Recovery::Unreached);
+}
+
+/// Only a reason the person can't act on keeps fast mode from being
+/// turned on, and each says why in words rather than the provider's code.
+#[test]
+fn fast_mode_explains_only_what_keeps_it_off() {
+    let mode = |reason: Option<&str>| FastMode {
+        state: FastModeState::Off,
+        disabled_reason: reason.map(Into::into),
+    };
+    for opt_in in [None, Some("preference"), Some("sdk_opt_in_required")] {
+        assert!(mode(opt_in).changeable(), "{opt_in:?}");
+        assert_eq!(mode(opt_in).unavailable_reason(), None, "{opt_in:?}");
+    }
+    for (reason, said) in [
+        (
+            "unsupported_model",
+            "Fast mode is unavailable for the selected model.",
+        ),
+        ("org_disabled", "Fast mode is disabled by the organization."),
+        (
+            "subscription",
+            "Fast mode is unavailable on this account's plan.",
+        ),
+        ("Rate limited until noon", "Rate limited until noon"),
+        (
+            "other",
+            "The provider has disabled fast mode for this chat.",
+        ),
+    ] {
+        assert!(!mode(Some(reason)).changeable(), "{reason}");
+        assert_eq!(
+            mode(Some(reason)).unavailable_reason().as_deref(),
+            Some(said)
+        );
+    }
+}
+
+/// A conversation is never named by the prompt cagents sent to carry
+/// on after an update, even while only a provisional name stands.
+#[cfg(feature = "host")]
+#[test]
+fn the_prompt_cagents_sent_never_names_its_conversation() {
+    assert_eq!(super::OpeningTitle::from_text(CONTINUE_AFTER_UPDATE), None);
+    assert!(super::OpeningTitle::from_text("Tidy the settings loader").is_some());
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
+    use super::{Item, ItemContent, OpeningTitle, Role};
+
+    let mut current = Some(OpeningTitle::Conversation);
+    let prompt = Item {
+        id: "fixture".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: "[Image 86] status?".into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    OpeningTitle::observe(&mut current, &prompt);
+    assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
+}
+
+/// The prompt the daemon sends to carry on a turn an update stopped
+/// reads as cagents' note, its words on demand, and nothing else does.
+#[test]
+fn only_the_prompt_cagents_sent_reads_as_its_note() {
+    use super::{
+        CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE, DeliveryKind, Item, ItemContent,
+        Phase, Role, internal_prompt, recognize_internal_prompt,
+    };
+    let item = |role, text: &str, thinking| Item {
+        id: "prompt".into(),
+        role,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: Some(7),
+    };
+    let mut sent = item(Role::User, &format!("{CONTINUE_AFTER_UPDATE}\n"), false);
+    assert!(recognize_internal_prompt(&mut sent));
+    assert_eq!(
+        sent.content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
+            body: CONTINUE_AFTER_UPDATE.into(),
+        }
+    );
+    assert_eq!(
+        (sent.id.as_str(), sent.role, sent.at),
+        ("prompt", Role::User, Some(7))
+    );
+    // Recognizing it again changes nothing.
+    assert!(!recognize_internal_prompt(&mut sent));
+    for other in [
+        item(Role::Assistant, CONTINUE_AFTER_UPDATE, false),
+        item(Role::User, CONTINUE_AFTER_UPDATE, true),
+        item(
+            Role::User,
+            &format!("Quote: {CONTINUE_AFTER_UPDATE}"),
+            false,
+        ),
+        item(Role::User, "Carry on", false),
+    ] {
+        assert_eq!(internal_prompt(&other), None, "{other:?}");
+    }
+}
+
+#[test]
+fn a_side_answer_is_bounded_before_publication() {
+    use super::{SideAnswer, SideOutcome};
+    let text = "é".repeat(SideAnswer::MAX_TEXT_BYTES / 2);
+    assert_eq!(
+        SideAnswer::answered("at-limit", &text).outcome,
+        SideOutcome::Answered(text.clone())
+    );
+    let oversized = format!("{text}a");
+    for reply in [
+        SideAnswer::answered("oversized", &oversized),
+        SideAnswer::failed("oversized", &oversized),
+        SideAnswer {
+            id: "oversized".into(),
+            outcome: SideOutcome::Answered(oversized.clone()),
+        }
+        .bounded(),
+    ] {
+        assert_eq!(reply.id, "oversized");
+        assert!(matches!(reply.outcome, SideOutcome::Failed(reason) if reason.len() < 100));
+    }
+}
+
+/// A refusal is one sentence in the provider's words: names keep their
+/// capitals, and a long reason is cut at its first sentence.
+#[test]
+fn a_refused_side_question_says_why_in_one_sentence() {
+    use super::SideQuestion;
+    use crate::agent::Provider;
+    assert_eq!(
+        SideQuestion::refused(
+            Provider::Codex,
+            "OpenAI rejected the request. See https://status.example.com for details."
+        ),
+        "Codex couldn't answer (OpenAI rejected the request)."
+    );
+    assert_eq!(
+        SideQuestion::refused(Provider::Claude, "  "),
+        "Claude Code couldn't answer this side question."
+    );
+    // A failure the transcript recognises is said as it says it.
+    assert_eq!(
+        SideQuestion::refused(Provider::Claude, "The server is overloaded"),
+        "Claude is temporarily at capacity."
+    );
+}
+
+#[test]
+fn a_side_question_is_refused_before_it_reaches_a_provider() {
+    use super::{Command, SideExchange, SideQuestion};
+    let question = |id: &str, text: &str, history: usize, answer: usize| SideQuestion {
+        id: id.into(),
+        question: text.into(),
+        history: (0..history)
+            .map(|_| SideExchange {
+                question: "q".into(),
+                answer: "a".repeat(answer),
+            })
+            .collect(),
+    };
+    assert!(
+        question("id", "why?", SideQuestion::MAX_HISTORY, 1)
+            .validate()
+            .is_ok()
+    );
+    assert!(question("", "why?", 0, 0).validate().is_err());
+    assert!(question(&"x".repeat(129), "why?", 0, 0).validate().is_err());
+    assert!(question("id", "   ", 0, 0).validate().is_err());
+    assert!(
+        question("id", &"x".repeat(SideQuestion::MAX_QUESTION + 1), 0, 0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        question("id", "why?", SideQuestion::MAX_HISTORY + 1, 1)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        question("id", "why?", 2, SideQuestion::MAX_HISTORY_BYTES / 2)
+            .validate()
+            .is_err()
+    );
+    // Neither asking nor answering is work or a file query.
+    let command = Command::SideQuestion(question("id", "why?", 0, 0));
+    assert!(!command.gives_work());
+    assert!(!command.queries_file_changes());
+}
+
+#[test]
+fn transcript_part_ids_round_trip_and_reject_partial_claims() {
+    let part = super::TranscriptPart {
+        item: "msg:native-part:opaque",
+        index: 3,
+        layout: "text",
+        fields: [(262_144, 393_216), (0, 0)],
+    };
+    let id = part.id();
+    assert_eq!(
+        id,
+        "msg:native-part:opaque:native-part:3:text:262144-393216:0-0"
+    );
+    assert_eq!(super::TranscriptPart::parse(&id), Some(part));
+    for claim in [
+        "opaque:native-part:1",
+        "msg:native-part:0:text:0-1:0-0",
+        "msg:native-part:1:text:9-1:0-0",
+        "msg:native-part:1:text:0-1:0-0:extra",
+        "msg:native-part:x:text:0-1:0-0",
+    ] {
+        assert_eq!(super::TranscriptPart::parse(claim), None, "{claim}");
+    }
+}
+
+#[test]
+fn request_kind_roundtrips_and_legacy_json_requires_explicit_approval() {
+    let legacy = serde_json::json!({"id":"request","title":"Prompt","description":"","fields":[],"actions":[]});
+    let mut request: super::Request = serde_json::from_value(legacy).unwrap();
+    assert_eq!(request.kind, super::RequestKind::Approval);
+    for kind in [
+        super::RequestKind::Approval,
+        super::RequestKind::Question,
+        super::RequestKind::Consent,
+        super::RequestKind::Plan,
+    ] {
+        request.kind = kind;
+        let bytes = postcard::to_stdvec(&request).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<super::Request>(&bytes).unwrap(),
+            request
+        );
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<super::Request>(json).unwrap(),
+            request
+        );
+    }
+    // A client from before plan requests is sent a plan as an approval,
+    // with the same actions, which it answers the same way.
+    let older = crate::terminal_ipc::PLAN_REQUESTS - 1;
+    request.kind = super::RequestKind::Plan;
+    let sent = crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
+    request.kind = super::RequestKind::Approval;
+    assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
+}
+
+/// Many subagents launched, most finished, a few at work, one asking, one
+/// on its own background work, one failed, and rows known only from a
+/// listing: the status line's counts are the live phases of exactly the rows
+/// the Agents list shows as live.
+#[test]
+fn a_subagent_fleet_is_counted_by_the_phase_each_row_shows() {
+    let row = |status, waiting, detail: &str| Subagent {
+        id: String::new(),
+        kind: String::new(),
+        description: String::new(),
+        status,
+        model: None,
+        waiting,
+        detail: detail.into(),
+        background: false,
+        items: Vec::new(),
+    };
+    let mut snapshot = Snapshot::default();
+    snapshot
+        .subagents
+        .extend((0..20).map(|_| row(ToolStatus::Succeeded, false, "")));
+    snapshot.subagents.extend([
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, true, ""),
+        row(ToolStatus::Waiting, false, ""),
+        row(ToolStatus::Failed, false, ""),
+        row(ToolStatus::Stopped, false, ""),
+        row(ToolStatus::Ended, false, ""),
+        row(ToolStatus::Denied, false, ""),
+        row(ToolStatus::Running, false, UNLOADED_CHILD_RUNNING),
+        row(ToolStatus::Succeeded, false, UNLOADED_CHILD),
+        row(ToolStatus::Waiting, false, UNLOADED_CHILD),
+    ]);
+    let activity = snapshot.subagent_activity();
+    assert_eq!(
+        (
+            activity.working,
+            activity.waiting,
+            activity.on_background_work,
+            activity.failed.len(),
+        ),
+        (3, 1, 1, 1)
+    );
+    let live = snapshot.subagents.iter().filter(|agent| agent.is_live()).count();
+    assert_eq!(
+        live,
+        activity.working + activity.waiting + activity.on_background_work
+    );
+    let earlier = snapshot
+        .subagents
+        .iter()
+        .filter(|agent| agent.phase() == SubagentPhase::Earlier)
+        .count();
+    assert_eq!(earlier, 3);
+}
+
+#[test]
+fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_without_asking_for_the_user()
+ {
+    let mut snapshot = Snapshot::default();
+    snapshot.subagents.push(Subagent {
+        id: "tool".into(),
+        kind: String::new(),
+        description: String::new(),
+        status: ToolStatus::Waiting,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: Vec::new(),
+    });
+    // Closing the conversation would end it, so an update or a cleanup
+    // that waits for idle waits for it too.
+    assert!(snapshot.holds_work());
+    // `Waiting` means the person is needed, and nothing here needs them.
+    // Nor has the conversation finished: the agent reports back when its
+    // work ends, so its row, tab and card read as work under way.
+    assert!(snapshot.is_working());
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
+    // An interrupt kills it, as recorded from Claude Code, so a person is
+    // warned as for running work.
+    let capabilities = Capabilities {
+        interrupt_stops_background: true,
+        ..Capabilities::default()
+    };
+    assert!(snapshot.subagents[0].stopped_by_interrupt(&capabilities));
+    // Its work ended and it reported back: the conversation has finished.
+    snapshot.subagents[0].status = ToolStatus::Succeeded;
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
+    snapshot.exited = true;
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Unknown);
+}
+
+/// A waiting conversation says what it waits for, from the kind of the
+/// request its provider raised; a permission outranks a question, and a
+/// wait no request explains stays plain waiting.
+#[test]
+fn a_waiting_conversation_is_classified_by_its_requests() {
+    use crate::agent::ActivityState;
+    let request = |kind| super::Request {
+        kind,
+        id: format!("{kind:?}"),
+        title: String::new(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    };
+    let mut snapshot = super::Snapshot::default();
+    for (kinds, expected) in [
+        (vec![RequestKind::Question], ActivityState::Question),
+        (vec![RequestKind::Approval], ActivityState::Approval),
+        (vec![RequestKind::Consent], ActivityState::Waiting),
+        (
+            vec![RequestKind::Question, RequestKind::Consent],
+            ActivityState::Question,
+        ),
+        (
+            vec![RequestKind::Consent, RequestKind::Question],
+            ActivityState::Question,
+        ),
+        (
+            vec![RequestKind::Question, RequestKind::Approval],
+            ActivityState::Approval,
+        ),
+        (
+            vec![RequestKind::Approval, RequestKind::Question],
+            ActivityState::Approval,
+        ),
+        (vec![RequestKind::Plan], ActivityState::Plan),
+        (
+            vec![RequestKind::Question, RequestKind::Plan],
+            ActivityState::Plan,
+        ),
+        (
+            vec![RequestKind::Plan, RequestKind::Approval],
+            ActivityState::Approval,
+        ),
+    ] {
+        snapshot.requests = kinds.into_iter().map(request).collect();
+        assert_eq!(snapshot.activity(), expected);
+    }
+    snapshot.requests.clear();
+    snapshot.waiting = true;
+    assert_eq!(snapshot.activity(), ActivityState::Waiting);
+}
+
+/// The request a session's line and notification describe is the one
+/// its activity names: the first of the highest rank, not merely the
+/// first, so a question asked before an approval doesn't read as one.
+#[test]
+fn the_leading_request_is_the_first_that_holds_the_agent_up_most() {
+    let request = |kind, id: &str| super::Request {
+        kind,
+        id: id.into(),
+        title: String::new(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    };
+    let leading = |requests: &[super::Request]| {
+        super::leading_request(requests).map(|request| request.id.clone())
+    };
+    assert_eq!(leading(&[]), None);
+    assert_eq!(
+        leading(&[
+            request(RequestKind::Question, "question"),
+            request(RequestKind::Approval, "first approval"),
+            request(RequestKind::Approval, "second approval"),
+        ]),
+        Some("first approval".into())
+    );
+    assert_eq!(
+        leading(&[
+            request(RequestKind::Consent, "form"),
+            request(RequestKind::Question, "question"),
+            request(RequestKind::Plan, "plan"),
+        ]),
+        Some("plan".into())
+    );
+    assert_eq!(
+        leading(&[
+            request(RequestKind::Consent, "form"),
+            request(RequestKind::Consent, "other form"),
+        ]),
+        Some("form".into())
+    );
+}
+
+#[test]
+fn older_subagent_snapshots_default_to_unknown_model_and_child_waiting_is_visible() {
+    let mut agent: super::Subagent = serde_json::from_value(serde_json::json!({
+        "id":"child", "kind":"Codex agent", "description":"", "status":"Running", "items":[]
+    }))
+    .unwrap();
+    assert_eq!(agent.model, None);
+    assert!(!agent.waiting);
+    assert!(agent.detail.is_empty());
+    agent.waiting = true;
+    let mut snapshot = super::Snapshot::default();
+    snapshot.subagents.push(agent);
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Waiting);
+    snapshot.subagents[0].waiting = false;
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
+    snapshot.subagents[0].status = super::ToolStatus::Succeeded;
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
+}
+
+#[test]
+fn delegated_work_keeps_card_active_without_blocking_parent_prompts() {
+    let mut snapshot = super::Snapshot::default();
+    snapshot.subagents.push(super::Subagent {
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        id: "child".into(),
+        kind: String::new(),
+        description: String::new(),
+        status: super::ToolStatus::Running,
+        background: false,
+        items: Vec::new(),
+    });
+    assert!(!snapshot.busy);
+    assert!(snapshot.is_working());
+    assert_eq!(snapshot.activity(), super::ActivityState::Working);
+    assert!(snapshot.holds_work());
+    snapshot.subagents[0].status = super::ToolStatus::Succeeded;
+    assert_eq!(snapshot.activity(), super::ActivityState::Idle);
+    assert!(!snapshot.holds_work());
+}
+
+use super::*;
+
+#[test]
+fn delivery_headings_name_the_sender_before_any_summary() {
+    use DeliveryKind::*;
+    assert_eq!(
+        delivery_heading(Message, "tester", "", "CI is down"),
+        "Message from tester: CI is down"
+    );
+    assert_eq!(
+        delivery_heading(Report, "", "a17925ac2cee519e2", ""),
+        "Report from agent a17925ac"
+    );
+    assert_eq!(
+        delivery_heading(Report, "", "a1", "Agent \"Review\" finished"),
+        "Agent \"Review\" finished"
+    );
+    assert_eq!(
+        delivery_heading(Notice, "", "", ""),
+        "Background work changed state"
+    );
+}
+
+#[test]
+fn terminal_handoff_uses_confirmed_claude_permissions_without_changing_identity() {
+    let launch = Launch {
+        provider: Provider::Claude,
+        recipe: LaunchRecipe {
+            program: "claude".into(),
+            arguments: vec![
+                "--permission-mode=manual".into(),
+                "--dangerously-skip-permissions".into(),
+                "--model".into(),
+                "opus".into(),
+            ],
+            working_directory: "/project".into(),
+            environment: [("CLAUDE_CONFIG_DIR".into(), "/selected-account".into())].into(),
+            unset_environment: ["ANTHROPIC_API_KEY".into()].into(),
+        },
+        session_id: Some("d1714898-6c54-4727-8113-0d5b9db7aeb9".into()),
+        draft_model: None,
+    };
+    let recipe = launch
+        .terminal_recipe_with_permission_mode(Some("acceptEdits"))
+        .unwrap();
+    assert_eq!(
+        recipe.arguments,
+        [
+            "--model",
+            "opus",
+            "--resume",
+            "d1714898-6c54-4727-8113-0d5b9db7aeb9",
+            "--permission-mode",
+            "acceptEdits"
+        ]
+    );
+    assert_eq!(recipe.environment, launch.recipe.environment);
+    assert_eq!(recipe.unset_environment, launch.recipe.unset_environment);
+    assert_eq!(recipe.working_directory, launch.recipe.working_directory);
+    assert!(
+        launch
+            .recipe
+            .arguments
+            .iter()
+            .any(|argument| argument == "--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        launch.terminal_recipe_with_permission_mode(None).ok(),
+        launch.terminal_recipe()
+    );
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_fresh_claude_chat_uses_its_accounts_configured_default_mode() {
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("settings.json"),
+        r#"{"permissions":{"defaultMode":"auto"}}"#,
+    )
+    .unwrap();
+    let account = crate::account::Account::managed(
+        Provider::Claude,
+        uuid::Uuid::new_v4(),
+        config.path().into(),
+    );
+    let session = fresh_session(
+        Provider::Claude,
+        crate::model::TerminalId::new(),
+        config.path().into(),
+        &account,
+    )
+    .unwrap();
+    assert_eq!(
+        session.launch.recipe.arguments,
+        ["--permission-mode", "auto"]
+    );
+
+    std::fs::create_dir(config.path().join("project")).unwrap();
+    std::fs::create_dir(config.path().join("project/.claude")).unwrap();
+    std::fs::write(
+        config.path().join("project/.claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let project_session = fresh_session(
+        Provider::Claude,
+        crate::model::TerminalId::new(),
+        config.path().join("project"),
+        &account,
+    )
+    .unwrap();
+    assert!(project_session.launch.recipe.arguments.is_empty());
+}
+
+/// Moving a conversation between the system Claude login, whose home
+/// is left unset, and a linked one is an account recovery both ways.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn moving_between_an_unset_and_a_linked_home_is_an_account_recovery() {
+    let user = |name: &str| (name == "HOME").then(|| "/home/a".to_owned());
+    let system = crate::account::Account::system(Provider::Claude);
+    let linked = crate::account::Account::linked(
+        Provider::Claude,
+        uuid::Uuid::from_u128(7),
+        "/home/a/.claude-work".into(),
+    );
+    let mut source = fresh_session(
+        Provider::Claude,
+        crate::model::TerminalId::new(),
+        "/".into(),
+        &system,
+    )
+    .unwrap();
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    system
+        .bind_home_in(&mut source.launch.recipe, &user)
+        .unwrap();
+    assert!(
+        source
+            .launch
+            .recipe
+            .unset_environment
+            .contains("CLAUDE_CONFIG_DIR")
+    );
+    let moved = |from: &Session, to: &crate::account::Account| {
+        let mut replacement = from.clone();
+        replacement.id = crate::model::TerminalId::new();
+        replacement.proof = None;
+        replacement.terminal = None;
+        to.bind_home_in(&mut replacement.launch.recipe, &user)
+            .unwrap();
+        replacement
+    };
+    let on_linked = moved(&source, &linked);
+    assert!(is_account_recovery(&source, &on_linked));
+    assert!(is_account_recovery(&on_linked, &moved(&on_linked, &system)));
+    // Staying on the same home changes no account.
+    assert!(!is_account_recovery(&source, &moved(&source, &system)));
+}
+
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn antigravity_recovery_changes_only_the_selected_home() {
+    let provider = Provider::Antigravity;
+    let account = crate::account::Account::system(provider);
+    let mut source = fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        "/work".into(),
+        &account,
+    )
+    .unwrap();
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    source.launch.recipe.arguments = vec!["--model".into(), "gemini".into()];
+    let mut replacement = source.clone();
+    replacement.id = crate::model::TerminalId::new();
+    let account = crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+    account.bind_home(&mut replacement.launch.recipe).unwrap();
+    assert!(is_account_recovery(&source, &replacement));
+    assert!(is_account_recovery(&replacement, &source));
+    replacement.launch.recipe.arguments.push("--sandbox".into());
+    assert!(!is_account_recovery(&source, &replacement));
+}
+
+/// A conversation on the system login exports the home its sign-in
+/// does, and its probe reads: none unless cagents was started with one,
+/// so the CLI keeps one record of who the login is, in `~/.claude.json`.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn a_system_conversation_exports_the_home_its_probe_reads() {
+    let system = crate::account::Account::system(Provider::Claude);
+    let session = fresh_session(
+        Provider::Claude,
+        crate::model::TerminalId::new(),
+        "/".into(),
+        &system,
+    )
+    .unwrap();
+    assert_eq!(
+        session
+            .launch
+            .recipe
+            .environment
+            .get("CLAUDE_CONFIG_DIR")
+            .map(std::path::PathBuf::from),
+        system.launch_home()
+    );
+    assert_eq!(system.probe_environment(), None);
+    // Left unset rather than out, so a daemon started with its own
+    // `CLAUDE_CONFIG_DIR` does not hand it on.
+    assert_eq!(
+        session
+            .launch
+            .recipe
+            .unset_environment
+            .contains("CLAUDE_CONFIG_DIR"),
+        system.launch_home().is_none()
+    );
+    if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        assert_eq!(system.launch_home(), None);
+    }
+}
+
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn claude_default_permissions_use_the_launch_home_and_account_settings_layer() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".claude");
+    let cwd = home.path().join("project");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"auto"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("settings.local.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let mut recipe = LaunchRecipe {
+        unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: cwd,
+        environment: [("HOME".into(), home.path().to_string_lossy().into_owned())].into(),
+    };
+    assert_eq!(
+        claude_configured_default_mode(&recipe).as_deref(),
+        Some("auto")
+    );
+    recipe.working_directory = home.path().into();
+    assert_eq!(claude_configured_default_mode(&recipe), None);
+    recipe.working_directory = home.path().join("project");
+    recipe.unset_environment.clear();
+    recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "../.claude".into());
+    assert_eq!(
+        claude_configured_default_mode(&recipe).as_deref(),
+        Some("auto")
+    );
+    recipe.unset_environment = ["HOME".into(), "CLAUDE_CONFIG_DIR".into()].into();
+    assert_eq!(claude_configured_default_mode(&recipe), None);
+}
+
+/// cagents pins the system choice only on a managed account's native
+/// conversation; the account's terminal reads its own home's settings.
+#[test]
+#[cfg(feature = "host")]
+fn a_managed_claude_terminal_reads_its_own_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let account = homes.path(Provider::Claude, uuid::Uuid::new_v4());
+    let system = directory.path().join("system");
+    let project = directory.path().join("project");
+    for path in [&account, &system, &project] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(
+        system.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        account.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let recipe = LaunchRecipe {
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project,
+        environment: [("CLAUDE_CONFIG_DIR".into(), account.display().to_string())].into(),
+    };
+    assert_eq!(
+        claude_configured_default_mode_in(&recipe, Some(&homes), Some(&system)).as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        claude_settings_default_mode(&recipe).as_deref(),
+        Some("plan")
+    );
+}
+
+#[test]
+#[cfg(feature = "host")]
+fn malformed_project_claude_settings_does_not_fall_through_to_user_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("claude-config");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    let recipe = LaunchRecipe {
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project.clone(),
+        environment: [("CLAUDE_CONFIG_DIR".into(), config.display().to_string())].into(),
+    };
+    assert_eq!(
+        claude_settings_default_mode(&recipe).as_deref(),
+        Some("bypassPermissions")
+    );
+    // A malformed project settings file fails closed for ceiling reads
+    // instead of falling back to the user's bypassPermissions default, while
+    // managed-account native launch pinning still keeps "manual" so a stale
+    // managed-home bypassPermissions is never resurrected.
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let managed = homes.path(Provider::Claude, uuid::Uuid::new_v4());
+    let system = directory.path().join("system");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(
+        managed.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    std::fs::write(system.join("settings.json"), "{}").unwrap();
+    let managed_recipe = LaunchRecipe {
+        environment: [("CLAUDE_CONFIG_DIR".into(), managed.display().to_string())].into(),
+        ..recipe.clone()
+    };
+    std::fs::write(project.join(".claude/settings.local.json"), "{not-json").unwrap();
+    assert_eq!(claude_settings_default_mode(&recipe), None);
+    assert_eq!(
+        claude_configured_default_mode_in(&managed_recipe, Some(&homes), Some(&system)).as_deref(),
+        Some("manual")
+    );
+    std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+    // An explicit CLAUDE_CODE_PERMISSION_MODE env var outranks settings.
+    let mut env_recipe = recipe.clone();
+    env_recipe
+        .unset_environment
+        .remove("CLAUDE_CODE_PERMISSION_MODE");
+    env_recipe
+        .environment
+        .insert("CLAUDE_CODE_PERMISSION_MODE".into(), "plan".into());
+    assert_eq!(claude_settings_default_mode(&env_recipe), None);
+    // An ancestor containing a regular file named `.claude` (ENOTDIR) is
+    // treated as absent rather than breaking ceiling reads.
+    let nested = directory.path().join("with-file/sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(directory.path().join("with-file/.claude"), "not a dir").unwrap();
+    let nested_recipe = LaunchRecipe {
+        working_directory: nested,
+        ..recipe.clone()
+    };
+    assert_eq!(
+        claude_settings_default_mode(&nested_recipe).as_deref(),
+        Some("bypassPermissions")
+    );
+    // A project lock forbidding bypassPermissions downgrades user defaultMode
+    // to manual instead of leaving bypassPermissions active.
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        claude_settings_default_mode(&recipe).as_deref(),
+        Some("manual")
+    );
+}
+
+#[test]
+#[cfg(feature = "host")]
+fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let user_config = home.join(".claude");
+    let parent = directory.path().join("workspace");
+    let project = parent.join("project");
+    let managed = directory.path().join("managed");
+    for path in [&user_config, &project, &managed] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let recipe_at = |cwd: std::path::PathBuf| LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: cwd,
+        environment: [("HOME".into(), home.display().to_string())].into(),
+        unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+    };
+    let recipe = recipe_at(project.clone());
+    let check = |recipe: &LaunchRecipe, args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        claude_settings_sandbox_in(recipe, &owned, &managed, false)
+    };
+    let check_observed = |recipe: &LaunchRecipe, args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        claude_settings_sandbox_in(recipe, &owned, &managed, true)
+    };
+
+    // Baseline: no settings files anywhere.
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+
+    // 1. User layer (`~/.claude/settings.json`), including UTF-8 BOM.
+    std::fs::write(
+        user_config.join("settings.json"),
+        "\u{feff}{\"sandbox\":{\"enabled\":true}}",
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    assert_eq!(
+        check(&recipe, &["--setting-sources", ""]),
+        ClaudeSandbox::Disabled
+    );
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+
+    // 2. Project layer (ancestor and cwd `.claude/settings.json`).
+    std::fs::create_dir_all(parent.join(".claude")).unwrap();
+    std::fs::write(
+        parent.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // `--setting-sources user` ignores project layer, keeping user's `true`.
+    assert_eq!(
+        check(&recipe, &["--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
+
+    // 3. Local layer (`.claude/settings.local.json`), including HOME-only scope.
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        user_config.join("settings.local.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    // Descendant under HOME does not inherit HOME's settings.local.json.
+    let child_of_home = home.join("child");
+    std::fs::create_dir_all(&child_of_home).unwrap();
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&recipe_at(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    // Running directly in HOME does read HOME/.claude/settings.local.json.
+    assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+
+    // 4. CLI `--settings`: inline attribution JSON does not false-positive,
+    // inline sandbox JSON enables, file path works, missing file fails closed.
+    assert_eq!(
+        check(&recipe, &["--settings", r#"{"attribution":false}"#]),
+        ClaudeSandbox::Disabled
+    );
+    assert_eq!(
+        check(
+            &recipe,
+            &["--bare", "--settings", r#"{"sandbox":{"enabled":true}}"#]
+        ),
+        ClaudeSandbox::Enabled
+    );
+    let cli_file = directory.path().join("extra-settings.json");
+    std::fs::write(&cli_file, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    assert_eq!(
+        check(&recipe, &["--settings", &cli_file.display().to_string()]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&recipe, &["--settings", "does-not-exist.json"]),
+        ClaudeSandbox::Unreadable
+    );
+
+    // 5. Managed layer (`managed-settings.json` + `managed-settings.d/*.json`),
+    // overriding user/project/local and applying even under `--bare` and
+    // `--setting-sources ""`.
+    std::fs::write(
+        managed.join("managed-settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Enabled);
+    assert_eq!(
+        check(&recipe, &["--setting-sources", ""]),
+        ClaudeSandbox::Enabled
+    );
+    let drop_ins = managed.join("managed-settings.d");
+    std::fs::create_dir_all(&drop_ins).unwrap();
+    std::fs::write(
+        drop_ins.join("10-disable.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        drop_ins.join("20-enable.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // Dotfiles in managed-settings.d are ignored.
+    std::fs::write(
+        drop_ins.join(".99-ignore.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_dir_all(&drop_ins).unwrap();
+    std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
+
+    // 6. Fail-closed cases: any unreadable layer fails closed to `Unreadable`
+    // (`Tier::Ask`), even when another layer sets `sandbox.enabled: true`
+    // (`Tier::AutoEdit`), keeping layer combination strictly monotonic (#8594).
+    // Malformed JSON, non-bool enabled, unknown flag, unknown setting source,
+    // non-file entry, relative cwd, and missing HOME all fail closed to
+    // Unreadable.
+    std::fs::write(project.join(".claude/settings.local.json"), "{broken").unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":"true"}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&recipe, &["--unknown-flag"]),
+        ClaudeSandbox::Unreadable
+    );
+    assert_eq!(
+        check(&recipe, &["--setting-sources", "bogus"]),
+        ClaudeSandbox::Unreadable
+    );
+    let mut relative = recipe.clone();
+    relative.working_directory = std::path::PathBuf::from("relative/project");
+    assert_eq!(check(&relative, &[]), ClaudeSandbox::Unreadable);
+    let mut no_home = recipe.clone();
+    no_home.environment.clear();
+    no_home.unset_environment.insert("HOME".into());
+    assert_eq!(check(&no_home, &[]), ClaudeSandbox::Unreadable);
+    std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+    std::fs::create_dir(project.join(".claude/settings.local.json")).unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::remove_dir(project.join(".claude/settings.local.json")).unwrap();
+
+    // 7. Regression checks from security review:
+    // - `--bare=false` fails closed (does not skip settings layers).
+    assert_eq!(check(&recipe, &["--bare=false"]), ClaudeSandbox::Unreadable);
+    // - Relative CLAUDE_CONFIG_DIR + relative cwd under `--setting-sources user`
+    //   fails closed instead of reading relative to daemon cwd.
+    let mut relative_user = recipe.clone();
+    relative_user.working_directory = std::path::PathBuf::from("relative/cwd");
+    relative_user.unset_environment.remove("CLAUDE_CONFIG_DIR");
+    relative_user
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), ".claude".into());
+    assert_eq!(
+        check(&relative_user, &["--setting-sources", "user"]),
+        ClaudeSandbox::Unreadable
+    );
+    // - `sandbox: null` and `sandbox: {}` do not false-positive.
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":null}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // - Unreadable lower layer + explicit `false` higher layer stays Unreadable.
+    std::fs::write(project.join(".claude/settings.json"), "{broken").unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+    // - Observed CLI: writable local `sandbox.enabled: false` cannot clear user
+    //   `sandbox.enabled: true`.
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check_observed(&recipe, &[]), ClaudeSandbox::Enabled);
+    // - Symlinked HOME vs canonicalized project cwd stops ancestor walk at HOME
+    //   so `$HOME/.claude/settings.local.json` does not leak into descendants.
+    let real_home = directory.path().join("real-home");
+    let link_home = directory.path().join("link-home");
+    let under_home = real_home.join("work/app");
+    std::fs::create_dir_all(real_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(under_home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+    std::fs::write(
+        real_home.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        under_home.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let symlink_recipe = LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: under_home,
+        environment: [("HOME".into(), link_home.display().to_string())].into(),
+        unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+    };
+    assert_eq!(check(&symlink_recipe, &[]), ClaudeSandbox::Enabled);
+    // - `CLAUDE_CODE_MANAGED_SETTINGS_PATH` override is read, fails closed if
+    //   missing, and cannot downgrade a system `managed-settings.json` sandbox.
+    let override_managed = directory.path().join("override-managed.json");
+    std::fs::write(&override_managed, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    let mut managed_override_recipe = recipe.clone();
+    managed_override_recipe.environment.insert(
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH".into(),
+        override_managed.display().to_string(),
+    );
+    assert_eq!(check(&managed_override_recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::write(
+        managed.join("managed-settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(&override_managed, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    assert_eq!(check(&managed_override_recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
+    std::fs::remove_file(&override_managed).unwrap();
+    assert_eq!(
+        check(&managed_override_recipe, &[]),
+        ClaudeSandbox::Unreadable
+    );
+}
+
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn managed_claude_accounts_follow_the_current_global_permission_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let account = homes.path(Provider::Claude, uuid::Uuid::new_v4());
+    let system = directory.path().join("system");
+    let project = directory.path().join("project");
+    for path in [&account, &system, &project] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(
+        system.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"auto"}}"#,
+    )
+    .unwrap();
+    let mut recipe = LaunchRecipe {
+        unset_environment: ["HOME".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project.clone(),
+        environment: [("CLAUDE_CONFIG_DIR".into(), account.display().to_string())].into(),
+    };
+    let resolve = |recipe: &LaunchRecipe| {
+        claude_configured_default_mode_in(recipe, Some(&homes), Some(&system))
+    };
+    assert_eq!(resolve(&recipe).as_deref(), Some("auto"));
+    for settings in [
+        r#"{"theme":"dark"}"#,
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+        r#"{"permissions":{"defaultMode":"default"}}"#,
+        r#"{"permissions":{"defaultMode":"unknown"}}"#,
+        r#"{"permissions":{"defaultMode":null}}"#,
+        "malformed",
+    ] {
+        std::fs::write(account.join("settings.json"), settings).unwrap();
+        assert_eq!(resolve(&recipe).as_deref(), Some("auto"), "{settings}");
+    }
+    for (settings, expected) in [
+        (
+            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+            Some("bypassPermissions"),
+        ),
+        (r#"{"permissions":{"defaultMode":"plan"}}"#, Some("plan")),
+        (
+            r#"{"permissions":{"defaultMode":"default"}}"#,
+            Some("manual"),
+        ),
+        ("{}", Some("manual")),
+        (
+            r#"{"permissions":{"defaultMode":"unknown"}}"#,
+            Some("manual"),
+        ),
+        ("malformed", Some("manual")),
+    ] {
+        std::fs::write(system.join("settings.json"), settings).unwrap();
+        assert_eq!(resolve(&recipe).as_deref(), expected, "{settings}");
+    }
+    std::fs::write(
+        account.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(system.join("settings.json")).unwrap();
+    std::fs::create_dir(system.join("settings.json")).unwrap();
+    assert_eq!(resolve(&recipe).as_deref(), Some("manual"));
+    std::fs::remove_dir(system.join("settings.json")).unwrap();
+    assert_eq!(resolve(&recipe).as_deref(), Some("manual"));
+    recipe
+        .environment
+        .insert("CLAUDE_CODE_PERMISSION_MODE".into(), "auto".into());
+    assert_eq!(resolve(&recipe), None);
+    recipe
+        .unset_environment
+        .insert("CLAUDE_CODE_PERMISSION_MODE".into());
+    assert_eq!(resolve(&recipe).as_deref(), Some("manual"));
+    recipe.environment.remove("CLAUDE_CODE_PERMISSION_MODE");
+    recipe
+        .unset_environment
+        .remove("CLAUDE_CODE_PERMISSION_MODE");
+    std::fs::write(
+        system.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    std::fs::write(account.join("settings.json"), "{}").unwrap();
+    std::fs::create_dir(project.join(".claude")).unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    assert_eq!(resolve(&recipe), None);
+    std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+    recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        directory.path().join("linked").display().to_string(),
+    );
+    assert_eq!(resolve(&recipe), None);
+    let linked = directory.path().join("linked");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::write(
+        linked.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    assert_eq!(resolve(&recipe).as_deref(), Some("plan"));
+    recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        homes
+            .path(Provider::Codex, uuid::Uuid::new_v4())
+            .display()
+            .to_string(),
+    );
+    assert_eq!(resolve(&recipe), None);
+}
+
+#[test]
+fn any_regular_file_is_attachable_whatever_its_type_or_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: u64| {
+        let path = directory.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        path
+    };
+    let files = [
+        (file("shot.PNG", 1024), 1024),
+        (file("large.webp", 6 * MIB), 6 * MIB),
+        (file("10Gmail121226B (2) (1).xlsx", 9 * 1024), 9 * 1024),
+        (file("dump.bin", 21 * MIB), 21 * MIB),
+    ];
+    for (path, size) in &files {
+        assert_eq!(attachable_size(path), Some(*size), "{path:?}");
+    }
+    // A folder, or a path that is not there, is no file to attach.
+    assert_eq!(attachable_size(directory.path()), None);
+    assert_eq!(attachable_size(&directory.path().join("missing.png")), None);
+}
+
+/// The daemon refuses to checkpoint a conversation whose launch cannot be
+/// rebuilt into an exact resume, and a refused checkpoint is what leaves a
+/// card with no upgrade lineage to be restored through. A native card that
+/// records its conversation in `session_id` and its storage in
+/// `--session-dir` has to pass that gate, including for a UUIDv7.
+#[test]
+fn the_persisted_native_launch_rebuilds_an_exact_resume_for_the_checkpoint() {
+    let launch = Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "omp".into(),
+            arguments: vec![
+                "--session-dir".into(),
+                "/home/user/.omp/agent/sessions/native".into(),
+            ],
+            working_directory: "/home/user".into(),
+            environment: Default::default(),
+        },
+        session_id: Some("01a0ab66-21d6-7065-9fe5-95f302b669e1".into()),
+        draft_model: None,
+    };
+    let recipe = launch
+        .terminal_recipe()
+        .expect("a native launch naming its conversation is resumable");
+    assert_eq!(
+        recipe.arguments,
+        [
+            "--session-dir",
+            "/home/user/.omp/agent/sessions/native",
+            "--resume",
+            "01a0ab66-21d6-7065-9fe5-95f302b669e1",
+        ]
+    );
+}
+
+/// The daemon and the stored card agree on which endpoint a Codex thread
+/// listens on, so the claim looks only at the first `--remote`, as the
+/// launch itself does, and never re-points an endpoint it did not allocate.
+#[test]
+fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
+    let session = |arguments: &[&str], session_id: Option<&str>| Session {
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        id: crate::model::TerminalId::new(),
+        launch: Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "codex".into(),
+                arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+                working_directory: "/home/user".into(),
+                environment: Default::default(),
+            },
+            session_id: session_id.map(str::to_owned),
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+    };
+
+    let root = std::path::Path::new("/daemon-temporary-root");
+    let allocator = crate::model::HostSessionProof {
+        host_session_id: "daemon".into(),
+        boot_id: "boot".into(),
+        host_incarnation: "incarnation".into(),
+    };
+    let mut asked = session(&["--remote", "unix://"], None);
+    let unstarted = asked.clone();
+    assert!(asked.claim_owned_codex_listener(root, &allocator));
+    asked.proof = Some(allocator.clone());
+    assert!(asked.owns_codex_listener());
+    assert!(unstarted.resolved_to_owned_codex_listener(&asked));
+    let mut learned = asked.clone();
+    learned.launch.session_id = Some("learned".into());
+    assert!(
+        unstarted.resolved_to_owned_codex_listener(&learned),
+        "a new thread learns its identity as it starts"
+    );
+    let claimed = asked.clone();
+    assert!(
+        asked.claim_owned_codex_listener(
+            std::path::Path::new("/different-ui-temp-root"),
+            &allocator
+        ),
+        "an owned listener stays claimed"
+    );
+    assert_eq!(asked, claimed);
+
+    for (arguments, session_id) in [
+        (
+            &["--remote", "unix:///elsewhere", "--remote", "unix://"][..],
+            None,
+        ),
+        (&["--search"][..], None),
+    ] {
+        let mut other = session(arguments, session_id);
+        let before = other.clone();
+        assert!(
+            !other.claim_owned_codex_listener(root, &allocator),
+            "{arguments:?}"
+        );
+        assert_eq!(other, before);
+    }
+
+    let mut resumed = session(&["--remote", "unix://"], Some("begun"));
+    let requested = resumed.clone();
+    assert!(!resumed.claim_owned_codex_listener(root, &allocator));
+    assert_eq!(
+        resumed, requested,
+        "a begun bare remote needs launch checks"
+    );
+    assert!(resumed.claim_owned_codex_listener_for_unserved_thread(root, &allocator));
+    resumed.proof = Some(allocator.clone());
+    assert!(resumed.owns_codex_listener());
+    assert!(requested.resolved_to_owned_codex_listener(&resumed));
+    let mut changed = resumed.clone();
+    changed.launch.session_id = Some("another-conversation".into());
+    assert!(!requested.resolved_to_owned_codex_listener(&changed));
+    let mut resumed = session(&["--remote=unix://"], Some("begun"));
+    let requested = resumed.clone();
+    assert!(!resumed.claim_owned_codex_listener(root, &allocator));
+    assert_eq!(
+        resumed, requested,
+        "a begun bare remote needs launch checks"
+    );
+    assert!(resumed.claim_owned_codex_listener_for_unserved_thread(root, &allocator));
+    resumed.proof = Some(allocator.clone());
+    assert!(resumed.owns_codex_listener());
+    assert!(requested.resolved_to_owned_codex_listener(&resumed));
+
+    // Reopened from history, a thread nothing serves takes a listener of
+    // its own only when the daemon asks on its behalf, and only in place
+    // of the shared daemon its bare remote names.
+    let mut reopened = session(&["resume", "begun", "--remote", "unix://"], Some("begun"));
+    let saved = reopened.clone();
+    assert!(reopened.claim_owned_codex_listener_for_unserved_thread(root, &allocator));
+    reopened.proof = Some(allocator.clone());
+    assert!(reopened.owns_codex_listener());
+    assert!(saved.resolved_to_owned_codex_listener(&reopened));
+    let mut renamed = reopened.clone();
+    renamed.launch.session_id = Some("other".into());
+    assert!(!saved.resolved_to_owned_codex_listener(&renamed));
+    for (arguments, session_id) in [
+        (&["--remote", "unix://"][..], None),
+        (&["--remote", "unix:///shared/elsewhere"][..], Some("begun")),
+        (&["--search"][..], Some("begun")),
+    ] {
+        let mut other = session(arguments, session_id);
+        let before = other.clone();
+        assert!(
+            !other.claim_owned_codex_listener_for_unserved_thread(root, &allocator),
+            "{arguments:?}"
+        );
+        assert_eq!(other, before);
+    }
+
+    // Proof rotation does not rewrite the allocator or the saved endpoint.
+    let mut restored: Session =
+        serde_json::from_str(&serde_json::to_string(&asked).unwrap()).unwrap();
+    restored.proof.as_mut().unwrap().host_incarnation = "replacement".into();
+    assert!(restored.owns_codex_listener());
+    assert_eq!(restored.owned_codex_listener, claimed.owned_codex_listener);
+
+    // Legacy descriptors retain their exact recipe, but the path suffix
+    // alone supplies no ownership evidence to an unrelated reader.
+    let mut legacy = serde_json::to_value(&asked).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("owned_codex_listener");
+    let mut legacy: Session = serde_json::from_value(legacy).unwrap();
+    assert!(!legacy.owns_codex_listener());
+    assert!(
+        !legacy.claim_owned_codex_listener(std::path::Path::new("/unrelated-root"), &allocator)
+    );
+    assert_eq!(legacy.launch.recipe, asked.launch.recipe);
+    assert!(legacy.claim_owned_codex_listener(root, &allocator));
+
+    let mut unrelated = asked.clone();
+    unrelated.launch.recipe.arguments[1] = format!(
+        "unix:///unrelated/cagents-codex-{}/control.sock",
+        unrelated.id
+    );
+    assert!(!unrelated.owns_codex_listener());
+    assert!(!unstarted.resolved_to_owned_codex_listener(&unrelated));
+    unrelated = asked.clone();
+    unrelated
+        .owned_codex_listener
+        .as_mut()
+        .unwrap()
+        .allocator
+        .host_incarnation = "".into();
+    assert!(!unrelated.owns_codex_listener());
+}

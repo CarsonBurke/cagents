@@ -127,12 +127,11 @@ fn ready(acp: &mut Acp) -> String {
     acp.session.clone().unwrap()
 }
 
-/// An agent that takes files but not inline images says so in its
-/// capabilities, so the composer can refuse images before Send. An omitted
-/// flag leaves the decision to the adapter at Send.
+/// An agent that takes no inline images is still given an image, by its
+/// path, so no agent's capabilities refuse images, whatever it advertises.
 #[test]
-fn capabilities_report_an_agent_that_refuses_inline_images() {
-    for (advertised, refuses) in [(Some(true), false), (Some(false), true), (None, false)] {
+fn capabilities_never_refuse_images() {
+    for (advertised, refuses) in [(Some(true), false), (Some(false), false), (None, false)] {
         let mut acp = adapter(&[], None);
         let initialize = acp.initialize().unwrap();
         let mut capabilities = agy_initialize();
@@ -1311,8 +1310,8 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     assert!(acp.answer_declines(&request.id, "allow"));
     assert!(acp.answer_declines(&request.id, "never"));
     assert!(!acp.answer_declines("another-request", "never"));
-    // The reviewer's projection of these choices agrees with the actor.
-    use crate::permission_review::{Outcome, Verdict, VerdictKind, resolve};
+    // An automation's projection of these choices agrees with the actor.
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
     for (action, outcome) in [("yes", Outcome::Approved), ("allow", Outcome::Denied)] {
         let resolution = resolve(
             &request,
@@ -2814,6 +2813,183 @@ fn usage_while_only_subagents_work_reads_no_steer() {
     assert_eq!(user_texts(&step), ["Only the source files."]);
 }
 
+/// A subagent's usage can arrive while the parent writes a reply, and seem
+/// to end it. A message sent after that is still read only once the reply
+/// ends: the rest of the reply, under the same message ID, goes on in the
+/// same message, and the message joins the transcript after it.
+#[test]
+fn a_steer_never_splits_the_reply_it_was_sent_during() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files, then report.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    let say = |step: &str, text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": step,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    assert!(acp.subagents.working());
+    let mut reply = Vec::new();
+    let mut take = |step: &Step| {
+        assert!(user_texts(step).is_empty(), "{:?}", step.events);
+        reply.extend(step.events.iter().filter_map(|event| match event {
+            Event::Item(item) if item.role == Role::Assistant => Some(item.id.clone()),
+            Event::TextDelta { id, .. } => Some(id.clone()),
+            _ => None,
+        }));
+    };
+    take(&acp.receive(say("step-3", "Status: the build is ")).unwrap());
+    // The subagent's usage, reported on the parent's session mid-reply.
+    take(&acp.receive(usage()).unwrap());
+    let steered = acp
+        .command(send("And the tests?", PromptMode::Steer))
+        .unwrap();
+    assert_eq!(
+        queue_timing(&steered),
+        Some(vec![("And the tests?", chat::QueueDelivery::WithAgent)])
+    );
+    take(
+        &acp.receive(say("step-3", "green, and folding `uint8"))
+            .unwrap(),
+    );
+    take(&acp.receive(say("step-3", "` lands next.")).unwrap());
+    take(&acp.receive(usage()).unwrap());
+    reply.dedup();
+    assert_eq!(reply.len(), 1, "the reply stays one message: {reply:?}");
+    assert_eq!(queue_texts(&acp), ["And the tests?"]);
+    // The next response read it, and answers it after the whole reply.
+    let step = acp.receive(say("step-5", "The tests pass.")).unwrap();
+    assert_eq!(user_texts(&step), ["And the tests?"]);
+    let shown = items(&step);
+    assert_eq!(shown.last().unwrap().role, Role::Assistant);
+    assert_ne!(shown.last().unwrap().id, reply[0]);
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// Antigravity 1.5.30, recorded: a response's thinking and its words share
+/// its step's message ID. A steer sent between them, after a subagent's
+/// usage, waits for the response to end, and neither joins the other.
+#[test]
+fn a_steer_waits_out_a_reply_whose_thinking_shares_its_message_id() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files, then report.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    let chunk = |kind: &str, step: &str, text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": kind, "messageId": step,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    for status in ["in_progress", "completed"] {
+        acp.receive(update(
+            &session,
+            invoke(call, "File Lister", "List the files.", status),
+        ))
+        .unwrap();
+    }
+    assert!(acp.subagents.working());
+    let mut events = Vec::new();
+    let mut take = |step: Step| {
+        assert!(user_texts(&step).is_empty(), "{:?}", step.events);
+        events.extend(step.events);
+    };
+    take(
+        acp.receive(chunk(
+            "agent_thought_chunk",
+            "step-3",
+            "Summarizing the build.",
+        ))
+        .unwrap(),
+    );
+    take(acp.receive(usage()).unwrap());
+    acp.command(send("And the tests?", PromptMode::Steer))
+        .unwrap();
+    take(
+        acp.receive(chunk(
+            "agent_message_chunk",
+            "step-3",
+            "The build is green.",
+        ))
+        .unwrap(),
+    );
+    take(acp.receive(usage()).unwrap());
+    assert_eq!(queue_texts(&acp), ["And the tests?"]);
+    let shown = texts(&transcript(events));
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[0].0, "Summarizing the build.");
+    assert_eq!(shown[1].0, "The build is green.");
+    // The thinking keeps its own voice, apart from the reply.
+    assert_ne!((shown[0].1, shown[0].2), (shown[1].1, shown[1].2));
+    let step = acp
+        .receive(chunk("agent_message_chunk", "step-5", "The tests pass."))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["And the tests?"]);
+}
+
+/// A call the agent makes ends its response, whatever ID the words after
+/// it carry: a steer sent while the call ran is read before them.
+#[test]
+fn words_after_a_call_read_a_steer_even_under_the_same_message_id() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it, then report.");
+    let say = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "step-3",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(say("Building now.")).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+                "status": "completed", "rawOutput": {"output": "ok", "exit_code": 0}}),
+        ))
+        .unwrap();
+    assert!(user_texts(&step).is_empty());
+    let step = acp.receive(say("Switching to release.")).unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+    assert_eq!(items(&step).last().unwrap().role, Role::Assistant);
+}
+
 /// A response that only calls tools while a subagent works may report
 /// usage that is not taken for its own; the call it makes shows it began,
 /// and read what was sent before it.
@@ -3707,14 +3883,18 @@ fn a_replayed_message_keeps_its_attached_file_and_image() {
     replay = acp.replay.take().unwrap();
     let (items, opening_title) = replay.finish();
     assert!(opening_title.is_none(), "the full history fits");
-    assert_eq!(items.len(), 3);
-    assert!(
-        matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Look\nAttached file: /work/a b.txt")
-    );
+    assert_eq!(items.len(), 4);
+    assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Look"));
     assert!(
         matches!(&items[1].content, ItemContent::Image { path, reference: None, .. } if path == "data:image/png;base64,iVBORw0KGgo=")
     );
-    assert_eq!(items[2].role, Role::Assistant);
+    // The file reads as the file the reader sent, by name, not as prose.
+    assert_eq!(items[2].role, Role::User);
+    assert_eq!(items[2].content.attached_file(), Some("/work/a b.txt"));
+    assert!(
+        matches!(&items[2].content, ItemContent::Image { description, .. } if description == "a b.txt")
+    );
+    assert_eq!(items[3].role, Role::Assistant);
 }
 
 #[test]
@@ -3974,6 +4154,100 @@ fn file_terminal_and_unknown_requests_are_refused_and_unknown_frames_ignored() {
         )
         .unwrap();
     assert_eq!(only_write(&step)["error"]["code"], -32602);
+}
+
+/// The names a catalogue's commands and skills are listed under.
+fn split(own: &[&str], listed: Value) -> (Vec<String>, Vec<(String, String)>) {
+    let (commands, skills) = catalog(own, &listed);
+    (
+        commands.into_iter().map(|command| command.name).collect(),
+        skills
+            .into_iter()
+            .map(|skill| (skill.name, skill.invocation))
+            .collect(),
+    )
+}
+
+#[test]
+fn antigravity_lists_its_commands_and_the_skills_it_can_be_asked_for_apart() {
+    // Antigravity 1.5.30's list, shortened: its own commands, then every
+    // skill, including one sharing `/browser` with its command.
+    let (commands, skills) = split(
+        antigravity::PROFILE.commands,
+        json!([
+            {"name": "goal", "description": "Run until the specified goal is completely finished."},
+            {"name": "compact", "description": "Compact the conversation now."},
+            {"name": "browser", "description": "Invoke a browser agent for web tasks."},
+            {"name": "plan", "description": "Plan carefully before executing a task."},
+            {"name": "agy-customizations", "description": "Guide to the customization system."},
+            {"name": "browser", "description": "Use this for browser automation"},
+            {"name": "solve-task", "description": "Solve a discrete ticket."},
+            {"name": "swarm", "description": "Run a swarm."},
+            {"name": "", "description": "Nameless"},
+            {"description": "Nameless"},
+        ]),
+    );
+    assert_eq!(commands, ["goal", "compact", "browser", "plan"]);
+    assert_eq!(
+        skills,
+        [
+            ("agy-customizations".into(), "/agy-customizations".into()),
+            ("browser".into(), "/browser".into()),
+            ("solve-task".into(), "/solve-task".into()),
+            ("swarm".into(), "/swarm".into()),
+        ]
+    );
+}
+
+#[test]
+fn muse_commands_that_ask_for_input_are_not_skills() {
+    // Muse 1.4.24's list, shortened.
+    let (commands, skills) = split(
+        muse::PROFILE.commands,
+        json!([
+            {"description": "Compact the conversation's context", "name": "compact"},
+            {"description": "Use when creating or editing a personal skill.", "name": "add-skill"},
+            {"description": "Import a Claude Code, Codex, or Grok session",
+             "input": {"hint": "<session-id-or-path>"}, "name": "import"},
+            {"description": "Continue a Codex session here",
+             "input": {"hint": "[session-id-or-log-path]"}, "name": "resume-codex"},
+            {"description": "Solve a discrete ticket.", "name": "solve-task"},
+        ]),
+    );
+    assert_eq!(commands, ["compact", "import", "resume-codex"]);
+    assert_eq!(
+        skills,
+        [
+            ("add-skill".into(), "/add-skill".into()),
+            ("solve-task".into(), "/solve-task".into()),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_s_skills_reach_the_conversation_as_skills_with_its_reach() {
+    for (profile, reach) in [
+        (&antigravity::PROFILE, SkillReach::Anywhere),
+        (&muse::PROFILE, SkillReach::Leading),
+    ] {
+        assert_eq!(profile.skill_reach, reach, "{}", profile.label);
+    }
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let step = acp
+        .receive(update(&session, json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+            {"name": "compact", "description": "Compact"}, {"name": "solve-task", "description": "Solve a ticket"}]})))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Commands(commands) if commands.len() == 1 && commands[0].name == "compact")));
+    assert!(step.events.contains(&Event::Skills(vec![chat::Skill {
+        name: "solve-task".into(),
+        description: "Solve a ticket".into(),
+        invocation: "/solve-task".into(),
+    }])));
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Capabilities(capabilities)
+            if capabilities.compact && capabilities.skill_reach == TEST_PROFILE.skill_reach)));
 }
 
 #[test]
@@ -4486,20 +4760,85 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert!(items(&step).iter().any(|item| matches!(&item.content,
             ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
-        let mut acp = adapter(&[], None);
-        ready(&mut acp);
+        // An agent that doesn't say it reads images is given the image by
+        // its path, which it opens with its own tools.
+        let path = crate::chat::attachment_assets::resolve(&attachment)
+            .unwrap()
+            .path
+            .canonicalize()
+            .unwrap();
         for advertised in [Some(false), None] {
+            let mut acp = adapter(&[], None);
+            ready(&mut acp);
             acp.images = advertised;
-            let refused = acp
+            let step = acp
                 .command(Command::Prompt {
                     text: text.clone(),
                     attachments: vec![attachment.clone()],
                     mode: PromptMode::Send,
                 })
-                .unwrap_err();
-            assert!(refused.contains("does not accept images"), "{refused}");
+                .unwrap();
+            let blocks = only_write(&step)["params"]["prompt"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(blocks.len(), 2, "{blocks:?}");
+            assert_eq!(blocks[0]["text"], text.as_str());
+            assert_eq!(blocks[1]["type"], "resource_link");
+            assert_eq!(
+                prompt::uri_path(blocks[1]["uri"].as_str().unwrap()).as_deref(),
+                path.to_str()
+            );
+            assert!(items(&step).iter().any(|item| matches!(&item.content,
+                ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
         }
     });
+}
+
+/// A file no agent takes inline, such as a spreadsheet, and an image larger
+/// than the agent takes inline, both go as `resource_link`s to their
+/// absolute paths, and the transcript shows each as the file it is.
+#[test]
+fn any_other_file_or_an_oversized_image_goes_by_its_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04 not really a workbook").unwrap();
+    let large = directory.path().join("large.png");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize + 1, 0);
+    std::fs::write(&large, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let step = acp
+        .command(Command::Prompt {
+            text: "Summarize these".into(),
+            attachments: vec![
+                crate::chat::Attachment::file(sheet.clone()),
+                crate::chat::Attachment::file(large.clone()),
+            ],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let blocks = only_write(&step)["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[0]["text"], "Summarize these");
+    for (block, path) in blocks[1..].iter().zip([&sheet, &large]) {
+        let path = path.canonicalize().unwrap();
+        assert_eq!(block["type"], "resource_link");
+        assert_eq!(
+            prompt::uri_path(block["uri"].as_str().unwrap()).as_deref(),
+            path.to_str()
+        );
+        assert_eq!(block["name"], path.file_name().unwrap().to_str().unwrap());
+    }
+    let shown = items(&step);
+    let sheet = sheet.canonicalize().unwrap();
+    assert!(shown.iter().any(|item| item.content.attached_file() == sheet.to_str()
+        && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
 #[test]
@@ -7039,7 +7378,10 @@ fn a_turn_refused_for_its_sign_in_requires_an_external_check() {
     let resumed = resume(&mut acp, &failure).unwrap();
     assert!(resumed.writes.is_empty());
     assert!(resumed.events.is_empty());
-    assert_eq!(acp.antigravity_login_version(), Some("1.5.22"));
+    assert_eq!(
+        acp.provider_metadata().antigravity_login_version(),
+        Some("1.5.22")
+    );
     // Not while a turn runs.
     prompt(&mut acp, "Again");
     assert!(resume(&mut acp, &failure).is_err());
@@ -7708,13 +8050,25 @@ fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_c
     });
     acp.config.learn(&agy_new());
     assert_eq!(acp.config.current_mode(), Some("default"));
-    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    assert_eq!(
+        acp.stopped_continuity()
+            .antigravity_policy()
+            .unwrap()
+            .mode(),
+        "plan"
+    );
 
     acp.config.mode_changed("plan");
     acp.become_ready(&mut Step::default());
-    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    assert_eq!(
+        acp.stopped_continuity()
+            .antigravity_policy()
+            .unwrap()
+            .mode(),
+        "plan"
+    );
     acp.config.mode_changed("auto");
-    assert!(acp.stopped_antigravity_policy().is_none());
+    assert!(acp.stopped_continuity().antigravity_policy().is_none());
 }
 
 /// Antigravity's ACP server reports `default` whether or not it was told to

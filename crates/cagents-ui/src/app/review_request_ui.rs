@@ -4,6 +4,89 @@ use crate::pull_request_review::request_ui::monitor;
 pub use monitor::Action;
 pub(super) type State = crate::pull_request_review::request_ui::monitor::Monitor;
 
+/// Per-project GitHub availability, review-request bindings/watches, and
+/// monotonically ordered repository load generations owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct RepositoryLoadState {
+    pub(super) github_availability: window_state::GitHubAvailabilityMap,
+    /// Locally derived read identity; never grants GitHub mutation authority.
+    pub(super) review_repositories: HashMap<ProjectId, GitHubRepoKey>,
+    pub(super) review_watches: HashMap<ProjectId, Watch>,
+    /// The generation of the latest load of each project. Every generation is
+    /// drawn from `sequence`, so generations of different projects are ordered
+    /// too: a load that reaches another project's repository can tell whether
+    /// that project has been loaded since it began.
+    pub(super) generations: HashMap<ProjectId, u64>,
+    pub(super) pr_cancellations: HashMap<ProjectId, CancellationToken>,
+    pub(super) sequence: u64,
+}
+
+impl RepositoryLoadState {
+    /// Allocates the next globally ordered load generation for `project` and
+    /// records it as the active generation for stale-reply filtering.
+    pub(super) fn next_generation(&mut self, project: ProjectId) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.generations.insert(project, self.sequence);
+        self.sequence
+    }
+
+    /// Replaces any in-flight PR lookup cancellation token for `project`,
+    /// cancelling the superseded lookup.
+    pub(super) fn reset_pr_load(&mut self, project: ProjectId) {
+        if let Some(previous) = self
+            .pr_cancellations
+            .insert(project, CancellationToken::new())
+        {
+            previous.cancel();
+        }
+    }
+
+    /// Cancels and removes any in-flight PR lookup for `project`.
+    pub(super) fn cancel_pr_load(&mut self, project: &ProjectId) {
+        if let Some(token) = self.pr_cancellations.remove(project) {
+            token.cancel();
+        }
+    }
+
+    /// Drops all per-project repository load, GitHub availability, review
+    /// binding/watch, and PR lookup cancellation state for a closing project.
+    pub(super) fn forget_project(&mut self, project: ProjectId) {
+        self.github_availability.remove(&project);
+        self.review_repositories.remove(&project);
+        self.review_watches.remove(&project);
+        self.generations.remove(&project);
+        self.cancel_pr_load(&project);
+    }
+}
+
+#[cfg(test)]
+mod repository_load_state_tests {
+    use super::*;
+
+    #[test]
+    fn generations_advance_monotonically_and_cancel_pr_loads() {
+        let mut state = RepositoryLoadState::default();
+        let first = ProjectId::new();
+        let second = ProjectId::new();
+        assert_eq!(state.next_generation(first), 1);
+        assert_eq!(state.next_generation(second), 2);
+        assert_eq!(state.generations.get(&first), Some(&1));
+        assert_eq!(state.generations.get(&second), Some(&2));
+
+        state.reset_pr_load(first);
+        let initial = state.pr_cancellations.get(&first).unwrap().clone();
+        state.reset_pr_load(first);
+        assert!(initial.is_cancelled());
+        let replacement = state.pr_cancellations.get(&first).unwrap().clone();
+        assert!(!replacement.is_cancelled());
+
+        state.forget_project(first);
+        assert!(replacement.is_cancelled());
+        assert!(!state.pr_cancellations.contains_key(&first));
+        assert!(!state.generations.contains_key(&first));
+    }
+}
+
 /// A daemon that cannot take alerts leaves only a focused window's own flags
 /// to keep current.
 const UNAVAILABLE_INTERVAL: Duration = Duration::from_secs(30);
@@ -196,9 +279,11 @@ impl Cagents {
     ) {
         if let Some(binding) = &binding {
             if let Some(local) = &binding.local {
-                self.review_repositories.insert(project, local.clone());
+                self.repository_load
+                    .review_repositories
+                    .insert(project, local.clone());
             } else {
-                self.review_repositories.remove(&project);
+                self.repository_load.review_repositories.remove(&project);
             }
         }
         // A listing can discover that authentication was lost after the
@@ -209,7 +294,7 @@ impl Cagents {
                 | GitHubAvailability::MissingCli
                 | GitHubAvailability::UnsupportedCli
         ) {
-            self.review_watches.remove(&project);
+            self.repository_load.review_watches.remove(&project);
             return;
         }
         let repository = binding
@@ -219,7 +304,7 @@ impl Cagents {
             .map(|resolved| &resolved.key)
             .or_else(|| availability.repository_key());
         if let Some(repository) = repository.cloned() {
-            self.review_watches.insert(
+            self.repository_load.review_watches.insert(
                 project,
                 Watch {
                     repository,
@@ -229,10 +314,10 @@ impl Cagents {
         } else if availability.refresh_succeeded()
             && !matches!(availability, GitHubAvailability::NotAssociated if binding.is_some())
         {
-            self.review_watches.remove(&project);
+            self.repository_load.review_watches.remove(&project);
         } else if let Some(binding) = binding
             && let std::collections::hash_map::Entry::Occupied(mut entry) =
-                self.review_watches.entry(project)
+                self.repository_load.review_watches.entry(project)
         {
             let watch = entry.get_mut();
             let host_unassociated = matches!(availability, GitHubAvailability::NotAssociated)
@@ -261,7 +346,11 @@ impl Cagents {
     /// project. A device window's projects aren't watched.
     pub(super) fn tracks_review_requests(&self, repository: &std::path::Path) -> bool {
         self.sidebar_model.projects.iter().any(|project| {
-            project.repository == repository && self.review_watches.contains_key(&project.id)
+            project.repository == repository
+                && self
+                    .repository_load
+                    .review_watches
+                    .contains_key(&project.id)
         })
     }
 
@@ -286,7 +375,7 @@ impl Cagents {
     }
 
     fn watches_review_requests(&self) -> bool {
-        !self.review_watches.is_empty()
+        !self.repository_load.review_watches.is_empty()
     }
 
     pub(super) fn review_request_subscription(&self) -> Subscription<Message> {
@@ -294,7 +383,7 @@ impl Cagents {
             return Subscription::none();
         }
         cosmic::iced::time::every(review_interval(
-            self.refresh_ui.focused,
+            self.refresh_ui.watching(),
             crate::daemon_health::current().unavailable(),
         ))
         .map(|_| Message::ReviewRequests(Action::Tick))
@@ -316,7 +405,8 @@ impl Cagents {
             .review_requests
             .update_observing(
                 action,
-                self.review_watches
+                self.repository_load
+                    .review_watches
                     .values()
                     .map(|watch| watch.repository.clone()),
                 crate::notifications::Application::Cagents,
@@ -349,15 +439,30 @@ impl Cagents {
             )
             .map(cosmic::Action::App)
         };
-        for project in &mut self.sidebar_model.projects {
-            let snapshot = self.review_watches.get(&project.id).and_then(|watch| {
-                self.refresh_ui
-                    .review_requests
+        let (watches, requests) = (
+            &self.repository_load.review_watches,
+            &self.refresh_ui.review_requests,
+        );
+        let snapshot = |project: ProjectId| {
+            watches.get(&project).and_then(|watch| {
+                requests
                     .snapshots()
                     .find(|(key, _)| key.same_repository(&watch.repository))
                     .map(|(key, snapshot)| (key, snapshot.as_ref()))
-            });
-            project.apply_review_requests(snapshot);
+            })
+        };
+        // Writing through the shared project list copies it and renews its
+        // revision, which redraws the sidebar, so a read that changed no
+        // row's flags leaves it alone.
+        if self
+            .sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.review_requests_differ(snapshot(project.id)))
+        {
+            for project in &mut self.sidebar_model.projects {
+                project.apply_review_requests(snapshot(project.id));
+            }
         }
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
@@ -494,7 +599,9 @@ mod tests {
                 Some(&key),
             )),
         );
-        app.github_availability.insert(project, availability);
+        app.repository_load
+            .github_availability
+            .insert(project, availability);
         let row = sidebar::SidebarPullRequest::new(
             project,
             7,
@@ -527,7 +634,7 @@ mod tests {
     fn review_watch_outlives_transient_sidebar_failures_until_the_repository_changes() {
         let mut app = watching_one_repository();
         let project = app.sidebar_model.projects[0].id;
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         app.complete_review_read_for_test(&[7]);
         let original = app
             .refresh_ui
@@ -594,7 +701,10 @@ mod tests {
                 .snapshots()
                 .all(|(key, _)| *key != original)
         );
-        assert_eq!(app.review_watches[&project].repository, replacement);
+        assert_eq!(
+            app.repository_load.review_watches[&project].repository,
+            replacement
+        );
 
         drop(app.update_git(git_ui::Action::Remote {
             project,
@@ -615,10 +725,12 @@ mod tests {
     fn a_confirmed_alias_survives_unrelated_removal_and_rename_during_an_outage() {
         let mut app = watching_one_repository();
         let project = app.sidebar_model.projects[0].id;
-        let repository = app.review_watches[&project].repository.clone();
+        let repository = app.repository_load.review_watches[&project]
+            .repository
+            .clone();
         let alias = remote("origin", "git@work-alias.example:owner/repo.git");
         let unrelated = remote("upstream", "https://github.com/other/upstream");
-        let ready = app.github_availability[&project].clone();
+        let ready = app.repository_load.github_availability[&project].clone();
         let original_remotes = [alias.clone(), unrelated.clone()];
         let mut renamed = alias.clone();
         renamed.name = "work".into();
@@ -634,7 +746,10 @@ mod tests {
                 Some(binding(&original_remotes, Some(&repository))),
             );
             app.update_review_binding(project, &availability, Some(binding(&remotes, None)));
-            assert_eq!(app.review_watches[&project].repository, repository);
+            assert_eq!(
+                app.repository_load.review_watches[&project].repository,
+                repository
+            );
         }
         app.update_review_binding(project, &failed(), Some(binding(&[unrelated], None)));
         assert!(!app.watches_review_requests());
@@ -650,7 +765,7 @@ mod tests {
             "https://git.enterprise.example/owner/repo",
         )];
         app.update_review_binding(project, &failed(), Some(binding(&remotes, Some(&key))));
-        assert_eq!(app.review_watches[&project].repository, key);
+        assert_eq!(app.repository_load.review_watches[&project].repository, key);
 
         app.update_review_binding(
             project,
@@ -664,8 +779,10 @@ mod tests {
     fn an_unresolved_default_change_can_revoke_a_watch_with_the_same_fetch_urls() {
         let mut app = watching_one_repository();
         let project = app.sidebar_model.projects[0].id;
-        let repository = app.review_watches[&project].repository.clone();
-        let ready = app.github_availability[&project].clone();
+        let repository = app.repository_load.review_watches[&project]
+            .repository
+            .clone();
+        let ready = app.repository_load.github_availability[&project].clone();
         for (url, origin_default, upstream_default) in [
             ("https://github.com/owner/repo", None, Some("base")),
             ("work://owner/repo", Some("other/upstream"), None),
@@ -693,10 +810,12 @@ mod tests {
     fn a_default_for_a_parent_without_a_fetch_url_survives_an_unrelated_remote_edit() {
         let mut app = watching_one_repository();
         let project = app.sidebar_model.projects[0].id;
-        let repository = app.review_watches[&project].repository.clone();
+        let repository = app.repository_load.review_watches[&project]
+            .repository
+            .clone();
         let mut fork = remote("origin", "https://github.com/contributor/fork");
         let unrelated = remote("upstream", "https://github.com/other/upstream");
-        let ready = app.github_availability[&project].clone();
+        let ready = app.repository_load.github_availability[&project].clone();
         fork.gh_resolved = Some("owner/repo".into());
         app.update_review_binding(
             project,
@@ -705,7 +824,10 @@ mod tests {
         );
         fork.name = "fork".into();
         app.update_review_binding(project, &failed(), Some(binding(&[fork.clone()], None)));
-        assert_eq!(app.review_watches[&project].repository, repository);
+        assert_eq!(
+            app.repository_load.review_watches[&project].repository,
+            repository
+        );
 
         fork.gh_resolved = None;
         app.update_review_binding(project, &failed(), Some(binding(&[fork], None)));
@@ -805,7 +927,7 @@ mod tests {
         ] {
             let mut app = watching_one_repository();
             let project = app.sidebar_model.projects[0].id;
-            app.repository_generations.insert(project, 1);
+            app.repository_load.generations.insert(project, 1);
             app.complete_review_read_for_test(&[7]);
             let github = GitHubService::new("gh", Arc::new(failure));
             // Fake auth failures must not pause other fixtures' GitHub polling.
@@ -836,10 +958,17 @@ mod tests {
                 }),
             }));
             assert!(!app.sidebar_model.projects[0].github_ready);
-            assert!(app.github_availability[&project].repository_key().is_none());
+            assert!(
+                app.repository_load.github_availability[&project]
+                    .repository_key()
+                    .is_none()
+            );
 
             if matches!(failure, RefreshFailure::SidebarListing) {
-                assert_eq!(app.review_watches[&project].repository, replacement);
+                assert_eq!(
+                    app.repository_load.review_watches[&project].repository,
+                    replacement
+                );
                 app.complete_review_read_for_test(&[7]);
                 let (key, snapshot) = app.refresh_ui.review_requests.snapshots().next().unwrap();
                 assert_eq!(key, &replacement);
@@ -886,6 +1015,7 @@ mod tests {
                 .as_ptr()
         };
         let projects = app.sidebar_model.projects.clone();
+        let sidebar_revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
         let revision = app.refresh_ui.review_requests.revision();
         let shown = snapshot(&app);
         let row = worktree_row(&app);
@@ -896,6 +1026,11 @@ mod tests {
             "a read that found the same requests keeps the snapshot every view shares"
         );
         assert_eq!(worktree_row(&app), row, "the worktree's row is not rebuilt");
+        assert_eq!(
+            sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
+            sidebar_revision,
+            "nor is the sidebar's project list written, which would redraw it"
+        );
         assert_eq!(app.sidebar_model.projects, projects);
         assert!(
             app.notification_ui

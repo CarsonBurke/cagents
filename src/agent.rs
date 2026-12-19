@@ -35,6 +35,12 @@ pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory
 pub use omp::prompt_namespace as omp_prompt_namespace;
 #[cfg(not(feature = "host"))]
 pub(crate) use omp::prompt_namespace as omp_prompt_namespace;
+#[doc(hidden)]
+#[cfg(feature = "host")]
+pub use omp::{
+    SettingsScope as OmpSettingsScope, configured_approval_mode as omp_configured_approval_mode,
+    read_approval_mode as omp_read_approval_mode,
+};
 
 #[cfg(feature = "host")]
 pub mod observe;
@@ -294,6 +300,9 @@ struct ProviderAdapter {
     /// Whether cagents can run this provider's conversations as native chat.
     /// Without it the provider runs only in a terminal.
     native_chat: bool,
+    /// Whether cagents reads a stopped conversation back from the provider's
+    /// own store; see [`Provider::keeps_history_by_session_id`].
+    keeps_history_by_session_id: bool,
     /// The permission modes an agent cagents starts may be given, by the
     /// names `agent spawn --permission-mode` and automations take: the
     /// provider's own for Claude, Codex and OMP, and for an ACP agent the
@@ -534,6 +543,16 @@ impl Provider {
         self.adapter().native_chat
     }
 
+    /// Whether cagents reads a stopped native conversation back from the
+    /// provider's own store, by the session ID it bound, without starting the
+    /// provider, so an automation run that never bound one has no saved
+    /// conversation. For any other provider cagents saves the automation
+    /// run's transcript itself. A provider that has it needs a history reader
+    /// in `chat::protocol::create_automation_history_for_start`.
+    pub fn keeps_history_by_session_id(self) -> bool {
+        self.adapter().keeps_history_by_session_id
+    }
+
     /// The permission modes an agent of this provider may be started with.
     pub fn permission_modes(self) -> &'static [&'static str] {
         self.adapter().permission_modes
@@ -568,7 +587,11 @@ impl Provider {
                 }
             }
         }
-        let mut choices = list(self.permission_modes());
+        let mut modes = self.permission_modes().to_vec();
+        if self == Self::Antigravity {
+            modes.push(crate::chat::ANTIGRAVITY_BYPASS);
+        }
+        let mut choices = list(&modes);
         if let sandboxes @ [_, ..] = self.permission_sandboxes() {
             let sandboxes: Vec<_> = sandboxes
                 .iter()
@@ -595,6 +618,9 @@ impl Provider {
             sandbox.is_none_or(|sandbox| self.permission_sandboxes().contains(&sandbox));
         if sandbox_known && self.permission_modes().contains(&named)
             || self.permission_mode_aliases().contains(&mode)
+            // Antigravity's bypass is a switch of its launch, which a spec
+            // names by its meaning.
+            || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
         {
             return Ok(());
         }

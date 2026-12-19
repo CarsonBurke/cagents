@@ -226,7 +226,7 @@ mod tests {
 
         drop(app.update(Message::BrowserImport(Action::Open)));
         app.browser_import.phase = Phase::Selection;
-        app.transient_work_close = Some(window::Id::unique());
+        app.dialogs.transient_work_close = Some(window::Id::unique());
         drop(app.update(Message::KeyEvent {
             event: dialog_ui::tests::key_press(keyboard::key::Named::Escape),
             captured: true,
@@ -235,7 +235,7 @@ mod tests {
             app.browser_import.open(),
             "an obscured import must not consume the upper owner's Escape"
         );
-        assert!(app.transient_work_close.is_some());
+        assert!(app.dialogs.transient_work_close.is_some());
     }
 
     #[test]
@@ -263,6 +263,91 @@ mod tests {
         assert!(app.browser_import_dialog().is_some());
         assert_eq!(app.durable.cards.len(), 1);
         assert_eq!(app.durable.cards[0].id, card);
+    }
+
+    #[test]
+    fn a_persistent_profile_offers_the_import_only_when_it_asks() {
+        use crate::browser::{BrowserEvent, BrowserLifecycle, ImportOffer};
+        let notices = |app: &Cagents| {
+            use cosmic::iced::advanced::{
+                Layout, layout,
+                widget::{Operation, Tree},
+            };
+            struct Texts(String);
+            impl Operation for Texts {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn text(&mut self, _: Option<&widget::Id>, _: cosmic::iced::Rectangle, text: &str) {
+                    self.0.push_str(text);
+                    self.0.push('\n');
+                }
+            }
+            let mut dialog = app.browser_import_dialog().expect("the dialog is open");
+            let renderer = super::super::tests::headless_renderer();
+            let mut tree = Tree::new(dialog.as_widget());
+            let node = dialog.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(
+                    cosmic::iced::Size::ZERO,
+                    cosmic::iced::Size::new(900.0, 980.0),
+                ),
+            );
+            let mut texts = Texts(String::new());
+            dialog
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+            texts.0
+        };
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        let card = app.durable.cards[0].id;
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        let visible = || BrowserEvent::LifecycleChanged(BrowserLifecycle::Visible);
+
+        // The profile hasn't asked: the page showing doesn't offer.
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert!(matches!(app.browser_import.phase, Phase::Intro));
+        let shown = notices(&app);
+        assert!(shown.contains("keyring isn't available"), "{shown}");
+        assert!(shown.contains("Firefox"), "{shown}");
+        assert!(
+            shown.contains("same keyring can't be read"),
+            "KeyringLost must not promise Chromium profiles on the same keyring can be imported: {shown}"
+        );
+        assert!(shown.contains("saved in the in-app browser"), "{shown}");
+        assert!(!shown.contains("app session"), "{shown}");
+        assert_eq!(app.browser_import.offer, None, "made once");
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
+        // Opened by hand, it gives no reason.
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        assert!(!notices(&app).contains("keyring isn't available"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+
+        // A profile that asks while an unrelated modal is open is offered when
+        // the page next shows.
+        app.dialogs.transient_work_close = Some(window::Id::unique());
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert!(!app.browser_import.open());
+        app.dialogs.transient_work_close = None;
+        drop(app.handle_browser_event(card, visible()));
+        assert!(notices(&app).contains("keyring isn't available"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+
+        // A profile that asks while the import dialog is already open (e.g.
+        // opened from Settings) answers and clears the pending offer so it
+        // does not reopen the next time a page shows (#8094).
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert_eq!(app.browser_import.offer, None);
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
     }
 }
 
@@ -301,7 +386,10 @@ pub enum Action {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) offered: bool,
+    /// The import CEF's profile asks to offer, until it is.
+    pub(super) offer: Option<crate::browser::ImportOffer>,
+    /// Why the import shown was offered, when the profile asked.
+    reason: Option<crate::browser::ImportOffer>,
     phase: Phase,
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -447,9 +535,21 @@ impl Cagents {
         match action {
             Action::Open => {
                 if self.browser_import.busy() {
+                    self.acknowledge_browser_import_offer();
                     return Task::none();
                 }
-                self.browser_import.offered = true;
+                if let Some(reason) = self.browser_unavailable_reason() {
+                    self.status = Some(
+                        TransientNotice::error(reason.to_string())
+                            .with_key(NoticeKey::BrowserUnavailable),
+                    );
+                    return Task::none();
+                }
+                let had_offer = self.browser_import.offer.is_some();
+                self.browser_import.reason = self.browser_import.offer.take();
+                if had_offer {
+                    self.notify_browser_import_offered();
+                }
                 self.browser_import.phase = Phase::Intro;
                 self.browser_import.confirm_cancel = false;
                 self.browser_import.errors.clear();
@@ -712,6 +812,7 @@ impl Cagents {
             Action::Finished(generation, result)
                 if generation == self.browser_import.generation =>
             {
+                self.acknowledge_browser_import_offer();
                 self.browser_import.confirm_cancel = false;
                 self.browser_import.phase = Phase::Finished(match result {
                     Ok(report) => summary(Summary {
@@ -737,6 +838,13 @@ impl Cagents {
             Action::ConfirmCancel => {
                 self.browser_import.cancel.store(true, Ordering::Relaxed);
                 self.browser_import.confirm_cancel = false;
+                if let Some(CardRuntime::Browser(browser)) = self
+                    .cards
+                    .values()
+                    .find(|card| matches!(card, CardRuntime::Browser(_)))
+                {
+                    let _ = browser.handle.cancel_import();
+                }
             }
             _ => {}
         }
@@ -751,13 +859,25 @@ impl Cagents {
     // Match the owners drawn above this surface in App::dialog. Captured
     // Escape from its focused filter still belongs to this visible dialog.
     pub(super) fn browser_import_on_top(&self) -> bool {
-        self.browser_import.open()
-            && !self.automation_approval_open()
-            && self.transient_work_close.is_none()
-            && !self.automation_ui.draft_dialog_open()
-            && !self.device_ui.open
-            && self.chat_ui.image_dialog.is_none()
-            && self.terminal_paste.is_none()
+        self.top_modal() == Some(super::overlay_stack::ModalLayer::BrowserImport)
+    }
+
+    fn notify_browser_import_offered(&self) {
+        if let Some(CardRuntime::Browser(browser)) = self
+            .cards
+            .values()
+            .find(|card| matches!(card, CardRuntime::Browser(_)))
+        {
+            // The profile asks again at the next launch if this
+            // doesn't reach it.
+            let _ = browser.handle.import_offered();
+        }
+    }
+
+    fn acknowledge_browser_import_offer(&mut self) {
+        if self.browser_import.offer.take().is_some() {
+            self.notify_browser_import_offered();
+        }
     }
 
     pub(super) fn browser_import_dialog(&self) -> Option<Element<'_, Message>> {
@@ -794,8 +914,11 @@ impl Cagents {
         } else {
             match &state.phase {
                 Phase::Intro => {
+                    if state.reason == Some(crate::browser::ImportOffer::KeyringLost) {
+                        content.push(notice_body("Your desktop keyring isn't available, so the in-app browser can't read the logins it saved with it. They may return once the keyring is back. Until then, you can still import from Firefox-based browsers or Chromium profiles that don't use this keyring; Chromium profiles encrypted with the same keyring can't be read until it returns."));
+                    }
                     content.push(notice_body("Read cookie databases from browser profiles on this machine? This covers Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and Firefox, LibreWolf, Floorp, Waterfox and Zen. You choose the sites before importing. Chromium-based browsers may ask to unlock your desktop keyring."));
-                    content.push(notice_body("Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins apply to all in-app tabs for this app session; some sites may still require signing in."));
+                    content.push(notice_body("Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins are saved in the in-app browser for your tabs, not agents' pages; some sites may still require signing in."));
                     widget::row::with_children(vec![
                         button("Skip", Action::Cancel),
                         button("Scan local profiles", Action::Consent),

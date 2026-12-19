@@ -2,52 +2,101 @@
 # Invoked from the isolated Ubuntu release entrypoint, in /source.
 set -euo pipefail
 
-# Jammy's dpkg-deb sizes its XZ pool from CPU affinity and can otherwise
-# use the same cores and memory as the Cargo stage it overlaps.
-archive_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, ranges, /[-,]/); print ranges[1]; exit }' /proc/self/status)
-if [[ ! $archive_cpu =~ ^[0-9]+$ ]]; then
-    printf '%s\n' 'package-release-linux: cannot determine the archive worker CPU' >&2
+fail() {
+    printf 'package-release-linux: %s\n' "$*" >&2
     exit 1
+}
+
+BUILD_SHARD=
+SHARD_OUTPUT=
+ASSEMBLE_SHARDS=
+while (($#)); do
+    case $1 in
+        --build-shard|--output|--assemble-shards)
+            (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
+            case $1 in
+                --build-shard) BUILD_SHARD=$2 ;;
+                --output) SHARD_OUTPUT=$2 ;;
+                --assemble-shards) ASSEMBLE_SHARDS=$2 ;;
+            esac
+            shift 2
+            ;;
+        *) fail "unknown argument: $1" ;;
+    esac
+done
+if [[ -n $BUILD_SHARD && -n $ASSEMBLE_SHARDS ]]; then
+    fail '--build-shard and --assemble-shards are mutually exclusive'
+fi
+if [[ -n $BUILD_SHARD ]]; then
+    [[ -n $SHARD_OUTPUT && -d $SHARD_OUTPUT ]] || fail '--build-shard requires an existing --output directory'
+    case $BUILD_SHARD in
+        full-ui)
+            scripts/package-linux.sh --variant full --stage "$SHARD_OUTPUT/full-ui" --only cagents-ui
+            ;;
+        core)
+            scripts/package-linux.sh --variant full --stage "$SHARD_OUTPUT/full-core" \
+                --only cagents,cagentsd,cagents-dictate
+            ;;
+        editor)
+            # The CEF browser host is small; it builds beside the editor.
+            scripts/package-linux.sh --variant full --stage "$SHARD_OUTPUT/editor" --only ceditor,cagents-browser
+            ;;
+        *) fail "unknown build shard: $BUILD_SHARD" ;;
+    esac
+    exit 0
+fi
+if [[ -n $SHARD_OUTPUT ]]; then
+    fail '--output requires --build-shard'
 fi
 
 staging=$(mktemp -d)
-worker=
 cleanup() {
-    if [[ -n $worker ]]; then
-        # Stop the whole package worker, including any running compressor.
-        # A worker whose setsid has yet to run still has its parent's group.
-        kill -TERM -- "-$worker" 2>/dev/null || kill -TERM "$worker" 2>/dev/null || :
-        wait "$worker" || :
-    fi
     rm -rf -- "$staging"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-package_variant() {
-    setsid -- taskset -c "$archive_cpu" scripts/package-linux.sh --variant "$1" --package-stage "$staging/$1" &
-    worker=$!
+read_uint() {
+    local value
+    [[ -f $1 ]] || fail "missing shard metric: $1"
+    value=$(cat -- "$1")
+    [[ $value =~ ^[0-9]+$ ]] || fail "invalid shard metric in $1: $value"
+    printf '%s' "$value"
 }
 
-finish_package() {
-    local status=0
-    wait "$worker" || status=$?
-    worker=
-    return "$status"
-}
+if [[ -n $ASSEMBLE_SHARDS ]]; then
+    [[ -d $ASSEMBLE_SHARDS ]] || fail "missing shards directory: $ASSEMBLE_SHARDS"
+    mkdir -- "$staging/full" "$staging/ceditor"
+    # Artifact downloads may not preserve POSIX execute bits; install each
+    # staged binary explicitly as mode 0755 before packaging and verification.
+    install -m 0755 -- "$ASSEMBLE_SHARDS/full-core/cagents" "$staging/full/cagents"
+    install -m 0755 -- "$ASSEMBLE_SHARDS/full-core/cagentsd" "$staging/full/cagentsd"
+    install -m 0755 -- "$ASSEMBLE_SHARDS/full-core/cagents-dictate" "$staging/full/cagents-dictate"
+    install -m 0755 -- "$ASSEMBLE_SHARDS/full-ui/cagents-ui" "$staging/full/cagents-ui"
+    install -m 0755 -- "$ASSEMBLE_SHARDS/editor/ceditor" "$staging/full/ceditor"
+    install -m 0755 -- "$ASSEMBLE_SHARDS/editor/cagents-browser" "$staging/full/cagents-browser"
 
-# Cargo builds stay serial and their executable paths can be overwritten by
-# the next feature set. Each stage fixes the bytes its package worker reads.
-# Overlap full packaging with the browserless build.
-scripts/package-linux.sh --variant full --stage "$staging/full"
-package_variant full
-scripts/package-linux.sh --variant browserless --stage "$staging/browserless" \
-    --reuse-dictate "$staging/full/cagents-dictate"
-finish_package
-scripts/package-linux.sh --variant browserless --package-stage "$staging/browserless"
-# The standalone archive shares the full editor and the browserless companions.
-mkdir -- "$staging/ceditor"
-ln -- "$staging/full/ceditor" "$staging/browserless/cagents" "$staging/browserless/cagentsd" "$staging/ceditor/"
+    full_ui_s=$(read_uint "$ASSEMBLE_SHARDS/full-ui/build-seconds")
+    full_core_s=$(read_uint "$ASSEMBLE_SHARDS/full-core/build-seconds")
+    editor_s=$(read_uint "$ASSEMBLE_SHARDS/editor/editor-build-seconds")
+    browser_s=$(read_uint "$ASSEMBLE_SHARDS/editor/browser-build-seconds")
+    full_ids=$(read_uint "$ASSEMBLE_SHARDS/full-ui/resolved-package-ids")
+    printf '%s\n' "$((full_ui_s + full_core_s + editor_s + browser_s))" > "$staging/full/build-seconds"
+    printf '%s\n' "$editor_s" > "$staging/full/editor-build-seconds"
+    printf '%s\n' "$browser_s" > "$staging/full/browser-build-seconds"
+    # Nothing compiled here linked CEF; prepare the pinned distribution the
+    # host shard linked, which the packager verifies file by file.
+    scripts/cef-dist ensure > /dev/null
+    printf '%s\n' "$full_ids" > "$staging/full/resolved-package-ids"
+
+    scripts/package-linux.sh --variant full --package-stage "$staging/full"
+else
+    scripts/package-linux.sh --variant full --stage "$staging/full"
+    scripts/package-linux.sh --variant full --package-stage "$staging/full"
+fi
+# The standalone archive shares the staged editor and companion binaries.
+mkdir -p -- "$staging/ceditor"
+ln -- "$staging/full/ceditor" "$staging/full/cagents" "$staging/full/cagentsd" "$staging/ceditor/"
 standalone_started=$SECONDS
 scripts/package-ceditor-linux.sh --package-stage "$staging/ceditor"
 printf 'Standalone ceditor packaging took %s seconds\n' "$((SECONDS - standalone_started))"

@@ -1,9 +1,11 @@
 use super::{FIELDS_HELP, PathBuf};
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct SessionsArgs {
-    /// List sessions in every project, including the Permission reviewer.
-    #[arg(long, conflicts_with_all = ["project", "channel"])]
+    /// List sessions in every open project, including those of automations
+    /// that answer permission prompts, which other listings leave out. With
+    /// --channel, list that channel's including them.
+    #[arg(long, conflicts_with = "project")]
     pub all: bool,
     /// List sessions in the open project with this name, or containing
     /// this path.
@@ -17,6 +19,29 @@ pub struct SessionsArgs {
     /// 0 for all of them. [default: 20; with --json or --fields, all]
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+    /// Show parent-to-child session lineages as a tree.
+    #[arg(long, conflicts_with_all = ["rollup", "fields"])]
+    pub tree: bool,
+    /// Show per-project and per-worktree session and context usage rollups.
+    #[arg(long, conflicts_with_all = ["tree", "fields", "limit"])]
+    pub rollup: bool,
+    /// Show only sessions for this provider (e.g., claude, codex, agy, muse, omp).
+    #[arg(long, value_parser = super::agents::parse_provider)]
+    pub provider: Option<crate::agent::Provider>,
+    /// Show only live sessions that need attention (pending approval or question,
+    /// failed, rate-limited, or running an agent that is waiting or failed).
+    #[arg(long)]
+    pub attention: bool,
+    /// Re-run the listing every N seconds and refresh when it changes
+    /// (defaults to 2 seconds when no interval is given).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        default_missing_value = "2",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub watch: Option<u64>,
     #[command(flatten)]
     pub fields: FieldsArgs,
 }

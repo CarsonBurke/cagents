@@ -33,3 +33,10 @@ its toplevel receives while it is open, as a grabbing popup does, without an
 popups set it to false (`vendor/libcosmic/PATCH.md`). `popup::Action::TakeKeyboard` starts
 the same routing for a popup that was created without it, once the
 application has moved the focus its content needs into it.
+
+## Isolated named-state restoration (#8080)
+
+`user_interface::restore_cached_named_states` delegates to
+`iced_core::widget::Tree::restore_cached_named_states`, which stops before the
+children of nodes marked `Tree::isolated_named`. See
+`vendor/iced-core/README.cagents.md`.

@@ -912,6 +912,10 @@ def record(root: Path, out: Path, windows: Path | None, *, desktop: bool = True)
     queued = root / "queued-work.json"
     if queued.exists():
         snapshot["queued_work"] = read_json(queued)
+    # What the built-in Permission reviewer may close (rehearse_update_reviewer.py).
+    reviewer = root / "permission-reviewer.json"
+    if reviewer.exists():
+        snapshot["permission_reviewer"] = read_json(reviewer)
     events = root / "logs/codex-provider.jsonl"
     if events.exists():
         snapshot["fixture_events"] = [json.loads(line) for line in events.read_text().splitlines() if line]
@@ -1322,6 +1326,17 @@ def queued_runs(snapshot: dict) -> dict[str, set[str]]:
     return {work["agent_id"]: runs} if work.get("agent_id") and runs else {}
 
 
+RETIRED = "legacy Permission reviewer closed by its built-in automation"
+
+
+def legacy_reviewer(before: dict) -> dict[str, set[str]]:
+    """The agents, conversations and channels of the Permission reviewer from
+    before it was an automation, which its built-in closes on NEW."""
+    reviewers = (before.get("permission_reviewer") or {}).get("reviewers") or []
+    return {name: {row[field] for row in reviewers if isinstance(row, dict) and row.get(field)}
+            for name, field in (("agents", "agent"), ("sessions", "session"), ("channels", "channel"))}
+
+
 def compare(before: dict, after: dict) -> list[dict]:
     changes = []
     taken = queued_runs(after)
@@ -1330,6 +1345,7 @@ def compare(before: dict, after: dict) -> list[dict]:
                    "before was recorded without a desktop and after with one")
         changes.append({"kind": "evidence", "id": "desktop", "change": message, "regression": True})
     paused_chats, paused_terminals = verified_pauses(before, after)
+    retired = legacy_reviewer(before)
     changes.extend(paused_codex_reattachments(before, after, paused_chats))
     for side, snapshot in (("before", before), ("after", after)):
         for error in snapshot["errors"]:
@@ -1346,10 +1362,15 @@ def compare(before: dict, after: dict) -> list[dict]:
                             and chat.get("proof") == before.get("serving"))
             paused = ((name == "sessions" and original.get("id") in paused_chats)
                       or (name == "terminals" and key in paused_terminals))
+            # rehearse_update_reviewer.verify requires each of these closed.
+            closed_reviewer = ((name == "agents" and key in retired["agents"])
+                               or (name == "sessions" and original.get("id") in retired["sessions"])
+                               or (name == "channels" and key in retired["channels"]))
             if key not in right:
                 changes.append({"kind": name, "id": key,
                                 "change": "verified paused by update" if paused else "disappeared",
-                                "regression": not paused})
+                                "regression": not (paused or closed_reviewer),
+                                **({"disposition": RETIRED} if closed_reviewer else {})})
                 continue
             if (name == "panes" and original.get("session_id") in paused_chats
                     and original.get("content") != right[key].get("content")):
@@ -1380,7 +1401,8 @@ def compare(before: dict, after: dict) -> list[dict]:
                     took_queued = name == "agents" and field == "run" and b.get(field) in taken.get(key, set())
                     changes.append({"kind": name, "id": key, "change": field,
                                     "before": a.get(field), "after": b.get(field),
-                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted or took_queued),
+                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted or took_queued or closed_reviewer),
+                                    **({"disposition": RETIRED} if closed_reviewer else {}),
                                     **({"disposition": "queued work the agent took"} if took_queued else {}),
                                     **({"disposition": "confirmed requested interruption"} if interrupted else {}),
                                     **({"disposition": "verified console relaunch"} if relaunched_console else {}),

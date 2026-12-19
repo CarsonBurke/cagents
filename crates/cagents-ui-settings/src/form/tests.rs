@@ -48,6 +48,81 @@ fn account_usage_display_edits_apply_to_settings_and_draft() {
 }
 
 #[test]
+fn terminal_minimum_contrast_edits_apply_to_settings_and_draft() {
+    let settings = AppSettings::default();
+    let field = SettingsField::TerminalMinimumContrast;
+    assert_eq!(field.category(), SettingsCategory::Terminal);
+    assert_eq!(
+        settings_update(&settings, field, "standard"),
+        SettingsDecision::Unchanged
+    );
+    let SettingsDecision::Persist(off) = settings_update(&settings, field, "off") else {
+        panic!("choosing Off must request persistence");
+    };
+    assert_eq!(
+        off.terminal_minimum_contrast,
+        terminal::TerminalMinimumContrast::Off
+    );
+    let SettingsDecision::Persist(high) = settings_update(&off, field, "high") else {
+        panic!("choosing 4.5:1 must request persistence");
+    };
+    assert_eq!(
+        high.terminal_minimum_contrast,
+        terminal::TerminalMinimumContrast::High
+    );
+    let mut draft = SettingsDraft::from_settings(&settings);
+    draft.set(field, "high".into());
+    assert_eq!(draft, SettingsDraft::from_settings(&high));
+    assert!(matches!(
+        settings_update(&high, field, "bogus"),
+        SettingsDecision::Invalid(_)
+    ));
+}
+
+#[test]
+fn composer_status_bar_edits_and_reset_apply_to_settings_and_draft() {
+    let settings = AppSettings::default();
+    let mut current = settings.clone();
+    let mut draft = SettingsDraft::from_settings(&settings);
+
+    for item in settings::ComposerStatusBarItem::ALL {
+        let field = SettingsField::ComposerStatusBar(item);
+        assert_eq!(field.category(), SettingsCategory::NativeChat);
+        let initial = item.default_shown();
+        assert_eq!(
+            settings_update(&current, field, &initial.to_string()),
+            SettingsDecision::Unchanged
+        );
+        let toggled = !initial;
+        let SettingsDecision::Persist(updated) =
+            settings_update(&current, field, &toggled.to_string())
+        else {
+            panic!("toggling {item:?} must request persistence");
+        };
+        assert_eq!(updated.composer_status_bar.shows(item), toggled);
+        draft.set(field, toggled.to_string());
+        assert_eq!(draft, SettingsDraft::from_settings(&updated));
+        current = updated;
+    }
+
+    let SettingsDecision::Persist(reset) =
+        settings_update(&current, SettingsField::ResetComposerStatusBar, "")
+    else {
+        panic!("resetting customized status bar must request persistence");
+    };
+    assert_eq!(
+        reset.composer_status_bar,
+        settings::ComposerStatusBar::default()
+    );
+    draft.set(SettingsField::ResetComposerStatusBar, String::new());
+    assert_eq!(draft, SettingsDraft::from_settings(&reset));
+    assert_eq!(
+        settings_update(&reset, SettingsField::ResetComposerStatusBar, ""),
+        SettingsDecision::Unchanged
+    );
+}
+
+#[test]
 fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
     let settings = AppSettings::default();
     for field in [

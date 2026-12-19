@@ -1,0 +1,4666 @@
+#[test]
+fn azerty_shortcut_symbols_round_trip_through_labels_and_search() {
+    for (input, canonical, cap) in [
+        ('Ù', 'ù', "Ù"),
+        ('é', 'é', "É"),
+        ('§', '§', "§"),
+        ('°', '°', "°"),
+        ('£', '£', "£"),
+        ('µ', 'µ', "µ"),
+    ] {
+        let input = format!("Ctrl+Shift+{input}");
+        let binding = parse_shortcut(&input).unwrap();
+        assert_eq!(binding.key, ShortcutKey::Character(canonical));
+        let label = ShownChord::from(binding).label(ShortcutPlatform::Linux);
+        assert_eq!(label, format!("Ctrl+Shift+{cap}"));
+        assert_eq!(parse_shortcut(&label), Ok(binding));
+        assert!(shortcut_search_keywords(&input).ends_with(cap));
+    }
+}
+
+#[test]
+fn language_server_initialization_options_round_trip_and_are_bounded() {
+    let mut settings = AppSettings::default();
+    let options = serde_json::json!({
+        "checkOnSave": false,
+        "cargo": {"extraArgs": ["--locked", "--offline"]}
+    });
+    settings.language_servers[0].initialization_options = Some(options.clone());
+    let text = toml::to_string(&settings).unwrap();
+    let decoded: AppSettings = toml::from_str(&text).unwrap();
+    assert_eq!(
+        decoded.language_servers[0].initialization_options,
+        Some(options)
+    );
+    assert!(decoded.validate().is_ok());
+    settings.language_servers[0].initialization_options =
+        Some(serde_json::json!({"oversized": "x".repeat(1024 * 1024)}));
+    assert!(settings.validate().is_err());
+}
+
+#[test]
+fn lsp_lifecycle_settings_reject_unbounded_or_zero_values() {
+    for cap in [0, 65, usize::MAX] {
+        let settings = AppSettings {
+            lsp_max_sessions: cap,
+            ..AppSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+    for timeout in [0, 604801, u64::MAX] {
+        let settings = AppSettings {
+            lsp_idle_timeout_seconds: timeout,
+            ..AppSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+}
+
+#[test]
+fn editor_find_options_round_trip_with_disabled_language_servers() {
+    let settings = AppSettings {
+        language_servers: Vec::new(),
+        editor_find_options: EditorFindOptions {
+            case_sensitive: true,
+            regex: true,
+            whole_word: true,
+        },
+        editor_replace_preserve_case: true,
+        ..AppSettings::default()
+    };
+    let serialized = toml::to_string(&settings).unwrap();
+    let restored: AppSettings = toml::from_str(&serialized).unwrap();
+    assert!(restored.language_servers.is_empty());
+    assert_eq!(restored.editor_find_options, settings.editor_find_options);
+    assert!(restored.editor_replace_preserve_case);
+}
+
+#[test]
+fn account_usage_display_defaults_to_left_and_round_trips_both_choices() {
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.account_usage_display, AccountUsageDisplay::Left);
+    let mut legacy = toml::Value::try_from(&defaults).unwrap();
+    legacy
+        .as_table_mut()
+        .unwrap()
+        .remove("account_usage_display");
+    let legacy: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(legacy.account_usage_display, AccountUsageDisplay::Left);
+
+    for display in AccountUsageDisplay::ALL {
+        let settings = AppSettings {
+            account_usage_display: display,
+            ..defaults.clone()
+        };
+        let encoded = toml::to_string(&settings).unwrap();
+        assert!(encoded.contains(&format!("account_usage_display = {:?}", display.key())));
+        let restored: AppSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(restored.account_usage_display, display);
+    }
+}
+
+#[test]
+fn account_usage_display_survives_another_windows_unrelated_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+    let mut first = base.clone();
+    first.account_usage_display = AccountUsageDisplay::Used;
+    save_merged(&path, &base, &first).unwrap();
+    let mut second = base.clone();
+    second.terminal_font_size = 18.0;
+    save_merged(&path, &base, &second).unwrap();
+    save_merged(&path, &base, &base).unwrap();
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.account_usage_display, AccountUsageDisplay::Used);
+    assert_eq!(restored.terminal_font_size, 18.0);
+}
+
+#[test]
+fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_round_trips() {
+    let defaults = AppSettings::default();
+    assert!(!defaults.composer_status_bar.branch);
+    assert!(defaults.composer_status_bar.account);
+    assert!(defaults.composer_status_bar.model);
+    assert!(defaults.composer_status_bar.permissions);
+    assert!(defaults.composer_status_bar.context);
+    assert!(!defaults.composer_status_bar.cost);
+    assert!(!defaults.composer_status_bar.schedule);
+    for item in ComposerStatusBarItem::ALL {
+        assert_eq!(
+            defaults.composer_status_bar.shows(item),
+            item.default_shown(),
+            "{item:?}"
+        );
+    }
+
+    // Absent table in older settings files falls back to defaults.
+    let mut legacy = toml::Value::try_from(&defaults).unwrap();
+    legacy.as_table_mut().unwrap().remove("composer_status_bar");
+    let legacy: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(legacy.composer_status_bar, ComposerStatusBar::default());
+
+    // Partial table preserves unspecified defaults.
+    let mut partial_value = toml::Value::try_from(&defaults).unwrap();
+    let mut partial_table = toml::map::Map::new();
+    partial_table.insert("cost".into(), toml::Value::Boolean(true));
+    partial_value.as_table_mut().unwrap().insert(
+        "composer_status_bar".into(),
+        toml::Value::Table(partial_table),
+    );
+    let partial: AppSettings = partial_value.try_into().unwrap();
+    assert!(!partial.composer_status_bar.branch);
+    assert!(partial.composer_status_bar.account);
+    assert!(partial.composer_status_bar.model);
+    assert!(partial.composer_status_bar.permissions);
+    assert!(partial.composer_status_bar.context);
+    assert!(partial.composer_status_bar.cost);
+    assert!(!partial.composer_status_bar.schedule);
+
+    // Every item toggles and round-trips through TOML.
+    let mut custom = defaults.clone();
+    for item in ComposerStatusBarItem::ALL {
+        custom.composer_status_bar.set(item, !item.default_shown());
+    }
+    let encoded = toml::to_string(&custom).unwrap();
+    let restored: AppSettings = toml::from_str(&encoded).unwrap();
+    assert_eq!(restored.composer_status_bar, custom.composer_status_bar);
+
+    // Survives another window's unrelated merged save.
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &defaults).unwrap();
+    let mut first = defaults.clone();
+    first.composer_status_bar.branch = true;
+    first.composer_status_bar.cost = true;
+    first.composer_status_bar.schedule = true;
+    save_merged(&path, &defaults, &first).unwrap();
+    let mut second = defaults.clone();
+    second.terminal_font_size = 18.0;
+    save_merged(&path, &defaults, &second).unwrap();
+    let merged = load(&path).unwrap();
+    assert!(merged.composer_status_bar.branch);
+    assert!(merged.composer_status_bar.cost);
+    assert!(merged.composer_status_bar.schedule);
+    assert_eq!(merged.terminal_font_size, 18.0);
+}
+
+#[test]
+fn usage_preview_selection_round_trips_without_changing_legacy_defaults() {
+    let mut previous_schema = toml::Value::try_from(AppSettings::default()).unwrap();
+    previous_schema
+        .as_table_mut()
+        .unwrap()
+        .remove("usage_preview_rows");
+    let legacy: AppSettings = previous_schema.try_into().unwrap();
+    assert!(legacy.usage_preview_rows.is_empty());
+    let mut settings = AppSettings::default();
+    settings.usage_preview_rows.insert(
+        "claude".into(),
+        vec![
+            "window:five_hour".into(),
+            "window:seven_day".into(),
+            "window:seven_day_fable".into(),
+        ],
+    );
+    settings
+        .usage_preview_rows
+        .insert("codex".into(), Vec::new());
+    let decoded: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(decoded.usage_preview_rows, settings.usage_preview_rows);
+}
+
+/// Settings saved before Claude's live Fable window was renamed hold
+/// its retired key; loading them keeps that window in the status bar.
+#[test]
+fn loading_renames_retired_claude_preview_rows() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Value::try_from(AppSettings::default()).unwrap();
+    document.as_table_mut().unwrap().insert(
+        "usage_preview_rows".into(),
+        toml::toml! {
+            claude = [
+                "window:weekly_overage",
+                "window:session",
+                "window:weekly_scoped:Fable 5.1",
+                "credits",
+            ]
+            codex = ["window:weekly_overage"]
+        }
+        .into(),
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&path)
+        .unwrap()
+        .write_all(toml::to_string(&document).unwrap().as_bytes())
+        .unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.usage_preview_rows["claude"],
+        ["window:weekly_scoped:Fable", "window:session", "credits"]
+    );
+    // Another provider's keys are its own.
+    assert_eq!(
+        loaded.usage_preview_rows["codex"],
+        ["window:weekly_overage"]
+    );
+    save(&path, &loaded).unwrap();
+    assert_eq!(
+        load(&path).unwrap().usage_preview_rows,
+        loaded.usage_preview_rows
+    );
+}
+
+#[test]
+fn automatic_worktree_cleanup_is_opt_in_for_old_and_new_settings() {
+    let defaults = super::AppSettings::default();
+    assert!(!defaults.auto_delete_merged_worktrees);
+    let mut table = toml::Value::try_from(defaults).unwrap();
+    table
+        .as_table_mut()
+        .unwrap()
+        .remove("auto_delete_merged_worktrees");
+    let legacy: super::AppSettings = table.try_into().unwrap();
+    assert!(!legacy.auto_delete_merged_worktrees);
+    let mut enabled = legacy;
+    enabled.auto_delete_merged_worktrees = true;
+    let saved = toml::to_string(&enabled).unwrap();
+    let restored: super::AppSettings = toml::from_str(&saved).unwrap();
+    assert!(restored.auto_delete_merged_worktrees);
+}
+
+#[test]
+fn editor_font_inherits_terminal_until_overridden() {
+    let mut settings = super::AppSettings {
+        terminal_font_family: "Test Mono".into(),
+        terminal_font_size: 19.0,
+        ..super::AppSettings::default()
+    };
+    assert_eq!(settings.editor_font_family(), "Test Mono");
+    assert_eq!(settings.editor_font_size(), 19.0);
+    settings.editor_font_family = Some("Editor Mono".into());
+    settings.editor_font_size = Some(16.0);
+    assert_eq!(settings.editor_font_family(), "Editor Mono");
+    assert_eq!(settings.editor_font_size(), 16.0);
+    assert!(settings.confirm_multiline_paste);
+    assert_eq!(
+        settings.terminal_theme,
+        crate::terminal::TerminalTheme::Auto
+    );
+    assert!(settings.validate().is_ok());
+}
+use super::*;
+
+#[test]
+fn native_chat_preferences_default_and_round_trip() {
+    let mut table = toml::Value::try_from(AppSettings::default())
+        .unwrap()
+        .as_table()
+        .unwrap()
+        .clone();
+    for key in [
+        "chat_expand_tool_groups",
+        "chat_content_fraction",
+        "panes_side_by_side",
+    ] {
+        table.remove(key);
+    }
+    let legacy: AppSettings = toml::Value::Table(table).try_into().unwrap();
+    assert!(!legacy.chat_expand_tool_groups);
+    assert_eq!(legacy.chat_content_fraction, 0.5);
+    assert_eq!(legacy.panes_side_by_side, DEFAULT_PANES_SIDE_BY_SIDE);
+    let customized = AppSettings {
+        chat_expand_tool_groups: true,
+        chat_content_fraction: 0.75,
+        panes_side_by_side: 4,
+        ..legacy
+    };
+    let decoded: AppSettings = toml::from_str(&toml::to_string(&customized).unwrap()).unwrap();
+    assert_eq!(decoded, customized);
+    for invalid in [f32::NAN, 0.0, 1.1] {
+        assert!(
+            AppSettings {
+                chat_content_fraction: invalid,
+                ..customized.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for invalid in [0, 1, 9] {
+        assert!(
+            AppSettings {
+                panes_side_by_side: invalid,
+                ..customized.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let path = path_in(&directory);
+    let defaults = AppSettings::default();
+    let mut document = toml::Table::try_from(AppSettings {
+        default_column_fraction: 0.6,
+        ..defaults.clone()
+    })
+    .unwrap();
+    document.insert("chat_content_fraction".into(), 1.5.into());
+    document.insert("panes_side_by_side".into(), 12.into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(
+        loaded.settings.chat_content_fraction,
+        defaults.chat_content_fraction
+    );
+    assert_eq!(
+        loaded.settings.panes_side_by_side,
+        defaults.panes_side_by_side
+    );
+    assert_eq!(loaded.settings.default_column_fraction, 0.6);
+    let notes = loaded.set_aside().collect::<Vec<_>>();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for (key, reason) in [
+        (
+            "chat_content_fraction",
+            "chat_content_fraction must be between 0.25 and 1.0",
+        ),
+        (
+            "panes_side_by_side",
+            "panes_side_by_side must be between 2 and 8",
+        ),
+    ] {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("“{key}”")) && note.contains(reason)),
+            "{notes:?}"
+        );
+    }
+}
+
+/// Earlier builds kept one width for new terminals and browsers and
+/// another for new native panes. Every new pane now takes the one width:
+/// a native width the person chose wins, since native panes are the ones
+/// they open most, and the retired key leaves the file.
+#[test]
+fn the_native_pane_width_folds_into_the_one_new_pane_width() {
+    let load_with = |column: f64, native: Option<toml::Value>| {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("default_column_fraction".into(), column.into());
+        if let Some(native) = native {
+            document.insert("default_native_pane_fraction".into(), native);
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0);
+        save(&path, &loaded.settings).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains("default_native_pane_fraction"),
+            "{written}"
+        );
+        assert_eq!(load(&path).unwrap(), loaded.settings);
+        loaded.settings.default_column_fraction
+    };
+
+    assert_eq!(load_with(0.7, None), 0.7);
+    assert_eq!(load_with(0.7, Some(0.5.into())), 0.7, "the default yields");
+    assert_eq!(load_with(0.5, Some(0.65.into())), 0.65);
+    assert_eq!(
+        load_with(0.7, Some(0.4.into())),
+        0.4,
+        "a chosen native width wins"
+    );
+    assert_eq!(load_with(0.5, Some(1.into())), 1.0);
+    assert_eq!(load_with(0.7, Some(1.5.into())), 0.7, "never a valid width");
+    assert_eq!(load_with(0.7, Some("wide".into())), 0.7);
+}
+
+#[test]
+fn notification_preferences_default_for_existing_files_and_roundtrip() {
+    let mut settings = AppSettings::default();
+    let mut old: toml::Table = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    old.remove("notifications");
+    let restored: AppSettings = toml::from_str(&toml::to_string(&old).unwrap()).unwrap();
+    assert_eq!(
+        restored.notifications,
+        crate::notifications::Preferences::default()
+    );
+    settings.notifications.enabled = false;
+    settings.notifications.while_focused = true;
+    let restored: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(restored.notifications, settings.notifications);
+}
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn path_in(directory: &tempfile::TempDir) -> PathBuf {
+    directory.path().join("settings.toml")
+}
+
+#[test]
+fn default_panes_are_independent_and_roundtrip_with_stable_keys() {
+    for worktree in DefaultPane::ALL {
+        for channel in DefaultPane::ALL {
+            let settings = AppSettings {
+                default_worktree_pane: worktree,
+                default_channel_pane: channel,
+                ..AppSettings::default()
+            };
+            let written = toml::to_string(&settings).unwrap();
+            assert!(written.contains(&format!("default_worktree_pane = \"{}\"", worktree.key())));
+            assert!(written.contains(&format!("default_channel_pane = \"{}\"", channel.key())));
+            assert_eq!(toml::from_str::<AppSettings>(&written).unwrap(), settings);
+            assert_eq!(DefaultPane::from_key(worktree.key()), Some(worktree));
+        }
+    }
+}
+
+#[test]
+fn settings_without_default_panes_open_native_chat_in_both_contexts() {
+    let mut previous = toml::Value::try_from(AppSettings::default()).unwrap();
+    let table = previous.as_table_mut().unwrap();
+    table.remove("default_worktree_pane");
+    table.remove("default_channel_pane");
+    let restored: AppSettings = previous.try_into().unwrap();
+    assert_eq!(restored.default_worktree_pane, DefaultPane::NativeChat);
+    assert_eq!(restored.default_channel_pane, DefaultPane::NativeChat);
+}
+
+#[test]
+fn app_themes_roundtrip_without_changing_editor_or_terminal_palettes() {
+    for app_theme in AppTheme::ALL {
+        let settings = AppSettings {
+            app_theme,
+            ..AppSettings::default()
+        };
+        let restored: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
+        assert_eq!(AppTheme::from_key(app_theme.key()), Some(app_theme));
+    }
+}
+
+#[test]
+fn terminals_following_the_app_theme_take_a_named_themes_palette() {
+    use crate::terminal::{PaneColors, TerminalTheme, ThemeColor};
+    let named = [
+        (AppTheme::CatppuccinMocha, TerminalTheme::CatppuccinMocha),
+        (AppTheme::CatppuccinLatte, TerminalTheme::CatppuccinLatte),
+        (AppTheme::Dracula, TerminalTheme::Dracula),
+        (AppTheme::Nord, TerminalTheme::Nord),
+        (AppTheme::TokyoNight, TerminalTheme::TokyoNight),
+        (AppTheme::GruvboxDark, TerminalTheme::GruvboxDark),
+        (AppTheme::SolarizedLight, TerminalTheme::SolarizedLight),
+    ];
+    for app_theme in AppTheme::ALL {
+        let expected = named
+            .iter()
+            .find(|(named, _)| *named == app_theme)
+            .map(|(_, terminal)| *terminal);
+        assert_eq!(app_theme.terminal_theme(), expected, "{app_theme:?}");
+    }
+
+    let settings = |app_theme, terminal_theme| AppSettings {
+        app_theme,
+        terminal_theme,
+        ..AppSettings::default()
+    };
+    let color = |hex: u32| ThemeColor::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+    let dark_pane = PaneColors {
+        background: color(0x1b1b1b),
+        foreground: color(0xe6e6e6),
+    };
+    let light_pane = PaneColors {
+        background: color(0xd7d7d7),
+        foreground: color(0x1b1b1b),
+    };
+    assert_eq!(AppSettings::default().terminal_theme, TerminalTheme::Auto);
+    for (app_theme, palette) in named {
+        let auto = settings(app_theme, TerminalTheme::Auto);
+        for pane in [dark_pane, light_pane] {
+            assert_eq!(
+                auto.effective_terminal_theme(|| pane),
+                palette,
+                "{app_theme:?}"
+            );
+        }
+    }
+    for app_theme in [AppTheme::System, AppTheme::Dark, AppTheme::Light] {
+        let auto = settings(app_theme, TerminalTheme::Auto);
+        for (pane, preset) in [
+            (dark_pane, TerminalTheme::Dark),
+            (light_pane, TerminalTheme::Light),
+        ] {
+            assert_eq!(
+                auto.effective_terminal_theme(|| pane),
+                TerminalTheme::Custom(preset.palette().on_pane(pane)),
+                "{app_theme:?}"
+            );
+        }
+    }
+
+    let custom = TerminalTheme::Custom(TerminalTheme::Nord.palette());
+    let chosen = TerminalTheme::PRESETS
+        .iter()
+        .map(|(theme, _, _)| *theme)
+        .filter(|theme| *theme != TerminalTheme::Auto)
+        .chain([custom]);
+    for terminal_theme in chosen {
+        for app_theme in AppTheme::ALL {
+            for pane in [dark_pane, light_pane] {
+                assert_eq!(
+                    settings(app_theme, terminal_theme).effective_terminal_theme(|| pane),
+                    terminal_theme,
+                    "{app_theme:?} with {terminal_theme:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn editor_syntax_themes_are_written_with_their_key_and_read_either_spelling() {
+    for &theme in EditorSyntaxTheme::ALL {
+        let settings = AppSettings {
+            editor_syntax_theme: theme,
+            ..AppSettings::default()
+        };
+        let written = toml::to_string(&settings).unwrap();
+        assert!(
+            written.contains(&format!("editor_syntax_theme = \"{}\"", theme.key())),
+            "{written}"
+        );
+        let restored: AppSettings = toml::from_str(&written).unwrap();
+        assert_eq!(restored.editor_syntax_theme, theme);
+    }
+    let earlier = toml::to_string(&AppSettings::default()).unwrap().replace(
+        "editor_syntax_theme = \"auto\"",
+        "editor_syntax_theme = \"inspired_git_hub\"",
+    );
+    let restored: AppSettings = toml::from_str(&earlier).unwrap();
+    assert_eq!(
+        restored.editor_syntax_theme,
+        EditorSyntaxTheme::InspiredGitHub
+    );
+}
+
+#[test]
+fn match_app_syntax_takes_a_named_app_themes_palette_and_choices_stay_as_chosen() {
+    let chosen = [
+        (EditorSyntaxTheme::SolarizedDark, SyntaxTheme::SolarizedDark),
+        (EditorSyntaxTheme::Mocha, SyntaxTheme::Mocha),
+        (EditorSyntaxTheme::Ocean, SyntaxTheme::Ocean),
+        (EditorSyntaxTheme::Eighties, SyntaxTheme::Eighties),
+        (
+            EditorSyntaxTheme::InspiredGitHub,
+            SyntaxTheme::InspiredGitHub,
+        ),
+    ];
+    assert_eq!(chosen.len() + 1, EditorSyntaxTheme::ALL.len());
+    for app_theme in AppTheme::ALL {
+        let settings = |editor_syntax_theme| AppSettings {
+            app_theme,
+            editor_syntax_theme,
+            ..AppSettings::default()
+        };
+        let auto = settings(EditorSyntaxTheme::Auto).syntax_theme();
+        match app_theme {
+            AppTheme::System | AppTheme::Dark | AppTheme::Light => {
+                assert_eq!(auto, SyntaxTheme::Auto, "{app_theme:?}");
+            }
+            named => {
+                assert!(named.terminal_theme().is_some(), "{named:?}");
+                assert_eq!(auto, SyntaxTheme::App(named));
+            }
+        }
+        for (setting, expected) in chosen {
+            assert_eq!(
+                settings(setting).syntax_theme(),
+                expected,
+                "{app_theme:?} {setting:?}"
+            );
+        }
+    }
+    assert_eq!(
+        SyntaxTheme::from(EditorSyntaxTheme::default()),
+        SyntaxTheme::default()
+    );
+}
+
+#[test]
+fn settings_lock_releases_despite_a_copied_descriptor() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let lock_path = path.with_extension("toml.lock");
+    let probe = || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        crate::instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
+    };
+    let lock = settings_lock(&path).unwrap();
+    // A fork that has not reached exec yet holds a copy of this
+    // description; closing the owner's file alone would leave the lock
+    // held by that copy until the child execs or exits.
+    let copied = lock.try_clone().unwrap();
+    assert!(probe().is_err(), "the held lock must refuse a probe");
+    drop(lock);
+    assert!(
+        probe().is_ok(),
+        "ending the scope must release the lock despite the copied descriptor"
+    );
+    drop(copied);
+}
+
+#[test]
+fn palette_recents_survive_save_and_old_settings_default_to_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut settings = AppSettings {
+        palette_recents: vec!["command:open_settings".into(), "pane:original".into()],
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    assert_eq!(
+        load(&path).unwrap().palette_recents,
+        settings.palette_recents
+    );
+    let mut legacy = toml::Value::try_from(&settings).unwrap();
+    legacy.as_table_mut().unwrap().remove("palette_recents");
+    let restored: AppSettings = legacy.try_into().unwrap();
+    assert!(restored.palette_recents.is_empty());
+    settings.palette_recents = vec![
+        String::new(),
+        "command:open_settings".into(),
+        "command:open_settings".into(),
+        "x".repeat(129),
+    ];
+    settings
+        .palette_recents
+        .extend((0..30).map(|i| format!("pane:{i}")));
+    let validated = settings.validate().unwrap();
+    assert_eq!(validated.palette_recents.len(), 24);
+    assert_eq!(validated.palette_recents[0], "command:open_settings");
+    assert_eq!(validated.palette_recents[1], "pane:0");
+}
+
+#[test]
+fn browser_preference_and_both_gestures_are_independent_and_persist() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for destination in [
+        LinkOpenDestination::SystemDefault,
+        LinkOpenDestination::IntegratedBrowser,
+    ] {
+        for system_gesture in [
+            LinkOpenGesture::ControlClick,
+            LinkOpenGesture::ControlShiftClick,
+        ] {
+            let settings = AppSettings {
+                link_open_destination: destination,
+                link_open_gesture: system_gesture,
+                ..AppSettings::default()
+            };
+            save(&path, &settings).unwrap();
+            let settings = load(&path).unwrap();
+            assert_eq!(settings.link_destination(None), destination);
+            assert_eq!(
+                settings.link_destination(Some(system_gesture)),
+                LinkOpenDestination::SystemDefault
+            );
+            let other = match system_gesture {
+                LinkOpenGesture::ControlClick => LinkOpenGesture::ControlShiftClick,
+                LinkOpenGesture::ControlShiftClick => LinkOpenGesture::ControlClick,
+            };
+            assert_eq!(
+                settings.link_destination(Some(other)),
+                LinkOpenDestination::IntegratedBrowser
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_terminal_palette_survives_preset_switches_and_file_edits() {
+    use crate::terminal::{TerminalTheme, ThemeColor};
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let palette = TerminalTheme::Dracula.palette();
+    let mut settings = AppSettings {
+        terminal_theme: TerminalTheme::Custom(palette),
+        ..AppSettings::default()
+    }
+    .validate()
+    .unwrap();
+    save(&path, &settings).unwrap();
+    settings = load(&path).unwrap();
+    assert_eq!(settings.custom_terminal_theme, Some(palette));
+    settings.terminal_theme = TerminalTheme::Nord;
+    save(&path, &settings).unwrap();
+    settings = load(&path).unwrap();
+    assert_eq!(settings.custom_terminal_theme, Some(palette));
+    settings.terminal_theme = TerminalTheme::Custom(settings.custom_terminal_theme.unwrap());
+    save(&path, &settings).unwrap();
+    let mut document: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    document["custom_terminal_theme"]["background"] = toml::Value::String("#112233".into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    let reloaded = load(&path).unwrap();
+    let mut edited = palette;
+    edited.background = ThemeColor(0x112233);
+    assert_eq!(reloaded.terminal_theme, TerminalTheme::Custom(edited));
+    assert_eq!(reloaded.custom_terminal_theme, Some(edited));
+}
+
+#[test]
+fn concurrent_windows_merge_unrelated_preferences_and_stale_close_is_inert() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        for (font, theme) in [(Some(19.0), None), (None, Some(AppTheme::Light))] {
+            let base = &base;
+            let path = &path;
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                let mut edited = base.clone();
+                if let Some(font) = font {
+                    edited.terminal_font_size = font;
+                }
+                if let Some(theme) = theme {
+                    edited.app_theme = theme;
+                }
+                barrier.wait();
+                save_merged(path, base, &edited).unwrap();
+            });
+        }
+    });
+    save_merged(&path, &base, &base).unwrap();
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.terminal_font_size, 19.0);
+    assert_eq!(restored.app_theme, AppTheme::Light);
+}
+
+#[test]
+fn a_stale_windows_shortcut_save_wins_the_chord_another_window_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+
+    let mut a = base.clone();
+    a.keyboard_shortcuts.command_palette = vec!["Ctrl+K".into()];
+    // An unrelated binding of A's must survive B winning the chord.
+    a.keyboard_shortcuts.cycle_pane_width = vec!["Alt+Shift+X".into()];
+    save_merged(&path, &base, &a).unwrap();
+
+    let mut b = base.clone();
+    b.keyboard_shortcuts.search_projects = vec!["Ctrl+K".into()];
+    save_merged(&path, &base, &b).unwrap();
+
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.keyboard_shortcuts.search_projects, ["Ctrl+K"]);
+    assert_eq!(
+        restored.keyboard_shortcuts.command_palette,
+        base.keyboard_shortcuts.command_palette
+    );
+    assert_eq!(
+        restored.keyboard_shortcuts.cycle_pane_width,
+        ["Alt+Shift+X"]
+    );
+}
+
+#[test]
+fn after_winning_a_chord_a_windows_unrelated_save_still_succeeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+
+    let mut a = base.clone();
+    a.keyboard_shortcuts.command_palette = vec!["Ctrl+K".into()];
+    save_merged(&path, &base, &a).unwrap();
+
+    let mut b = base.clone();
+    b.keyboard_shortcuts.search_projects = vec!["Ctrl+K".into()];
+    save_merged(&path, &base, &b).unwrap();
+    let won = load(&path).unwrap();
+
+    let mut b2 = b.clone();
+    b2.terminal_font_size = 19.0;
+    save_merged(&path, &b, &b2).unwrap();
+
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.terminal_font_size, 19.0);
+    assert_eq!(restored.keyboard_shortcuts, won.keyboard_shortcuts);
+    assert_eq!(restored.keyboard_shortcuts.search_projects, ["Ctrl+K"]);
+    assert_eq!(
+        restored.keyboard_shortcuts.command_palette,
+        base.keyboard_shortcuts.command_palette
+    );
+}
+
+#[test]
+fn a_conflict_inside_one_windows_own_table_is_still_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    let mut desired = base.clone();
+    desired.keyboard_shortcuts.command_palette = vec!["Ctrl+K".into()];
+    desired.keyboard_shortcuts.search_projects = vec!["Ctrl+K".into()];
+    assert!(matches!(
+        save_merged(&path, &base, &desired),
+        Err(SettingsError::InvalidShortcut(
+            "keyboard shortcuts must not conflict"
+        ))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn yielding_reaches_a_conflict_free_table_through_chained_conflicts() {
+    let preferred = KeyboardShortcuts::default();
+    let mut merged = preferred.clone();
+    merged.new_terminal = vec!["Ctrl+K".into()];
+    merged.new_channel = vec!["Ctrl+K".into()];
+    merged.clone_pane = preferred.new_channel.clone();
+
+    merged.yield_conflicts_to(&preferred);
+
+    assert!(merged.fault().is_none());
+    assert_eq!(merged.new_terminal, preferred.new_terminal);
+    assert_eq!(merged.new_channel, preferred.new_channel);
+    assert_eq!(merged.clone_pane, preferred.clone_pane);
+}
+
+#[test]
+fn unrelated_save_from_a_stale_window_keeps_another_windows_cleared_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let project = crate::model::ProjectId::new();
+    let other_project = crate::model::ProjectId::new();
+    let mut base = AppSettings {
+        editor_font_size: Some(18.0),
+        ..AppSettings::default()
+    };
+    base.sidebar_worktree_overrides
+        .insert(project, SidebarWorktrees::Expanded);
+    save(&path, &base).unwrap();
+
+    let mut cleared = base.clone();
+    cleared.editor_font_size = None;
+    cleared.sidebar_worktree_overrides.remove(&project);
+    save_merged(&path, &base, &cleared).unwrap();
+
+    let mut stale = base.clone();
+    stale.app_theme = AppTheme::Light;
+    stale
+        .sidebar_worktree_overrides
+        .insert(other_project, SidebarWorktrees::Hidden);
+    save_merged(&path, &base, &stale).unwrap();
+
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.editor_font_size, None);
+    assert!(!restored.sidebar_worktree_overrides.contains_key(&project));
+    assert_eq!(restored.app_theme, AppTheme::Light);
+    assert_eq!(
+        restored.sidebar_worktree_overrides.get(&other_project),
+        Some(&SidebarWorktrees::Hidden)
+    );
+}
+
+#[test]
+fn a_value_this_window_sets_replaces_another_windows_clear() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings {
+        editor_font_size: Some(18.0),
+        ..AppSettings::default()
+    };
+    save(&path, &base).unwrap();
+    let cleared = AppSettings {
+        editor_font_size: None,
+        ..base.clone()
+    };
+    save_merged(&path, &base, &cleared).unwrap();
+    let resized = AppSettings {
+        editor_font_size: Some(14.0),
+        ..base.clone()
+    };
+    save_merged(&path, &base, &resized).unwrap();
+    assert_eq!(load(&path).unwrap().editor_font_size, Some(14.0));
+}
+
+#[test]
+fn a_palette_is_saved_whole_rather_than_merged_color_by_color() {
+    use crate::terminal::{TerminalTheme, ThemeColor};
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let palette = TerminalTheme::Dracula.palette();
+    let base = AppSettings {
+        terminal_theme: TerminalTheme::Custom(palette),
+        ..AppSettings::default()
+    }
+    .validate()
+    .unwrap();
+    save(&path, &base).unwrap();
+
+    let mut first = palette;
+    first.background = ThemeColor(0x112233);
+    let first = AppSettings {
+        terminal_theme: TerminalTheme::Custom(first),
+        custom_terminal_theme: Some(first),
+        ..base.clone()
+    };
+    save_merged(&path, &base, &first).unwrap();
+    let mut second = palette;
+    second.foreground = ThemeColor(0x445566);
+    let second = AppSettings {
+        terminal_theme: TerminalTheme::Custom(second),
+        custom_terminal_theme: Some(second),
+        ..base.clone()
+    };
+    save_merged(&path, &base, &second).unwrap();
+
+    let restored = load(&path).unwrap();
+    assert_eq!(restored.terminal_theme, second.terminal_theme);
+    assert_eq!(restored.custom_terminal_theme, second.custom_terminal_theme);
+}
+
+#[test]
+fn a_changed_entry_another_window_removed_is_written_whole() {
+    let base: toml::Value = toml::toml! {
+        [entries.kept]
+        size = 1
+        shape = "round"
+    }
+    .into();
+    let mut desired = base.clone();
+    desired["entries"]["kept"]["size"] = 2.into();
+    let mut current: toml::Value = toml::toml! { [entries] }.into();
+    merge_changed_fields(&base, &desired, &mut current, MergePolicy::Nested);
+    assert_eq!(current, desired);
+}
+
+#[test]
+fn sidebar_worktree_preferences_round_trip_default_and_merge_per_project() {
+    use SidebarWorktrees::*;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let first = crate::model::ProjectId::new();
+    let second = crate::model::ProjectId::new();
+    let base = AppSettings::default();
+    let mut legacy = toml::Value::try_from(&base).unwrap();
+    legacy.as_table_mut().unwrap().remove("sidebar_worktrees");
+    legacy
+        .as_table_mut()
+        .unwrap()
+        .remove("sidebar_worktree_overrides");
+    let legacy: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(legacy.sidebar_worktrees, Hidden);
+    assert_eq!(legacy.sidebar_worktrees_when_shown, Grouped);
+    assert!(legacy.sidebar_worktree_overrides.is_empty());
+    save(&path, &base).unwrap();
+    let mut one = base.clone();
+    one.sidebar_worktrees = Expanded;
+    one.sidebar_worktree_overrides.insert(first, Expanded);
+    save_merged(&path, &base, &one).unwrap();
+    let mut two = base.clone();
+    two.sidebar_worktree_overrides.insert(second, Grouped);
+    save_merged(&path, &base, &two).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.sidebar_worktrees, Expanded);
+    assert_eq!(
+        saved.sidebar_worktree_overrides.get(&first),
+        Some(&Expanded)
+    );
+    assert_eq!(
+        saved.sidebar_worktree_overrides.get(&second),
+        Some(&Grouped)
+    );
+    one.sidebar_worktree_overrides.remove(&first);
+    let mut one_base = base.clone();
+    one_base.sidebar_worktrees = Expanded;
+    one_base.sidebar_worktree_overrides.insert(first, Expanded);
+    save_merged(&path, &one_base, &one).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(!saved.sidebar_worktree_overrides.contains_key(&first));
+    assert_eq!(
+        saved.sidebar_worktree_overrides.get(&second),
+        Some(&Grouped)
+    );
+    assert_eq!(saved.sidebar_worktrees, Expanded);
+}
+
+#[test]
+fn absent_settings_use_defaults_without_creating_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+
+    assert_eq!(load(&path).unwrap(), AppSettings::default());
+    assert_eq!(load(&path).unwrap().default_column_fraction, 0.5);
+    assert!(!path.exists());
+}
+
+#[test]
+fn toml_round_trip_preserves_every_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let settings = AppSettings {
+        max_hot_cards: 9,
+        hibernation_delay_ms: 1_234,
+        app_theme: AppTheme::Light,
+        ui_scale: 1.2,
+        terminal_line_height: 1.5,
+        terminal_padding: 12.0,
+        terminal_scroll_size: 4,
+        terminal_scroll_speed: 1.75,
+        terminal_cursor_style: TerminalCursorStyle::Beam,
+        terminal_theme: crate::terminal::TerminalTheme::Light,
+        terminal_font_size: 16.5,
+        terminal_font_family: "Fira Code".to_owned(),
+        sidebar_width: 360.0,
+        inspector_width: 404.0,
+        default_column_fraction: 0.55,
+        managed_worktree_directory: "../managed trees/".to_owned(),
+        worktree_sort: WorktreeSort::Oldest,
+        focus_follows_mouse: true,
+        confirm_terminal_close: false,
+        relaunch_agents_on_upgrade: false,
+        ..AppSettings::default()
+    };
+
+    save(&path, &settings).unwrap();
+
+    assert_eq!(load(&path).unwrap(), settings);
+    let decoded: AppSettings = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(decoded, settings);
+}
+#[test]
+fn settings_without_interaction_preferences_keep_defaults_and_custom_width() {
+    let mut old = toml::Value::try_from(AppSettings {
+        default_column_fraction: 0.65,
+        ..AppSettings::default()
+    })
+    .unwrap();
+    let table = old.as_table_mut().unwrap();
+    table.remove("confirm_terminal_close");
+    table.remove("focus_follows_mouse");
+    table.remove("relaunch_agents_on_upgrade");
+    let decoded: AppSettings = old.try_into().unwrap();
+    assert!(decoded.confirm_terminal_close);
+    assert!(decoded.focus_follows_mouse);
+    assert!(decoded.relaunch_agents_on_upgrade);
+    assert_eq!(decoded.default_column_fraction, 0.65);
+}
+
+#[test]
+fn the_daemon_reads_only_whether_to_resume_after_a_reboot() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    fs::write(&path, "terminal_font_size = 12.0\n").unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    let settings = AppSettings {
+        resume_sessions_after_reboot: true,
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
+    fs::write(&path, "resume_sessions_after_reboot = \"yes\"\n").unwrap();
+    assert!(resume_sessions_after_reboot(&path).is_err());
+    fs::write(&path, "resume_sessions_after_reboot = true\n[").unwrap();
+    assert!(resume_sessions_after_reboot(&path).is_err());
+    assert!(resume_sessions_after_reboot(directory.path()).is_err());
+}
+
+#[test]
+fn the_daemon_reads_the_saved_commit_credit_setting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let read = || boolean_preference(&path, crate::agent::coauthor::SETTING, false);
+    assert_eq!(read(), Ok(false));
+    save(&path, &AppSettings::default()).unwrap();
+    assert_eq!(read(), Ok(false));
+    let settings = AppSettings {
+        credit_cagents_in_commits: true,
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    assert_eq!(read(), Ok(true));
+}
+
+/// `cagents daemon boot enable --resume-sessions` changes that one
+/// setting: the others, and ones a newer build wrote, stay as they were.
+#[test]
+fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut chosen = AppSettings {
+        show_status_bar: false,
+        terminal_font_size: 15.0,
+        ..AppSettings::default()
+    };
+    chosen.providers.insert("future_agent".into(), false);
+    save(&path, &chosen).unwrap();
+    let mut document: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    document.insert("future_preference".into(), "kept".into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+
+    save_resume_sessions_after_reboot(&path, true).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
+    let saved = load(&path).unwrap();
+    assert_eq!(
+        saved,
+        AppSettings {
+            resume_sessions_after_reboot: true,
+            ..chosen.clone()
+        }
+    );
+    let written: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written.get("future_preference"), Some(&"kept".into()));
+
+    save_resume_sessions_after_reboot(&path, false).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    assert_eq!(load(&path).unwrap(), chosen);
+    let written: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written.get("future_preference"), Some(&"kept".into()));
+
+    // Without a file, it starts one this build reads whole.
+    let fresh = directory.path().join("fresh").join("settings.toml");
+    save_resume_sessions_after_reboot(&fresh, true).unwrap();
+    assert_eq!(
+        load(&fresh).unwrap(),
+        AppSettings {
+            resume_sessions_after_reboot: true,
+            ..AppSettings::default()
+        }
+    );
+    // A file it cannot read is left alone rather than replaced.
+    fs::write(&path, "schema_version = 3\n[").unwrap();
+    assert!(save_resume_sessions_after_reboot(&path, true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "schema_version = 3\n[");
+}
+
+#[test]
+fn managed_directory_remains_backward_compatible_and_rejects_unusable_paths() {
+    let defaults = AppSettings::default();
+    let mut old = toml::Value::try_from(&defaults).unwrap();
+    old.as_table_mut()
+        .unwrap()
+        .remove("managed_worktree_directory");
+    let decoded: AppSettings = old.try_into().unwrap();
+    assert_eq!(decoded.managed_worktree_directory, ".worktrees/");
+    for path in ["", "  ", "trees\nelsewhere", "trees\0elsewhere"] {
+        assert!(
+            AppSettings {
+                managed_worktree_directory: path.into(),
+                ..defaults.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let absolute = AppSettings {
+        managed_worktree_directory: "/srv/managed trees/".into(),
+        ..defaults
+    }
+    .validate()
+    .unwrap();
+    let encoded = toml::to_string(&absolute).unwrap();
+    assert_eq!(toml::from_str::<AppSettings>(&encoded).unwrap(), absolute);
+}
+
+#[test]
+fn prose_wraps_by_default_and_code_only_when_every_line_wraps() {
+    let wrap = AppSettings::default().editor_wrap();
+    assert!(wrap.wraps(true));
+    assert!(!wrap.wraps(false));
+    let everything = EditorWrap {
+        lines: true,
+        prose: false,
+    };
+    assert!(everything.wraps(true) && everything.wraps(false));
+    assert!(!EditorWrap::default().wraps(true));
+}
+
+#[test]
+fn old_settings_keep_lines_unwrapped_and_wrap_choice_survives_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let defaults = AppSettings::default();
+    save(&path, &defaults).unwrap();
+    let mut old = toml::Value::try_from(&defaults).unwrap();
+    old.as_table_mut().unwrap().remove("editor_wrap_lines");
+    old.as_table_mut().unwrap().remove("editor_wrap_prose");
+    old.as_table_mut().unwrap().remove("diff_hide_unchanged");
+    fs::write(&path, toml::to_string(&old).unwrap()).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert!(!settings.editor_wrap_lines);
+    // Prose wraps for a settings file from before the choice existed.
+    assert!(settings.editor_wrap_prose);
+    assert!(settings.diff_hide_unchanged);
+    settings.editor_wrap_lines = true;
+    settings.editor_wrap_prose = false;
+    settings.diff_hide_unchanged = false;
+    save(&path, &settings).unwrap();
+    assert!(load(&path).unwrap().editor_wrap_lines);
+    assert!(!load(&path).unwrap().editor_wrap_prose);
+    assert!(!load(&path).unwrap().diff_hide_unchanged);
+}
+
+#[test]
+fn a_file_written_before_the_font_family_key_existed_loads_with_the_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let document = toml::to_string(&AppSettings::default()).unwrap();
+    let without_family: String = document
+        .lines()
+        .filter(|line| !line.starts_with("terminal_font_family"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert!(!without_family.contains("terminal_font_family"));
+    fs::write(&path, without_family).unwrap();
+
+    assert_eq!(load(&path).unwrap(), AppSettings::default());
+}
+
+#[test]
+fn worktree_changes_icons_default_on_and_persist_when_disabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let defaults = AppSettings::default();
+    let document = toml::to_string(&defaults).unwrap();
+    let legacy = document
+        .lines()
+        .filter(|line| !line.starts_with("show_worktree_changes_icons"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, legacy).unwrap();
+    assert!(load(&path).unwrap().show_worktree_changes_icons);
+    let disabled = AppSettings {
+        show_worktree_changes_icons: false,
+        ..defaults
+    };
+    fs::write(&path, toml::to_string(&disabled).unwrap()).unwrap();
+    assert!(!load(&path).unwrap().show_worktree_changes_icons);
+}
+
+#[test]
+fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let settings = AppSettings {
+        terminal_font_size: 19.0,
+        sidebar_width: 350.0,
+        ..AppSettings::default()
+    };
+    let document = toml::to_string(&settings).unwrap();
+    let document = document
+        .lines()
+        .filter(|line| {
+            ![
+                "app_theme",
+                "ui_scale",
+                "terminal_line_height",
+                "terminal_padding",
+                "terminal_cursor_style",
+                "terminal_theme",
+                "terminal_minimum_contrast",
+            ]
+            .iter()
+            .any(|key| line.starts_with(key))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, document).unwrap();
+    assert_eq!(load(&path).unwrap(), settings);
+}
+
+#[test]
+fn terminal_minimum_contrast_persists_all_levels_and_defaults_to_standard() {
+    use crate::terminal::TerminalMinimumContrast;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for contrast in TerminalMinimumContrast::ALL {
+        let settings = AppSettings {
+            terminal_minimum_contrast: contrast,
+            ..AppSettings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap().terminal_minimum_contrast, contrast);
+    }
+}
+
+#[test]
+fn appearance_rejects_nonfinite_and_out_of_range_geometry() {
+    for invalid in [f32::NAN, f32::INFINITY, -1.0, 100.0] {
+        assert!(
+            AppSettings {
+                ui_scale: invalid,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AppSettings {
+                terminal_line_height: invalid,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AppSettings {
+                terminal_padding: invalid,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn version_one_toml_is_upgraded_and_legacy_sidebar_widths_are_normalized() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    // Derived from the constants, not restated: the legacy window strictly
+    // contains the rendered range, so its extremes must land on the
+    // rendered extremes however either bound is later moved.
+    for (legacy_width, expected_width) in [
+        (LEGACY_SIDEBAR_WIDTH_MIN, EXPANDED_WIDTH_MIN),
+        (LEGACY_SIDEBAR_WIDTH_MAX, EXPANDED_WIDTH_MAX),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "schema_version = 1\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = {legacy_width}\ndefault_column_fraction = 0.72\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(loaded.sidebar_width, expected_width);
+        assert_eq!(loaded.default_column_fraction, 0.72);
+        assert!(loaded.focus_follows_mouse);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    }
+}
+
+/// Derives the version-2 document from today's shape rather than pasting a
+/// literal, so a key added to version 3 later cannot pass this test by
+/// simply not appearing in it: the writer has to strip the key here, which
+/// is where the migration decision gets stated.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn version_two_migration_preserves_custom_appearance() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    fs::write(
+        &path,
+        r#"schema_version = 2
+max_hot_cards = 6
+hibernation_delay_ms = 30000
+terminal_font_size = 15.0
+sidebar_width = 376.0
+default_column_fraction = 0.72
+[keyboard_shortcuts]
+new_terminal = ["Ctrl+T"]
+close_focused_column = ["Ctrl+W"]
+search_projects = ["Ctrl+F"]
+previous_column = ["Alt+Q", "Alt+Left"]
+next_column = ["Alt+W", "Alt+Right"]
+cycle_pane_width = ["Alt+R"]
+"#,
+    )
+    .unwrap();
+    let migrated = load(&path).unwrap();
+    assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
+    assert_eq!(migrated.sidebar_width, 376.0);
+    assert_eq!(migrated.terminal_font_size, 15.0);
+    assert_eq!(migrated.default_column_fraction, 0.72);
+    assert!(migrated.focus_follows_mouse);
+    // Every shortcut the file held was a default then, so each takes
+    // today's default.
+    assert_eq!(migrated.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        migrated.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn version_two_scalar_shortcuts_migrate_without_losing_custom_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    fs::write(
+        &path,
+        r#"schema_version = 2
+max_hot_cards = 6
+hibernation_delay_ms = 30000
+terminal_font_size = 14.0
+sidebar_width = 280.0
+default_column_fraction = 0.72
+[keyboard_shortcuts]
+new_terminal = "Ctrl+Shift+T"
+previous_column = "Alt+Q"
+next_column = ["Alt+W", "Alt+Right"]
+"#,
+    )
+    .unwrap();
+    let migrated = load(&path).unwrap();
+    assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Ctrl+Shift+T"]);
+    assert_eq!(migrated.keyboard_shortcuts.new_channel, ["Ctrl+Shift+G"]);
+    assert_eq!(migrated.keyboard_shortcuts.clone_pane, ["Ctrl+Shift+D"]);
+    // A single-string Alt+Q was the default then, and the list was the
+    // default later; both move.
+    assert_eq!(
+        migrated.keyboard_shortcuts.previous_column,
+        ["Alt+Q", "Ctrl+PageUp"]
+    );
+    assert_eq!(
+        migrated.keyboard_shortcuts.next_column,
+        ["Alt+R", "Ctrl+PageDown"]
+    );
+    assert!(migrated.editor_auto_save);
+    assert_eq!(migrated.keyboard_shortcuts.cycle_pane_width, ["Alt+W"]);
+    save(&path, &migrated).unwrap();
+    assert_eq!(load(&path).unwrap(), migrated);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn separating_project_search_migrates_defaults_and_preserves_custom_chords() {
+    for (search, occupied, expected_search, expected_find) in [
+        (
+            vec!["Ctrl+F"],
+            "Alt+S",
+            vec!["Ctrl+Shift+F"],
+            vec!["Ctrl+F"],
+        ),
+        (vec!["Alt+F"], "Ctrl+F", vec!["Alt+F"], vec![]),
+        (
+            vec!["Ctrl+F", "Alt+S"],
+            "Alt+T",
+            vec!["Ctrl+F", "Alt+S"],
+            vec![],
+        ),
+        (vec!["Ctrl+F"], "Ctrl+Shift+F", vec!["Ctrl+F"], vec![]),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 4.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("find_in_pane");
+        shortcuts.insert("search_projects".into(), search.into());
+        shortcuts.insert("new_terminal".into(), vec![occupied].into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keyboard_shortcuts.search_projects, expected_search);
+        assert_eq!(loaded.keyboard_shortcuts.find_in_pane, expected_find);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [occupied]);
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_6_moves_chat_pickers_still_on_their_default_off_shift() {
+    for (model, permissions, occupied, expected_model, expected_permissions) in [
+        (
+            vec!["Ctrl+Shift+M"],
+            vec!["Ctrl+Shift+O"],
+            "Alt+S",
+            vec!["Ctrl+M"],
+            vec!["Ctrl+O"],
+        ),
+        (
+            vec!["Alt+M"],
+            vec!["Ctrl+Shift+O", "Alt+O"],
+            "Alt+S",
+            vec!["Alt+M"],
+            vec!["Ctrl+Shift+O", "Alt+O"],
+        ),
+        (
+            vec!["Ctrl+Shift+M"],
+            vec!["Ctrl+Shift+O"],
+            "Ctrl+M",
+            vec!["Ctrl+Shift+M"],
+            vec!["Ctrl+O"],
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 5.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // A revision-5 table predates the sidebar's actions.
+        for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+            shortcuts.remove(action);
+        }
+        shortcuts.insert("chat_model".into(), model.into());
+        shortcuts.insert("chat_permissions".into(), permissions.into());
+        shortcuts.insert("new_terminal".into(), vec![occupied].into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keyboard_shortcuts.chat_model, expected_model);
+        assert_eq!(
+            loaded.keyboard_shortcuts.chat_permissions,
+            expected_permissions
+        );
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [occupied]);
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+/// Revision 8 moves the chords that held Shift without needing it, and
+/// only those still on their revision-7 default.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
+    let revision_7 = [
+        ("cycle_pane_width", "Alt+Shift+R", "Alt+W"),
+        ("chat_account", "Ctrl+Shift+A", "Ctrl+E"),
+        ("toggle_inspector", "Ctrl+Shift+I", "Alt+I"),
+    ];
+    let load_revision_7 = |extend: &dyn Fn(&mut toml::Table)| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 7.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        for (action, old, _) in revision_7 {
+            shortcuts.insert(action.into(), vec![old].into());
+        }
+        extend(shortcuts);
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    // Every action on its old default moves.
+    let loaded = load_revision_7(&|_| {});
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // A chord the user changed or added to stays as they set it.
+    let loaded = load_revision_7(&|shortcuts| {
+        shortcuts.insert("chat_account".into(), vec!["Ctrl+Shift+A", "Alt+U"].into());
+        shortcuts.insert("toggle_inspector".into(), vec!["F12"].into());
+    });
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A", "Alt+U"]);
+    assert_eq!(shortcuts.toggle_inspector, ["F12"]);
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+
+    // A new chord another action holds stays with it, and the action
+    // that would have moved onto it keeps its old chord.
+    let loaded = load_revision_7(&|shortcuts| {
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+E"].into());
+        shortcuts.insert("open_settings".into(), vec!["Alt+I"].into());
+    });
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
+    assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
+    assert_eq!(shortcuts.open_settings, ["Alt+I"]);
+    assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+}
+
+/// A revision-8 table moves the account picker off `Ctrl+U`, past
+/// revision 9's `Ctrl+A`, to `Ctrl+E` when it is still on that default,
+/// keeps a chord the user chose, and gives the sidebar's new actions
+/// their defaults only where no action holds them.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_revision_8_table_moves_the_account_picker_off_ctrl_u() {
+    let load_revision_8 = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 8.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // What a revision-8 build wrote: no sidebar actions yet.
+        for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+            shortcuts.remove(action);
+        }
+        shortcuts.insert("chat_account".into(), vec!["Ctrl+U"].into());
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    // On its old default, with nothing else changed, the table reads as
+    // this build's defaults.
+    let loaded = load_revision_8(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+    assert_eq!(loaded.keyboard_shortcuts.filter_attention, ["Alt+A"]);
+    assert_eq!(loaded.keyboard_shortcuts.open_project, ["Ctrl+Shift+O"]);
+    assert!(loaded.keyboard_shortcuts.toggle_checkouts.is_empty());
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // A rebind stays as the user set it.
+    let loaded = load_revision_8(&[("chat_account", &["F9"])]);
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["F9"]);
+
+    // Another action the user put on `Ctrl+E` keeps it, and the picker
+    // keeps `Ctrl+U`; one on `Alt+A` or `Ctrl+Shift+O` keeps that, and
+    // the new action starts unbound rather than take it.
+    let loaded = load_revision_8(&[
+        ("new_terminal", &["Ctrl+E"]),
+        ("clone_pane", &["Alt+A"]),
+        ("new_channel", &["Ctrl+Shift+O"]),
+    ]);
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
+    assert_eq!(shortcuts.chat_account, ["Ctrl+U"]);
+    assert_eq!(shortcuts.clone_pane, ["Alt+A"]);
+    assert!(shortcuts.filter_attention.is_empty());
+    assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+O"]);
+    assert!(shortcuts.open_project.is_empty());
+}
+
+/// Revision 10 moves the account picker from `Ctrl+A` back off Select All
+/// to `Ctrl+E` when it is still on that default, and otherwise leaves the
+/// user's choice and any action already on `Ctrl+E` alone.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_10_moves_the_account_picker_off_select_all() {
+    let load_revision_9 = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 9.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("chat_account".into(), vec!["Ctrl+A"].into());
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    // Still on the revision-9 default, the picker moves, and nothing
+    // binds `Ctrl+A` any more.
+    let loaded = load_revision_9(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+    assert!(
+        loaded
+            .keyboard_shortcuts
+            .actions()
+            .iter()
+            .all(|chords| !chords.iter().any(|chord| chord == "Ctrl+A")),
+        "Ctrl+A is Select All again"
+    );
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // A chord the user added to the default stays as they set it.
+    let loaded = load_revision_9(&[("chat_account", &["Ctrl+A", "F9"])]);
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A", "F9"]);
+
+    // An action the user put on `Ctrl+E` keeps it, and the picker keeps
+    // `Ctrl+A` rather than end up unbound.
+    let loaded = load_revision_9(&[("new_terminal", &["Ctrl+E"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+E"]);
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+
+    // A hand-written table that leaves the picker out held it on `Ctrl+A`
+    // too, and reads as the new default without listing it.
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    document.insert("shortcut_defaults_revision".into(), 9.into());
+    document.insert("keyboard_shortcuts".into(), toml::Table::new().into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+}
+
+/// A table written before panes could be fitted to the window gains
+/// `Alt+Shift+W` for it, unless an action the user bound already holds it.
+#[cfg(target_os = "linux")] // Linux's default chord
+#[test]
+fn a_table_without_the_fit_panes_shortcut_gains_it_where_free() {
+    let load_without = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("fit_panes");
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_without(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.fit_panes, ["Alt+Shift+W"]);
+
+    let loaded = load_without(&[("cycle_pane_width", &["Alt+Shift+W"])]);
+    assert_eq!(loaded.keyboard_shortcuts.cycle_pane_width, ["Alt+Shift+W"]);
+    assert!(loaded.keyboard_shortcuts.fit_panes.is_empty());
+}
+
+/// A table written before commands could be run from a shortcut gains
+/// `Ctrl+P` for them, unless an action the user bound already holds it.
+#[cfg(target_os = "linux")] // Linux's default chord
+#[test]
+fn a_table_without_the_run_command_shortcut_gains_it_where_free() {
+    let load_without = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("run_command");
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_without(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.run_command, ["Ctrl+P"]);
+
+    let loaded = load_without(&[("new_terminal", &["Ctrl+P"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+P"]);
+    assert!(loaded.keyboard_shortcuts.run_command.is_empty());
+}
+
+/// A table written before every inspector could be shown or hidden at
+/// once gains `Alt+Shift+I` for it, unless an action the user bound
+/// already holds it.
+#[cfg(target_os = "linux")] // Linux's default chord
+#[test]
+fn a_table_without_the_all_inspectors_shortcut_gains_it_where_free() {
+    let load_without = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("toggle_all_inspectors");
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_without(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        loaded.keyboard_shortcuts.toggle_all_inspectors,
+        ["Alt+Shift+I"]
+    );
+
+    let loaded = load_without(&[("new_terminal", &["Alt+Shift+I"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+I"]);
+    assert!(loaded.keyboard_shortcuts.toggle_all_inspectors.is_empty());
+}
+
+/// A table written before the workspace could be entered by a shortcut
+/// gains `Alt+Shift+S` for it, unless an action the user bound already
+/// holds it.
+#[test]
+fn a_table_without_the_workspace_shortcut_gains_it_where_free() {
+    let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+    let load_without = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("toggle_workspace");
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_without(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, [chord.as_str()]);
+
+    let loaded = load_without(&[("new_terminal", &[chord.as_str()])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+    assert!(loaded.keyboard_shortcuts.toggle_workspace.is_empty());
+}
+
+/// The workspace's shortcut is hidden while its experiment is off, so it
+/// gives its chord to whatever the person binds it to; with the
+/// experiment on it is an ordinary action, and a clash is refused.
+#[test]
+fn an_experiments_shortcut_yields_its_chord_only_while_the_experiment_is_off() {
+    assert_eq!(
+        Experiment::of_shortcut_action(
+            SHORTCUT_ACTIONS
+                .iter()
+                .position(|name| *name == "toggle_workspace")
+                .unwrap()
+        ),
+        Some(Experiment::WorkspaceView)
+    );
+    assert_eq!(Experiment::of_shortcut_action(0), None);
+    let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+    let mut settings = AppSettings::default();
+    settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+
+    let off = settings.clone().validate().unwrap();
+    assert_eq!(off.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+    assert!(off.keyboard_shortcuts.toggle_workspace.is_empty());
+
+    settings.set_experiment(Experiment::WorkspaceView, true);
+    assert!(matches!(
+        settings.clone().validate(),
+        Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+    ));
+
+    // A chord nothing else holds stays bound, on or off.
+    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+    settings.set_experiment(Experiment::WorkspaceView, false);
+    assert_eq!(
+        settings
+            .validate()
+            .unwrap()
+            .keyboard_shortcuts
+            .toggle_workspace,
+        [chord.as_str()]
+    );
+}
+
+/// Put in slot N belongs to the workspace like its toggle: bound to its
+/// own digit on each platform, held back while the experiment is off and
+/// given back when it is turned on.
+#[test]
+fn put_in_slot_n_is_the_workspaces_and_binds_its_own_digit() {
+    let index = |name: &str| SHORTCUT_ACTIONS.iter().position(|action| *action == name);
+    for slot in 1..=9 {
+        let name = format!("assign_slot_{slot}");
+        let action = index(&name).unwrap_or_else(|| panic!("{name} is a shortcut action"));
+        assert!(INTRODUCED_SHORTCUT_ACTIONS.contains(&name.as_str()));
+        assert_eq!(
+            Experiment::of_shortcut_action(action),
+            Some(Experiment::WorkspaceView)
+        );
+        let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+        assert_eq!(*linux.actions()[action], [format!("Alt+Shift+{slot}")]);
+        assert_eq!(*mac.actions()[action], [format!("Cmd+Option+{slot}")]);
+    }
+    let mut settings = AppSettings::default();
+    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().assign_slot_3;
+    let mut settings = settings.validate().unwrap();
+    assert!(settings.keyboard_shortcuts.assign_slot_3.is_empty());
+    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+    settings.set_experiment(Experiment::WorkspaceView, true);
+    assert_eq!(
+        settings.keyboard_shortcuts.assign_slot_3,
+        KeyboardShortcuts::default().assign_slot_3
+    );
+}
+
+/// Another window turning an experiment on restores its shortcuts here
+/// as turning it on here does.
+#[test]
+fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
+    let mut here = AppSettings::default();
+    here.keyboard_shortcuts.toggle_workspace.clear();
+    let mut there = here.clone();
+    there.set_experiment(Experiment::WorkspaceView, true);
+    here.adopt_experiments(&there);
+    assert!(here.experiment(Experiment::WorkspaceView));
+    assert_eq!(
+        here.keyboard_shortcuts.toggle_workspace,
+        KeyboardShortcuts::default().toggle_workspace
+    );
+    // Taking the same choice again changes nothing.
+    here.keyboard_shortcuts.toggle_workspace.clear();
+    here.adopt_experiments(&there);
+    assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
+}
+
+/// A shortcut that gave its chord away while its experiment was off gets
+/// its default back when the experiment is turned on, if nothing holds it.
+#[test]
+fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() {
+    let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+    let mut settings = AppSettings::default();
+    settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+    let mut settings = settings.validate().unwrap();
+    assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+
+    // Still held, it stays unbound rather than clash.
+    settings.set_experiment(Experiment::WorkspaceView, true);
+    assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+    let mut settings = settings.validate().unwrap();
+
+    settings.set_experiment(Experiment::WorkspaceView, false);
+    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+    settings.set_experiment(Experiment::WorkspaceView, true);
+    assert_eq!(
+        settings.keyboard_shortcuts.toggle_workspace,
+        [chord.as_str()]
+    );
+    let mut settings = settings.validate().unwrap();
+
+    // A chord chosen while on is kept, and turning on again changes nothing.
+    settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+    settings.set_experiment(Experiment::WorkspaceView, true);
+    assert_eq!(settings.keyboard_shortcuts.toggle_workspace, ["Ctrl+Alt+J"]);
+}
+
+/// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
+/// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
+/// in the table that replaced it.
+#[test]
+fn macos_retires_the_account_pickers_earlier_chords() {
+    let retired = |revision| {
+        MACOS_RETIRED_SHORTCUT_DEFAULTS
+            .iter()
+            .find(|retired| retired.action == "chat_account" && retired.retired_in == revision)
+            .unwrap_or_else(|| panic!("the macOS account picker's chord before {revision}"))
+            .chords
+    };
+    assert_eq!(retired(9), ["Cmd+Shift+A"]);
+    assert_eq!(retired(10), ["Cmd+A"]);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(mac.chat_account, ["Cmd+E"]);
+    for old in ["Cmd+Shift+A", "Cmd+A"] {
+        assert!(
+            mac.actions()
+                .iter()
+                .all(|chords| !chords.iter().any(|chord| chord == old)),
+            "no macOS default holds the retired {old}"
+        );
+    }
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+}
+
+/// Key caps come from the parsed chord: aliases and case read alike, and
+/// each platform names and orders the keys as its keyboards and menus do.
+#[test]
+fn a_chord_shows_as_the_keys_its_platform_prints() {
+    let keys = |raw: &str, platform| ShownChord::parse(raw).unwrap().keys(platform);
+    let label = |raw: &str, platform| ShownChord::parse(raw).unwrap().label(platform);
+    let linux = ShortcutPlatform::Linux;
+    let mac = ShortcutPlatform::MacOs;
+    assert_eq!(keys("Ctrl+M", linux), ["Ctrl", "M"]);
+    assert_eq!(
+        keys("shift+control+space", linux),
+        ["Ctrl", "Shift", "Space"]
+    );
+    assert_eq!(keys("Super+Alt+t", linux), ["Alt", "Super", "T"]);
+    assert_eq!(keys("Ctrl+Comma", linux), ["Ctrl", ","]);
+    assert_eq!(keys("Ctrl+Plus", linux), ["Ctrl", "+"]);
+    assert_eq!(keys("Alt+PageUp", linux), ["Alt", "Page Up"]);
+    assert_eq!(keys("Alt+Shift+Down", linux), ["Alt", "Shift", "↓"]);
+    assert_eq!(keys("Shift+F8", linux), ["Shift", "F8"]);
+    assert_eq!(keys("Escape", linux), ["Esc"]);
+    assert_eq!(keys("Shift+Enter", linux), ["Shift", "Enter"]);
+    assert_eq!(label("Ctrl+Shift+T", linux), "Ctrl+Shift+T");
+    assert_eq!(label("Option+Shift+Tab", linux), "Alt+Shift+Tab");
+
+    assert_eq!(keys("Cmd+Shift+P", mac), ["⇧", "⌘", "P"]);
+    assert_eq!(
+        keys("ctrl+option+cmd+shift+k", mac),
+        ["⌃", "⌥", "⇧", "⌘", "K"]
+    );
+    assert_eq!(keys("Cmd+Enter", mac), ["⌘", "↩"]);
+    assert_eq!(keys("Option+Tab", mac), ["⌥", "⇥"]);
+    assert_eq!(label("Cmd+Shift+T", mac), "⇧⌘T");
+    assert_eq!(label("Cmd+Comma", mac), "⌘,");
+
+    assert_eq!(ShownChord::parse("Hyper+X"), None);
+    assert_eq!(ShownChord::parse("Ctrl+Shift"), None);
+    // A key a binding can't take still parses as a chord, but no
+    // shortcut may hold it.
+    assert!(ShownChord::parse("Ctrl+Enter").is_some());
+    assert!(parse_shortcut("Ctrl+Enter").is_err());
+    assert_eq!(
+        ShownChord::from(parse_shortcut("alt+q").unwrap()),
+        ShownChord::parse("Alt+Q").unwrap()
+    );
+}
+
+/// A hand-written revision-7 table that lists only some actions leaves the
+/// rest on their revision-7 defaults, so revision 8 moves those as it
+/// moves listed ones: onto the new chord when it is free, and otherwise
+/// keeping the old one rather than losing the shortcut.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_8_moves_the_shortcuts_a_sparse_revision_7_table_leaves_out() {
+    let load_sparse = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut shortcuts = toml::Table::new();
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 7.into());
+        document.insert("keyboard_shortcuts".into(), shortcuts.into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    // Nothing holds the new chords: every omitted action moves.
+    let loaded = load_sparse(&[("chat_model", &["Alt+M"])]);
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.chat_model, ["Alt+M"]);
+    assert_eq!(shortcuts.chat_account, ["Ctrl+E"]);
+    assert_eq!(shortcuts.toggle_inspector, ["Alt+I"]);
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // A listed action holds the new chords: the omitted actions keep the
+    // chords they had at revision 7 rather than ending up unbound.
+    let loaded = load_sparse(&[
+        ("new_terminal", &["Ctrl+E"]),
+        ("open_settings", &["Alt+I"]),
+        ("next_workspace", &["Alt+W"]),
+    ]);
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
+    assert_eq!(shortcuts.open_settings, ["Alt+I"]);
+    assert_eq!(shortcuts.next_workspace, ["Alt+W"]);
+    assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
+    assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+Shift+R"]);
+
+    // A listed action holds the old chord too: the user's choice stands,
+    // and the omitted action takes no chord rather than share it.
+    let loaded = load_sparse(&[
+        ("new_terminal", &["Alt+I"]),
+        ("open_settings", &["Ctrl+Shift+I"]),
+    ]);
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Alt+I"]);
+    assert_eq!(shortcuts.open_settings, ["Ctrl+Shift+I"]);
+    assert!(shortcuts.toggle_inspector.is_empty());
+}
+
+#[test]
+fn pane_find_can_be_explicitly_unbound_and_stays_unbound_on_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut settings = AppSettings::default();
+    settings.keyboard_shortcuts.find_in_pane.clear();
+    save(&path, &settings).unwrap();
+    assert_eq!(load(&path).unwrap(), settings);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn introducing_pane_cycling_preserves_an_existing_binding_of_its_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    for (version, binding) in [(2, "\"Alt+W\""), (3, "[\"Alt+W\"]")] {
+        let inspector = if version == 3 {
+            "inspector_width = 380.0\n"
+        } else {
+            ""
+        };
+        fs::write(&path, format!("schema_version = {version}\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ndefault_column_fraction = 0.72\n{inspector}[keyboard_shortcuts]\nnew_terminal = {binding}\n")).unwrap();
+        let migrated = load(&path).unwrap();
+        assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Alt+W"]);
+        assert!(migrated.keyboard_shortcuts.cycle_pane_width.is_empty());
+        save(&path, &migrated).unwrap();
+        assert_eq!(load(&path).unwrap(), migrated);
+    }
+}
+
+/// A current-schema document as a build before shortcut defaults
+/// revision 2 wrote it: every action on its default of the time, and no
+/// recorded revision.
+#[cfg(target_os = "linux")] // Linux's defaults history
+fn revision_one_document(path: &Path, extend: impl FnOnce(&mut toml::Table)) {
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    document.remove("shortcut_defaults_revision");
+    let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+    shortcuts.remove("find_in_pane");
+    for action in SHORTCUT_ACTIONS {
+        if let Some(chords) = retired_default(action, FIRST_SHORTCUT_DEFAULTS_REVISION) {
+            shortcuts.insert(action.into(), chords.to_vec().into());
+        }
+    }
+    extend(shortcuts);
+    fs::write(path, toml::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn shortcuts_on_retired_defaults_move_to_the_current_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_document(&path, |_| {});
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded, AppSettings::default());
+
+    // Saving anything records the upgrade in the file.
+    let desired = AppSettings {
+        max_hot_cards: loaded.max_hot_cards + 1,
+        ..loaded.clone()
+    };
+    save_merged(&path, &loaded, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["shortcut_defaults_revision"],
+        i64::from(SHORTCUT_DEFAULTS_REVISION).into()
+    );
+    assert_eq!(
+        file["keyboard_shortcuts"]["close_focused_column"],
+        vec!["Ctrl+W"].into()
+    );
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn new_tab_default_upgrades_revision_two_without_overriding_user_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for (previous, terminal, expected) in [
+        (
+            vec!["Ctrl+Shift+N"],
+            "Ctrl+Shift+T",
+            vec!["Ctrl+T", "Ctrl+Shift+N"],
+        ),
+        (vec!["Ctrl+Alt+N"], "Ctrl+Shift+T", vec!["Ctrl+Alt+N"]),
+        (vec![], "Ctrl+Shift+T", vec![]),
+        (vec!["Ctrl+Shift+N"], "Ctrl+T", vec!["Ctrl+Shift+N"]),
+    ] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 2.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("new_native_thread".into(), previous.into());
+        shortcuts.insert("new_terminal".into(), vec![terminal].into());
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keyboard_shortcuts.new_native_thread, expected);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [terminal]);
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn pane_shortcuts_restore_revision_two_and_three_defaults_without_losing_choices() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for revision in [1, 2, 3, 4] {
+        for (close, width) in [
+            (vec!["Ctrl+Shift+W"], vec!["Ctrl+Shift+R"]),
+            (vec!["Ctrl+Alt+W"], vec!["Alt+Shift+R"]),
+            (
+                vec!["Ctrl+W", "Ctrl+Shift+W"],
+                vec!["Alt+R", "Ctrl+Shift+R"],
+            ),
+            (vec!["Ctrl+Shift+W"], vec![]),
+        ] {
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), revision.into());
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            // Pane navigation as these revisions wrote it, which leaves
+            // Alt+R to width cycling.
+            shortcuts.insert("previous_column".into(), vec!["Ctrl+PageUp"].into());
+            shortcuts.insert("next_column".into(), vec!["Ctrl+PageDown"].into());
+            shortcuts.insert("close_focused_column".into(), close.clone().into());
+            shortcuts.insert("cycle_pane_width".into(), width.clone().into());
+            fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            let expected_close = if matches!(revision, 2 | 3) && close == ["Ctrl+Shift+W"] {
+                vec!["Ctrl+W"]
+            } else {
+                close
+            };
+            let expected_width = if matches!(revision, 2 | 3) && width == ["Ctrl+Shift+R"] {
+                vec!["Alt+W"]
+            } else {
+                width
+            };
+            assert_eq!(
+                loaded.keyboard_shortcuts.close_focused_column, expected_close,
+                "revision {revision}"
+            );
+            assert_eq!(
+                loaded.keyboard_shortcuts.cycle_pane_width, expected_width,
+                "revision {revision}"
+            );
+            assert_eq!(
+                loaded.shortcut_defaults_revision,
+                SHORTCUT_DEFAULTS_REVISION
+            );
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn introduced_chat_shortcuts_preserve_existing_bindings_and_explicit_unbinding() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+    shortcuts.remove("chat_account");
+    shortcuts.remove("chat_model");
+    shortcuts.insert("chat_permissions".into(), Vec::<String>::new().into());
+    shortcuts.insert("new_terminal".into(), vec!["Ctrl+E"].into());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+E"]);
+    assert!(loaded.keyboard_shortcuts.chat_account.is_empty());
+    assert_eq!(loaded.keyboard_shortcuts.chat_model, ["Ctrl+M"]);
+    assert!(loaded.keyboard_shortcuts.chat_permissions.is_empty());
+    save(&path, &loaded).unwrap();
+    assert_eq!(load(&path).unwrap(), loaded);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn restoring_pane_defaults_does_not_steal_another_actions_chords() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for revision in [2, 3] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), revision.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("close_focused_column".into(), vec!["Ctrl+Shift+W"].into());
+        shortcuts.insert("cycle_pane_width".into(), vec!["Ctrl+Shift+R"].into());
+        shortcuts.insert("new_channel".into(), vec!["Ctrl+W"].into());
+        shortcuts.insert("clone_pane".into(), vec!["Alt+W"].into());
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0, "revision {revision}");
+        let shortcuts = &loaded.settings.keyboard_shortcuts;
+        assert_eq!(shortcuts.close_focused_column, ["Ctrl+Shift+W"]);
+        assert_eq!(shortcuts.cycle_pane_width, ["Ctrl+Shift+R"]);
+        assert_eq!(shortcuts.new_channel, ["Ctrl+W"]);
+        assert_eq!(shortcuts.clone_pane, ["Alt+W"]);
+        save(&path, &loaded.settings).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded.settings);
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn pane_navigation_moves_onto_alt_q_and_alt_r_from_revisions_four_to_six() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for revision in [4, 5, 6] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), revision.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("previous_column".into(), vec!["Ctrl+PageUp"].into());
+        shortcuts.insert("next_column".into(), vec!["Ctrl+PageDown"].into());
+        shortcuts.insert("cycle_pane_width".into(), vec!["Alt+R"].into());
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.keyboard_shortcuts,
+            KeyboardShortcuts::default(),
+            "revision {revision}"
+        );
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+
+    // A chord the user gave another action stays theirs; navigation
+    // keeps what remains of its new default.
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    document.insert("shortcut_defaults_revision".into(), 6.into());
+    let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+    shortcuts.insert("previous_column".into(), vec!["Ctrl+PageUp"].into());
+    shortcuts.insert("next_column".into(), vec!["Ctrl+PageDown"].into());
+    shortcuts.insert("cycle_pane_width".into(), vec!["Alt+R"].into());
+    shortcuts.insert("clone_pane".into(), vec!["Alt+Q"].into());
+    shortcuts.insert("open_settings".into(), vec!["Alt+W"].into());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let shortcuts = load(&path).unwrap().keyboard_shortcuts;
+    assert_eq!(shortcuts.clone_pane, ["Alt+Q"]);
+    assert_eq!(shortcuts.open_settings, ["Alt+W"]);
+    assert_eq!(shortcuts.previous_column, ["Ctrl+PageUp"]);
+    // Its new default taken, width cycling keeps Alt+R, so next pane
+    // cannot have it.
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+R"]);
+    assert_eq!(shortcuts.next_column, ["Ctrl+PageDown"]);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_shortcut_the_user_chose_survives_the_move_to_new_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_document(&path, |shortcuts| {
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+Alt+T"].into());
+        // A subset of the old default is a choice, not the default.
+        shortcuts.insert("next_column".into(), vec!["Alt+W"].into());
+        shortcuts.insert("cycle_pane_width".into(), Vec::<String>::new().into());
+        // The old default in another order or spelling is still it.
+        shortcuts.insert("previous_column".into(), vec!["alt+left", "Alt+q"].into());
+    });
+    let loaded = load(&path).unwrap();
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+Alt+T"]);
+    assert_eq!(shortcuts.next_column, ["Alt+W"]);
+    assert!(shortcuts.cycle_pane_width.is_empty());
+    assert_eq!(shortcuts.previous_column, ["Alt+Q", "Ctrl+PageUp"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+
+    // Once upgraded, an old default chosen again is a choice too.
+    let mut desired = loaded.clone();
+    desired.keyboard_shortcuts.close_focused_column = vec!["Ctrl+Shift+W".into()];
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_new_default_another_action_already_binds_is_not_taken() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_document(&path, |shortcuts| {
+        shortcuts.insert("review_toggle_viewed".into(), vec!["Ctrl+PageDown"].into());
+    });
+    let loaded = load(&path).unwrap();
+    let shortcuts = &loaded.keyboard_shortcuts;
+    assert_eq!(shortcuts.clone_pane, ["Ctrl+Shift+D"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.review_toggle_viewed, ["Ctrl+PageDown"]);
+    // Only the chord still free of the new default moves in.
+    assert_eq!(shortcuts.next_column, ["Alt+R"]);
+    // The rest move.
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+Shift+T"]);
+    assert_eq!(shortcuts.previous_column, ["Alt+Q", "Ctrl+PageUp"]);
+    save(&path, &loaded).unwrap();
+    assert_eq!(load(&path).unwrap(), loaded);
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_version_two_file_on_old_defaults_moves_to_the_current_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    fs::write(
+        &path,
+        r#"schema_version = 2
+max_hot_cards = 6
+hibernation_delay_ms = 30000
+terminal_font_size = 14.0
+sidebar_width = 280.0
+default_column_fraction = 0.5
+[keyboard_shortcuts]
+new_terminal = "Ctrl+T"
+close_focused_column = "Ctrl+W"
+search_projects = "Ctrl+F"
+previous_column = "Alt+Q"
+next_column = ["Alt+W"]
+new_thread = "Alt+Shift+G"
+"#,
+    )
+    .unwrap();
+    let shortcuts = load(&path).unwrap().keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, ["Ctrl+Shift+T"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.search_projects, ["Ctrl+Shift+F"]);
+    // A single string predates chord lists, when Alt+Q alone was the
+    // default; a list holding it alone was a choice, since lists shipped
+    // with the arrow chord beside it.
+    assert_eq!(shortcuts.previous_column, ["Alt+Q", "Ctrl+PageUp"]);
+    assert_eq!(shortcuts.next_column, ["Alt+W"]);
+    assert_eq!(shortcuts.new_channel, ["Alt+Shift+G"]);
+    assert_eq!(shortcuts.clone_pane, ["Ctrl+Shift+D"]);
+}
+
+/// A table that leaves an action out had it on its old default, and a
+/// chord chosen around that default must not collide with the new one.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn an_action_an_old_table_leaves_out_takes_part_in_the_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for (version, chord) in [(2, "\"Ctrl+Shift+W\""), (3, "[\"Ctrl+Shift+W\"]")] {
+        let inspector = if version == 3 {
+            "inspector_width = 380.0\n"
+        } else {
+            ""
+        };
+        fs::write(&path, format!("schema_version = {version}\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ndefault_column_fraction = 0.5\n{inspector}[keyboard_shortcuts]\nnew_channel = {chord}\n")).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0, "version {version}");
+        let shortcuts = &loaded.settings.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+W"]);
+        assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+Shift+T"]);
+        save(&path, &loaded.settings).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded.settings);
+    }
+
+    // An action that moves cleanly stays out of a sparse table.
+    fs::write(
+        &path,
+        "schema_version = 3\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ninspector_width = 380.0\ndefault_column_fraction = 0.5\n[keyboard_shortcuts]\nsearch_projects = [\"Alt+S\"]\n",
+    )
+    .unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.keyboard_shortcuts,
+        KeyboardShortcuts {
+            search_projects: vec!["Alt+S".into()],
+            ..KeyboardShortcuts::default()
+        }
+    );
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_newer_shortcut_defaults_revision_is_left_as_it_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_document(&path, |_| {});
+    let mut document = saved(&path);
+    document.insert(
+        "shortcut_defaults_revision".into(),
+        i64::from(SHORTCUT_DEFAULTS_REVISION + 1).into(),
+    );
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION + 1
+    );
+    assert_eq!(loaded.keyboard_shortcuts.close_focused_column, ["Ctrl+W"]);
+    save(&path, &loaded).unwrap();
+    assert_eq!(
+        saved(&path)["shortcut_defaults_revision"],
+        i64::from(SHORTCUT_DEFAULTS_REVISION + 1).into()
+    );
+}
+
+/// A file written before revision 2 of the preference defaults, as every
+/// save wrote it: each preference out, `focus_follows_mouse` among them.
+fn revision_one_preferences(path: &Path, focus_follows_mouse: bool) {
+    let mut document = written(&AppSettings::default()).unwrap();
+    let table = document.as_table_mut().unwrap();
+    table.remove("preference_defaults_revision");
+    table.insert("focus_follows_mouse".into(), focus_follows_mouse.into());
+    fs::write(path, toml::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+#[test]
+fn hover_activation_reaches_files_that_wrote_the_old_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_preferences(&path, false);
+    let loaded = load(&path).unwrap();
+    assert!(loaded.focus_follows_mouse);
+    assert_eq!(
+        loaded.preference_defaults_revision,
+        PREFERENCE_DEFAULTS_REVISION
+    );
+    save(&path, &loaded).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["preference_defaults_revision"],
+        i64::from(PREFERENCE_DEFAULTS_REVISION).into()
+    );
+    // The default this build filled in stays out of the file.
+    assert!(!file.contains_key("focus_follows_mouse"));
+
+    // Choosing click activation afterwards is a choice, and is kept.
+    let chosen = AppSettings {
+        focus_follows_mouse: false,
+        ..loaded
+    };
+    save(&path, &chosen).unwrap();
+    assert_eq!(saved(&path)["focus_follows_mouse"], false.into());
+    assert!(!load(&path).unwrap().focus_follows_mouse);
+}
+
+#[test]
+fn an_old_file_that_turned_hover_activation_on_keeps_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_preferences(&path, true);
+    assert!(load(&path).unwrap().focus_follows_mouse);
+}
+
+/// A file written at `revision`, as every save wrote it then, holding
+/// `mode` as the sidebar's checkouts mode and `when_shown` as the mode
+/// they last showed in.
+fn old_sidebar_worktrees(
+    path: &Path,
+    revision: Option<i64>,
+    mode: SidebarWorktrees,
+    when_shown: SidebarWorktrees,
+) {
+    let mut document = written(&AppSettings::default()).unwrap();
+    let table = document.as_table_mut().unwrap();
+    match revision {
+        Some(revision) => table.insert("preference_defaults_revision".into(), revision.into()),
+        None => table.remove("preference_defaults_revision"),
+    };
+    table.insert("sidebar_worktrees".into(), mode.key().into());
+    table.insert(
+        "sidebar_worktrees_when_shown".into(),
+        when_shown.key().into(),
+    );
+    fs::write(path, toml::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+fn revision_two_sidebar_worktrees(path: &Path, mode: SidebarWorktrees) {
+    old_sidebar_worktrees(path, Some(2), mode, SidebarWorktrees::Grouped);
+}
+
+#[test]
+fn checkouts_start_hidden_and_show_in_the_grouped_mode() {
+    let settings = AppSettings::default();
+    assert_eq!(settings.sidebar_worktrees, SidebarWorktrees::Hidden);
+    assert_eq!(
+        settings.toggled_sidebar_worktrees(),
+        SidebarWorktrees::Grouped
+    );
+}
+
+#[test]
+fn hidden_checkouts_reach_files_that_wrote_the_old_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_two_sidebar_worktrees(&path, SidebarWorktrees::Grouped);
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Hidden);
+    assert_eq!(
+        loaded.preference_defaults_revision,
+        PREFERENCE_DEFAULTS_REVISION
+    );
+    save(&path, &loaded).unwrap();
+    assert!(!saved(&path).contains_key("sidebar_worktrees"));
+
+    // Showing them again afterwards is a choice, and is kept.
+    let mut chosen = loaded;
+    chosen.set_sidebar_worktrees(chosen.toggled_sidebar_worktrees());
+    save(&path, &chosen).unwrap();
+    assert_eq!(
+        load(&path).unwrap().sidebar_worktrees,
+        SidebarWorktrees::Grouped
+    );
+}
+
+#[test]
+fn hidden_checkouts_reach_files_from_before_the_revision_was_recorded() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    old_sidebar_worktrees(
+        &path,
+        None,
+        SidebarWorktrees::Grouped,
+        SidebarWorktrees::Grouped,
+    );
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Hidden);
+    assert_eq!(
+        loaded.preference_defaults_revision,
+        PREFERENCE_DEFAULTS_REVISION
+    );
+}
+
+#[test]
+fn showing_migrated_checkouts_returns_to_the_grouped_mode_they_were_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    // Once expanded, then hidden, then grouped: grouped is what showed.
+    old_sidebar_worktrees(
+        &path,
+        Some(2),
+        SidebarWorktrees::Grouped,
+        SidebarWorktrees::Expanded,
+    );
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Hidden);
+    assert_eq!(
+        loaded.toggled_sidebar_worktrees(),
+        SidebarWorktrees::Grouped
+    );
+}
+
+#[test]
+fn an_old_file_that_chose_a_checkouts_mode_other_than_the_old_default_keeps_it() {
+    for mode in [SidebarWorktrees::Expanded, SidebarWorktrees::Hidden] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        revision_two_sidebar_worktrees(&path, mode);
+        assert_eq!(load(&path).unwrap().sidebar_worktrees, mode);
+    }
+}
+
+/// A file written at revision 3, as every save wrote it then, holding
+/// `display` as the context usage display.
+fn revision_three_context_usage(path: &Path, display: AccountUsageDisplay) {
+    let mut document = written(&AppSettings::default()).unwrap();
+    let table = document.as_table_mut().unwrap();
+    table.insert("preference_defaults_revision".into(), 3.into());
+    table.insert("context_usage_display".into(), display.key().into());
+    fs::write(path, toml::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+#[test]
+fn context_usage_defaults_to_used_while_account_usage_stays_left() {
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.context_usage_display, AccountUsageDisplay::Used);
+    assert_eq!(defaults.account_usage_display, AccountUsageDisplay::Left);
+    let mut absent = toml::Value::try_from(&defaults).unwrap();
+    absent
+        .as_table_mut()
+        .unwrap()
+        .remove("context_usage_display");
+    let absent: AppSettings = absent.try_into().unwrap();
+    assert_eq!(absent.context_usage_display, AccountUsageDisplay::Used);
+}
+
+#[test]
+fn used_context_reaches_files_that_wrote_the_old_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_three_context_usage(&path, AccountUsageDisplay::Left);
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.context_usage_display, AccountUsageDisplay::Used);
+    assert_eq!(
+        loaded.preference_defaults_revision,
+        PREFERENCE_DEFAULTS_REVISION
+    );
+    save(&path, &loaded).unwrap();
+    assert!(!saved(&path).contains_key("context_usage_display"));
+
+    // Choosing Left afterwards is a choice, and is kept.
+    let chosen = AppSettings {
+        context_usage_display: AccountUsageDisplay::Left,
+        ..loaded
+    };
+    save(&path, &chosen).unwrap();
+    assert_eq!(saved(&path)["context_usage_display"], "left".into());
+    assert_eq!(
+        load(&path).unwrap().context_usage_display,
+        AccountUsageDisplay::Left
+    );
+}
+
+#[test]
+fn an_old_file_that_showed_used_context_keeps_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_three_context_usage(&path, AccountUsageDisplay::Used);
+    assert_eq!(
+        load(&path).unwrap().context_usage_display,
+        AccountUsageDisplay::Used
+    );
+}
+
+#[test]
+fn a_newer_preference_defaults_revision_is_left_as_it_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    revision_one_preferences(&path, false);
+    let mut document = saved(&path);
+    document.insert(
+        "preference_defaults_revision".into(),
+        i64::from(PREFERENCE_DEFAULTS_REVISION + 1).into(),
+    );
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert!(!loaded.focus_follows_mouse);
+    assert_eq!(
+        loaded.preference_defaults_revision,
+        PREFERENCE_DEFAULTS_REVISION + 1
+    );
+}
+
+#[test]
+fn every_retired_default_names_an_action_and_parses() {
+    for retired in RETIRED_SHORTCUT_DEFAULTS {
+        assert!(
+            SHORTCUT_ACTIONS.contains(&retired.action),
+            "{}",
+            retired.action
+        );
+        assert!(retired.retired_in <= SHORTCUT_DEFAULTS_REVISION);
+        let successor = retired_default(retired.action, retired.retired_in)
+            .map(|chords| chords.iter().map(|chord| (*chord).to_owned()).collect())
+            .unwrap_or_else(|| default_chords(retired.action));
+        assert_ne!(
+            successor, retired.chords,
+            "{} did not change at revision {}",
+            retired.action, retired.retired_in
+        );
+        for chord in retired.chords {
+            parse_shortcut(chord).unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn new_channel_migration_preserves_a_custom_chord_but_rejects_explicit_conflicts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut table = toml::Value::try_from(AppSettings::default()).unwrap();
+    let shortcuts = table["keyboard_shortcuts"].as_table_mut().unwrap();
+    shortcuts.remove("new_channel");
+    shortcuts.insert(
+        "new_terminal".into(),
+        toml::Value::Array(vec![toml::Value::String("Ctrl+Shift+g".into())]),
+    );
+    fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+    let migrated = load(&path).unwrap();
+    assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Ctrl+Shift+g"]);
+    assert!(migrated.keyboard_shortcuts.new_channel.is_empty());
+    save(&path, &migrated).unwrap();
+    assert_eq!(load(&path).unwrap(), migrated);
+
+    let mut conflicting = migrated;
+    conflicting.keyboard_shortcuts.new_channel = vec!["Ctrl+Shift+G".into()];
+    assert!(matches!(
+        conflicting.validate(),
+        Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+    ));
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn clone_pane_migration_preserves_owned_chords_and_existing_channel_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    for (version, terminal, channel) in [
+        (2, "\"Ctrl+Shift+d\"", "\"Ctrl+Shift+T\""),
+        (3, "[\"Ctrl+Shift+d\"]", "[\"Ctrl+Shift+T\"]"),
+    ] {
+        let inspector = if version == 3 {
+            "inspector_width = 380.0\n"
+        } else {
+            ""
+        };
+        // The fixture spells the action `new_thread` on purpose: that is
+        // how every settings file written before the rename names it, at
+        // the current schema version as well as at version 2.
+        fs::write(&path, format!("schema_version = {version}\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ndefault_column_fraction = 0.72\n{inspector}[keyboard_shortcuts]\nnew_terminal = {terminal}\nnew_thread = {channel}\n")).unwrap();
+        let migrated = load(&path).unwrap();
+        assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Ctrl+Shift+d"]);
+        assert_eq!(migrated.keyboard_shortcuts.new_channel, ["Ctrl+Shift+T"]);
+        assert!(migrated.keyboard_shortcuts.clone_pane.is_empty());
+        save(&path, &migrated).unwrap();
+        assert_eq!(load(&path).unwrap(), migrated);
+
+        let mut conflicting = migrated;
+        conflicting.keyboard_shortcuts.clone_pane = vec!["Ctrl+Shift+D".into()];
+        assert!(matches!(
+            conflicting.validate(),
+            Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+        ));
+    }
+}
+
+#[test]
+fn explicit_creation_shortcuts_survive_loading_even_when_defaults_are_free() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    for (clone_pane, new_channel) in [
+        (vec!["Alt+Shift+E".into()], vec!["Ctrl+Shift+N".into()]),
+        (Vec::new(), Vec::new()),
+    ] {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.clone_pane = clone_pane;
+        settings.keyboard_shortcuts.new_channel = new_channel;
+        settings.keyboard_shortcuts.new_native_thread.clear();
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+    }
+}
+
+#[test]
+fn rejects_a_font_family_that_names_nothing() {
+    let whitespace_only = AppSettings {
+        terminal_font_family: "   ".to_owned(),
+        ..AppSettings::default()
+    };
+    assert!(matches!(
+        whitespace_only.validate(),
+        Err(SettingsError::Invalid(_))
+    ));
+
+    let too_long = AppSettings {
+        terminal_font_family: "F".repeat(129),
+        ..AppSettings::default()
+    };
+    assert!(matches!(
+        too_long.validate(),
+        Err(SettingsError::Invalid(_))
+    ));
+
+    let named = AppSettings {
+        terminal_font_family: "Fira Code".to_owned(),
+        ..AppSettings::default()
+    };
+    assert!(named.validate().is_ok());
+}
+
+#[test]
+fn keyboard_shortcuts_are_validated_as_unique_modified_chords() {
+    for (chord, key) in [
+        ("Ctrl+F1", ShortcutKey::Function(1)),
+        ("Alt+F12", ShortcutKey::Function(12)),
+        ("Ctrl+Comma", ShortcutKey::Character(',')),
+        ("Ctrl+=", ShortcutKey::Character('=')),
+        ("Ctrl+-", ShortcutKey::Character('-')),
+        ("Ctrl+Plus", ShortcutKey::Character('+')),
+    ] {
+        assert_eq!(parse_shortcut(chord).unwrap().key, key);
+    }
+    assert!(parse_shortcut("Ctrl+F13").is_err());
+    assert_eq!(
+        parse_shortcut("Ctrl+Shift+N").unwrap(),
+        ShortcutBinding {
+            control: true,
+            alt: false,
+            shift: true,
+            logo: false,
+            key: ShortcutKey::Character('n'),
+        }
+    );
+    assert!(parse_shortcut("T").is_err());
+    assert_eq!(
+        parse_shortcut("Alt+Shift+Tab").unwrap(),
+        ShortcutBinding {
+            control: false,
+            alt: true,
+            shift: true,
+            logo: false,
+            key: ShortcutKey::Tab,
+        }
+    );
+    // Tab alone still belongs to focus traversal inside a card.
+    assert!(parse_shortcut("Tab").is_err());
+    assert!(parse_shortcut("Ctrl+Alt+Left").is_ok());
+    assert!(parse_shortcut("Ctrl+NotAKey").is_err());
+    assert_eq!(
+        parse_shortcut("ctrl+pageup").unwrap(),
+        ShortcutBinding {
+            control: true,
+            alt: false,
+            shift: false,
+            logo: false,
+            key: ShortcutKey::PageUp,
+        }
+    );
+    assert_eq!(
+        parse_shortcut("Ctrl+Shift+PageDown").unwrap().key,
+        ShortcutKey::PageDown
+    );
+    assert_eq!(
+        parse_shortcut("ctrl+shift+space").unwrap().key,
+        ShortcutKey::Space
+    );
+    assert_eq!(
+        shortcut_search_keywords("Control+Shift+space"),
+        "Ctrl+Shift+Space"
+    );
+    // Shift+PageUp scrolls a terminal's own scrollback.
+    assert!(parse_shortcut("Shift+PageUp").is_err());
+
+    // Conflicts are detected across actions and across every chord in an
+    // action, not just the first.
+    let mut conflicting = AppSettings::default();
+    conflicting.keyboard_shortcuts.next_column =
+        conflicting.keyboard_shortcuts.previous_column.clone();
+    assert!(matches!(
+        conflicting.validate(),
+        Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+    ));
+
+    let mut alternate_conflict = AppSettings::default();
+    alternate_conflict
+        .keyboard_shortcuts
+        .new_terminal
+        .push(alternate_conflict.keyboard_shortcuts.previous_column[0].clone());
+    assert!(matches!(
+        alternate_conflict.validate(),
+        Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+    ));
+
+    // An action bound to nothing would be silently unreachable.
+    let mut unbound = AppSettings::default();
+    unbound.keyboard_shortcuts.search_projects.clear();
+    assert!(matches!(
+        unbound.validate(),
+        Err(SettingsError::InvalidShortcut(_))
+    ));
+
+    assert!(AppSettings::default().validate().is_ok());
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn new_review_navigation_migration_preserves_existing_bindings() {
+    let mut value = toml::Value::try_from(AppSettings::default()).unwrap();
+    let shortcuts = value
+        .get_mut("keyboard_shortcuts")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    for key in [
+        "review_next_unviewed",
+        "review_next_change",
+        "review_previous_change",
+    ] {
+        shortcuts.remove(key);
+    }
+    shortcuts.insert("new_terminal".into(), vec!["Alt+J"].into());
+    shortcuts.insert("search_projects".into(), vec!["Alt+Shift+Down"].into());
+    let migrated: AppSettings = value.try_into().unwrap();
+    assert!(migrated.keyboard_shortcuts.review_next_change.is_empty());
+    assert!(migrated.keyboard_shortcuts.review_next_unviewed.is_empty());
+    assert_eq!(
+        migrated.keyboard_shortcuts.review_previous_change,
+        ["Alt+K"]
+    );
+    migrated.validate().unwrap();
+}
+
+#[test]
+fn a_chord_a_card_needs_for_safety_cannot_be_bound() {
+    // A bound chord is reserved, so the card never sees it: binding one of
+    // these would leave a runaway program with no way to be stopped.
+    for chord in ["Ctrl+C", "Ctrl+D", "Ctrl+Z", "Ctrl+S", "Ctrl+Q"] {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.to_owned()];
+        assert!(
+            matches!(
+                settings.validate(),
+                Err(SettingsError::InvalidShortcut(message)) if message.contains("card")
+            ),
+            "{chord} was accepted"
+        );
+    }
+
+    // The gesture only reaches the child as a control character when Ctrl
+    // is alone: the shifted and Alt forms send something else, or nothing,
+    // and stay bindable.
+    for chord in ["Ctrl+Shift+X", "Ctrl+Alt+D", "Super+Z"] {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.to_owned()];
+        assert!(settings.validate().is_ok(), "{chord} was refused");
+    }
+}
+
+#[test]
+fn native_fixed_chords_refuse_conflicting_actions_by_name() {
+    let (primary, copy) = match ShortcutPlatform::CURRENT {
+        ShortcutPlatform::Linux => ("Ctrl", "Ctrl+Shift+C"),
+        ShortcutPlatform::MacOs => ("Cmd", "Cmd+C"),
+    };
+    for (chord, label) in [
+        ("Ctrl+Tab".to_owned(), "Cycle recent panes"),
+        (format!("{primary}+="), "Increase font size"),
+        (copy.to_owned(), "Copy terminal selection"),
+        (
+            format!("{primary}+Shift+S"),
+            "Stage / unstage selected lines",
+        ),
+    ] {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+        assert!(
+            matches!(settings.validate(), Err(SettingsError::InvalidShortcut(reason)) if reason.contains(label)),
+            "{chord}"
+        );
+    }
+}
+
+#[test]
+fn a_chord_line_round_trips_through_the_dialog_representation() {
+    let chords = vec!["Alt+Q".to_owned(), "Alt+Left".to_owned()];
+    assert_eq!(format_chords(&chords), "Alt+Q, Alt+Left");
+    assert_eq!(parse_chords(&format_chords(&chords)), chords);
+
+    // Whitespace and the separator left behind mid-edit are not chords.
+    assert_eq!(parse_chords(" Ctrl+T ,, "), vec!["Ctrl+T".to_owned()]);
+    assert!(parse_chords("  ").is_empty());
+}
+
+#[test]
+fn legacy_scrollback_lines_migrate_and_save_only_the_explicit_byte_unit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for (lines, mib) in [(0, 0), (1, 1), (10_000, 10), (1_000_000, 977)] {
+        fs::write(
+            &path,
+            format!(
+                "schema_version = 3\nterminal_scrollback_lines = {lines}\nfuture_history = 'keep'\n"
+            ),
+        )
+        .unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.settings.terminal_scrollback_mib, mib);
+        assert_eq!(loaded.set_aside().count(), 0);
+        save(&path, &loaded.settings).unwrap();
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!saved.contains_key("terminal_scrollback_lines"));
+        assert_eq!(
+            saved["terminal_scrollback_mib"].as_integer(),
+            Some(mib as i64)
+        );
+        assert_eq!(saved["future_history"].as_str(), Some("keep"));
+        assert_eq!(load(&path).unwrap().terminal_scrollback_mib, mib);
+    }
+    assert_eq!(AppSettings::default().terminal_scrollback_mib, 16);
+    assert_eq!(
+        load_current_toml("schema_version = 3")
+            .unwrap()
+            .settings
+            .terminal_scrollback_mib,
+        16
+    );
+}
+
+#[test]
+fn explicit_scrollback_mib_wins_and_invalid_legacy_input_is_not_silent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for legacy in ["10000", "-1", "1000001", "'unreadable'"] {
+        fs::write(&path, format!(
+            "schema_version = 3\nterminal_scrollback_lines = {legacy}\nterminal_scrollback_mib = 32\n"
+        )).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.settings.terminal_scrollback_mib, 32);
+        assert_eq!(loaded.set_aside().count(), 0);
+        save(&path, &loaded.settings).unwrap();
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!saved.contains_key("terminal_scrollback_lines"));
+        assert_eq!(saved["terminal_scrollback_mib"].as_integer(), Some(32));
+    }
+    for invalid in ["-1", "1000001", "9223372036854775807", "'unreadable'"] {
+        fs::write(
+            &path,
+            format!("schema_version = 3\nterminal_scrollback_lines = {invalid}\n"),
+        )
+        .unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.settings.terminal_scrollback_mib, 16);
+        assert_eq!(loaded.set_aside().count(), 1, "{invalid}");
+        save(&path, &loaded.settings).unwrap();
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let original: toml::Table = toml::from_str(&format!("value = {invalid}")).unwrap();
+        assert_eq!(saved["terminal_scrollback_mib"], original["value"]);
+        assert!(!saved.contains_key("terminal_scrollback_lines"));
+    }
+    let invalid_current = load_current_toml(
+        "schema_version = 3\nterminal_scrollback_lines = 10000\nterminal_scrollback_mib = -1\n",
+    )
+    .unwrap();
+    assert_eq!(invalid_current.settings.terminal_scrollback_mib, 16);
+    assert_eq!(invalid_current.set_aside().count(), 1);
+}
+
+#[test]
+fn version_two_scrollback_migration_keeps_legacy_bounds_and_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for (lines, expected) in [
+        (0, Some(0)),
+        (10_000, Some(10)),
+        (1_000_000, Some(977)),
+        (1_000_001, None),
+    ] {
+        fs::write(&path, format!(
+            "schema_version = 2\nmax_hot_cards = 8\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 260.0\ndefault_column_fraction = 0.5\nterminal_scrollback_lines = {lines}\n"
+        )).unwrap();
+        match expected {
+            Some(mib) => assert_eq!(load(&path).unwrap().terminal_scrollback_mib, mib),
+            None => assert!(matches!(load(&path), Err(SettingsError::Invalid(_)))),
+        }
+    }
+}
+
+#[test]
+fn terminal_scrollback_mib_is_bounded() {
+    let at_limit = AppSettings {
+        terminal_scrollback_mib: MAX_TERMINAL_SCROLLBACK_MIB,
+        ..AppSettings::default()
+    };
+    assert!(at_limit.validate().is_ok());
+    let above_limit = AppSettings {
+        terminal_scrollback_mib: MAX_TERMINAL_SCROLLBACK_MIB + 1,
+        ..AppSettings::default()
+    };
+    assert!(matches!(
+        above_limit.validate(),
+        Err(SettingsError::Invalid(_))
+    ));
+}
+
+#[test]
+fn terminal_scroll_size_defaults_to_two_and_is_bounded() {
+    assert_eq!(AppSettings::default().terminal_scroll_size, 2);
+    assert!(
+        AppSettings {
+            terminal_scroll_size: MAX_TERMINAL_SCROLL_SIZE,
+            ..AppSettings::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        AppSettings {
+            terminal_scroll_size: 0,
+            ..AppSettings::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AppSettings {
+            terminal_scroll_size: MAX_TERMINAL_SCROLL_SIZE + 1,
+            ..AppSettings::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn terminal_scroll_speed_defaults_to_one_and_is_bounded() {
+    assert_eq!(AppSettings::default().terminal_scroll_speed, 1.0);
+    for speed in [0.25, 4.0] {
+        assert!(
+            AppSettings {
+                terminal_scroll_speed: speed,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+    for speed in [0.0, 4.01] {
+        assert!(
+            AppSettings {
+                terminal_scroll_speed: speed,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn old_scroll_speed_setting_migrates_to_scroll_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let document = toml::to_string(&AppSettings::default()).unwrap();
+    let old_base = document
+        .replace("terminal_scroll_speed = 1.0\n", "")
+        .replace("terminal_scroll_size = 2\n", "");
+    let old_default = old_base.replace(
+        "terminal_padding",
+        "terminal_scroll_speed = 1\nterminal_padding",
+    );
+    fs::write(&path, old_default).unwrap();
+    assert_eq!(load(&path).unwrap().terminal_scroll_size, 2);
+
+    let old_custom = old_base.replace(
+        "terminal_padding",
+        "terminal_scroll_speed = 4\nterminal_padding",
+    );
+    fs::write(&path, old_custom).unwrap();
+    assert_eq!(load(&path).unwrap().terminal_scroll_size, 4);
+
+    let current = document.replace("terminal_scroll_speed = 1.0", "terminal_scroll_speed = 2.5");
+    fs::write(&path, &current).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.terminal_scroll_size, 2);
+    assert_eq!(loaded.terminal_scroll_speed, 2.5);
+    fs::write(&path, current.replace("terminal_scroll_size = 2\n", "")).unwrap();
+    assert_eq!(load(&path).unwrap().terminal_scroll_speed, 2.5);
+}
+
+#[test]
+fn inspector_width_round_trips_only_within_rendered_bounds() {
+    for width in [
+        layout_metrics::INSPECTOR_MIN_WIDTH,
+        layout_metrics::INSPECTOR_DEFAULT_WIDTH,
+        layout_metrics::INSPECTOR_MAX_WIDTH,
+    ] {
+        let settings = AppSettings {
+            inspector_width: width,
+            ..AppSettings::default()
+        }
+        .validate()
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap().inspector_width, width);
+    }
+    for width in [
+        layout_metrics::INSPECTOR_MIN_WIDTH - 1.0,
+        layout_metrics::INSPECTOR_MAX_WIDTH + 1.0,
+        f32::NAN,
+    ] {
+        assert!(
+            AppSettings {
+                inspector_width: width,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn legacy_json_is_migrated_only_when_toml_is_absent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let legacy_path = directory.path().join("settings.json");
+    let settings = AppSettings {
+        terminal_font_size: 18.0,
+        default_column_fraction: 0.65,
+        ..AppSettings::default()
+    };
+    fs::write(
+        &legacy_path,
+        br#"{"terminal_font_size":18.0,"default_column_fraction":0.65}"#,
+    )
+    .unwrap();
+
+    assert_eq!(load(&path).unwrap(), settings);
+    assert!(path.is_file());
+    assert!(!legacy_path.exists());
+    assert_eq!(load(&path).unwrap(), settings);
+}
+
+#[test]
+fn existing_toml_wins_and_leaves_legacy_json_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let legacy_path = directory.path().join("settings.json");
+    let canonical = AppSettings {
+        terminal_font_size: 19.0,
+        ..AppSettings::default()
+    };
+    let legacy = AppSettings {
+        terminal_font_size: 11.0,
+        ..AppSettings::default()
+    };
+    fs::write(&path, toml::to_string(&canonical).unwrap()).unwrap();
+    fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    assert_eq!(load(&path).unwrap(), canonical);
+    assert!(legacy_path.exists());
+}
+
+#[test]
+fn malformed_canonical_toml_never_falls_back_to_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let legacy_path = directory.path().join("settings.json");
+    fs::write(&path, b"not = [valid").unwrap();
+    fs::write(
+        &legacy_path,
+        serde_json::to_vec_pretty(&AppSettings::default()).unwrap(),
+    )
+    .unwrap();
+
+    assert!(matches!(load(&path), Err(SettingsError::Toml(_))));
+    assert!(legacy_path.exists());
+}
+
+/// A settings file as a newer build writes it: this build's defaults
+/// plus whatever `extend` adds.
+fn newer_build_document(path: &Path, extend: impl FnOnce(&mut toml::Table)) {
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    extend(&mut document);
+    fs::write(path, toml::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+fn saved(path: &Path) -> toml::Table {
+    toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn server_mut(document: &mut toml::Table, index: usize) -> &mut toml::Table {
+    document["language_servers"].as_array_mut().unwrap()[index]
+        .as_table_mut()
+        .unwrap()
+}
+
+#[test]
+fn a_newer_builds_keys_load_and_survive_an_older_builds_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document.insert("future_preference".into(), true.into());
+        let mut section = toml::Table::new();
+        section.insert("depth".into(), 2.into());
+        document.insert("future_section".into(), section.into());
+        document["keyboard_shortcuts"]
+            .as_table_mut()
+            .unwrap()
+            .insert("future_action".into(), vec!["Alt+F12"].into());
+        server_mut(document, 0).insert("future_option".into(), 3.into());
+        server_mut(document, 1)["languages"].as_array_mut().unwrap()[0]
+            .as_table_mut()
+            .unwrap()
+            .insert("future_flag".into(), true.into());
+    });
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded, AppSettings::default());
+
+    // This build changes one of its own settings; everything it did not
+    // understand is written back where it was.
+    let desired = AppSettings {
+        max_hot_cards: loaded.max_hot_cards + 1,
+        ..loaded.clone()
+    };
+    save_merged(&path, &loaded, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(file["future_preference"], true.into());
+    assert_eq!(file["future_section"]["depth"], 2.into());
+    assert_eq!(
+        file["keyboard_shortcuts"]["future_action"],
+        vec!["Alt+F12"].into()
+    );
+    assert_eq!(file["language_servers"][0]["future_option"], 3.into());
+    assert_eq!(
+        file["language_servers"][1]["languages"][0]["future_flag"],
+        true.into()
+    );
+    assert_eq!(load(&path).unwrap(), desired);
+    let text = fs::read_to_string(&path).unwrap();
+    // The file still reads in this build's own order, and each `f32` at
+    // its shortest form.
+    assert!(text.starts_with("schema_version = "));
+    assert!(text.contains(&format!(
+        "\nterminal_line_height = {}\n",
+        AppSettings::default().terminal_line_height
+    )));
+
+    // A list entry's keys follow the entry, not its position.
+    let first = desired.language_servers[0].id.clone();
+    let mut removed = desired.clone();
+    removed.language_servers.remove(1);
+    save(&path, &removed).unwrap();
+    removed.language_servers.remove(0);
+    save(&path, &removed).unwrap();
+    let file = saved(&path);
+    assert!(
+        file["language_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|server| server.get("future_option").is_none()
+                && server["id"].as_str() != Some(first.as_str()))
+    );
+    assert_eq!(file["future_preference"], true.into());
+}
+
+#[test]
+fn a_list_entrys_unknown_key_survives_an_earlier_entry_being_removed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        server_mut(document, 1).insert("future_option".into(), 3.into());
+    });
+    let mut settings = load(&path).unwrap();
+    let kept = settings.language_servers[1].id.clone();
+    settings.language_servers.remove(0);
+    save(&path, &settings).unwrap();
+    let file = saved(&path);
+    assert_eq!(file["language_servers"][0]["id"], kept.as_str().into());
+    assert_eq!(file["language_servers"][0]["future_option"], 3.into());
+}
+
+#[test]
+fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document.insert("terminal_theme".into(), "future_preset".into());
+        document.insert("app_theme".into(), "future_scheme".into());
+        let mut palette =
+            toml::Table::try_from(crate::terminal::TerminalTheme::Dark.palette()).unwrap();
+        palette.insert("selection".into(), "#445566".into());
+        document.insert("custom_terminal_theme".into(), palette.into());
+    });
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.terminal_theme, AppSettings::default().terminal_theme);
+    assert_eq!(loaded.app_theme, AppSettings::default().app_theme);
+
+    // Saved untouched, the newer build's values are still there.
+    let desired = AppSettings {
+        max_hot_cards: loaded.max_hot_cards + 1,
+        ..loaded.clone()
+    };
+    save_merged(&path, &loaded, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(file["terminal_theme"], "future_preset".into());
+    assert_eq!(file["app_theme"], "future_scheme".into());
+    assert_eq!(file["custom_terminal_theme"]["selection"], "#445566".into());
+    assert_eq!(load(&path).unwrap(), desired);
+
+    // A value chosen in this build replaces the one it could not read.
+    let chosen = AppSettings {
+        terminal_theme: crate::terminal::TerminalTheme::Nord,
+        ..desired.clone()
+    };
+    save_merged(&path, &desired, &chosen).unwrap();
+    let file = saved(&path);
+    assert_eq!(file["terminal_theme"], "nord".into());
+    assert_eq!(file["app_theme"], "future_scheme".into());
+}
+
+#[test]
+fn a_kept_shortcut_gives_up_a_chord_this_build_has_since_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document["keyboard_shortcuts"]
+            .as_table_mut()
+            .unwrap()
+            .insert("future_action".into(), vec!["Alt+M", "Alt+F12"].into());
+    });
+    let loaded = load(&path).unwrap();
+    let mut desired = loaded.clone();
+    desired.keyboard_shortcuts.new_terminal = vec!["alt+m".into()];
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert_eq!(
+        saved(&path)["keyboard_shortcuts"]["future_action"],
+        vec!["Alt+F12"].into()
+    );
+}
+
+#[test]
+fn a_newer_schema_is_never_saved_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let newer = AppSettings {
+        schema_version: SETTINGS_SCHEMA_VERSION + 1,
+        ..AppSettings::default()
+    };
+    let text = toml::to_string(&newer).unwrap();
+    fs::write(&path, &text).unwrap();
+    assert!(matches!(
+        save(&path, &AppSettings::default()),
+        Err(SettingsError::UnsupportedSchema(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+/// A newer build may drop a setting; this one uses its default and
+/// writes it only once it is changed here.
+#[test]
+fn a_setting_missing_from_the_file_takes_its_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document.remove("sidebar_width");
+    });
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded, AppSettings::default());
+    // It stays out of the file until it is changed here, so a newer
+    // build that dropped it never reads it back.
+    let desired = AppSettings {
+        max_hot_cards: loaded.max_hot_cards + 1,
+        ..loaded.clone()
+    };
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert!(!saved(&path).contains_key("sidebar_width"));
+    assert_eq!(load(&path).unwrap(), desired);
+    let chosen = AppSettings {
+        sidebar_width: desired.sidebar_width + 10.0,
+        ..desired.clone()
+    };
+    save_merged(&path, &desired, &chosen).unwrap();
+    assert!(saved(&path).contains_key("sidebar_width"));
+    assert_eq!(load(&path).unwrap(), chosen);
+}
+
+#[test]
+fn shortcut_action_names_are_the_serialized_ones() {
+    let table = toml::Table::try_from(KeyboardShortcuts::default()).unwrap();
+    assert!(table.keys().eq(SHORTCUT_ACTIONS.iter()));
+}
+
+/// Each shortcut action this build cannot use falls back alone, however
+/// many fail the same way, and the file keeps what it held.
+#[test]
+fn every_unusable_shortcut_falls_back_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut chords = toml::Table::new();
+    chords.insert("chords".into(), vec!["Alt+Y"].into());
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+F13"].into());
+        shortcuts.insert("search_projects".into(), vec!["Alt+F13"].into());
+        // A shape this build does not know costs only its own action.
+        shortcuts.insert("clone_pane".into(), chords.clone().into());
+        shortcuts.insert("cycle_pane_width".into(), vec!["Alt+X"].into());
+    });
+    let original = saved(&path)["keyboard_shortcuts"].clone();
+    let loaded = load_detailed(&path).unwrap();
+    let defaults = KeyboardShortcuts::default();
+    let shortcuts = &loaded.settings.keyboard_shortcuts;
+    assert_eq!(shortcuts.new_terminal, defaults.new_terminal);
+    assert_eq!(shortcuts.search_projects, defaults.search_projects);
+    assert_eq!(shortcuts.clone_pane, defaults.clone_pane);
+    assert_eq!(shortcuts.cycle_pane_width, ["Alt+X"], "the rest is read");
+    assert_eq!(loaded.set_aside().count(), 3);
+
+    // Another shortcut changed here keeps them all.
+    let mut desired = loaded.settings.clone();
+    desired.keyboard_shortcuts.previous_workspace = vec!["Alt+Shift+P".into()];
+    save_merged(&path, &loaded.settings, &desired).unwrap();
+    let file = saved(&path);
+    for action in ["new_terminal", "search_projects", "clone_pane"] {
+        assert_eq!(
+            file["keyboard_shortcuts"][action], original[action],
+            "{action}"
+        );
+    }
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+/// A fallback that takes a chord the file gave another action blames that
+/// action in this build, and the file keeps both as they were.
+#[test]
+fn a_fallback_conflict_costs_the_file_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+F13"].into());
+        shortcuts.insert("search_projects".into(), vec!["Ctrl+Shift+T"].into());
+    });
+    let original = saved(&path)["keyboard_shortcuts"].clone();
+    let loaded = load(&path).unwrap();
+    let desired = AppSettings {
+        max_hot_cards: loaded.max_hot_cards + 1,
+        ..loaded.clone()
+    };
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert_eq!(saved(&path)["keyboard_shortcuts"], original);
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+/// A newer build that dropped an action may bind its chord elsewhere. This
+/// build binds the action it still has, and the file keeps the newer
+/// build's binding and never gains the dropped action.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_dropped_actions_chord_stays_where_the_newer_build_put_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("search_projects");
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+Shift+F"].into());
+    });
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.keyboard_shortcuts.search_projects, ["Ctrl+Shift+F"]);
+    for _ in 0..2 {
+        let current = load(&path).unwrap();
+        let desired = AppSettings {
+            max_hot_cards: current.max_hot_cards + 1,
+            ..current.clone()
+        };
+        save_merged(&path, &current, &desired).unwrap();
+        let file = saved(&path);
+        assert_eq!(
+            file["keyboard_shortcuts"]["new_terminal"],
+            vec!["Ctrl+Shift+F"].into()
+        );
+        assert!(file["keyboard_shortcuts"].get("search_projects").is_none());
+    }
+}
+
+/// An action the file lacks whose default chord the file gave another is
+/// left unbound, and stays so once that chord is freed: the migration's
+/// choice is written, not the default it withheld.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn a_missing_action_left_unbound_stays_unbound() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("review_toggle_viewed");
+        shortcuts.insert("new_terminal".into(), vec!["Alt+V"].into());
+    });
+    let loaded = load(&path).unwrap();
+    assert!(loaded.keyboard_shortcuts.review_toggle_viewed.is_empty());
+    let mut desired = loaded.clone();
+    desired.keyboard_shortcuts.new_terminal = vec!["Alt+N".into()];
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+/// A kept action that gives up its last chord is not kept, so the chords
+/// this build writes for it in turn cost the other kept actions; the file
+/// never binds a chord twice.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn an_unkept_action_never_leaves_a_chord_bound_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("search_projects");
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+Shift+F"].into());
+        shortcuts.insert("future_action".into(), vec!["Ctrl+Shift+T"].into());
+    });
+    let loaded = load(&path).unwrap();
+    let mut desired = loaded.clone();
+    desired.keyboard_shortcuts.search_projects = vec!["Ctrl+Shift+F".into(), "Alt+S".into()];
+    save_merged(&path, &loaded, &desired).unwrap();
+    let file = saved(&path);
+    let bindings: Vec<ShortcutBinding> = file["keyboard_shortcuts"]
+        .as_table()
+        .unwrap()
+        .values()
+        .flat_map(|chords| chords.as_array().unwrap())
+        .map(|chord| parse_shortcut(chord.as_str().unwrap()).unwrap())
+        .collect();
+    for (index, binding) in bindings.iter().enumerate() {
+        assert!(!bindings[..index].contains(binding), "{file:#?}");
+    }
+    assert_eq!(load(&path).unwrap(), desired);
+}
+
+/// The channel shortcut's old name is read, and set aside, under the name
+/// this build writes.
+#[test]
+fn a_legacy_shortcut_name_is_set_aside_under_its_current_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("new_channel");
+        shortcuts.insert("new_thread".into(), vec!["Alt+F13"].into());
+    });
+    let loaded = load(&path).unwrap();
+    save(&path, &loaded).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["keyboard_shortcuts"]["new_channel"],
+        vec!["Alt+F13"].into()
+    );
+    assert!(file["keyboard_shortcuts"].get("new_thread").is_none());
+}
+
+/// A value this build cannot read inside a list entry is dropped from the
+/// entry where it may be, and otherwise costs the whole list; either way
+/// the file keeps it while this build leaves the list as it read it.
+#[test]
+fn an_unreadable_value_in_a_list_entry_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut future = toml::Table::new();
+    future.insert("future".into(), 1.into());
+    newer_build_document(&path, |document| {
+        server_mut(document, 0).insert("root_markers".into(), future.clone().into());
+    });
+    let loaded = load_detailed(&path).unwrap();
+    assert!(loaded.settings.language_servers[0].root_markers.is_empty());
+    let notes = loaded.set_aside().collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].contains("“language_servers[0].root_markers”"),
+        "{notes:?}"
+    );
+    save(&path, &loaded.settings).unwrap();
+    assert_eq!(
+        saved(&path)["language_servers"][0]["root_markers"],
+        future.clone().into()
+    );
+
+    // A required key cannot be dropped, so the list falls back whole.
+    newer_build_document(&path, |document| {
+        server_mut(document, 1).insert("command".into(), future.clone().into());
+    });
+    let original = saved(&path)["language_servers"].clone();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.settings, AppSettings::default());
+    let notes = loaded.set_aside().collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("“language_servers”"), "{notes:?}");
+    assert!(
+        !notes[0].contains("missing field"),
+        "the reason is the value, not the fallback: {notes:?}"
+    );
+    let desired = AppSettings {
+        max_hot_cards: loaded.settings.max_hot_cards + 1,
+        ..loaded.settings.clone()
+    };
+    save_merged(&path, &loaded.settings, &desired).unwrap();
+    assert_eq!(saved(&path)["language_servers"], original);
+    assert_eq!(load(&path).unwrap(), desired);
+
+    // A list that falls back for a fault of another entry reports that
+    // fault, not what was set aside before it.
+    newer_build_document(&path, |document| {
+        server_mut(document, 0).insert("root_markers".into(), future.clone().into());
+        server_mut(document, 1).remove("command");
+    });
+    let notes = load_detailed(&path)
+        .unwrap()
+        .set_aside()
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("missing field"), "{notes:?}");
+}
+
+/// Each `f32` is compared at the form it is written in, so a fallback for
+/// one is still kept.
+#[test]
+fn an_unreadable_float_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document.insert("terminal_line_height".into(), "tall".into());
+    });
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.terminal_line_height,
+        AppSettings::default().terminal_line_height
+    );
+    save(&path, &loaded).unwrap();
+    assert_eq!(saved(&path)["terminal_line_height"], "tall".into());
+}
+
+/// A value that reads but that this build does not accept, such as a
+/// range a newer build widened or a key name it added, costs that one
+/// setting rather than the file, and says so.
+#[test]
+fn a_value_this_build_does_not_accept_falls_back_alone_and_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document.insert("ui_scale".into(), 2.5.into());
+        document.insert("terminal_font_size".into(), 18.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+FutureKey"].into());
+        shortcuts.insert("search_projects".into(), vec!["Alt+S"].into());
+    });
+    let loaded = load_detailed(&path).unwrap();
+    let settings = &loaded.settings;
+    let defaults = AppSettings::default();
+    assert_eq!(settings.ui_scale, defaults.ui_scale);
+    assert_eq!(settings.terminal_font_size, 18.0, "the rest is read");
+    assert_eq!(
+        settings.keyboard_shortcuts.new_terminal,
+        defaults.keyboard_shortcuts.new_terminal
+    );
+    assert_eq!(settings.keyboard_shortcuts.search_projects, ["Alt+S"]);
+    let notes = loaded.set_aside().collect::<Vec<_>>();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("“ui_scale”") && note.contains("ui_scale must be between"))
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("“keyboard_shortcuts.new_terminal”"))
+    );
+
+    let desired = AppSettings {
+        max_hot_cards: settings.max_hot_cards + 1,
+        ..settings.clone()
+    };
+    save_merged(&path, settings, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(file["ui_scale"], 2.5.into());
+    assert_eq!(
+        file["keyboard_shortcuts"]["new_terminal"],
+        vec!["Ctrl+FutureKey"].into()
+    );
+    assert_eq!(load(&path).unwrap(), desired);
+
+    // Chosen here, it is this build's value that is saved.
+    let chosen = AppSettings {
+        ui_scale: 1.25,
+        ..desired.clone()
+    };
+    save_merged(&path, &desired, &chosen).unwrap();
+    assert_eq!(saved(&path)["ui_scale"], 1.25.into());
+    assert_eq!(load(&path).unwrap(), chosen);
+}
+
+/// A newer build's action that loses every chord to this build is left
+/// out rather than written unbound.
+#[test]
+fn a_kept_shortcut_left_with_no_chord_is_left_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    newer_build_document(&path, |document| {
+        document["keyboard_shortcuts"]
+            .as_table_mut()
+            .unwrap()
+            .insert("future_action".into(), vec!["Alt+M"].into());
+    });
+    let loaded = load(&path).unwrap();
+    let mut desired = loaded.clone();
+    desired.keyboard_shortcuts.new_terminal = vec!["alt+m".into()];
+    save_merged(&path, &loaded, &desired).unwrap();
+    assert!(
+        saved(&path)["keyboard_shortcuts"]
+            .get("future_action")
+            .is_none()
+    );
+}
+
+/// A key a newer build added to the custom palette survives both where
+/// the palette is chosen and where it is kept.
+#[test]
+fn a_newer_palette_color_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut palette =
+        toml::Table::try_from(crate::terminal::TerminalTheme::Dark.palette()).unwrap();
+    palette.insert("future_color".into(), "#112233".into());
+    newer_build_document(&path, |document| {
+        let mut custom = toml::Table::new();
+        custom.insert("custom".into(), palette.clone().into());
+        document.insert("terminal_theme".into(), custom.into());
+        document.insert("custom_terminal_theme".into(), palette.clone().into());
+    });
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.terminal_theme,
+        crate::terminal::TerminalTheme::Custom(crate::terminal::TerminalTheme::Dark.palette())
+    );
+    save(&path, &loaded).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["terminal_theme"]["custom"]["future_color"],
+        "#112233".into()
+    );
+    assert_eq!(
+        file["custom_terminal_theme"]["future_color"],
+        "#112233".into()
+    );
+    assert_eq!(load(&path).unwrap(), loaded);
+}
+
+/// Saving over a file that cannot be read is how a user recovers it.
+#[test]
+fn a_file_that_cannot_be_read_is_saved_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    fs::write(&path, "schema_version = 3\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        // Running with the privilege to read it anyway.
+        return;
+    }
+    save(&path, &AppSettings::default()).unwrap();
+    assert_eq!(load(&path).unwrap(), AppSettings::default());
+}
+
+#[test]
+fn rejects_future_missing_and_unusable_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+
+    let future = AppSettings {
+        schema_version: SETTINGS_SCHEMA_VERSION + 1,
+        ..AppSettings::default()
+    };
+    fs::write(&path, toml::to_string(&future).unwrap()).unwrap();
+    assert!(matches!(
+        load(&path),
+        Err(SettingsError::UnsupportedSchema(_))
+    ));
+
+    fs::write(&path, "schema_version = 1\n").unwrap();
+    assert!(matches!(load(&path), Err(SettingsError::Toml(_))));
+
+    // An out-of-range value costs only itself.
+    let invalid = AppSettings {
+        default_column_fraction: 0.1,
+        ..AppSettings::default()
+    };
+    fs::write(&path, toml::to_string(&invalid).unwrap()).unwrap();
+    assert_eq!(load(&path).unwrap(), AppSettings::default());
+
+    let too_large = AppSettings {
+        hibernation_delay_ms: MAX_TOML_INTEGER + 1,
+        ..AppSettings::default()
+    };
+    assert!(matches!(
+        too_large.validate(),
+        Err(SettingsError::Invalid(_))
+    ));
+}
+
+#[test]
+fn save_enforces_private_directory_and_file_modes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    save(&path, &AppSettings::default()).unwrap();
+
+    assert_eq!(
+        fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777,
+        PRIVATE_DIRECTORY_MODE
+    );
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        PRIVATE_FILE_MODE
+    );
+}
+
+#[test]
+fn save_rejects_symlink_destination_without_touching_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let target = directory.path().join("target");
+    fs::write(&target, b"untouched").unwrap();
+    symlink(&target, &path).unwrap();
+
+    assert!(matches!(
+        save(&path, &AppSettings::default()),
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(fs::read(target).unwrap(), b"untouched");
+}
+
+#[test]
+fn save_rejects_symlinked_configuration_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let linked = root.path().join("linked");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, &linked).unwrap();
+
+    assert!(matches!(
+        save(linked.join("settings.toml"), &AppSettings::default()),
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(!target.join("settings.toml").exists());
+}
+
+#[test]
+fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
+    use crate::agent::Provider;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut base = AppSettings::default();
+    assert!(
+        Provider::ALL
+            .into_iter()
+            .all(|provider| base.uses_provider(provider))
+    );
+    base.providers.insert("future_agent".into(), false);
+    save(&path, &base).unwrap();
+
+    // Two windows each turn off a different provider from the same base.
+    let mut muse = base.clone();
+    muse.set_uses_provider(Provider::Muse, false);
+    save_merged(&path, &base, &muse).unwrap();
+    let mut antigravity = base.clone();
+    antigravity.set_uses_provider(Provider::Antigravity, false);
+    save_merged(&path, &base, &antigravity).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(!saved.uses_provider(Provider::Muse));
+    assert!(!saved.uses_provider(Provider::Antigravity));
+    assert!(saved.uses_provider(Provider::Claude));
+    assert_eq!(saved.providers.get("future_agent"), Some(&false));
+
+    // Turning one back on removes only its key.
+    let mut again = muse.clone();
+    again.set_uses_provider(Provider::Muse, true);
+    save_merged(&path, &muse, &again).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(saved.uses_provider(Provider::Muse));
+    assert!(!saved.uses_provider(Provider::Antigravity));
+    assert!(!saved.providers.contains_key(Provider::Muse.executable()));
+}
+
+#[test]
+fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
+    use crate::agent::Provider;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut base = AppSettings::default();
+    assert_eq!(base.chat_permission_mode(Provider::Claude), None);
+    base.chat_permission_modes
+        .insert("future_agent".into(), "careful".into());
+    save(&path, &base).unwrap();
+
+    // Two windows each choose for a different provider from the same base.
+    let mut claude = base.clone();
+    assert!(claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+    assert!(!claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+    save_merged(&path, &base, &claude).unwrap();
+    let mut codex = base.clone();
+    codex.set_chat_permission_mode(Provider::Codex, "readOnly");
+    save_merged(&path, &base, &codex).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(
+        saved.chat_permission_mode(Provider::Claude),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        saved.chat_permission_mode(Provider::Codex),
+        Some("readOnly")
+    );
+    assert_eq!(saved.chat_permission_mode(Provider::Muse), None);
+    assert_eq!(
+        saved
+            .chat_permission_modes
+            .get("future_agent")
+            .map(String::as_str),
+        Some("careful")
+    );
+
+    // A settings file from before the table reads as no choice.
+    let mut legacy: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    legacy.remove("chat_permission_modes");
+    fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+    assert!(load(&path).unwrap().chat_permission_modes.is_empty());
+}
+
+#[test]
+fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    // What you used last, on no harness in particular, until chosen.
+    assert!(base.remembers_chat_choices());
+    assert_eq!(base.new_agent_harness(), None);
+    save(&path, &base).unwrap();
+
+    // One window chooses a fixed start; another, from the same stale
+    // base, the harness. Both survive, and so does the explicit choice
+    // over a third window whose base predates it.
+    let mut fixed = base.clone();
+    fixed.new_agents.start_with = StartWith::Fixed;
+    save_merged(&path, &base, &fixed).unwrap();
+    let mut claude = base.clone();
+    assert!(claude.set_new_agent_harness(Some(Provider::Claude)));
+    assert!(!claude.set_new_agent_harness(Some(Provider::Claude)));
+    save_merged_with_chat_preferences(&path, &base, &claude, [ChatPreference::Harness]).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(!saved.remembers_chat_choices());
+    assert_eq!(saved.new_agent_harness(), Some(Provider::Claude));
+    let mut cleared = claude.clone();
+    cleared.set_new_agent_harness(None);
+    save_merged_with_chat_preferences(&path, &base, &cleared, [ChatPreference::Harness]).unwrap();
+    assert_eq!(load(&path).unwrap().new_agent_harness(), None);
+
+    // A harness or mode only a newer build knows reads as the default
+    // here, and stays in the file when this build saves.
+    let mut document: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    document.insert(
+        "new_agents".into(),
+        toml::Value::Table(toml::toml! {
+            start_with = "by_project"
+            harness = "future_agent"
+        }),
+    );
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    let newer = load(&path).unwrap();
+    assert_eq!(newer.new_agents.start_with, StartWith::LastUsed);
+    assert_eq!(newer.new_agent_harness(), None);
+    save(&path, &newer).unwrap();
+    let kept: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(kept["new_agents"]["harness"].as_str(), Some("future_agent"));
+    assert_eq!(
+        kept["new_agents"]["start_with"].as_str(),
+        Some("by_project")
+    );
+}
+
+#[test]
+fn chat_model_preferences_merge_by_provider_with_each_choice_intact() {
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+    let mut legacy = legacy.as_table().unwrap().clone();
+    legacy.remove("chat_model_preferences");
+    fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+    let mut base = load(&path).unwrap();
+    assert!(base.chat_model_preferences.is_empty());
+    base.chat_model_preferences.insert(
+        "future_agent".into(),
+        ChatModelPreference {
+            model: "future-model".into(),
+            reasoning: None,
+        },
+    );
+    base.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("low".into()));
+    save(&path, &base).unwrap();
+
+    let mut first = base.clone();
+    first.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("high".into()));
+    first.set_chat_model_preference(Provider::Codex, Some("c".into()), None);
+    save_merged(&path, &base, &first).unwrap();
+    let mut second = base.clone();
+    second.set_chat_model_preference(Provider::Claude, Some("b".into()), Some("low".into()));
+    save_merged(&path, &base, &second).unwrap();
+
+    let saved = load(&path).unwrap();
+    assert_eq!(
+        saved.chat_model_preference(Provider::Claude),
+        Some(("b", Some("low")))
+    );
+    assert_eq!(
+        saved.chat_model_preference(Provider::Codex),
+        Some(("c", None))
+    );
+    assert_eq!(
+        saved.chat_model_preferences.get("future_agent"),
+        base.chat_model_preferences.get("future_agent")
+    );
+
+    let mut cleared = saved.clone();
+    assert!(cleared.set_chat_model_preference(Provider::Claude, None, None));
+    assert!(!cleared.set_chat_model_preference(Provider::Claude, None, None));
+    save_merged(&path, &saved, &cleared).unwrap();
+    assert_eq!(load(&path).unwrap(), cleared);
+}
+
+#[test]
+fn skipped_confirmations_merge_per_key_and_keep_unknown_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut base = AppSettings::default();
+    assert!(Confirmation::ALL.into_iter().all(|kind| base.asks(kind)));
+    // A newer build's question survives this build's saves.
+    base.confirmations.insert("future_question".into(), false);
+    save(&path, &base).unwrap();
+
+    // Two windows each skip a different question from the same base.
+    let mut chat = base.clone();
+    chat.set_asks(Confirmation::StopWorkingChat, false);
+    save_merged(&path, &base, &chat).unwrap();
+    let mut terminal = base.clone();
+    terminal.set_asks(Confirmation::CloseActiveTerminal, false);
+    save_merged(&path, &base, &terminal).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(!saved.asks(Confirmation::StopWorkingChat));
+    assert!(!saved.asks(Confirmation::CloseActiveTerminal));
+    // The terminal question stays where older builds read it.
+    assert!(!saved.confirm_terminal_close);
+    assert!(!saved.confirmations.contains_key("close_active_terminal"));
+    assert_eq!(saved.confirmations.get("future_question"), Some(&false));
+
+    // Asking again removes only that question's key.
+    let mut again = chat.clone();
+    again.set_asks(Confirmation::StopWorkingChat, true);
+    save_merged(&path, &chat, &again).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(saved.asks(Confirmation::StopWorkingChat));
+    assert!(!saved.asks(Confirmation::CloseActiveTerminal));
+    assert_eq!(saved.confirmations.get("future_question"), Some(&false));
+}
+
+#[test]
+fn experiments_are_off_until_turned_on_and_off_removes_the_key() {
+    let mut settings = AppSettings::default();
+    assert!(!Experiment::ALL.is_empty());
+    for &experiment in Experiment::ALL {
+        assert!(!settings.experiment(experiment));
+        settings.set_experiment(experiment, true);
+        assert!(settings.experiment(experiment));
+        assert_eq!(settings.experiments.get(experiment.key()), Some(&true));
+        settings.set_experiment(experiment, false);
+        assert!(!settings.experiment(experiment));
+        assert!(!settings.experiments.contains_key(experiment.key()));
+    }
+    // An explicit `false`, as a hand edit might write, reads as off.
+    settings
+        .experiments
+        .insert(Experiment::WorkspaceView.key().into(), false);
+    assert!(!settings.experiment(Experiment::WorkspaceView));
+}
+
+/// The sidebar's checkouts are off by default and turn on from a hand
+/// edit as from Settings. Their saved modes survive either way, and the
+/// checkouts shortcut belongs to the experiment.
+#[test]
+fn sidebar_checkouts_are_an_experiment_that_keeps_their_modes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut settings = AppSettings::default();
+    settings.set_sidebar_worktrees(SidebarWorktrees::Expanded);
+    save(&path, &settings).unwrap();
+    let loaded = load(&path).unwrap();
+    assert!(!loaded.experiment(Experiment::SidebarCheckouts));
+    assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Expanded);
+
+    let mut document: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    document.insert(
+        "experiments".into(),
+        toml::toml! { sidebar_checkouts = true }.into(),
+    );
+    std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert!(loaded.experiment(Experiment::SidebarCheckouts));
+    assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Expanded);
+
+    let toggle = SHORTCUT_ACTIONS
+        .iter()
+        .position(|action| *action == "toggle_checkouts")
+        .unwrap();
+    assert_eq!(
+        Experiment::of_shortcut_action(toggle),
+        Some(Experiment::SidebarCheckouts)
+    );
+}
+
+/// Candidates are on by default, in a new file and in one written before
+/// the setting existed, and turning them off or on again survives a save.
+#[test]
+fn candidates_are_on_by_default_and_their_choice_round_trips() {
+    assert!(AppSettings::default().candidates_enabled);
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    // As a build from before the setting wrote it.
+    assert!(document.remove("candidates_enabled").is_some());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.set_aside().count(), 0);
+    assert!(loaded.settings.candidates_enabled);
+
+    let mut settings = loaded.settings;
+    settings.set_candidates_enabled(false);
+    save(&path, &settings).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("candidates_enabled = false")
+    );
+    let loaded = load(&path).unwrap();
+    assert!(!loaded.candidates_enabled);
+    assert_eq!(loaded, settings.clone().validate().unwrap());
+
+    settings.set_candidates_enabled(true);
+    save(&path, &settings).unwrap();
+    assert!(load(&path).unwrap().candidates_enabled);
+}
+
+/// Open candidates has a chord of its own on each platform that no other
+/// default, fixed or system chord holds. While candidates are off the
+/// window does not offer it and it yields that chord to any other action;
+/// turning them on gives it back where it is free.
+#[test]
+fn open_candidates_belongs_to_candidates_and_yields_its_chord_while_off() {
+    let index = SHORTCUT_ACTIONS
+        .iter()
+        .position(|action| *action == "open_candidates")
+        .unwrap();
+    assert!(INTRODUCED_SHORTCUT_ACTIONS.contains(&"open_candidates"));
+    assert_eq!(Experiment::of_shortcut_action(index), None);
+    let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(linux.open_candidates, ["Ctrl+Shift+K"]);
+    assert_eq!(mac.open_candidates, ["Cmd+Shift+K"]);
+    assert_eq!(
+        linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+        None
+    );
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+
+    let chord = KeyboardShortcuts::default().open_candidates;
+    let mut settings = AppSettings::default();
+    assert!(settings.offers_shortcut(index));
+    settings.set_candidates_enabled(false);
+    assert!(!settings.offers_shortcut(index));
+    // Every other action is offered as before.
+    assert!(
+        (0..SHORTCUT_ACTIONS.len())
+            .filter(|other| *other != index)
+            .all(|other| settings.offers_shortcut(other)
+                == AppSettings::default().offers_shortcut(other))
+    );
+    // A chord nothing else holds stays bound while off.
+    assert_eq!(
+        settings
+            .clone()
+            .validate()
+            .unwrap()
+            .keyboard_shortcuts
+            .open_candidates,
+        chord
+    );
+
+    // Bound to another action while off, it goes to that action.
+    settings.keyboard_shortcuts.new_terminal = chord.clone();
+    let mut settings = settings.validate().unwrap();
+    assert_eq!(settings.keyboard_shortcuts.new_terminal, chord);
+    assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
+    // Turned on while that action holds it, it stays unbound.
+    settings.set_candidates_enabled(true);
+    assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
+    assert!(settings.clone().validate().is_ok());
+
+    // Freed, it comes back the next time candidates are turned on.
+    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+    settings.set_candidates_enabled(false);
+    settings.set_candidates_enabled(true);
+    assert_eq!(settings.keyboard_shortcuts.open_candidates, chord);
+    // While on, it is an ordinary action, and a clash is refused.
+    settings.keyboard_shortcuts.new_terminal = chord;
+    assert!(matches!(
+        settings.validate(),
+        Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+    ));
+}
+
+/// A table from before Open candidates existed keeps a chord it bound to
+/// something else, and takes the new default only where it is free.
+#[test]
+fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
+    let chord = KeyboardShortcuts::default().open_candidates;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for taken in [false, true] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("open_candidates");
+        if taken {
+            shortcuts.insert("new_terminal".into(), chord.clone().into());
+        }
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        if taken {
+            assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+            assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
+        } else {
+            assert_eq!(loaded.keyboard_shortcuts.open_candidates, chord);
+        }
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+#[test]
+fn experiment_keys_are_unique_and_name_their_experiment() {
+    let keys: std::collections::BTreeSet<_> = Experiment::ALL
+        .iter()
+        .map(|experiment| experiment.key())
+        .collect();
+    assert_eq!(keys.len(), Experiment::ALL.len());
+    for &experiment in Experiment::ALL {
+        assert_eq!(Experiment::from_key(experiment.key()), Some(experiment));
+        assert!(!experiment.title().is_empty());
+        assert!(experiment.description().ends_with('.'));
+    }
+    assert_eq!(Experiment::from_key("retired_experiment"), None);
+}
+
+#[test]
+fn a_file_without_experiments_loads_with_every_experiment_off() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Value::try_from(AppSettings::default()).unwrap();
+    // As a build from before experiments wrote it.
+    assert!(
+        document
+            .as_table_mut()
+            .unwrap()
+            .remove("experiments")
+            .is_some()
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&path)
+        .unwrap()
+        .write_all(toml::to_string(&document).unwrap().as_bytes())
+        .unwrap();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.set_aside().count(), 0);
+    assert!(loaded.settings.experiments.is_empty());
+    assert!(
+        Experiment::ALL
+            .iter()
+            .all(|&experiment| !loaded.settings.experiment(experiment))
+    );
+}
+
+#[test]
+fn experiments_merge_per_key_and_keep_ones_this_build_does_not_know() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut base = AppSettings::default();
+    // A newer build's experiment, or one this build retired.
+    base.experiments.insert("future_experiment".into(), true);
+    save(&path, &base).unwrap();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.set_aside().count(), 0);
+    assert_eq!(loaded.settings, base);
+
+    // Two windows each turn on a different experiment from the same base.
+    let mut devices = base.clone();
+    devices.set_experiment(Experiment::MultiDeviceWindow, true);
+    save_merged(&path, &base, &devices).unwrap();
+    let mut slots = base.clone();
+    slots.set_experiment(Experiment::WorkspaceView, true);
+    save_merged(&path, &base, &slots).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(saved.experiment(Experiment::MultiDeviceWindow));
+    assert!(saved.experiment(Experiment::WorkspaceView));
+    assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
+
+    // Turning one off removes only its key.
+    let mut off = saved.clone();
+    off.set_experiment(Experiment::MultiDeviceWindow, false);
+    save_merged(&path, &saved, &off).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(!saved.experiment(Experiment::MultiDeviceWindow));
+    assert!(saved.experiment(Experiment::WorkspaceView));
+    assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
+}
+
+#[test]
+fn each_platform_table_binds_every_action_without_conflict_or_refusal() {
+    for platform in [ShortcutPlatform::Linux, ShortcutPlatform::MacOs] {
+        let table = KeyboardShortcuts::for_platform(platform);
+        assert!(
+            table.fault_on(platform).is_none(),
+            "{platform:?}: {:?}",
+            table.fault_on(platform)
+        );
+        for fixed in platform.fixed_shortcuts() {
+            for chord in fixed.chords {
+                parse_shortcut(chord).unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        KeyboardShortcuts::default(),
+        KeyboardShortcuts::for_platform(ShortcutPlatform::CURRENT)
+    );
+}
+
+/// Option alone composes characters and moves by word, and Control alone
+/// reaches a terminal, so macOS binds Command except where neither costs
+/// anything: Option+Tab and a bare function key.
+#[test]
+fn the_macos_table_binds_command_where_option_or_control_would_take_typing() {
+    let table = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    for chord in table.actions().into_iter().flatten() {
+        let binding = parse_shortcut(chord).unwrap();
+        assert!(
+            binding.logo || matches!(binding.key, ShortcutKey::Tab | ShortcutKey::Function(_)),
+            "{chord}"
+        );
+    }
+    let fixed = |label| {
+        ShortcutPlatform::MacOs
+            .fixed_shortcuts()
+            .iter()
+            .find(|fixed| fixed.label == label)
+            .unwrap()
+            .chords
+    };
+    assert_eq!(fixed("Copy terminal selection"), ["Cmd+C"]);
+    assert_eq!(fixed("Paste into terminal"), ["Cmd+V"]);
+    assert_eq!(fixed("Cycle recent panes"), ["Ctrl+Tab", "Ctrl+Shift+Tab"]);
+}
+
+/// A binding the system or the menu bar takes first would never run.
+#[test]
+fn macos_refuses_the_chords_its_system_and_menus_take() {
+    for (chord, reason) in ShortcutPlatform::MacOs.system_chords() {
+        let binding = parse_shortcut(chord).unwrap();
+        assert_eq!(
+            shortcut_chord_refusal_on(binding, ShortcutPlatform::MacOs),
+            Some(*reason)
+        );
+        assert_ne!(
+            shortcut_chord_refusal_on(binding, ShortcutPlatform::Linux),
+            Some(*reason)
+        );
+    }
+    let quit = parse_shortcut("Command+Q").unwrap();
+    assert_eq!(
+        shortcut_chord_refusal_on(quit, ShortcutPlatform::MacOs),
+        Some("Cmd+Q quits cagents")
+    );
+    let unrelated = parse_shortcut("Cmd+Shift+K").unwrap();
+    assert_eq!(
+        shortcut_chord_refusal_on(unrelated, ShortcutPlatform::MacOs),
+        None
+    );
+}
+
+#[test]
+fn modifier_names_write_chords_that_parse_back_on_either_platform() {
+    for names in [ModifierNames::LINUX, ModifierNames::MACOS] {
+        let chord = names
+            .held(true, true, true, true)
+            .collect::<Vec<_>>()
+            .join("+")
+            + "+K";
+        let binding = parse_shortcut(&chord).unwrap();
+        assert!(
+            binding.control && binding.alt && binding.logo && binding.shift,
+            "{chord}"
+        );
+    }
+    assert_eq!(
+        ModifierNames::MACOS
+            .held(true, true, true, true)
+            .collect::<Vec<_>>(),
+        ["Cmd", "Ctrl", "Option", "Shift"]
+    );
+    assert_eq!(
+        ModifierNames::LINUX
+            .held(true, true, true, true)
+            .collect::<Vec<_>>(),
+        ["Ctrl", "Alt", "Super", "Shift"]
+    );
+    assert_eq!(
+        parse_shortcut("Command+Opt+Comma").unwrap(),
+        parse_shortcut("Super+Alt+Comma").unwrap()
+    );
+}

@@ -207,21 +207,25 @@ done
     {
         let mut state = host.lock().unwrap();
         state.register_client(1);
-        state.chats.insert(
-            source.id,
+        state.chats.insert(source.id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = source.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
                 console_recipe: None,
                 paired_terminal: None,
-                session: source.clone(),
-                handle: handle.clone(),
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let mut replacement = source.clone();
     replacement.id = TerminalId::new();
@@ -324,8 +328,8 @@ done
             let state = host.lock().unwrap();
             assert!(state.chat_spawning.is_empty());
             assert_eq!(state.chats.len(), 1);
-            assert_eq!(state.chats[&source.id].session, source);
-            assert!(state.chats[&source.id].handle.same_actor(&handle));
+            assert_eq!(state.chats[&source.id].session(), source);
+            assert!(state.chats[&source.id].handle().same_actor(&handle));
         }
         process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
         assert!(handle.is_completed());

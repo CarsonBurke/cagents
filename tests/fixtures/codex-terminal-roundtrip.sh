@@ -17,10 +17,10 @@ if evidence drive wait 'saved session' --timeout 1 >/dev/null 2>&1; then
     evidence drive click 1429,125 >/dev/null
     evidence drive click 1475,62 >/dev/null
 fi
-channel=$(evidence cli --json channel spawn --repository '{fixture}/project' \
+channel=$(evidence cli --json channel spawn --repository '{fixture}/home/project' \
     --title 'Codex round trip' | jq -er '.data.channel.id')
 agent=$(evidence cli --json agent spawn --provider codex --surface chat \
-    --channel "$channel" --repository '{fixture}/project' --wait --timeout 30 \
+    --channel "$channel" --repository '{fixture}/home/project' --wait --timeout 30 \
     "$prompt" | jq -er '.data.agent.id')
 
 read_pane() {

@@ -1,0 +1,1586 @@
+use super::*;
+
+/// Find matches a call's input as its detail reads, not as the JSON the
+/// provider sent: the command's quotes match, their escapes don't.
+#[test]
+fn a_tool_input_is_found_as_its_detail_reads() {
+    let tool = ItemContent::Tool {
+        name: "cagents".into(),
+        input: r#"{"command":"reply 67218a1b \"lead: noted\""}"#.into(),
+        output: String::new(),
+        status: chat::ToolStatus::Failed,
+    };
+    let found = |query: &str| {
+        let pattern = find::Pattern::prepare(query, &|| true).unwrap();
+        contains_checked(&tool, std::path::Path::new("/"), &pattern, &|| true).unwrap()
+    };
+    assert!(found(r#"67218a1b "lead"#));
+    assert!(!found(r#"\"lead"#));
+    assert!(!found(r#"{"command""#));
+    assert!(found("cagents"));
+}
+fn runtime(body: &str) -> (Cagents, Target, Arc<ClientHandle>) {
+    let account = Account::system(Provider::Claude);
+    let session = fresh_chat_session(
+        Provider::Claude,
+        TerminalId::new(),
+        "/project".into(),
+        &account,
+        false,
+    )
+    .unwrap();
+    let item = Arc::new(chat::Item {
+        id: "source".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: body.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    });
+    let handle = Arc::new(ClientHandle::fixture(
+        session.clone(),
+        Snapshot {
+            ready: true,
+            items: vec![item],
+            ..Snapshot::default()
+        },
+    ));
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let mut runtime = Runtime::new(
+        target,
+        session,
+        Connection::Live(handle.clone()),
+        true,
+        crate::settings::SyntaxTheme::default(),
+    );
+    preparation::drain_fixture(&mut runtime);
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    (app, target, handle)
+}
+fn finish_highlight(app: &mut Cagents, target: Target, id: u64) {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The real process-wide slot can belong to another mounted reader.
+    // Subscribe before attempting admission so release-before-wait is not
+    // lost; only an actual availability edge permits a deferred retry.
+    let mut capacity = available().subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let effects = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the real Find executor did not become available within five seconds"
+        );
+        capacity.borrow_and_update();
+        let task = app.find_highlight(target, id);
+        if let Some(stream) = iced::runtime::task::into_stream(task) {
+            break executor.block_on(stream.collect::<Vec<_>>());
+        }
+        executor.block_on(async {
+            tokio::time::timeout_at(deadline, capacity.changed())
+                .await
+                .expect("actual Find availability must arrive within five seconds")
+                .expect("the process-owned availability sender remains live");
+        });
+    };
+    let mut accepted = false;
+    for effect in effects {
+        if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+            Action::FindHighlighted(found, key, attempt, result),
+        ))) = effect
+        {
+            assert_eq!((found, key), (target, id));
+            drop(app.find_highlighted(found, key, attempt, result));
+            accepted = true;
+        }
+    }
+    assert!(
+        accepted,
+        "actual admitted Find worker returned its typed result"
+    );
+}
+#[test]
+fn typed_failure_find_uses_its_real_anchor_and_keeps_child_context_guard() {
+    let (mut app, target, handle) = runtime("unrelated original text");
+    let mut error = chat::Item {
+        id: "diagnostic-same-id".into(),
+        role: chat::Role::System,
+        started_at: None,
+        at: None,
+        content: ItemContent::Text {
+            text: "You've hit your limit · resets 1:30pm\nPARENT_TYPED_NEEDLE".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+    };
+    assert!(chat::failure::mark_provider_error(
+        Provider::Claude,
+        &mut error
+    ));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = vec![Arc::new(error.clone())];
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    drop(find_for_test(
+        &mut app,
+        target,
+        "PARENT_TYPED_NEEDLE".into(),
+    ));
+    let live = app.chat_runtime_mut(target).unwrap();
+    let group = live.find_matches[0].clone();
+    let incident = live.failure_ui.incidents[0].key.clone();
+    assert_eq!(
+        live.find_plan_anchor(&group),
+        live.find_anchor(&format!("failure:{incident}"))
+    );
+    assert!(live.failure_ui.expanded.contains(&incident));
+    assert!(
+        live.failure_preview(&incident)
+            .unwrap()
+            .0
+            .contains("PARENT_TYPED_NEEDLE")
+    );
+    let (parent_catalog, _) = live.selection_document();
+    assert!(
+        parent_catalog
+            .text(failure::diagnostic_preview_identity(&incident))
+            .unwrap()
+            .contains("PARENT_TYPED_NEEDLE")
+    );
+    let old_intent = live.find_navigation.guard();
+    let mut child_error = error;
+    let ItemContent::Delivery { body, .. } = &mut child_error.content else {
+        panic!("actual provider marker retains its typed delivery carrier");
+    };
+    *body = "You've hit your limit · resets 2:30pm\nCHILD_TYPED_NEEDLE".into();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.subagents = vec![chat::Subagent {
+        id: "typed-child".into(),
+        kind: "reviewer".into(),
+        description: "Scoped child".into(),
+        status: chat::ToolStatus::Failed,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: vec![Arc::new(child_error)],
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("typed-child".into()))));
+    assert!(
+        !old_intent.current(),
+        "old parent navigation cannot apply inside the child"
+    );
+    drop(find_for_test(&mut app, target, "CHILD_TYPED_NEEDLE".into()));
+    let live = app.chat_runtime_mut(target).unwrap();
+    let group = live.find_matches[0].clone();
+    assert_eq!(
+        live.find_plan_anchor(&group),
+        live.find_anchor("diagnostic-same-id")
+    );
+    let (incident, _) = live
+        .failure_ui
+        .child_item("typed-child", "diagnostic-same-id")
+        .unwrap();
+    assert!(live.failure_ui.expanded.contains(&incident.key));
+    assert!(
+        live.failure_preview(&incident.key)
+            .unwrap()
+            .0
+            .contains("CHILD_TYPED_NEEDLE")
+    );
+    let (child_catalog, _) = live.selection_document();
+    let child_preview = child_catalog
+        .text(failure::diagnostic_preview_identity(&incident.key))
+        .unwrap();
+    assert!(child_preview.contains("CHILD_TYPED_NEEDLE"));
+    assert!(!child_preview.contains("PARENT_TYPED_NEEDLE"));
+    assert!(!Arc::ptr_eq(&parent_catalog, &child_catalog));
+}
+
+#[test]
+fn catalog_attempt_survives_queued_ready_and_rejects_old_none_and_duplicate_some_after_rewrite() {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("original needle body");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let intent = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .guard();
+    let task = app.resume_find_navigation(target, intent.clone(), false);
+    let reply = finish_indexing_for_test(&mut app, task);
+    let duplicate = reply.clone();
+    let Action::FindIndexed(_, _, old_document, old_attempt, _) = &reply else {
+        panic!("actual Catalog reply")
+    };
+    let (old_document, old_attempt) = (*old_document, old_attempt.clone());
+    assert_eq!(
+        old_document,
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .find_navigation
+            .document_epoch(),
+        "cold Catalog captures its epoch after lazy document binding"
+    );
+    assert!(!old_attempt.load(Ordering::Acquire));
+    assert!(
+        admit().is_none(),
+        "queued Catalog Ready retains the SAME slot before UI consumption"
+    );
+    drop(app.resume_find_navigation(target, intent.clone(), false));
+    assert!(
+        Arc::ptr_eq(
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .find_navigation
+                .pending
+                .as_ref()
+                .unwrap()
+                .worker_alive
+                .as_ref()
+                .unwrap(),
+            &old_attempt
+        ),
+        "a queued Ready keeps its exact token after worker_alive becomes false"
+    );
+    drop(app.handle_chat_ui(reply));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .find_navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .hit
+            .is_some()
+    );
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let old = snapshot.items[0].clone();
+    snapshot.items[0] = Arc::new(chat::Item {
+        content: ItemContent::Text {
+            text: "rewritten current needle body".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        ..(*old).clone()
+    });
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    let task = app.resume_find_navigation(target, intent.clone(), false);
+    let newer = finish_indexing_for_test(&mut app, task);
+    let pending = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .pending
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        pending.intent.epoch, intent.epoch,
+        "real source rewrite preserves the same navigation intent"
+    );
+    let current = pending.worker_alive.as_ref().unwrap().clone();
+    let passes = pending.passes;
+    assert!(!Arc::ptr_eq(&current, &old_attempt));
+    assert!(
+        !current.load(Ordering::Acquire),
+        "the ready result is queued for delivery"
+    );
+    // Body-free exceptional completion injection is a consumer control;
+    // the runtime is not claimed to have generated a JoinError here.
+    drop(app.handle_chat_ui(Action::FindIndexed(
+        target,
+        intent.clone(),
+        old_document,
+        old_attempt,
+        None,
+    )));
+    drop(app.handle_chat_ui(duplicate));
+    let pending = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .pending
+        .as_ref()
+        .unwrap();
+    assert!(
+        pending.in_flight && Arc::ptr_eq(pending.worker_alive.as_ref().unwrap(), &current),
+        "old Catalog None and duplicate consumed Some cannot clear a newer same-intent attempt"
+    );
+    assert_eq!(pending.passes, passes);
+    drop(app.handle_chat_ui(newer));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime
+            .find_navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .hit
+            .as_ref()
+            .unwrap()
+            .byte,
+        "rewritten current ".len()
+    );
+    assert!(runtime.find_error().is_none());
+    drop(app);
+    preparation::retirement_barrier();
+}
+#[test]
+fn highlight_attempt_rejects_old_none_and_duplicate_some_before_clearing_current_request() {
+    preparation::retirement_barrier();
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let cache = flow_layout::Cache::default();
+    let entry = cache.entry(
+        991,
+        vec![iced::widget::text::Span::new("needle ".repeat(80))].into(),
+    );
+    entry.borrow_mut().bind_target(target);
+    entry
+        .borrow_mut()
+        .configure(600.0, iced::Pixels(14.0), iced::Font::default());
+    entry.borrow_mut().set_find_visible(true);
+    assert!(cache.complete_fixture());
+    let id = entry.borrow_mut().find_request_id(target).unwrap();
+    let task = app.find_highlight(target, id);
+    let reply = finish_indexing_for_test(&mut app, task);
+    let duplicate = reply.clone();
+    let Action::FindHighlighted(_, _, old_attempt, _) = &reply else {
+        panic!("actual Highlight reply")
+    };
+    let old_attempt = old_attempt.clone();
+    assert!(
+        admit().is_none(),
+        "queued Highlight Ready retains the SAME slot"
+    );
+    drop(app.handle_chat_ui(reply));
+    assert_eq!(entry.borrow_mut().find_highlights(target).len(), 80);
+    drop(app.handle_chat_ui(Action::Find(target, "NEEDLE".into())));
+    let newer = app.find_highlight(target, id);
+    let current = entry.borrow().find_attempt_for_test().unwrap();
+    assert!(!Arc::ptr_eq(&current, &old_attempt));
+    assert!(current.load(Ordering::Acquire));
+    drop(app.handle_chat_ui(Action::FindHighlighted(target, id, old_attempt, None)));
+    drop(app.handle_chat_ui(duplicate));
+    assert!(
+        entry.borrow().matches_find_request(&current),
+        "old Highlight None and duplicate consumed Some cannot clear a newer request"
+    );
+    assert!(!entry.borrow_mut().needs_find_highlights(target));
+    assert!(app.chat_runtime_mut(target).unwrap().find_error().is_none());
+    let reply = finish_indexing_for_test(&mut app, newer);
+    drop(app.handle_chat_ui(reply));
+    assert_eq!(entry.borrow_mut().find_highlights(target).len(), 80);
+    assert!(entry.borrow_mut().find_request_id(target).is_none());
+    drop(app);
+    drop(entry);
+    drop(cache);
+    preparation::retirement_barrier();
+}
+#[test]
+fn current_highlight_failure_suppresses_redraw_demand_until_explicit_retry() {
+    preparation::retirement_barrier();
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let cache = flow_layout::Cache::default();
+    let entry = cache.entry(
+        992,
+        vec![iced::widget::text::Span::new("needle ".repeat(80))].into(),
+    );
+    entry.borrow_mut().bind_target(target);
+    entry
+        .borrow_mut()
+        .configure(600.0, iced::Pixels(14.0), iced::Font::default());
+    entry.borrow_mut().set_find_visible(true);
+    assert!(cache.complete_fixture());
+    let id = entry.borrow_mut().find_request_id(target).unwrap();
+    let task = app.find_highlight(target, id);
+    let attempt = entry.borrow().find_attempt_for_test().unwrap();
+    drop(task); // actual unpolled cancellation releases input through FIFO
+    preparation::retirement_barrier();
+    // Inject the body-free outer JoinError representation at the consumer;
+    // no worker panic is claimed from this normal cancellation.
+    drop(app.handle_chat_ui(Action::FindHighlighted(target, id, attempt, None)));
+    assert!(app.chat_runtime_mut(target).unwrap().find_error().is_some());
+    assert!(!has_highlight_context(target));
+    for _ in 0..4 {
+        assert!(
+            entry.borrow_mut().find_request_id(target).is_none(),
+            "a failed current search cannot enqueue highlight work on each Redraw"
+        );
+        assert!(iced::runtime::task::into_stream(app.find_highlight(target, id)).is_none());
+    }
+    drop(app.handle_chat_ui(Action::FindRetry(target)));
+    assert!(app.chat_runtime_mut(target).unwrap().find_error().is_none());
+    assert!(entry.borrow_mut().find_request_id(target).is_some());
+    finish_highlight(&mut app, target, id);
+    assert_eq!(entry.borrow_mut().find_highlights(target).len(), 80);
+    drop(app);
+    drop(entry);
+    drop(cache);
+    preparation::retirement_barrier();
+}
+#[test]
+fn unpolled_find_input_retires_before_the_same_sole_permit() {
+    preparation::retirement_barrier();
+    let held = preparation::hold_retirement();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let source: Arc<str> = "huge raw input λ ".repeat(30_000).into();
+    let weak = Arc::downgrade(&source);
+    let work = Work::new(
+        Input::Highlight(source),
+        Slot(Some(semaphore.clone().try_acquire_owned().unwrap())),
+    );
+    let alive = work.alive();
+    let future = async move { drop(work) };
+    drop(future);
+    assert!(!alive.load(Ordering::Acquire));
+    assert!(
+        weak.upgrade().is_some(),
+        "the stalled FIFO owns actual raw input"
+    );
+    assert!(
+        semaphore.clone().try_acquire_owned().is_err(),
+        "canceling an unpolled task cannot amplify raw generations"
+    );
+    held.send(()).unwrap();
+    preparation::retirement_barrier();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(semaphore.available_permits(), 1);
+}
+#[test]
+fn completed_find_keeps_slot_through_stale_reply_retirement() {
+    struct Output {
+        bytes: Option<Vec<u8>>,
+        sent: std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+    }
+    impl Drop for Output {
+        fn drop(&mut self) {
+            drop(self.bytes.take());
+            self.sent
+                .send((
+                    std::thread::current().id(),
+                    self.semaphore.available_permits(),
+                ))
+                .unwrap();
+        }
+    }
+    preparation::retirement_barrier();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let source: Arc<str> = "old raw source ".repeat(20_000).into();
+    let weak = Arc::downgrade(&source);
+    let work = Work::new(
+        Input::Highlight(source),
+        Slot(Some(semaphore.clone().try_acquire_owned().unwrap())),
+    );
+    let (sent, observed) = std::sync::mpsc::channel();
+    let output = Output {
+        bytes: Some(vec![17; 128 * 1024]),
+        sent,
+        semaphore: semaphore.clone(),
+    };
+    let ready = std::thread::spawn(move || work.finish(output))
+        .join()
+        .unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "worker releases raw source before returning the same admission"
+    );
+    assert_eq!(
+        semaphore.available_permits(),
+        0,
+        "queued completion retains admission"
+    );
+    let held = preparation::hold_retirement();
+    drop(ready);
+    assert!(observed.try_recv().is_err());
+    assert_eq!(
+        semaphore.available_permits(),
+        0,
+        "stale message drop keeps admission behind actual output destruction"
+    );
+    held.send(()).unwrap();
+    let worker = preparation::retirement_barrier();
+    assert_eq!(observed.recv().unwrap(), (worker, 0));
+    assert_eq!(semaphore.available_permits(), 1);
+}
+#[test]
+fn find_opens_the_compact_cli_spawn_before_revealing_its_prompt() {
+    let item = Arc::new(chat::Item {
+        id: "spawn".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents agent spawn --name reviewer 'Review NEEDLE carefully'".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "Accepted agent 1a2b3c4d run 5e6f7a8b".into(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let input = RawInput {
+        query: "NEEDLE".into(),
+        provider: Provider::Claude,
+        labels: Arc::default(),
+        directory: std::path::PathBuf::new(),
+        metadata: metadata_capacity(),
+        groups: vec![(
+            "group".into(),
+            vec![RawItem {
+                item,
+                raw_disclosure: true,
+                tools: Vec::new(),
+                report: None,
+            }],
+        )],
+    };
+    let (groups, _, _, _) = raw_scan(&input, "NEEDLE", &|| true).unwrap();
+    assert!(groups[0].1[0].expand);
+    assert_eq!(groups[0].1[0].parts, vec!["spawn#prompt-0"]);
+}
+
+/// #8210: a match in one of several messages opens that message alone,
+/// under its own row; one only in the command they share opens its
+/// fold, at the first step's detail.
+#[test]
+fn a_match_in_a_multi_step_card_opens_its_own_step_or_the_call() {
+    let item = Arc::new(chat::Item {
+        id: "multi".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents send docs-review 'Rebase when ready.'\n\
+                          cagents send perf-audit 'The NEEDLE fix is in.'"
+                .into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as \
+                         soon as that conversation is idle\nSent 9c0ffee1 to session \
+                         7c3d9e41 \"perf-audit\"; it arrives as soon as that \
+                         conversation is idle"
+                .into(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let parts = |query: &str| {
+        let input = RawInput {
+            query: query.into(),
+            provider: Provider::Claude,
+            labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item: item.clone(),
+                    raw_disclosure: true,
+                    tools: Vec::new(),
+                    report: None,
+                }],
+            )],
+        };
+        let (groups, _, _, _) = raw_scan(&input, query, &|| true).unwrap();
+        groups[0].1[0].parts.clone()
+    };
+    assert_eq!(parts("NEEDLE"), ["multi#1/body", "multi#1/open"]);
+    assert_eq!(parts("9c0ffee1"), ["multi#0/open", "multi#call"]);
+}
+
+#[test]
+fn find_reveal_on_multistep_card_avoids_item_drift_and_prepares_colliding_rows() {
+    let make_multi = |id: &str| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: String::new(),
+                command: "cagents send docs-review 'Rebase when ready.'\n\
+                          cagents send perf-audit 'The NEEDLE fix is in.'"
+                    .into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as \
+                         soon as that conversation is idle\nSent 9c0ffee1 to session \
+                         7c3d9e41 \"perf-audit\"; it arrives as soon as that conversation is idle"
+                    .into(),
+            },
+            at: None,
+            started_at: None,
+        })
+    };
+
+    let build = |items: Vec<Arc<chat::Item>>| {
+        let account = Account::system(Provider::Claude);
+        let session = fresh_chat_session(
+            Provider::Claude,
+            TerminalId::new(),
+            "/project".into(),
+            &account,
+            false,
+        )
+        .unwrap();
+        let handle = Arc::new(ClientHandle::fixture(
+            session.clone(),
+            Snapshot {
+                ready: true,
+                items,
+                ..Snapshot::default()
+            },
+        ));
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let mut runtime = Runtime::new(
+            target,
+            session,
+            Connection::Live(handle),
+            true,
+            crate::settings::SyntaxTheme::default(),
+        );
+        preparation::drain_fixture(&mut runtime);
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        (app, target)
+    };
+
+    // 1. Non-colliding multi-step card: Find opens step 1 via `1/open` without
+    //    adding a second item-level disclosure in `expanded`, so closing step 1
+    //    manually while Find stays active cleanly closes the card.
+    let item = make_multi("multi");
+    let (mut app, target) = build(vec![item.clone()]);
+    drop(find_for_test(&mut app, target, "NEEDLE".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.step_open(&item, Some(1)));
+    assert!(runtime.row_expanded(&item));
+    assert!(
+        !runtime.expanded.contains(&item.id),
+        "step open part is the single source of truth; item ID must not also enter `expanded`"
+    );
+    let row_target = runtime.row_target(&item);
+    drop(app.handle_chat_ui(Action::Unfold(target, row_target.clone(), "1/open".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.step_open(&item, Some(1)));
+    assert!(!runtime.row_expanded(&item));
+
+    // Clearing Find collapses Find-opened step/call parts while preserving a
+    // manually-opened sibling step (`0/open`).
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    drop(app.handle_chat_ui(Action::Unfold(target, row_target, "0/open".into())));
+    drop(find_for_test(&mut app, target, "9c0ffee1".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.step_open(&item, Some(0)));
+    assert!(runtime.row_part_unfolded(&item, coordination::CALL_PART));
+    assert!(!runtime.expanded.contains(&item.id));
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(
+        runtime.step_open(&item, Some(0)),
+        "manually opened step 0 stays open after Find clears"
+    );
+    assert!(
+        !runtime.row_part_unfolded(&item, coordination::CALL_PART),
+        "Find-opened call fold closes when Find clears"
+    );
+
+    // 2. Colliding-row-ID multi-step card: Find inserts `1/open` into
+    //    `find_unfolded_rows` and must still detect `!was_expanded` so raw
+    //    detail gets prepared, and clearing Find collapses it cleanly.
+    let prompt = Arc::new(chat::Item {
+        id: "prompt".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "check status".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    });
+    let earlier = Arc::new(chat::Item {
+        id: "dup".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "echo ok".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "ok".into(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let colliding = make_multi("dup");
+    let (mut app, target) = build(vec![prompt, earlier, colliding.clone()]);
+    drop(find_for_test(&mut app, target, "NEEDLE".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.colliding_row_ids.contains("dup"));
+    assert!(runtime.step_open(&colliding, Some(1)));
+    assert!(runtime.row_expanded(&colliding));
+    let cache_key = runtime.cache_key(&colliding).to_owned();
+    let cached = &runtime.cache[&cache_key];
+    assert!(
+        cached.tool_input.is_some() && cached.tool_output.is_some(),
+        "colliding-row-ID multi-step card revealed by Find must prepare raw detail"
+    );
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.step_open(&colliding, Some(1)));
+    assert!(!runtime.row_expanded(&colliding));
+
+    // 3. Raw-call match on a multi-step card whose step 0 is a shown artifact
+    //    page opens the first disclosure row (`1/open`) rather than `0/open`.
+    let shown = cagents::artifact::Shown {
+        id: uuid::Uuid::from_u128(5),
+        title: "Notes".into(),
+        path: "/d/artifacts/notes.html".into(),
+        bytes: 1024,
+    };
+    let artifact_then_send = Arc::new(chat::Item {
+        id: "art-send".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents artifact show notes.html\ncagents send docs-review 'ready'".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: format!(
+                "{}\nSent 9c0ffee1 to session 5b1e0c2a \"docs-review\"; it arrives as soon as \
+                 that conversation is idle",
+                cagents::artifact::shown_lines(&shown).trim_end()
+            ),
+        },
+        at: None,
+        started_at: None,
+    });
+    let input = RawInput {
+        query: "9c0ffee1".into(),
+        provider: Provider::Claude,
+        labels: Arc::default(),
+        directory: std::path::PathBuf::new(),
+        metadata: metadata_capacity(),
+        groups: vec![(
+            "group".into(),
+            vec![RawItem {
+                item: artifact_then_send,
+                raw_disclosure: true,
+                tools: Vec::new(),
+                report: None,
+            }],
+        )],
+    };
+    let (groups, _, _, _) = raw_scan(&input, "9c0ffee1", &|| true).unwrap();
+    assert_eq!(groups[0].1[0].parts, ["art-send#1/open", "art-send#call"]);
+}
+
+#[test]
+fn a_one_row_step_opens_on_a_match_in_what_it_said_or_its_tool_call() {
+    let prompt = "say \"NEEDLE λ\"";
+    let item = Arc::new(chat::Item {
+        id: "agent".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "Agent".into(),
+            input: serde_json::json!({"prompt":prompt,"run_in_background":true}).to_string(),
+            output: "Background task launched".into(),
+            status: chat::ToolStatus::Succeeded,
+        },
+        at: None,
+        started_at: None,
+    });
+    let scan = |query: &str| {
+        let input = RawInput {
+            query: query.into(),
+            provider: Provider::Claude,
+            labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item: item.clone(),
+                    raw_disclosure: true,
+                    tools: vec![(1, Arc::from("absent")), (2, Arc::from(prompt))],
+                    report: None,
+                }],
+            )],
+        };
+        let (groups, tools, _, _) = raw_scan(&input, query, &|| true).unwrap();
+        let tools = tools.iter().map(|(id, _, _, _)| *id).collect::<Vec<_>>();
+        (groups, tools)
+    };
+    // The call draws the prompt as JSON, escaped, so a match only in the
+    // prompt as written is in the formatted prompt the open detail
+    // draws: it opens the detail and unfolds that prompt.
+    let (groups, tools) = scan(prompt);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1[0].parts, vec!["agent#prompt-0"]);
+    assert!(groups[0].1[0].expand);
+    assert_eq!(tools, vec![2]);
+    // A match in both opens the detail and unfolds the prompt too.
+    let (groups, tools) = scan("NEEDLE λ");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1[0].parts, vec!["agent#prompt-0"]);
+    assert!(groups[0].1[0].expand);
+    assert_eq!(groups[0].1[0].source.as_ptr(), Arc::as_ptr(&item));
+    assert_eq!(tools, vec![2]);
+}
+#[test]
+fn find_reaches_a_message_through_the_labels_of_its_pull_request_links() {
+    let item = Arc::new(chat::Item {
+        id: "answer".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Opened https://github.com/acme/tools/pull/4 today.".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    });
+    let scan = |labels: Arc<pull_request_links::Labels>, query: &str| {
+        let input = RawInput {
+            query: query.into(),
+            provider: Provider::Claude,
+            labels,
+            directory: std::path::PathBuf::new(),
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item: item.clone(),
+                    raw_disclosure: false,
+                    tools: Vec::new(),
+                    report: None,
+                }],
+            )],
+        };
+        raw_scan(&input, query, &|| true).unwrap().0.len()
+    };
+    let labels = Arc::new(pull_request_links::fixture::fixture());
+    assert_eq!(scan(labels.clone(), "acme/tools#4 old sidebar"), 1);
+    // The address itself is still what the message says.
+    assert_eq!(scan(labels.clone(), "github.com/acme/tools/pull/4"), 1);
+    // Without a title the label is the reference alone.
+    assert_eq!(scan(Arc::default(), "old sidebar"), 0);
+    assert_eq!(scan(Arc::default(), "acme/tools#4 today"), 1);
+}
+#[test]
+fn find_opens_multiline_notice_detail_without_duplicating_faded_headings() {
+    let notice = |summary: String| {
+        Arc::new(chat::Item {
+            id: "notice".into(),
+            role: chat::Role::User,
+            content: ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: "b1".into(),
+                summary,
+                body: String::new(),
+            },
+            at: None,
+            started_at: None,
+        })
+    };
+    let heredoc = format!(
+        "cat > sampler.py <<'EOF'\n{}NEEDLE = 1\nEOF",
+        "x = 0\n".repeat(40)
+    );
+    for (summary, expand) in [
+        (heredoc, true),
+        (format!("{}NEEDLE", "word ".repeat(40)), false),
+        ("Background command \"NEEDLE\" completed".into(), false),
+    ] {
+        let item = notice(summary);
+        let input = RawInput {
+            query: "NEEDLE".into(),
+            provider: Provider::Claude,
+            labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item,
+                    raw_disclosure: false,
+                    tools: Vec::new(),
+                    report: None,
+                }],
+            )],
+        };
+        let (groups, _, _, _) = raw_scan(&input, "NEEDLE", &|| true).unwrap();
+        assert_eq!(
+            groups[0].1[0].expand, expand,
+            "a match shown only in the folded body opens it"
+        );
+    }
+}
+#[test]
+fn retained_flow_draw_paints_late_async_find_marks_without_element_rebuild() {
+    use iced::advanced::{Layout, Shell, clipboard, layout, renderer::Renderer as _, widget::Tree};
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let cache = flow_layout::Cache::default();
+    let text = "needle ".repeat(find::HIGHLIGHT_LIMIT + 1);
+    let entries: Vec<_> = (0..2)
+        .map(|index| {
+            let entry = cache.entry(
+                90 + index,
+                vec![iced::widget::text::Span::new(text.clone())].into(),
+            );
+            entry.borrow_mut().bind_target(target);
+            entry
+                .borrow_mut()
+                .configure(600.0, iced::Pixels(14.0), iced::Font::default());
+            entry.borrow_mut().set_find_visible(true);
+            entry
+        })
+        .collect();
+    assert!(cache.complete_fixture());
+    let ready = entries[0].borrow().prepared().unwrap();
+    let other = entries[1].borrow().prepared().unwrap();
+    assert_eq!(ready.plain, other.plain);
+    assert!(!Arc::ptr_eq(&ready.plain, &other.plain));
+    let mut element = selectable_prose::flow_source_optional(
+        iced::Pixels(14.0),
+        iced::Font::default(),
+        target,
+        Some("needle"),
+        None,
+        entries[0].clone(),
+    );
+    let mut tree = Tree::new(&element);
+    let mut renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 200.0));
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, f32::INFINITY));
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(node.children()[1].size().height, 0.0);
+    let notice = "Find highlights limited to the first 4096 matches in this block.";
+    let accessible = element.as_widget().a11y_nodes(
+        Layout::with_offset(iced::Vector::new(12.0, 50.0), &node)
+            .with_virtual_offset(iced::Vector::new(0.0, 37.0)),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let body = accessible
+        .root()
+        .iter()
+        .chain(accessible.children())
+        .find(|node| node.node().value() == Some(text.as_str()))
+        .expect("retained Flow wrapper forwards the complete native body accessibility value");
+    let body_id = body.id().clone();
+    let body_bounds = body.node().bounds().unwrap();
+    assert_eq!(
+        (body_bounds.x0, body_bounds.y0),
+        (12.0, 13.0),
+        "wrapper preserves parent virtual offset for native accessibility geometry"
+    );
+    assert!(
+        !accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .any(|node| node.node().value() == Some(notice) || node.node().label() == Some(notice))
+    );
+    let theme = cosmic::theme::active();
+    let wash = iced::Background::Color(design::accent_wash(&theme));
+    let quads = |renderer: &mut cosmic::Renderer| {
+        let cosmic::Renderer::Secondary(renderer) = renderer else {
+            panic!("headless renderer must use tiny-skia")
+        };
+        renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| layer.quads.iter())
+            .filter(|(_, background)| *background == wash)
+            .map(|(quad, _)| quad.bounds)
+            .collect::<Vec<_>>()
+    };
+    renderer.reset(viewport);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &iced::advanced::renderer::Style::default(),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    assert!(
+        quads(&mut renderer).is_empty(),
+        "retained native element was constructed before async Find marks"
+    );
+    let id = entries[0].borrow_mut().find_request_id(target).unwrap();
+    finish_highlight(&mut app, target, id);
+    assert!(entries[0].borrow_mut().find_highlights(target).truncated());
+    renderer.reset(viewport);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &iced::advanced::renderer::Style::default(),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let painted = quads(&mut renderer);
+    let glyph = ready.byte_bounds(0, ready.plain.len()).unwrap();
+    let point = iced::Point::new(glyph.center_x(), glyph.center_y());
+    assert!(
+        painted.iter().any(|bounds| bounds.contains(point)),
+        "the same native element/tree paints late worker marks at actual visible glyph geometry"
+    );
+    assert!(
+        entries[0]
+            .borrow_mut()
+            .find_highlights_for(target, &other.plain)
+            .is_empty(),
+        "equal bytes from another actual Ready cannot certify the painted source"
+    );
+    assert_eq!(
+        entries[0].borrow_mut().find_highlights(target).len(),
+        find::HIGHLIGHT_LIMIT,
+        "a stale retained painted source cannot evict current cached marks"
+    );
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        shell.is_layout_invalid(),
+        "late truncation changes the retained notice layout"
+    );
+    let refreshed = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        refreshed.children()[0].bounds().y,
+        0.0,
+        "notice preserves the native reader origin"
+    );
+    assert!(
+        refreshed.children()[1].size().height > 0.0,
+        "late >4096 result shows its truthful notice without rebuilding Element"
+    );
+    let accessible = element.as_widget().a11y_nodes(
+        Layout::with_offset(iced::Vector::new(12.0, 50.0), &refreshed)
+            .with_virtual_offset(iced::Vector::new(0.0, 37.0)),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let body = accessible
+        .root()
+        .iter()
+        .chain(accessible.children())
+        .find(|node| node.node().value() == Some(text.as_str()))
+        .expect("late notice retains the complete native body accessibility value");
+    assert_eq!(
+        body.id(),
+        &body_id,
+        "the same retained native body keeps its accessibility identity"
+    );
+    assert_eq!(
+        body.node().bounds(),
+        Some(body_bounds),
+        "late notice preserves exact body bounds and inherited virtual offset"
+    );
+    assert!(
+        accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .any(|node| node.node().value() == Some(notice) || node.node().label() == Some(notice)),
+        "actual late truncation exposes its notice to accessibility"
+    );
+    let constrained = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 40.0)),
+    );
+    assert!(
+        constrained.size().height <= 40.0,
+        "late notice respects finite native layout height"
+    );
+    let body = &constrained.children()[0];
+    let caption = &constrained.children()[1];
+    assert_eq!(
+        body.bounds().y,
+        0.0,
+        "constrained notice preserves native reader origin"
+    );
+    assert!(
+        caption.size().height <= (40.0 - body.size().height).max(0.0),
+        "caption uses only actual remaining height"
+    );
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&constrained),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !shell.is_layout_invalid(),
+        "an unchanged truncated result does not relayout repeatedly when the caption is constrained to zero height"
+    );
+}
+
+#[test]
+fn two_mounted_common_match_leaves_keep_full_per_leaf_budget_and_refuse_stale_source() {
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let cache = flow_layout::Cache::default();
+    let text = "needle ".repeat(find::HIGHLIGHT_LIMIT + 1);
+    let entries: Vec<_> = (0..2)
+        .map(|identity| {
+            let entry = cache.entry(
+                identity + 70,
+                vec![iced::widget::text::Span::new(text.clone())].into(),
+            );
+            entry.borrow_mut().bind_target(target);
+            entry
+                .borrow_mut()
+                .configure(600.0, iced::Pixels(14.0), iced::Font::default());
+            entry.borrow_mut().set_find_visible(true);
+            entry
+        })
+        .collect();
+    assert!(cache.complete_fixture());
+    for entry in &entries {
+        let id = entry.borrow_mut().find_request_id(target).unwrap();
+        finish_highlight(&mut app, target, id);
+    }
+    for entry in &entries {
+        let marks = entry.borrow_mut().find_highlights(target);
+        assert_eq!(marks.len(), find::HIGHLIGHT_LIMIT);
+        assert!(marks.truncated(), "4096 is a truthful per-leaf limit");
+    }
+    let old = entries[0].borrow().prepared().unwrap();
+    let context = highlight_context(target).unwrap();
+    let found = Highlight {
+        clock: context.clock.clone(),
+        epoch: context.epoch,
+        source: Arc::downgrade(&old.plain),
+        marks: Marks::default(),
+    };
+    assert!(found.current(target, &old.plain));
+    let rewritten: Arc<str> = text.clone().into();
+    assert!(
+        !found.current(target, &rewritten),
+        "equal bytes in another ready allocation cannot certify painted prefix identity"
+    );
+    drop(app.handle_chat_ui(Action::Find(target, "NEEDLE".into())));
+    assert!(
+        !found.current(target, &old.plain),
+        "same-length query edit has a new explicit intent epoch"
+    );
+}
+#[test]
+fn many_visible_leaves_admit_without_starvation_and_nonvisible_eviction_wakes_readmission() {
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let cache = flow_layout::Cache::default();
+    let entries: Vec<_> = (0..70)
+        .map(|identity| {
+            let entry = cache.entry(
+                identity + 1000,
+                vec![iced::widget::text::Span::new("needle ".repeat(80))].into(),
+            );
+            entry.borrow_mut().bind_target(target);
+            entry
+                .borrow_mut()
+                .configure(600.0, iced::Pixels(14.0), iced::Font::default());
+            entry.borrow_mut().set_find_visible(true);
+            entry
+        })
+        .collect();
+    assert!(cache.complete_fixture());
+    for entry in &entries {
+        let id = entry.borrow_mut().find_request_id(target).unwrap();
+        finish_highlight(&mut app, target, id);
+    }
+    for entry in &entries {
+        assert_eq!(entry.borrow_mut().find_highlights(target).len(), 80);
+        assert!(
+            entry.borrow_mut().find_request_id(target).is_none(),
+            "idle visible peers do not perpetually evict each other"
+        );
+    }
+    let id = entries[0].borrow().id_for_find_test();
+    let other = entries[1].borrow().id_for_find_test();
+    entries[0].borrow_mut().set_find_visible(false);
+    let before = available_epoch();
+    flow_layout::evict_find_highlights(other);
+    assert_ne!(
+        available_epoch(),
+        before,
+        "actual bounded output retirement emits coalesced availability"
+    );
+    entries[0].borrow_mut().set_find_visible(true);
+    let held = admit().unwrap();
+    drop(app.find_highlight(target, id));
+    assert!(
+        entries[0].borrow_mut().find_request_id(target).is_none(),
+        "busy executor demand coalesces rather than redraw-looping"
+    );
+    drop(held);
+    assert_eq!(
+        entries[0].borrow_mut().find_request_id(target),
+        Some(id),
+        "same slot release wakes deferred visible work"
+    );
+    let held = admit().unwrap();
+    let attempt = available_epoch();
+    assert!(admit().is_none());
+    drop(held); // The actual resource releases before the UI records deferral.
+    entries[0].borrow_mut().defer_find_highlights_at(attempt);
+    assert_eq!(
+        entries[0].borrow_mut().find_request_id(target),
+        Some(id),
+        "release-before-deferral cannot lose the only idle wake"
+    );
+    finish_highlight(&mut app, target, id);
+    assert_eq!(entries[0].borrow_mut().find_highlights(target).len(), 80);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.borrow_mut().find_request_id(target).is_none())
+    );
+}
+#[test]
+fn same_source_pointer_provider_transition_revokes_old_query_authority() {
+    let (mut app, target, _) = runtime("stable needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let source = runtime.snapshot.items[0].clone();
+    let old = runtime
+        .find_navigation
+        .raw
+        .accepted
+        .as_ref()
+        .unwrap()
+        .clone();
+    let old_epoch = old.query_epoch;
+    runtime.session.launch.provider = Provider::Codex;
+    runtime.refresh_find_work();
+    assert!(Arc::ptr_eq(&source, &runtime.snapshot.items[0]));
+    assert_ne!(
+        old_epoch,
+        runtime.find_navigation.search.load(Ordering::Acquire),
+        "provider changes revoke coordination interpretation even with identical source pointers"
+    );
+    assert!(
+        old.query_epoch
+            != runtime
+                .find_navigation
+                .raw
+                .accepted
+                .as_ref()
+                .unwrap()
+                .query_epoch
+    );
+}
+#[test]
+fn stable_group_and_query_marks_survive_unrelated_source_publication_but_rewrites_refuse() {
+    let (mut app, target, handle) = runtime("stable NEEDLE");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let stable = runtime.snapshot.items[0].clone();
+    let key = runtime.find_matches[0].clone();
+    let query_epoch = runtime.find_navigation.search.load(Ordering::Acquire);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items.push(Arc::new(chat::Item {
+        id: "unrelated".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "later absent".repeat(10_000),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    }));
+    handle.publish_snapshot_for_test(snapshot.clone());
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.find_navigation.search.load(Ordering::Acquire),
+        query_epoch
+    );
+    assert!(
+        runtime.find_matches.contains(&key),
+        "stable earlier result remains current during unrelated giant append"
+    );
+    assert!(
+        !runtime.find_navigation.raw.complete,
+        "changed/new sources remain pending"
+    );
+    snapshot.generation += 1;
+    snapshot.items[0] = Arc::new(chat::Item {
+        content: ItemContent::Text {
+            text: "same-id replacement absent".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        ..(*stable).clone()
+    });
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    assert!(
+        !app.chat_runtime_mut(target)
+            .unwrap()
+            .find_matches
+            .contains(&key),
+        "unknown same-ID rewrite cannot reuse old match authority"
+    );
+}
+fn raw_reply(task: Task<Message>) -> Action {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let mut stream = iced::runtime::task::into_stream(task).expect("actual admitted raw task");
+        while let Some(effect) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                reply @ Action::FindGroups(..),
+            ))) = effect
+            {
+                return reply;
+            }
+        }
+        panic!("raw task must return typed completion")
+    })
+}
+#[test]
+fn pressure_reply_retains_same_slot_and_observes_release_before_delivery_without_stale_error_overwrite()
+ {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("initial needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let own = runtime
+        .find_navigation
+        .raw
+        .accepted
+        .as_ref()
+        .unwrap()
+        ._metadata
+        .permit
+        .as_ref()
+        .unwrap()
+        .num_permits();
+    let capacity = metadata_capacity();
+    let before = capacity.permits.available_permits();
+    let blocker = MetadataBudget {
+        permit: Some(
+            capacity
+                .permits
+                .clone()
+                .try_acquire_many_owned(before as u32)
+                .unwrap(),
+        ),
+        epoch: capacity.epoch,
+    };
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let old = snapshot.items[0].clone();
+    snapshot.items[0] = Arc::new(chat::Item {
+        content: ItemContent::Text {
+            text: "new needle λ ".repeat(10_000),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        ..(*old).clone()
+    });
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let reply = raw_reply(app.resume_current_find(target, false));
+    assert!(
+        admit().is_none(),
+        "even failed indexing keeps SAME sole admission until error consumption"
+    );
+    let old_reply = reply.clone();
+    let held = preparation::hold_retirement();
+    let epoch = metadata_epoch();
+    drop(blocker);
+    assert_ne!(
+        metadata_epoch(),
+        epoch,
+        "actual competing allocation releases BEFORE delayed completion delivery"
+    );
+    let task = app.handle_chat_ui(reply);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(
+        runtime.find_navigation.raw.accepted.is_none(),
+        "pressure retires this Runtime's own displaced reservation rather than deadlocking replacement"
+    );
+    assert!(runtime.find_navigation.raw.failed.is_none());
+    assert!(runtime.find_searching());
+    assert_eq!(
+        metadata_capacity().permits.available_permits(),
+        before,
+        "old actual plan remains reserved behind stalled FIFO"
+    );
+    let run = runtime.find_navigation.raw.run;
+    let alive = runtime
+        .find_navigation
+        .raw
+        .in_flight
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(
+        alive.load(Ordering::Acquire),
+        "release-before-delivery makes newest work immediately eligible"
+    );
+    drop(app.handle_chat_ui(old_reply));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_navigation.raw.run, run);
+    assert!(Arc::ptr_eq(
+        runtime.find_navigation.raw.in_flight.as_ref().unwrap(),
+        &alive
+    ));
+    assert!(
+        runtime.find_navigation.raw.failed.is_none(),
+        "late duplicate error cannot overwrite admitted newer run"
+    );
+    held.send(()).unwrap();
+    preparation::retirement_barrier();
+    assert_eq!(
+        metadata_capacity().permits.available_permits(),
+        before + own,
+        "own metadata capacity returns only after real old plan destruction"
+    );
+    let reply = raw_reply(task);
+    drop(app.handle_chat_ui(reply));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .find_navigation
+            .raw
+            .complete
+    );
+}
+#[test]
+fn empty_edit_clears_matches_disclosures_and_pending_without_source_capture() {
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    assert_eq!(app.chat_runtime_mut(target).unwrap().find_matches.len(), 1);
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.find_matches.is_empty());
+    assert_eq!(runtime.find_index, 0);
+    assert!(runtime.find_navigation.pending.is_none());
+    assert!(runtime.find_navigation.raw.stamp.is_none());
+    assert!(runtime.find_navigation.raw.in_flight.is_none());
+    assert!(runtime.find_disclosure.owned_count() == 0);
+}
+#[test]
+fn selected_group_survives_small_metadata_publication_and_next_advances() {
+    let (mut app, target, handle) = runtime("first needle");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items.push(Arc::new(chat::Item {
+        id: "second".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "second needle".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    }));
+    handle.publish_snapshot_for_test(snapshot.clone());
+    app.chat_runtime_mut(target).unwrap().refresh();
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let first = app.chat_runtime_mut(target).unwrap().find_matches[0].clone();
+    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 0);
+    snapshot.generation += 1;
+    snapshot.items[0] = Arc::new(chat::Item {
+        at: Some(123),
+        ..(*snapshot.items[0]).clone()
+    });
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_matches[runtime.find_index], first);
+    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 1);
+}
+#[test]
+fn visible_failure_is_explicit_and_retry_starts_new_intent() {
+    let (mut app, target, _) = runtime("needle");
+    drop(app.handle_chat_ui(Action::Find(target, "n".repeat(700_000))));
+    let reply = raw_reply(app.resume_current_find(target, false));
+    drop(app.handle_chat_ui(reply));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let old = runtime.find_navigation.search.load(Ordering::Acquire);
+    assert!(
+        runtime.find_error().is_some(),
+        "actual admitted query overflow is a visible refusal, never 0 successful matches"
+    );
+    assert!(!runtime.find_searching());
+    drop(app.handle_chat_ui(Action::FindRetry(target)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.find_error().is_none());
+    assert_ne!(runtime.find_navigation.search.load(Ordering::Acquire), old);
+}

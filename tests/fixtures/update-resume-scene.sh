@@ -146,12 +146,12 @@ prepare)
     mkdir -p "$fx/home/.config" "$config"
     printf '1\n' >"$config/fixture-first-turn-seconds"
     printf 'Checked where things stood and carried on.\n' >"$config/fixture-reply.md"
-    evidence cli project open "$fx/project"
-    channel=$(evidence cli --json channel spawn --repository "$fx/project" \
+    evidence cli project open "$fx/home/project"
+    channel=$(evidence cli --json channel spawn --repository "$fx/home/project" \
         --title "$channel_title" | jq -er '.data.channel.id')
     spawn() {
         evidence cli --json agent spawn --provider claude --surface chat \
-            --repository "$fx/project" --channel "$channel" "$@" >/dev/null
+            --repository "$fx/home/project" --channel "$channel" "$@" >/dev/null
         sleep 3
     }
     spawn --name login --prompt 'Fix the login redirect loop.'

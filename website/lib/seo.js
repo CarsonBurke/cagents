@@ -1,20 +1,28 @@
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
+import { DOCS_INDEX, docPages } from "./docs.js";
 import { DOWNLOAD_PATH } from "./download.js";
+import { HERO_ALT } from "./hero-render.js";
 import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
+
+// The home page's headline, as index.html's hero says it; a test keeps the two
+// the same, and its link preview (lib/og.js) shows it.
+export const HOME_HEADLINE = "All your agents and accounts in one window";
+export const HOME_SUMMARY = "Run Claude Code, Codex and other coding agents side by side on every account you have.";
 
 const home = {
   path: "",
-  title: "cagents · Desktop workspace for coding agents",
-  description: "Run Claude Code, Codex and other coding agents alongside terminals, Git worktrees and an editor. Manage multiple Claude Code and Codex accounts in one app.",
+  title: `cagents · ${HOME_HEADLINE}`,
+  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals and pull requests. For Linux and macOS.",
 };
 
-// Link previews are 1200 by 630 pixels. Feature pages have their own, made
-// by scripts/og-images.mjs into public/og/.
+// Link previews are 1200 by 630 pixels, made by scripts/og-images.mjs into
+// public/og/: the home page's, which the pages without their own share, and
+// each feature page's.
 export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 };
 const socialImage = {
-  url: new URL("og-image.png", SITE).href,
-  alt: "The cagents project sidebar beside a Claude Code chat that fixed a token refresh race.",
+  url: new URL("og/home.png", SITE).href,
+  alt: `cagents: ${HOME_HEADLINE}. ${HERO_ALT}`,
 };
 
 // Every page names the same site and app, so search engines can join them.
@@ -52,12 +60,12 @@ export function featureImage(name, alt) {
   return { url: new URL(`og/${name}.png`, SITE).href, alt };
 }
 
-function jsonLd(graph) {
+export function jsonLd(graph) {
   const json = JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replace(/</g, "\\u003c");
   return `<script type="application/ld+json">${json}</script>`;
 }
 
-const website = {
+export const website = {
   "@type": "WebSite",
   "@id": WEBSITE_ID,
   url: SITE,
@@ -65,7 +73,7 @@ const website = {
   inLanguage: "en",
 };
 
-function webPage({ path, title, description, image }, extra) {
+export function webPage({ path, title, description, image }, extra) {
   const url = new URL(path, SITE).href;
   return {
     "@type": "WebPage",
@@ -81,7 +89,7 @@ function webPage({ path, title, description, image }, extra) {
   };
 }
 
-function breadcrumbs(url, trail) {
+export function breadcrumbs(url, trail) {
   return {
     "@type": "BreadcrumbList",
     "@id": `${url}#breadcrumb`,
@@ -172,6 +180,7 @@ function questions(links) {
     ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. To update a Debian package, install the newer .deb with apt. On a Mac, cagents tells you when a release is out and gives you the installer command to run in Terminal.`],
     ["Do agents keep running when I close the window?", "Yes. A background process hosts your agents and terminals, so closing the cagents window leaves them running. Reopen cagents to return to them."],
     ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer's files. Both computers run the same cagents version, and cagents offers to install it on the other computer when you connect."],
+    ["What is cagents built with?", "Rust. The interface uses the iced toolkit through System76's libcosmic and is drawn on the GPU with wgpu, not in a web view, and a Rust background process hosts your agents and terminals. Two parts aren't Rust: terminals use Ghostty's engine, written in Zig, and the optional browser pane on Linux is Chromium."],
   ];
 }
 
@@ -224,4 +233,41 @@ export function renderDownloadSeo(html, release, featureList = []) {
   const graph = [website, webPage(page, { breadcrumb: { "@id": trail["@id"] }, mainEntity: { "@id": APP_ID } }), trail, app];
   return html.replace("<!--page-metadata-->", () => `${pageMetadata(page)}
     ${jsonLd(graph)}`);
+}
+
+// A docs page: an article of the documentation, below the docs' front page.
+export function docMetadata(page) {
+  const url = new URL(page.path, SITE).href;
+  const docs = new URL(DOCS_INDEX.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [DOCS_INDEX.name, docs], [page.title, url]]);
+  const article = {
+    "@type": "TechArticle",
+    "@id": `${url}#article`,
+    headline: page.title,
+    description: page.description,
+    url,
+    inLanguage: "en",
+    isPartOf: { "@id": WEBSITE_ID },
+    about: { "@type": "SoftwareApplication", "@id": APP_ID, name: "cagents" },
+    articleSection: page.group,
+    breadcrumb: { "@id": trail["@id"] },
+  };
+  return `${pageMetadata({ path: page.path, title: `${page.title} · cagents docs`, description: page.description })}
+    ${jsonLd([website, article, trail])}`;
+}
+
+// The docs' front page lists every docs page.
+export function docsIndexMetadata() {
+  const url = new URL(DOCS_INDEX.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [DOCS_INDEX.name, url]]);
+  const index = webPage({ ...DOCS_INDEX, image: socialImage }, {
+    "@type": "CollectionPage",
+    breadcrumb: { "@id": trail["@id"] },
+    hasPart: Object.values(docPages).map(({ title, path }) => {
+      const part = new URL(path, SITE).href;
+      return { "@type": "TechArticle", "@id": `${part}#article`, url: part, headline: title };
+    }),
+  });
+  return `${pageMetadata(DOCS_INDEX)}
+    ${jsonLd([website, index, trail])}`;
 }

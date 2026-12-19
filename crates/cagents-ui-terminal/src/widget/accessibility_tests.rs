@@ -188,7 +188,7 @@ fn widget(
         .on_focus(Message::Focus)
         .on_shortcut(|_| Some(Message::Shortcut))
         .on_paste(|_| Message::Paste);
-    widget.snapshot = Arc::new(RenderSnapshot {
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
         generation: 1,
         rows: 1,
         columns: 4,
@@ -203,7 +203,7 @@ fn widget(
         })]
         .into(),
         ..RenderSnapshot::empty()
-    });
+    }));
     widget
 }
 fn dispatch(

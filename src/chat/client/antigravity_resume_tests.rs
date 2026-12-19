@@ -50,6 +50,8 @@ fn accounts_reply(capability: Option<bool>) -> ServerMessage {
         installed: BTreeMap::from([(Provider::Antigravity, true)]),
         antigravity_bypass_accounts: Default::default(),
         supports_antigravity_resume_policy: capability.unwrap_or(false),
+        new_agents: None,
+        signed_out: Default::default(),
     })
     .unwrap();
     if capability.is_none() {

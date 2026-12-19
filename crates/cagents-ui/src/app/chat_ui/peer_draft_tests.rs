@@ -61,6 +61,7 @@ fn project(
         id: card,
         title: "Shared".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,
@@ -118,6 +119,7 @@ fn peer() -> Peer {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
     app.workspace_model.views.push(View {
         revision: 1,
@@ -740,10 +742,10 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
     assert!(peer.app.chat_ui.retiring.is_empty());
 }
 
-/// A file the conversation another window started cannot take is refused
-/// when the choice ends, though the draft that chose it is gone by then.
+/// Any number of files chosen for a draft another window started are
+/// staged for the conversation it attached to, with nothing to refuse.
 #[test]
-fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
+fn a_file_choice_ending_after_the_draft_attaches_elsewhere_is_not_refused() {
     let mut peer = peer();
     let ticket = {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
@@ -751,30 +753,50 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
         };
         runtime.begin_attachment_choice().unwrap()
     };
-    let mut accepted = started(&peer.draft);
-    accepted.launch.provider = Provider::Codex;
+    let accepted = started(&peer.draft);
     drop(project(
         &mut peer.app,
         peer.channel,
         peer.card,
         CardKind::Chat(accepted.clone()),
     ));
-    let notes = peer._directory.path().join("notes.txt");
-    std::fs::write(&notes, "Meeting notes").unwrap();
+    let notes = super::tests::chosen_files(peer._directory.path(), 30);
     peer.app.status = None;
 
     drop(
         peer.app
-            .handle_chat_ui(Action::Attached(ticket, Ok(Some(vec![notes])))),
+            .handle_chat_ui(Action::Attached(ticket, Ok(Some(notes.clone())))),
+    );
+
+    assert!(peer.app.status.is_none(), "{:?}", peer.app.status);
+    assert!(
+        peer.app.chat_is_draft(peer.card),
+        "staging the files holds the draft"
+    );
+    let (ticket, staged) = {
+        let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+            panic!("expected a chat runtime");
+        };
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .expect("the files are staged"),
+        );
+        (
+            ticket,
+            notes.iter().map(Attachment::file).collect::<Vec<_>>(),
+        )
+    };
+    drop(
+        peer.app
+            .handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(staged.clone()))),
     );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
-    let notice = peer.app.status.as_ref().expect("the refusal is told");
-    assert_eq!(notice.severity, NoticeSeverity::Warning);
-    assert_eq!(
-        notice.message,
-        "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
-    );
+    assert!(peer.app.status.is_none(), "{:?}", peer.app.status);
+    assert_eq!(peer.app.chat_ui.draft_attachments[&peer.card], staged);
 }
 
 #[test]
@@ -859,6 +881,7 @@ fn session_update_under_title(
         id: peer.card,
         title: "Shared".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,
@@ -1205,7 +1228,7 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
 
     let waiting = CardId::new();
     drop(peer.app.begin_card_close(waiting));
-    assert!(peer.app.terminal_close.is_none());
+    assert!(peer.app.terminal_close_state.intent.is_none());
     assert!(peer.app.pane_close_owned(waiting));
 
     let replacement = draft_session(peer._directory.path());
@@ -1217,7 +1240,7 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
     ));
     drop(peer.app.update(Message::CancelChatClose));
 
-    assert!(peer.app.queued_card_closes.is_empty());
+    assert!(peer.app.terminal_close_state.queued.is_empty());
     assert!(!peer.app.pane_close_owned(waiting));
 }
 
@@ -1233,7 +1256,7 @@ fn an_answer_to_a_question_that_ended_does_not_answer_the_next() {
     drop(app.update(Message::CloseCard(asked)));
     assert!(app.chat_close_asked(asked));
     drop(app.begin_card_close(next));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
     else {
         panic!("expected a chat");
@@ -1365,10 +1388,10 @@ fn a_working_chat_asks_only_after_the_close_ahead_of_it() {
     drop(app.update(Message::CloseCard(working)));
     assert!(!app.chat_close_dialog_visible());
     assert!(app.pane_close_owned(working));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
 
     drop(app.update(Message::CloseCard(idle)));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     assert!(!app.chat_close_asked(idle));
 
     app.chrome_ui.closing_group.clear();
@@ -1669,7 +1692,6 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
     );
     drop(peer.app.handle_chat_ui(Action::AttachmentsPrepared(
         ticket,
-        false,
         Ok(vec![Attachment::file(FILE)]),
     )));
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
@@ -1817,7 +1839,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     drop(app.update(Message::CloseCard(card)));
     assert!(app.chat_close_dialog_visible());
     assert!(
-        !app.dont_ask_again.contains(&StopWorkingChat),
+        !app.dialogs.dont_ask_again.contains(&StopWorkingChat),
         "a new question starts unticked"
     );
     drop(app.update(Message::DontAskAgain(StopWorkingChat, true)));
@@ -1836,7 +1858,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
         !app.card_state(skipped)
             .is_some_and(|state| state.existence.is_open())
             || app.chat_close_owned(skipped)
-            || !app.queued_card_closes.is_empty(),
+            || !app.terminal_close_state.queued.is_empty(),
         "the close goes ahead without asking"
     );
 
@@ -2676,7 +2698,7 @@ fn a_menu_left_open_does_not_swallow_a_send() {
 fn a_send_while_an_update_is_prepared_says_so() {
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
-    peer.app.update_prepared = true;
+    peer.app.window_exit.update_prepared = true;
 
     let target = draft_runtime(&peer.app, peer.card).target;
     assert_send_refusal(target, SendRefusal::UpdatePrepared, "first prompt", || {
@@ -2729,7 +2751,7 @@ fn a_send_past_a_menu_reaches_the_start() {
 fn a_send_under_a_dialog_says_so() {
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
-    peer.app.settings_reset_confirm = true;
+    peer.app.settings_ui.reset_confirm = true;
     assert!(peer.app.modal_is_open());
 
     let target = draft_runtime(&peer.app, peer.card).target;

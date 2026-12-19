@@ -61,7 +61,7 @@ esac
 label=${2:?name the shot}
 
 # Never create a provider directory except inside an existing evidence fixture.
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] || {
     printf '%s\n' 'step-failures-scene: start native-evidence first' >&2
     exit 2
 }
@@ -76,10 +76,10 @@ if [ "$scene" = show ]; then
     cp "$here/step-failures-scene/frames.jsonl" "$config/fixture-frames.jsonl"
     printf '%s\n' 'The type error is fixed and the crate checks cleanly.' >"$config/fixture-reply.md"
     # A fresh fixture has no project open yet; opening one again is harmless.
-    evidence cli project open "$fixture/project" >/dev/null 2>&1 || true
+    evidence cli project open "$fixture/home/project" >/dev/null 2>&1 || true
     sleep 2
     evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --prompt 'Fix the failing library tests.' >/dev/null
+        --repository "$fixture/home/project" --prompt 'Fix the failing library tests.' >/dev/null
 else
     case $label in dark|light) ;; *) exit 2 ;; esac
     # Only this private native app receives a regular window-close request;

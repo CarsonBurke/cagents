@@ -2,8 +2,15 @@
 
 package dev.cagents.mobile.android.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import kotlinx.coroutines.flow.combine
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,7 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,17 +36,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -64,11 +67,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -82,8 +89,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
+import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.TerminalView
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Session
@@ -98,8 +107,10 @@ import kotlinx.coroutines.launch
  * It opens on [ChannelRoute.tab], else the tab most in need of the person.
  * A chat tab is its conversation, with its decisions and composer; a
  * terminal agent's tab follows its screen, read-only. Swiping or choosing a
- * tab moves between them. Nothing here starts work: the computer can't yet
- * be asked to from the phone.
+ * tab moves between them. When the computer lets the phone start work, a
+ * channel's plus starts a new agent in it as a tab, as an empty channel's
+ * New chat and New terminal agent do; an agent just started shows as
+ * starting until the computer lists it, then opens on its tab.
  */
 @Composable
 fun ChannelScreen(
@@ -111,10 +122,13 @@ fun ChannelScreen(
     onSettings: () -> Unit,
     /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
     onShown: (session: String) -> Unit,
+    /** Opens the place on [session]'s tab, once it is open, as for an agent just started. */
+    onOpenTab: (session: String) -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val starting by vm.starting.collectAsStateWithLifecycle()
     val tree = agents?.tree
     val dismissed = agents?.dismissed.orEmpty()
     // An agent whose session has closed stands on its own: it opens there.
@@ -130,12 +144,50 @@ fun ChannelScreen(
     val open = place?.tabs?.map { it.id }.orEmpty()
     LaunchedEffect(tree != null, open) { if (tree != null) stores.keepOnly(open.toSet()) }
 
+    // An agent started here from the phone: starting until the computer lists it, then its tab opens.
+    val channelId = route.place.removePrefix("channel/").takeIf { route.place.startsWith("channel/") }
+    val pending = channelId?.let { starting[it] }
+    val latestOpenTab by rememberUpdatedState(onOpenTab)
+    LaunchedEffect(pending?.listed) { pending?.listed?.let { latestOpenTab(it) } }
+    // Let go once its tab is open, not before, so the channel never looks empty in between.
+    LaunchedEffect(pending, open) { if (pending?.listed != null && pending.listed in open) vm.startShown(pending.channel) }
+    // A new agent starts only in a channel of a project the computer named.
+    val channel = place?.channel
+    val project = place?.project?.takeIf { link.startWork && link.projects.orEmpty().any { listed -> listed.id == it.id } }
+    var newWork by rememberSaveable(route.place, stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+    val startHere: ((SessionSurface?) -> Unit)? = if (project != null && channel != null) {
+        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind) }
+    } else {
+        null
+    }
+    newWork?.let { target ->
+        NewWorkSheet(
+            vm,
+            target,
+            projectName = place?.project?.name?.ifBlank { null } ?: "Untitled project",
+            channelTitle = place?.let(::placeTitle),
+            channelWorktree = place?.channel?.worktree,
+            computer = computerName(settings.name, link.host, settings.host),
+            live = link.live,
+            onStarted = {},
+            onDismiss = { newWork = null },
+        )
+    }
+
     CompositionLocalProvider(LocalLive provides link.live) {
         when {
-            place != null && place.tabs.isNotEmpty() -> key(place.key) { Tabs(frame, place, route, dismissed, stores) }
+            place != null && place.tabs.isNotEmpty() -> key(place.key) {
+                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })
+            }
             else -> PlaceScaffold(frame, place, route.place, chat = false, bannerHasData = link.loaded) { _ ->
                 when {
                     tree == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+                    pending != null -> Starting(
+                        pending,
+                        computer,
+                        Modifier.navigationBarsPadding().clearOfSides(),
+                        action = startHere?.takeIf { pending.late }?.let { start -> { StartInChannel(start) } },
+                    )
                     place == null -> EmptyState(
                         DesktopMark.Channel,
                         if (route.place.startsWith("channel/")) "This channel is closed" else "This session is closed",
@@ -145,8 +197,14 @@ fun ChannelScreen(
                     else -> EmptyState(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
-                        "Agents and terminals opened in this channel on $computer show here as tabs.",
+                        when {
+                            startHere != null -> "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
+                            link.startWorkWithheld && place.channel != null ->
+                                "Agents and terminals opened in this channel on $computer show here as tabs. ${pairAgainToStartWork(computer)}"
+                            else -> "Agents and terminals opened in this channel on $computer show here as tabs."
+                        },
                         Modifier.navigationBarsPadding().clearOfSides(),
+                        action = startHere?.let { start -> { StartInChannel(start) } },
                     )
                 }
             }
@@ -168,9 +226,9 @@ private class PlaceFrame(
 )
 
 /**
- * The screen's frame: the bar naming [place], [tabs] beneath it, and the
+ * The screen's frame: the [bar], by default one naming [place], and the
  * connection's banner, except over a conversation ([chat]), which says how
- * current it is itself. [content] gets how tall the bar and tabs are.
+ * current it is itself. [content] gets how tall the bar and banner are.
  */
 @Composable
 private fun PlaceScaffold(
@@ -179,7 +237,7 @@ private fun PlaceScaffold(
     key: String,
     chat: Boolean,
     bannerHasData: Boolean,
-    tabs: @Composable () -> Unit = {},
+    bar: (@Composable () -> Unit)? = null,
     content: @Composable (chrome: () -> Dp) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -192,13 +250,12 @@ private fun PlaceScaffold(
         contentWindowInsets = NoInsets,
         topBar = {
             Column(Modifier.onSizeChanged { chrome = with(density) { it.height.toDp() } }) {
-                TopAppBar(
+                bar?.invoke() ?: TopAppBar(
                     navigationIcon = {
                         frame.onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
                     title = { PlaceTitle(place, key, frame.short) },
                 )
-                tabs()
                 if (!chat) {
                     ConnectionBanner(
                         connection = frame.link.connection,
@@ -226,7 +283,17 @@ private fun PlaceScaffold(
  * is tapped again, shows once more.
  */
 @Composable
-private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, dismissed: Set<String>, stores: TabStores) {
+private fun Tabs(
+    frame: PlaceFrame,
+    place: ChannelPlace,
+    route: ChannelRoute,
+    dismissed: Set<String>,
+    stores: TabStores,
+    /** An agent started here that has no tab yet. */
+    pending: PendingStart?,
+    /** Opens the New tab sheet, when work can start here. */
+    onNewTab: (() -> Unit)?,
+) {
     val vm = frame.vm
     val tabs = place.tabs
     val latestTabs by rememberUpdatedState(tabs)
@@ -291,43 +358,62 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
     } ?: current
     SideEffect { slid[0] = if (pager.isScrollInProgress) sliding else null }
     val terminal = remember(vm) { vm.remote.map { it.terminal } }.collectAsStateWithLifecycle(null).value
+    // What the bar asks of the tab showing, such as opening its settings.
+    val asks = remember { ChannelChrome() }
+    var showingTabs by rememberSaveable { mutableStateOf(false) }
+    val showing = tabs.firstOrNull { it.id == selected } ?: tabs.first()
+    val showingView by remember(vm, showing.id) {
+        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, showing.id) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(showing.id) { ConversationView.of(vm.remote.value, vm.settings.value, showing.id) })
+    // The sheet has something to offer beyond the tab showing.
+    val switchable = tabs.size > 1 || onNewTab != null || pending != null || place.channel != null
+    if (showingTabs) {
+        TabsSheet(
+            place = place,
+            selected = showing.id,
+            dismissed = dismissed,
+            pending = pending?.takeIf { !it.late && tabs.none(it::isOf) },
+            onPick = { index ->
+                showingTabs = false
+                scope.launch { pager.animateScrollToPage(index) }
+            },
+            onNewTab = onNewTab?.let { start -> { showingTabs = false; start() } },
+            onDismiss = { showingTabs = false },
+        )
+    }
     PlaceScaffold(
         frame, place, place.key,
         chat = settled?.let(::showsConversation) == true,
         bannerHasData = if (settled != null && showsTerminal(settled)) terminal?.session == settled.id && terminal.screen != null else frame.link.loaded,
-        tabs = {
-            // The tabs keep clear of a cutout at the window's side, as when the
-            // channel takes a phone on its side; the strip and its rule still
-            // reach the edge.
-            Column(Modifier.background(TabRowDefaults.primaryContainerColor)) {
-                PrimaryScrollableTabRow(
-                    selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0),
-                    modifier = Modifier.clearOfSides(),
-                    edgePadding = 8.dp,
-                    divider = {},
-                ) {
-                    tabs.forEachIndexed { index, session ->
-                        key(session.id) {
-                            Tab(
-                                selected = session.id == selected,
-                                // The pager settling on it makes it the current tab.
-                                onClick = { scope.launch { pager.animateScrollToPage(index) } },
-                                text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
-                                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-                HorizontalDivider()
-            }
+        bar = {
+            val note = worktreeNote(showing, place)
+            val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
+            val failed = RowMark.stateOf(showing, dismissed) == RowState.Failed
+            SessionBar(
+                heading = if (conversation != null) {
+                    SessionHeading.of(showingView, conversation.state, note, failed)
+                } else {
+                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed)
+                },
+                fallbackTitle = sessionTitle(showing),
+                onBack = frame.onBack,
+                live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
+                plan = conversation?.state?.plan.orEmpty(),
+                onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
+                tabs = TabsBadge(
+                    // A tab still starting counts, as the strip of tabs showed it.
+                    count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),
+                    othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed).needsYou() },
+                ),
+                onTabs = { showingTabs = true }.takeIf { switchable },
+                short = frame.short,
+                place = place.channel?.let { placeTitle(place) },
+            )
         },
     ) { chrome ->
         HorizontalPager(pager, Modifier.fillMaxSize(), key = { latestTabs[it].id }) { page ->
             val session = latestTabs[page]
             val shown = session.id == current
-            val note = worktreeNote(session, place)
-            // The bar names a session outside every channel already.
-            val title = sessionTitle(session).takeIf { place.channel != null && !frame.short }
             when {
                 showsConversation(session) -> if (session.id in visited || shown) {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides remember(session.id) { stores.owner(session.id) }) {
@@ -335,7 +421,7 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                             vm, session.id, frame.snackbar,
                             onBack = null,
                             onSettings = frame.onSettings,
-                            inChannel = InChannel(above = chrome, shown = shown, title = title, worktree = note),
+                            inChannel = InChannel(above = chrome, shown = shown, chrome = asks),
                         )
                     }
                 } else {
@@ -343,10 +429,57 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 }
                 showsTerminal(session) -> Box(Modifier.fillMaxSize().clearOfSides()) {
-                    TerminalPane(vm, session, title, note, following = shown)
+                    TerminalPane(vm, session, following = shown)
                 }
                 else -> Box(Modifier.fillMaxSize().clearOfSides()) { Unavailable(session, frame.computer) }
             }
+        }
+    }
+}
+
+/**
+ * A channel whose only agent was just started from the phone, until the
+ * computer lists it; late, it says so rather than spinning on.
+ */
+@Composable
+private fun Starting(pending: PendingStart, computer: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
+    Column(
+        modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (pending.late) {
+            Icon(DesktopMark.Channel, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            CircularProgressIndicator(Modifier.size(32.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        Column(
+            Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                if (pending.late) "${pending.label} hasn't shown up yet" else "Starting ${pending.label}…",
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (pending.late) {
+                    "It was started from this phone, but $computer hasn't listed it yet. It opens here once it does."
+                } else {
+                    "It opens here as $computer starts it."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 420.dp),
+            )
+        }
+        if (action != null) {
+            Spacer(Modifier.height(24.dp))
+            action()
         }
     }
 }
@@ -433,32 +566,82 @@ private fun PlaceTitle(place: ChannelPlace?, key: String, short: Boolean) {
     }
 }
 
+/** Whether a tab in [this] state waits on the person, as one asking or failed does. */
+private fun dev.cagents.mobile.client.RowState?.needsYou(): Boolean = this != null && this != dev.cagents.mobile.client.RowState.Working
+
 /**
- * A session's tab, as the desktop's: its provider's mark, or a terminal's
- * glyph for a plain terminal, its name, and the mark of its state.
+ * The channel's tabs, as the desktop's strip has them, behind the bar's
+ * title: what each is and is doing, the one showing marked, an agent still
+ * starting, and New tab where work can start here.
  */
 @Composable
-private fun SessionTab(session: Session, state: dev.cagents.mobile.client.RowState?) {
-    val title = sessionTitle(session)
-    Row(
-        Modifier
-            .alpha(if (session.exited) 0.6f else 1f)
-            .clearAndSetSemantics {
-                contentDescription = listOfNotNull(title, state?.let(::rowStateLabel), "ended".takeIf { session.exited }).joinToString(", ")
-            },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        when {
-            hasProviderMark(session.provider) -> ProviderMark(session.provider, 16.dp)
-            else -> Icon(
-                if (session.provider.isNullOrBlank()) DesktopMark.Terminal else DesktopMark.Agent,
-                null,
-                Modifier.size(16.dp),
-            )
+private fun TabsSheet(
+    place: ChannelPlace,
+    selected: String,
+    dismissed: Set<String>,
+    pending: PendingStart?,
+    onPick: (index: Int) -> Unit,
+    onNewTab: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+            Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, short = false) }
+            Column(Modifier.selectableGroup()) {
+                place.tabs.forEachIndexed { index, session ->
+                    val state = RowMark.stateOf(session, dismissed)
+                    val current = session.id == selected
+                    ListItem(
+                        leadingContent = {
+                            Box(Modifier.size(24.dp), Alignment.Center) {
+                                when {
+                                    hasProviderMark(session.provider) -> ProviderMark(session.provider, 20.dp, description = session.providerLabel ?: session.provider)
+                                    else -> Icon(
+                                        if (session.provider.isNullOrBlank()) DesktopMark.Terminal else DesktopMark.Agent,
+                                        null,
+                                        Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                        },
+                        headlineContent = { Text(sessionTitle(session), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = {
+                            Text(
+                                listOfNotNull(
+                                    stateText(session),
+                                    "Terminal".takeIf { session.surface == SessionSurface.Terminal },
+                                    worktreeNote(session, place),
+                                ).joinToString(" · "),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        trailingContent = state?.let { { RowStateMark(it) } },
+                        colors = if (current) {
+                            ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                        } else {
+                            ListItemDefaults.colors()
+                        },
+                        modifier = Modifier
+                            .alpha(if (session.exited) 0.6f else 1f)
+                            .selectable(selected = current, role = Role.Tab) { onPick(index) },
+                    )
+                }
+            }
+            pending?.let {
+                ListItem(
+                    leadingContent = { Box(Modifier.size(24.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) } },
+                    headlineContent = { Text("Starting ${it.label}…") },
+                )
+            }
+            onNewTab?.let { start ->
+                ListItem(
+                    leadingContent = { Box(Modifier.size(24.dp), Alignment.Center) { Icon(DesktopMark.Plus, null, Modifier.size(20.dp)) } },
+                    headlineContent = { Text("New tab") },
+                    modifier = Modifier.clickable(role = Role.Button, onClick = start),
+                )
+            }
         }
-        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
-        state?.let { RowStateMark(it, size = 16.dp) }
     }
 }
 
@@ -469,7 +652,7 @@ private fun SessionTab(session: Session, state: dev.cagents.mobile.client.RowSta
  * it.
  */
 @Composable
-private fun TerminalPane(vm: MainViewModel, session: Session, title: String?, worktree: String?, following: Boolean) {
+private fun TerminalPane(vm: MainViewModel, session: Session, following: Boolean) {
     DisposableEffect(session.id, following) {
         if (following) vm.watchTerminal(session.id)
         onDispose { if (following) vm.unwatchTerminal(session.id) }
@@ -482,17 +665,6 @@ private fun TerminalPane(vm: MainViewModel, session: Session, title: String?, wo
     val now = rememberNow()
     val screen = view?.screen
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-        PaneHeader(
-            title,
-            mark = { ActivityMark(session.activity, session.exited, Modifier.size(14.dp)) },
-            status = listOfNotNull(
-                activityLabel(session.activity, session.exited),
-                session.providerLabel?.takeIf { it.isNotBlank() },
-                "Terminal",
-                screen?.lastOutputAt?.let { relativeAge(it, now) }?.let { "output $it" },
-            ).joinToString(" · "),
-            worktree = worktree,
-        )
         view?.ended?.let { message ->
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -517,11 +689,11 @@ private fun TerminalPane(vm: MainViewModel, session: Session, title: String?, wo
             }
         }
         Text(
-            if (screen?.clipped == true) {
-                "Read-only, and only part of the screen fits. Answer it in its terminal on the computer."
-            } else {
-                "Read-only. Answer it in its terminal on the computer."
-            },
+            listOfNotNull(
+                if (screen?.clipped == true) "Read-only, and only part of the screen fits." else "Read-only.",
+                screen?.lastOutputAt?.let { relativeAge(it, now) }?.let { if (it == "now") "Output just now." else "Last output $it ago." },
+                "Answer it in its terminal on the computer.",
+            ).joinToString(" "),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -579,46 +751,5 @@ private fun Unavailable(session: Session, computer: String) {
             sessionTitle(session),
             "The phone can't show this one. Open it on $computer.",
         )
-    }
-}
-
-/**
- * What heads a tab's pane: its whole [title], which its tab may cut short,
- * unless the bar shows it already; [mark] and [status], what it is doing,
- * with the [worktree] it works in when that isn't its place's; and [action]
- * at the end.
- */
-@Composable
-internal fun PaneHeader(
-    title: String?,
-    mark: @Composable () -> Unit,
-    status: String,
-    worktree: String?,
-    action: (@Composable () -> Unit)? = null,
-) {
-    Row(
-        Modifier.fillMaxWidth().clearOfSides().heightIn(min = 56.dp).padding(start = 16.dp, end = if (action != null) 4.dp else 16.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            title?.let { Text(it, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                mark()
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    status,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                worktree?.let {
-                    Spacer(Modifier.width(8.dp))
-                    WorktreeChip(it)
-                }
-            }
-        }
-        action?.invoke()
     }
 }

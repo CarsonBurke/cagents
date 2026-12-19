@@ -12,6 +12,83 @@ const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
 /// How often it tries again after a read failed.
 const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
 
+/// Additional worktree source-control models kept live for open inspectors
+/// viewing worktrees other than the window's primary bound worktree
+/// (`sidebar_model.source_control`).
+///
+/// Keyed by [`ActiveWorktreeKey`] so multiple open inspectors viewing the same
+/// worktree share a single model and snapshot read without redundant polling.
+#[derive(Default)]
+pub(super) struct InspectorSources {
+    pub(super) entries: HashMap<ActiveWorktreeKey, SecondarySource>,
+    next_generation: u64,
+}
+
+pub(super) struct SecondarySource {
+    pub(super) model: SourceControlModel,
+    pub(super) generation: u64,
+    pub(super) cancel: Option<CancellationToken>,
+    pub(super) dirty: bool,
+}
+
+impl InspectorSources {
+    pub(super) fn next_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    pub(super) fn take_model(
+        &mut self,
+        key: &ActiveWorktreeKey,
+    ) -> Option<(SourceControlModel, bool)> {
+        let entry = self.entries.remove(key)?;
+        let had_inflight = entry.cancel.is_some();
+        if let Some(cancel) = entry.cancel {
+            cancel.cancel();
+        }
+        let needs_reload = entry.dirty
+            || had_inflight
+            || matches!(entry.model.data_state, sidebar::SidebarDataState::Loading)
+            || entry.model.is_reloading();
+        Some((entry.model, needs_reload))
+    }
+
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+        if let Some(existing) = self.entries.remove(&key)
+            && let Some(cancel) = existing.cancel
+        {
+            cancel.cancel();
+        }
+        let dirty =
+            matches!(model.data_state, sidebar::SidebarDataState::Loading) || model.is_reloading();
+        self.entries.insert(
+            key,
+            SecondarySource {
+                model,
+                generation: 0,
+                cancel: None,
+                dirty,
+            },
+        );
+    }
+
+    pub(super) fn retain_only(&mut self, needed: &HashSet<ActiveWorktreeKey>) {
+        let drop_keys: Vec<ActiveWorktreeKey> = self
+            .entries
+            .keys()
+            .filter(|key| !needed.contains(*key))
+            .cloned()
+            .collect();
+        for key in drop_keys {
+            if let Some(entry) = self.entries.remove(&key)
+                && let Some(cancel) = entry.cancel
+            {
+                cancel.cancel();
+            }
+        }
+    }
+}
+
 /// Only idle polls build up a streak. An explicit read or activity during a
 /// poll starts fresh even if the older answer arrives afterward.
 #[derive(Default)]
@@ -57,7 +134,6 @@ impl Cagents {
         // The current read is over whatever became of its binding; left set,
         // it would hold back every later read.
         self.refresh_ui.source_cancel = None;
-        self.device_diff_rows_read(request);
         let changed = !matches!(result, Ok(SourceControlRead::Unchanged { .. }));
         self.refresh_ui
             .source_reload
@@ -102,19 +178,9 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
-                let diff = if repository_changed {
-                    self.refresh_device_working_diff(&key)
-                } else {
-                    Task::none()
-                };
-                return ControlFlow::Continue(Task::batch([
-                    branch,
-                    diff,
-                    self.load_deferred_files(),
-                ]));
+                return ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]));
             }
             Err(error) => {
-                self.device_working_diff_unavailable(&key, &error);
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
                 // A device's Changes are only read on a timer, so a device
@@ -136,8 +202,7 @@ impl Cagents {
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
-        let diff = self.refresh_device_working_diff(&key);
-        ControlFlow::Continue(Task::batch([branch, diff, self.load_deferred_files()]))
+        ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]))
     }
 
     /// Reads the bound worktree again when Files is shown over rows whose
@@ -152,12 +217,11 @@ impl Cagents {
     /// the tree, so this asks once.
     pub(super) fn load_deferred_files(&mut self) -> Task<Message> {
         if self.refresh_ui.source_cancel.is_none()
-            && self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files)
             && let Some(key) = self
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .filter(|source| !source.files_built())
+                .filter(|source| !source.files_built() && self.worktree_shows_files(&source.key))
                 .map(|source| source.key.clone())
         {
             return self.reload_source_control(&key);
@@ -221,7 +285,7 @@ impl Cagents {
         } else {
             self.refresh_ui
                 .device_source_poll
-                .delay(self.refresh_ui.focused)
+                .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
     }
@@ -275,7 +339,7 @@ impl Cagents {
         } else {
             self.refresh_ui
                 .device_source_poll
-                .delay(self.refresh_ui.focused)
+                .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
     }
@@ -317,12 +381,14 @@ impl Cagents {
         head: crate::repository::Oid,
         result: Result<Vec<CommitSummary>, String>,
     ) -> Handled {
-        if !self.source_control_is_bound(&key) || !self.history_ui.accepts_page(generation) {
+        if !self.source_control_is_active(&key)
+            || !self.history_ui.accepts_page_for(&key, generation)
+        {
             return ControlFlow::Break(Task::none());
         }
         match result {
             Ok(commits) => {
-                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                if let Some(source) = self.source_control_model_mut(&key) {
                     // A page that arrives out of order would append the
                     // same commits twice, so only the page the walk is
                     // waiting for is taken.
@@ -334,7 +400,7 @@ impl Cagents {
                 }
             }
             Err(error) => {
-                if let Some(source) = self.sidebar_model.source_control.as_mut()
+                if let Some(source) = self.source_control_model_mut(&key)
                     && source.head_oid.as_deref() == Some(head.as_str())
                     && source.next_history_page == page
                     && source.history_loading
@@ -411,6 +477,17 @@ impl Cagents {
                 source.set_error(report.clone());
                 source.key.clone()
             });
+        let secondary: Vec<ActiveWorktreeKey> = self
+            .inspector_sources
+            .entries
+            .values_mut()
+            .filter(|entry| entry.model.key.canonical_path == key.canonical_path)
+            .map(|entry| {
+                entry.model.set_mutation(None);
+                entry.model.set_error(report.clone());
+                entry.model.key.clone()
+            })
+            .collect();
         if let Some(report) = report {
             let notice =
                 TransientNotice::error(format!("{}: {report}", display_path(&key.canonical_path)));
@@ -429,7 +506,222 @@ impl Cagents {
         if let Some(bound) = bound {
             refreshes.push(self.reload_source_control(&bound));
         }
+        for key in secondary {
+            refreshes.push(self.reload_secondary_source_control(&key));
+        }
         ControlFlow::Continue(Task::batch(refreshes))
+    }
+
+    /// Whether `key` is currently loaded by either the primary bound panel or
+    /// any open secondary inspector.
+    pub(super) fn source_control_is_active(&self, key: &ActiveWorktreeKey) -> bool {
+        self.source_control_is_bound(key) || self.inspector_sources.entries.contains_key(key)
+    }
+
+    /// Returns the source-control model for `key` from either the primary
+    /// bound worktree or the shared secondary inspector cache.
+    pub(super) fn source_control_model(
+        &self,
+        key: &ActiveWorktreeKey,
+    ) -> Option<&SourceControlModel> {
+        if let Some(primary) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| &source.key == key)
+        {
+            return Some(primary);
+        }
+        self.inspector_sources
+            .entries
+            .get(key)
+            .map(|entry| &entry.model)
+    }
+
+    /// Mutable counterpart to [`Self::source_control_model`].
+    pub(super) fn source_control_model_mut(
+        &mut self,
+        key: &ActiveWorktreeKey,
+    ) -> Option<&mut SourceControlModel> {
+        if self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .is_some_and(|source| &source.key == key)
+        {
+            return self.sidebar_model.source_control.as_mut();
+        }
+        self.inspector_sources
+            .entries
+            .get_mut(key)
+            .map(|entry| &mut entry.model)
+    }
+
+    /// Deduplicated set of worktree keys required by open, visible inspectors
+    /// other than the window's primary bound worktree.
+    pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
+        let mut keys = HashSet::new();
+        let primary = self.sidebar_state.active_worktree();
+        for (card, _) in self.workspace.mounted_visibility() {
+            if !self.pane_inspectors.is_visible(card)
+                || !self.workspace_open(card)
+                || self.card_elsewhere(card)
+            {
+                continue;
+            }
+            let scope = self.work_summary(card).scope;
+            if let Some(key) = self.pane_worktree_key(card, &scope)
+                && primary != Some(&key)
+            {
+                keys.insert(key);
+            }
+        }
+        keys
+    }
+
+    /// Ensures every worktree shown by an open secondary inspector has one
+    /// shared `SourceControlModel`, evicting worktrees no longer shown.
+    pub(super) fn sync_inspector_sources(&mut self) -> Task<Message> {
+        let needed = self.needed_secondary_inspector_keys();
+        self.inspector_sources.retain_only(&needed);
+        self.sidebar_state.set_secondary_worktrees(needed.clone());
+        let mut tasks = Vec::new();
+        for key in needed {
+            let folder = self.folder_scope(&key);
+            let browse_files = self.worktree_shows_files(&key);
+            let needs_start = match self.inspector_sources.entries.get(&key) {
+                None => {
+                    let mut source = if folder {
+                        SourceControlModel::loading_folder(key.clone())
+                    } else {
+                        SourceControlModel::loading(key.clone())
+                    };
+                    source.set_mutation(
+                        self.source_control_mutations
+                            .get(&key.canonical_path)
+                            .map(|mutation| mutation.kind),
+                    );
+                    self.inspector_sources.entries.insert(
+                        key.clone(),
+                        SecondarySource {
+                            model: source,
+                            generation: 0,
+                            cancel: None,
+                            dirty: false,
+                        },
+                    );
+                    true
+                }
+                Some(entry) => {
+                    entry.cancel.is_none()
+                        && (entry.dirty || (browse_files && !entry.model.files_built()))
+                }
+            };
+            if needs_start {
+                tasks.push(self.secondary_source_snapshot_task(key));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn reload_secondary_source_control(
+        &mut self,
+        key: &ActiveWorktreeKey,
+    ) -> Task<Message> {
+        let Some(entry) = self.inspector_sources.entries.get_mut(key) else {
+            return Task::none();
+        };
+        entry.model.set_reloading(true);
+        self.secondary_source_snapshot_task(key.clone())
+    }
+
+    pub(super) fn reload_dirty_secondary_sources(&mut self) -> Task<Message> {
+        let dirty: Vec<ActiveWorktreeKey> = self
+            .inspector_sources
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.dirty && entry.cancel.is_none() && !entry.model.busy())
+            .map(|(key, _)| key.clone())
+            .collect();
+        Task::batch(
+            dirty
+                .into_iter()
+                .map(|key| self.secondary_source_snapshot_task(key)),
+        )
+    }
+
+    pub(super) fn secondary_source_control_loaded(
+        &mut self,
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<SourceControlRead, String>,
+    ) -> Handled {
+        let Some(entry) = self.inspector_sources.entries.get_mut(&key) else {
+            return ControlFlow::Break(Task::none());
+        };
+        if entry.generation != request {
+            return ControlFlow::Break(Task::none());
+        }
+        entry.cancel = None;
+        let dirty_during_read = entry.dirty;
+        let status = match result {
+            Ok(SourceControlRead::Changed(model)) => {
+                let mut next = *model;
+                entry.model.carry_mutation_into(&mut next);
+                let status = next.source_snapshot().map(|s| s.status.clone());
+                entry.model = next;
+                status
+            }
+            Ok(SourceControlRead::Unchanged { digest }) => {
+                entry.model.set_reloading(false);
+                entry.model.set_source_digest(digest);
+                entry.model.source_snapshot().map(|s| s.status.clone())
+            }
+            Err(error) => {
+                let mut next = SourceControlModel::failed(key.clone(), error);
+                entry.model.carry_mutation_into(&mut next);
+                entry.model = next;
+                None
+            }
+        };
+        if let Some(status) = status {
+            self.apply_worktree_status(&key, &status);
+        }
+        let follow_up = if dirty_during_read {
+            self.secondary_source_snapshot_task(key)
+        } else {
+            self.load_pending_history()
+        };
+        ControlFlow::Continue(follow_up)
+    }
+
+    pub(super) fn secondary_directory_files_loaded(
+        &mut self,
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<Option<Box<SourceControlModel>>, String>,
+    ) -> Task<Message> {
+        if !self.folder_scope(&key) {
+            return Task::none();
+        }
+        let Some(entry) = self.inspector_sources.entries.get_mut(&key) else {
+            return Task::none();
+        };
+        if entry.generation != request {
+            return Task::none();
+        }
+        entry.cancel = None;
+        let dirty_during_read = entry.dirty;
+        match result {
+            Ok(None) => entry.model.set_reloading(false),
+            Ok(Some(source)) => entry.model = *source,
+            Err(error) => entry.model = SourceControlModel::failed_folder(key.clone(), error),
+        }
+        if dirty_during_read {
+            self.secondary_source_snapshot_task(key)
+        } else {
+            Task::none()
+        }
     }
 }
 
@@ -1388,6 +1680,72 @@ mod tests {
         assert_eq!(
             read.files.ignored_directories,
             snapshot().files.ignored_directories
+        );
+    }
+
+    #[test]
+    fn demoting_loading_or_reloading_primary_marks_secondary_dirty_and_promotion_preserves_reload()
+    {
+        let mut sources = InspectorSources::default();
+        let key_a = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt-a"),
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id: key_a.project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt-b"),
+        };
+
+        // Demoting a still-loading primary must mark the secondary entry dirty so
+        // `sync_inspector_sources` restarts a read rather than leaving it stuck.
+        sources.store_demoted(key_a.clone(), SourceControlModel::loading(key_a.clone()));
+        assert!(sources.entries[&key_a].dirty);
+
+        // Promoting a ready secondary entry that had a dirty flag or in-flight read
+        // must tell `rebind_source_control` that a reload is required.
+        let mut ready = SourceControlModel::ready(key_b.clone(), &snapshot());
+        ready.set_reloading(false);
+        sources.store_demoted(key_b.clone(), ready);
+        assert!(!sources.entries[&key_b].dirty);
+        sources.entries.get_mut(&key_b).unwrap().dirty = true;
+        let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
+        assert!(needs_reload);
+    }
+
+    #[test]
+    fn watch_change_during_inflight_secondary_read_retriggers_snapshot() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt-secondary"),
+        };
+        let cancel = CancellationToken::default();
+        let req = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key.clone(),
+            SecondarySource {
+                model: SourceControlModel::loading(key.clone()),
+                generation: req,
+                cancel: Some(cancel),
+                // Simulate a git-watch event arriving while `req` was in flight.
+                dirty: true,
+            },
+        );
+        let handled = app.secondary_source_control_loaded(
+            key.clone(),
+            req,
+            Ok(SourceControlRead::Changed(Box::new(
+                SourceControlModel::ready(key.clone(), &snapshot()),
+            ))),
+        );
+        assert!(matches!(handled, ControlFlow::Continue(_)));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(
+            entry.generation > req && entry.cancel.is_some(),
+            "a dirty flag raised during an in-flight read must immediately start a fresh read"
         );
     }
 }

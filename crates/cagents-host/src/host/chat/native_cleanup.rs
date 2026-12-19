@@ -125,12 +125,14 @@ fn close_retained_inner(
             .map_err(|error| error.message)?;
     }
     super::super::agent_execution::preflight_retirement(host, source)?;
-    if source.launch.provider == Provider::Claude {
-        if matches!(source.native_continuity, chat::NativeContinuity::RetainedClaudeActor { protocol } if protocol != 2)
+    if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        if source
+            .native_continuity
+            .retained_actor_protocol()
+            .is_some_and(|protocol| protocol != chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL)
         {
             return Err(
-                "This retained Claude actor protocol is unsupported; its owner was preserved"
-                    .into(),
+                "This retained actor protocol is unsupported; its owner was preserved".into(),
             );
         }
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
@@ -140,12 +142,9 @@ fn close_retained_inner(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&source.id)
-            .is_some_and(|record| record.handle.actor_identity().is_some());
+            .is_some_and(|record| record.handle().actor_identity().is_some());
         if hosted
-            || matches!(
-                source.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || source.native_continuity.retains_provider()
             || owner.as_ref().is_some_and(|record| {
                 Handle::is_remote_record(record)
                     || record.build.as_ref().is_some_and(|build| {
@@ -165,7 +164,7 @@ fn close_retained_inner(
     }
     let (proof, pending, actor, named, archived_source) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || if let Some(closing) = closing {
                 !closing.holds(&state, source.id)
             } else {
@@ -189,14 +188,14 @@ fn close_retained_inner(
             // proved its provider teardown. A retained protocol diagnosis must
             // not block its paired cleanup; unattached cleanup still cannot
             // bypass a failed or live actor's own close path.
-            let closed_capture = expected.is_some() && record.handle.is_completed();
-            if record.handle.owns_work() && !closed_capture {
+            let closed_capture = expected.is_some() && record.handle().is_completed();
+            if record.handle().owns_work() && !closed_capture {
                 return Err("The native actor still owns work; use its existing close path".into());
             }
             // Identity/continuity are cached actor metadata; never hydrate a
             // potentially remote transcript while holding HostState.
             let observed = record.current_session();
-            if record.session != *source
+            if record.session() != *source
                 && observed != *source
                 && !state
                     .upgrade_chats
@@ -205,7 +204,7 @@ fn close_retained_inner(
             {
                 let store = state
                     .upgrade_evidence
-                    .clone()
+                    .get()
                     .ok_or("The completed native actor does not match this exact descriptor")?;
                 archived_source = Some((store, observed));
             }
@@ -252,7 +251,7 @@ fn close_retained_inner(
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.proof() != &proof
-                || state.shutting_down
+                || state.shutting_down()
                 || !state.chats.get(&source.id).is_some_and(|record| {
                     actor.as_ref().is_some_and(|actor| actor.matches(record))
                         && record.current_session() == observed
@@ -518,8 +517,8 @@ fn close_retained_inner(
         }
         if let Some(actor) = actor {
             if state.chats.get(&source.id).is_some_and(|record| {
-                record.execution_instance != actor.instance
-                    || !record.handle.same_actor(&actor.handle)
+                record.execution_instance() != actor.instance
+                    || !record.handle().same_actor(&actor.handle)
             }) {
                 return Err(
                     "The native actor was replaced during cleanup; its replacement was retained"
@@ -530,7 +529,7 @@ fn close_retained_inner(
         }
         state.native_closing.remove(&source.id);
         state.native_adoption_failures.clear(source.id);
-        if let Some(notifications) = &state.notifications {
+        if let Some(notifications) = state.services.notifications() {
             notifications.retire(source.id);
         }
         drop(state);

@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File, Permissions},
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
 
+mod image_load;
 pub mod language;
 pub mod retained_save;
 
@@ -20,11 +21,36 @@ pub use crate::document_render::{DocumentPage, PageSize, render_document_page};
 
 pub use crate::repository::editor_file::MAX_EDITABLE_FILE_BYTES;
 
-/// Bound both decoder working memory and the final GPU upload.
-pub(crate) const MAX_IMAGE_DIMENSION: u32 = 4096;
-const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_IMAGE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_SVG_BYTES: usize = 256 * 1024;
+/// Raster images above this encoded file size are refused rather than decoded.
+///
+/// Separate from [`MAX_EDITABLE_FILE_BYTES`] because high-resolution PNGs,
+/// camera photos, and full-page screenshots routinely exceed 8 MiB and never
+/// become an editable text buffer.
+pub const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum per-axis dimension for a single rasterized PDF page.
+pub(crate) const MAX_PDF_PAGE_DIMENSION: u32 = 4096;
+
+/// Maximum pixel extent on either axis for a previewed image.
+///
+/// Generous enough for tall full-page screenshots, wide panoramas, and
+/// high-resolution camera captures while rejecting absurd dimensions up front.
+pub const MAX_IMAGE_SIDE: u32 = 32_768;
+
+/// Maximum total pixel count (`width * height`) for a previewed image (64 MP).
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Transient decoder memory bound for raster images and SVG layers.
+pub(crate) const MAX_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum SVG source size accepted by the safe native previewer.
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Tile edge length used to partition large images into GPU-safe textures.
+///
+/// Every tile is at most `IMAGE_TILE_SIZE × IMAGE_TILE_SIZE`, which fits in a
+/// single `iced_wgpu` atlas layer and respects conservative GPU texture limits.
+pub const IMAGE_TILE_SIZE: u32 = 2048;
 
 /// A PDF page is rasterized at this many device pixels per PostScript point.
 ///
@@ -77,14 +103,104 @@ pub enum ReadOnlyReason {
 
 pub use crate::repository::editor_file::LinkRefusal;
 
-/// Which of the two size limits a file was held to.
+/// Which of the file size limits a file was held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OversizeKind {
     /// The file would have been loaded into an editable text buffer.
     Editable,
+    /// The file is a raster image, which never becomes editable and is held
+    /// to [`MAX_IMAGE_FILE_BYTES`] instead.
+    Image,
     /// The file is a paged document, which never becomes editable and is held
-    /// to the document limit instead.
+    /// to [`MAX_DOCUMENT_BYTES`] instead.
     Document,
+}
+
+/// One GPU-safe RGBA tile of a decoded image, at most [`IMAGE_TILE_SIZE`]
+/// pixels on either side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageTile {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+/// How an image is sized in the native file viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageZoom {
+    /// Fit the entire image inside the viewport, preserving aspect ratio.
+    Fit,
+    /// Fill the viewport's width and scroll vertically.
+    FitWidth,
+    /// Explicit pixel scale, indexed into [`ImageZoom::STEPS`].
+    Scaled(u8),
+}
+
+impl ImageZoom {
+    /// Discrete zoom percentages, smallest first.
+    const STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0];
+    /// Index of 100% (actual pixel size) in [`Self::STEPS`].
+    const ACTUAL: u8 = 4;
+
+    /// Chooses the default view mode for an image of `width × height` pixels.
+    ///
+    /// Tall images (aspect ratio > 2:1, such as full-page web screenshots)
+    /// open in [`Self::FitWidth`] so the top of the page is immediately crisp
+    /// and scrollable; standard images open in [`Self::Fit`].
+    pub fn default_for(width: u32, height: u32) -> Self {
+        if width > 0 && u64::from(height) > u64::from(width) * 2 {
+            Self::FitWidth
+        } else {
+            Self::Fit
+        }
+    }
+
+    /// Actual pixel size (100%).
+    pub const fn actual() -> Self {
+        Self::Scaled(Self::ACTUAL)
+    }
+
+    /// Scale factor relative to the image's natural pixel dimensions.
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Fit | Self::FitWidth => 1.0,
+            Self::Scaled(step) => Self::STEPS.get(usize::from(step)).copied().unwrap_or(1.0),
+        }
+    }
+
+    /// Explicit zoom percentage, or `None` for automatic fit modes.
+    pub fn percent(self) -> Option<u32> {
+        match self {
+            Self::Fit | Self::FitWidth => None,
+            Self::Scaled(_) => Some((self.factor() * 100.0).round() as u32),
+        }
+    }
+
+    /// Short readout label for the viewer toolbar.
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_owned(),
+            Self::FitWidth => "Width".to_owned(),
+            Self::Scaled(_) => format!("{}%", (self.factor() * 100.0).round() as u32),
+        }
+    }
+
+    pub fn larger(self) -> Option<Self> {
+        let step = match self {
+            Self::Fit | Self::FitWidth => Self::ACTUAL + 1,
+            Self::Scaled(step) => step.checked_add(1)?,
+        };
+        (usize::from(step) < Self::STEPS.len()).then_some(Self::Scaled(step))
+    }
+
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Fit | Self::FitWidth => Some(Self::Scaled(Self::ACTUAL - 1)),
+            Self::Scaled(step) => step.checked_sub(1).map(Self::Scaled),
+        }
+    }
 }
 
 /// One file as the view will present it, with the path its bytes came from.
@@ -113,7 +229,12 @@ pub enum FileContent {
     Image {
         width: u32,
         height: u32,
-        rgba: std::sync::Arc<[u8]>,
+        /// Encoded file size in bytes (0 when synthesized).
+        file_bytes: u64,
+        /// Whether any pixel has alpha `< 255`.
+        has_transparency: bool,
+        /// GPU-safe RGBA tiles, each at most [`IMAGE_TILE_SIZE`] per axis.
+        tiles: Vec<ImageTile>,
     },
     /// A paged document, rasterized one page at a time in a helper process.
     ///
@@ -271,6 +392,9 @@ pub enum ReadOrigin {
 pub struct FileRead {
     pub(crate) watch_revision: Option<u64>,
     pub(crate) local_revision: Option<fs_safety::FileRevision>,
+    /// The indentation `.editorconfig` gives an editable file. A device's
+    /// worktree is not read for one.
+    pub(crate) editorconfig: crate::editor_indent::EditorConfig,
     worktree: PathBuf,
     origin: ReadOrigin,
     result: Result<LoadedFile, FileIoError>,
@@ -312,6 +436,7 @@ impl FileRead {
         Self {
             watch_revision: None,
             local_revision: None,
+            editorconfig: crate::editor_indent::EditorConfig::default(),
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
             result,
@@ -339,9 +464,17 @@ pub(crate) fn read_file_at(
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
     };
+    let editorconfig = match &result {
+        Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { .. },
+        }) => crate::editor_indent::read_editorconfig(&root, source),
+        _ => crate::editor_indent::EditorConfig::default(),
+    };
     Ok(FileRead {
         watch_revision: None,
         local_revision,
+        editorconfig,
         worktree: worktree.to_owned(),
         origin: ReadOrigin::Local(root),
         result,
@@ -417,18 +550,12 @@ fn load_regular_file(
     if !info.regular {
         return Ok((FileContent::ReadOnly(ReadOnlyReason::NotRegularFile), None));
     }
-    // A document has its own larger limit. Probe the signature on the
-    // same open descriptor without reading a whole document into the editor.
-    let document = file.prefix(5).map_err(io_error)? == b"%PDF-";
-    let kind = if document {
-        OversizeKind::Document
-    } else {
-        OversizeKind::Editable
-    };
-    let limit = match kind {
-        OversizeKind::Document => MAX_DOCUMENT_BYTES,
-        OversizeKind::Editable => MAX_EDITABLE_FILE_BYTES,
-    };
+    // Documents and images each have their own larger file size limits. Probe
+    // the file header on the same open descriptor without reading the whole
+    // file into memory first.
+    let prefix = file.prefix(32).map_err(io_error)?;
+    let (limit, kind) = file_size_limit(relative_path, &prefix);
+    let document = kind == OversizeKind::Document;
     if info.bytes > limit {
         return Ok((
             FileContent::ReadOnly(ReadOnlyReason::Oversize {
@@ -481,10 +608,28 @@ fn load_regular_file(
     Ok((classify_contents(relative_path, bytes), Some(revision)))
 }
 
+/// Decides which file size limit applies to `relative_path` given its leading
+/// bytes `prefix` (at least 32 bytes when the file is that long).
+pub(crate) fn file_size_limit(relative_path: &Path, prefix: &[u8]) -> (u64, OversizeKind) {
+    if prefix.starts_with(b"%PDF-") {
+        return (MAX_DOCUMENT_BYTES, OversizeKind::Document);
+    }
+    if is_image_prefix(relative_path, prefix) {
+        return (MAX_IMAGE_FILE_BYTES, OversizeKind::Image);
+    }
+    (MAX_EDITABLE_FILE_BYTES, OversizeKind::Editable)
+}
+
+fn is_image_prefix(relative_path: &Path, prefix: &[u8]) -> bool {
+    image::guess_format(prefix).is_ok_and(|format| {
+        !weak_signature(format) || image::ImageFormat::from_path(relative_path).is_ok()
+    })
+}
+
 /// What the whole contents `bytes` of the file at `relative_path` are, as
 /// the view will present them: an SVG or another image, editable text, or
-/// read-only bytes with the reason. The caller has held them to
-/// [`MAX_EDITABLE_FILE_BYTES`].
+/// read-only bytes with the reason. The caller has held them to the limit
+/// chosen by [`file_size_limit`].
 pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileContent {
     if relative_path
         .extension()
@@ -498,7 +643,7 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
     let mut failure = None;
     if let Ok(named) = image::ImageFormat::from_path(relative_path) {
         let format = image::guess_format(&bytes).unwrap_or(named);
-        match decode_raster(&bytes, format) {
+        match image_load::decode_raster(&bytes, format) {
             Ok(image) => return image,
             Err(reason) => failure = Some(reason),
         }
@@ -507,13 +652,33 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
     // first bytes claim: a Git LFS pointer named `logo.png`, an error page
     // saved as `.jpg`, or prose that begins with one of the printable
     // signatures ("BM", "P1" to "P7", "DDS ", "qoif", "GIF89a").
+    // Never admit a >MAX_EDITABLE_FILE_BYTES file into an editable buffer even
+    // if it carried an image-like prefix (e.g. a huge text file starting with
+    // "GIF89a" or "BM").
     let (bytes, reason) = if bytes.contains(&0) {
         (bytes, ReadOnlyReason::Binary)
+    } else if bytes.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+        (
+            bytes,
+            ReadOnlyReason::Oversize {
+                bytes: 0,
+                limit: MAX_EDITABLE_FILE_BYTES,
+                kind: OversizeKind::Editable,
+            },
+        )
     } else {
         match String::from_utf8(bytes) {
             Ok(text) => return editable_text(relative_path, text),
             Err(error) => (error.into_bytes(), ReadOnlyReason::InvalidUtf8),
         }
+    };
+    let reason = match reason {
+        ReadOnlyReason::Oversize { limit, kind, .. } => ReadOnlyReason::Oversize {
+            bytes: bytes.len() as u64,
+            limit,
+            kind,
+        },
+        other => other,
     };
     // Bytes that are not text but that a name or a signature says are an
     // image get the decoder's reason, which says more than "binary data"
@@ -523,7 +688,7 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
         return FileContent::ReadOnly(ReadOnlyReason::Image(reason));
     }
     if let Ok(format) = image::guess_format(&bytes) {
-        match decode_raster(&bytes, format) {
+        match image_load::decode_raster(&bytes, format) {
             Ok(image) => return image,
             // A weak signature is no evidence on its own, so a file it fails
             // to decode is classified by its bytes.
@@ -561,44 +726,85 @@ fn editable_text(relative_path: &Path, text: String) -> FileContent {
 }
 
 pub(crate) fn check_image_dimensions(width: u32, height: u32) -> Result<(), String> {
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_DIMENSION
-        || height > MAX_IMAGE_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-    {
+    if width == 0 || height == 0 {
         return Err(format!(
-            "Image exceeds the preview limit of {MAX_IMAGE_DIMENSION} × {MAX_IMAGE_DIMENSION} pixels."
+            "Image has empty dimensions ({width} × {height} pixels)."
+        ));
+    }
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(format!(
+            "Image dimensions ({width} × {height} pixels) exceed the maximum {MAX_IMAGE_SIDE} px per side."
+        ));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_IMAGE_PIXELS {
+        let mp = pixels as f64 / (1024.0 * 1024.0);
+        let max_mp = MAX_IMAGE_PIXELS / (1024 * 1024);
+        return Err(format!(
+            "Image ({width} × {height} pixels, {mp:.1} MP) exceeds the {max_mp} MP preview limit."
         ));
     }
     Ok(())
 }
 
-fn decode_raster(bytes: &[u8], format: image::ImageFormat) -> Result<FileContent, String> {
-    use image::ImageDecoder;
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-    let (width, height) = decoder.dimensions();
-    check_image_dimensions(width, height)?;
-    let rgba = image::DynamicImage::from_decoder(decoder)
-        .map_err(|error| error.to_string())?
-        .into_rgba8()
-        .into_raw();
-    Ok(FileContent::Image {
-        width,
-        height,
-        rgba: rgba.into(),
-    })
+pub(crate) fn check_pdf_page_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > MAX_PDF_PAGE_DIMENSION
+        || height > MAX_PDF_PAGE_DIMENSION
+    {
+        return Err(format!(
+            "Page exceeds the preview limit of {MAX_PDF_PAGE_DIMENSION} × {MAX_PDF_PAGE_DIMENSION} pixels."
+        ));
+    }
+    Ok(())
 }
 
-pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
+fn cached_svg_fontdb<V: Copy + PartialOrd>(
+    cache: &std::sync::Mutex<Option<(V, std::sync::Arc<resvg::usvg::fontdb::Database>)>>,
+    version: V,
+    load: impl FnOnce() -> resvg::usvg::fontdb::Database,
+) -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::Arc;
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_version, db)) = guard.as_ref()
+            && *cached_version >= version
+        {
+            return Arc::clone(db);
+        }
+    }
+    let cloned = Arc::new(load());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_version, db)) = guard.as_ref()
+        && *cached_version >= version
+    {
+        return Arc::clone(db);
+    }
+    *guard = Some((version, Arc::clone(&cloned)));
+    cloned
+}
+
+fn svg_fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use cosmic::iced::advanced::graphics::text::{Version, font_system};
+    use std::sync::{Arc, Mutex};
+
+    static CACHE: Mutex<Option<(Version, Arc<resvg::usvg::fontdb::Database>)>> = Mutex::new(None);
+
+    let system = font_system()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let version = system.version();
+    cached_svg_fontdb(&CACHE, version, || system.db().clone())
+}
+
+pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() > MAX_SVG_BYTES {
-        return Err("SVG exceeds the 256 KiB safe preview limit.".into());
+        return Err("SVG exceeds the 2 MiB safe preview limit.".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     // Parse with DTDs disabled before usvg. Bound reference expansion before
@@ -634,15 +840,10 @@ pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
-        // Reuse the application's already-discovered fonts, without rescanning
-        // the filesystem or resolving any SVG-provided font file.
-        fontdb: std::sync::Arc::new(
-            cosmic::iced::advanced::graphics::text::font_system()
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .db()
-                .clone(),
-        ),
+        // Reuse the application's already-discovered fonts via a versioned
+        // cache, without rescanning the filesystem, cloning the full font
+        // database on every SVG render, or resolving any SVG-provided font.
+        fontdb: svg_fontdb(),
         ..Default::default()
     };
     let tree = resvg::usvg::Tree::from_str(text, &options).map_err(|error| error.to_string())?;
@@ -667,10 +868,19 @@ pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
             }
         }
     }
+    Ok((size.width(), size.height(), pixmap.take()))
+}
+
+pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
+    let (width, height, rgba) = decode_svg_rgba(bytes)?;
+    let has_transparency = image_load::rgba_has_transparency(&rgba);
+    let tiles = image_load::tile_rgba(width, height, rgba);
     Ok(FileContent::Image {
-        width: size.width(),
-        height: size.height(),
-        rgba: pixmap.take().into(),
+        width,
+        height,
+        file_bytes: bytes.len() as u64,
+        has_transparency,
+        tiles,
     })
 }
 
@@ -1178,1170 +1388,4 @@ fn io_error(error: io::Error) -> FileIoError {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "asserts POSIX ACL semantics, where the ACL mask is the group mode; Darwin ACLs leave the mode alone"
-    )]
-    fn editor_copy_preserves_access_acl_and_removes_unwanted_inheritance() {
-        use crate::fs_safety::acl_fixture::{
-            access_acl, restrictive_access_acl, set_default_acl, set_test_access_acl,
-        };
-        use std::{
-            fs::{self, File},
-            path::Path,
-        };
-
-        let directory = tempfile::tempdir().unwrap();
-        fs::write(directory.path().join("restricted"), b"private contents").unwrap();
-        fs::write(directory.path().join("plain"), b"plain contents").unwrap();
-        let restricted = File::open(directory.path().join("restricted")).unwrap();
-        let acl = restrictive_access_acl();
-        if !set_test_access_acl(&restricted, &acl) {
-            return;
-        }
-        assert_eq!(
-            restricted.metadata().unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        fs::create_dir(directory.path().join("copies")).unwrap();
-        let parent = File::open(directory.path().join("copies")).unwrap();
-        set_default_acl(&parent, &acl);
-        let plain = File::open(directory.path().join("plain")).unwrap();
-        plain
-            .set_permissions(fs::Permissions::from_mode(0o640))
-            .unwrap();
-
-        for name in ["restricted", "plain"] {
-            super::copy_file(
-                directory.path(),
-                Path::new(name),
-                &Path::new("copies").join(name),
-            )
-            .unwrap();
-        }
-        let restricted_copy = File::open(directory.path().join("copies/restricted")).unwrap();
-        let plain_copy = File::open(directory.path().join("copies/plain")).unwrap();
-        assert_eq!(access_acl(&restricted_copy), Some(acl));
-        assert_eq!(access_acl(&plain_copy), None);
-        assert_eq!(
-            plain_copy.metadata().unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        assert_eq!(
-            fs::read(directory.path().join("restricted")).unwrap(),
-            b"private contents"
-        );
-        assert_eq!(
-            fs::read(directory.path().join("copies/restricted")).unwrap(),
-            b"private contents"
-        );
-    }
-
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn raster_file_load_preserves_pixels_without_creating_editable_text() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("opaque.dat");
-        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([31, 127, 220, 128]));
-        image
-            .save_with_format(&path, image::ImageFormat::Png)
-            .unwrap();
-        let original = fs::read(&path).unwrap();
-        let FileContent::Image {
-            width,
-            height,
-            rgba,
-        } = content(root.path(), "opaque.dat")
-        else {
-            panic!("image magic must win over the filename extension");
-        };
-        assert_eq!((width, height), (2, 1));
-        assert_eq!(&*rgba, &[31, 127, 220, 128, 31, 127, 220, 128]);
-        assert_eq!(fs::read(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn image_headers_cannot_bypass_pixel_or_file_limits() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("wide.png");
-        image::RgbaImage::new(MAX_IMAGE_DIMENSION + 1, 1)
-            .save_with_format(&path, image::ImageFormat::Png)
-            .unwrap();
-        assert!(matches!(
-            content(root.path(), "wide.png"),
-            FileContent::ReadOnly(ReadOnlyReason::Image(_))
-        ));
-        let file = File::create(root.path().join("huge.png")).unwrap();
-        file.set_len(MAX_EDITABLE_FILE_BYTES + 1).unwrap();
-        assert!(matches!(
-            content(root.path(), "huge.png"),
-            FileContent::ReadOnly(ReadOnlyReason::Oversize { .. })
-        ));
-        // A name alone does not make text an image; see
-        // `a_file_that_claims_to_be_an_image_but_does_not_decode`.
-        fs::write(root.path().join("broken.png"), b"not a valid image").unwrap();
-        assert_eq!(
-            content(root.path(), "broken.png"),
-            editable("not a valid image", false)
-        );
-    }
-
-    /// Several signatures `image::guess_format` knows are printable ASCII,
-    /// two of them only two bytes long, so they also begin ordinary prose.
-    /// Content alone is not evidence of an image when it reads as text and
-    /// the name does not say image.
-    #[test]
-    fn text_that_begins_like_an_image_signature_opens_as_text() {
-        let root = tempdir().unwrap();
-        for (name, text, markdown) in [
-            ("ranking.md", "BM25 ranking beats TF-IDF here.\n", true),
-            ("notes.txt", "P1: ship the fix\nP2: write tests\n", false),
-            ("plan", "P3 is blocked on review\n", false),
-            ("todo.txt", "P7 first, then P4\n", false),
-            ("textures.txt", "DDS files hold GPU textures.\n", false),
-            ("formats.txt", "qoif is the QOI magic.\n", false),
-            ("farbfeld.txt", "farbfeld is a lossless format.\n", false),
-            ("radiance.txt", "#?RADIANCE starts an HDR file.\n", false),
-            ("history.txt", "GIF89a added animation.\n", false),
-            // A plain-text bitmap is still text to a reader who did not name
-            // it as an image, whether or not this build can decode it.
-            ("sample.txt", "P1\n2 2\n0 1\n1 0\n", false),
-        ] {
-            fs::write(root.path().join(name), text).unwrap();
-            assert_eq!(
-                content(root.path(), name),
-                editable(text, markdown),
-                "{name} must open as editable text"
-            );
-        }
-    }
-
-    /// Text-first classification must not cost a real image that carries one
-    /// of those printable signatures: its bytes are not text, so the content
-    /// decides whatever the name says.
-    #[test]
-    fn a_real_image_with_a_printable_signature_still_renders() {
-        let root = tempdir().unwrap();
-        let image = image::RgbImage::from_fn(2, 1, |x, _| {
-            if x == 0 {
-                image::Rgb([200, 10, 30])
-            } else {
-                image::Rgb([5, 90, 250])
-            }
-        });
-        let mut bmp = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
-            .unwrap();
-        assert!(bmp.starts_with(b"BM"));
-        for name in ["pixels.bmp", "pixels.dat", "pixels"] {
-            fs::write(root.path().join(name), &bmp).unwrap();
-            let FileContent::Image {
-                width,
-                height,
-                rgba,
-            } = content(root.path(), name)
-            else {
-                panic!("{name} must render as an image");
-            };
-            assert_eq!((width, height), (2, 1));
-            assert_eq!(&*rgba, &[200, 10, 30, 255, 5, 90, 250, 255]);
-        }
-    }
-
-    /// A file whose name or signature says image but that does not decode
-    /// opens as text when it is text, and otherwise says why it is not a
-    /// usable image rather than calling it binary data.
-    #[test]
-    fn a_file_that_claims_to_be_an_image_but_does_not_decode() {
-        let root = tempdir().unwrap();
-        // Text named as an image: a Git LFS pointer, a saved error page, and
-        // a printable signature under its own extension.
-        for (name, text) in [
-            (
-                "logo.png",
-                "version https://git-lfs.github.com/spec/v1\n\
-                 oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
-                 size 12345\n",
-            ),
-            ("photo.jpg", "<!DOCTYPE html><title>404 Not Found</title>\n"),
-            ("weak.bmp", "BM25 ranking\n"),
-        ] {
-            fs::write(root.path().join(name), text).unwrap();
-            assert_eq!(
-                content(root.path(), name),
-                editable(text, false),
-                "{name} must open as editable text"
-            );
-        }
-
-        let mut png = Vec::new();
-        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 4]))
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let truncated = &png[..png.len() / 2];
-        let mut invalid = b"\x89PNG\r\n\x1a\n".to_vec();
-        invalid.extend_from_slice(b"\xff\xfe no NUL here");
-        let mut wide = Vec::new();
-        image::RgbaImage::new(MAX_IMAGE_DIMENSION + 1, 1)
-            .write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png)
-            .unwrap();
-        // Bytes that are not text, under any name, with a strong signature:
-        // the signature is the evidence, so the decoder's reason is the
-        // answer.
-        for (name, bytes) in [
-            ("screenshot", truncated),
-            ("screenshot.png", truncated),
-            ("screenshot.bin", truncated),
-            ("payload", invalid.as_slice()),
-            ("wide", wide.as_slice()),
-        ] {
-            fs::write(root.path().join(name), bytes).unwrap();
-            let content = content(root.path(), name);
-            assert!(
-                matches!(content, FileContent::ReadOnly(ReadOnlyReason::Image(_))),
-                "{name} must be refused as an image, not as {content:?}"
-            );
-        }
-    }
-
-    /// A weak signature counts only beside a name that says image, so a file
-    /// in another encoding that happens to begin like one is refused for
-    /// what its bytes are.
-    #[test]
-    fn a_weak_signature_without_an_image_name_is_not_evidence() {
-        let root = tempdir().unwrap();
-        for (name, bytes, reason) in [
-            (
-                "notes.txt",
-                &b"BM25 r\xe9sum\xe9\n"[..],
-                ReadOnlyReason::InvalidUtf8,
-            ),
-            (
-                "plan",
-                b"P3 caf\xe9 opens at nine\n",
-                ReadOnlyReason::InvalidUtf8,
-            ),
-            (
-                "blob",
-                b"BM\0\0\x01\x02 not a bitmap",
-                ReadOnlyReason::Binary,
-            ),
-            ("frames", b"P6\0\x01 not a pixmap", ReadOnlyReason::Binary),
-        ] {
-            fs::write(root.path().join(name), bytes).unwrap();
-            assert_eq!(
-                content(root.path(), name),
-                FileContent::ReadOnly(reason),
-                "{name}"
-            );
-        }
-        // Named as an image, the same bytes get the decoder's reason.
-        fs::write(root.path().join("notes.bmp"), b"BM25 r\xe9sum\xe9\n").unwrap();
-        assert!(matches!(
-            content(root.path(), "notes.bmp"),
-            FileContent::ReadOnly(ReadOnlyReason::Image(_))
-        ));
-    }
-
-    #[test]
-    fn svg_styles_and_internal_references_render_with_straight_alpha() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">
-            <style>.color { fill: #ff0000; fill-opacity: 0.5; }</style>
-            <defs><rect id="square" class="color" width="2" height="2"/></defs>
-            <use href="#square"/>
-        </svg>"##;
-        let FileContent::Image {
-            width,
-            height,
-            rgba,
-        } = decode_svg(svg).unwrap()
-        else {
-            panic!("safe vector SVG should render");
-        };
-        assert_eq!((width, height), (2, 2));
-        assert_eq!(&rgba[..4], &[255, 0, 0, 128]);
-    }
-
-    /// A PDF header and nothing else.
-    ///
-    /// What `load_file` does with a document is pick its size limit and hand
-    /// its name to a helper process, so the bytes after the header never
-    /// matter on this side. What a rendered page looks like is tested in
-    /// `document_render` against the code the helper runs, because the lib
-    /// test harness is not one of the binaries that answers the render flag:
-    /// here, every document render fails, which is the other half of the
-    /// contract and worth pinning too.
-    fn document_header(padding: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(padding + 11);
-        // A comment is ignored by a PDF parser, so the padding changes the
-        // file's size without making it a different document.
-        bytes.extend_from_slice(b"%PDF-1.7\n%");
-        bytes.extend(std::iter::repeat_n(b'p', padding));
-        bytes.push(b'\n');
-        bytes
-    }
-
-    #[test]
-    fn a_pdf_header_decides_the_document_path_and_a_failed_render_is_never_text() {
-        let root = tempdir().unwrap();
-        // Deliberately not named `.pdf`: the header decides.
-        fs::write(root.path().join("report"), document_header(0)).unwrap();
-        assert!(
-            matches!(
-                content(root.path(), "report"),
-                FileContent::ReadOnly(ReadOnlyReason::Document(_))
-            ),
-            "a document whose page cannot be produced is read-only for a document reason"
-        );
-        // The header decides in both directions: a text file that happens to
-        // be named like a document stays editable.
-        fs::write(root.path().join("notes.pdf"), "not a document at all\n").unwrap();
-        assert!(matches!(
-            content(root.path(), "notes.pdf"),
-            FileContent::Editable { .. }
-        ));
-    }
-
-    /// A real document is far larger than any text file worth editing, so the
-    /// editable-text limit must not be what decides whether it opens, and a
-    /// refusal has to carry which limit it applied: the two differ by a
-    /// factor of twenty-four, and the reader is shown the sentence built from
-    /// this.
-    #[test]
-    fn the_size_limit_and_the_refusal_both_follow_the_kind_of_file() {
-        let root = tempdir().unwrap();
-        fs::write(
-            root.path().join("big.pdf"),
-            document_header(MAX_EDITABLE_FILE_BYTES as usize + 1),
-        )
-        .unwrap();
-        assert!(
-            matches!(
-                content(root.path(), "big.pdf"),
-                FileContent::ReadOnly(ReadOnlyReason::Document(_))
-            ),
-            "a document must be held to the document limit, not the text limit"
-        );
-        let huge = File::create(root.path().join("huge.pdf")).unwrap();
-        (&huge).write_all(b"%PDF-1.7\n").unwrap();
-        huge.set_len(MAX_DOCUMENT_BYTES + 1).unwrap();
-        assert!(matches!(
-            content(root.path(), "huge.pdf"),
-            FileContent::ReadOnly(ReadOnlyReason::Oversize {
-                limit: MAX_DOCUMENT_BYTES,
-                kind: OversizeKind::Document,
-                ..
-            })
-        ));
-        // A text file that size is still refused, because the larger bound
-        // belongs to documents alone.
-        fs::write(
-            root.path().join("big.txt"),
-            "x".repeat(MAX_EDITABLE_FILE_BYTES as usize + 1),
-        )
-        .unwrap();
-        assert!(matches!(
-            content(root.path(), "big.txt"),
-            FileContent::ReadOnly(ReadOnlyReason::Oversize {
-                limit: MAX_EDITABLE_FILE_BYTES,
-                kind: OversizeKind::Editable,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn svg_rejects_resource_expansion_and_oversized_render_surfaces() {
-        for svg in [
-            r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="loop"><use href="#loop"/></g></defs><use href="#loop"/></svg>"##,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="999999" height="999999"/>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/passwd"/></svg>"#,
-            r#"<!DOCTYPE svg [<!ENTITY x "expanded">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="filter:blur(2px)"/></svg>"#,
-        ] {
-            assert!(
-                decode_svg(svg.as_bytes()).is_err(),
-                "unsafe SVG was accepted: {svg}"
-            );
-        }
-    }
-
-    #[test]
-    fn classifies_unsafe_file_inputs_without_partial_text() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("binary.bin"), b"hello\0world").unwrap();
-        fs::write(root.path().join("invalid.txt"), [0xff, 0xfe]).unwrap();
-        symlink("binary.bin", root.path().join("link.txt")).unwrap();
-
-        assert_eq!(
-            load_file(root.path(), Path::new("binary.bin"), PdfTone::Original).unwrap(),
-            loaded("binary.bin", FileContent::ReadOnly(ReadOnlyReason::Binary))
-        );
-        assert_eq!(
-            load_file(root.path(), Path::new("invalid.txt"), PdfTone::Original).unwrap(),
-            loaded(
-                "invalid.txt",
-                FileContent::ReadOnly(ReadOnlyReason::InvalidUtf8)
-            )
-        );
-        // A link is classified by what it leads to, and the source names that.
-        assert_eq!(
-            load_file(root.path(), Path::new("link.txt"), PdfTone::Original).unwrap(),
-            loaded("binary.bin", FileContent::ReadOnly(ReadOnlyReason::Binary))
-        );
-    }
-
-    /// What the file at `path` presents as, for the tests that are about the
-    /// bytes rather than where they came from.
-    fn content(root: &Path, path: &str) -> FileContent {
-        load_file(root, Path::new(path), PdfTone::Original)
-            .unwrap()
-            .content
-    }
-
-    fn loaded(source: &str, content: FileContent) -> LoadedFile {
-        LoadedFile {
-            source: PathBuf::from(source),
-            content,
-        }
-    }
-
-    #[test]
-    fn extensionless_text_is_readable_and_readme_uses_markdown() {
-        let root = tempfile::tempdir().unwrap();
-        for (name, text, markdown) in [
-            ("README", "# Heading\n", true),
-            ("LICENSE", "# Literal\n", false),
-            // A name that says nothing leaves it to the content.
-            ("NOTES", "## Plan\n\n- **ship** it\n", true),
-            ("notes.txt", "Text\n", false),
-            ("flow.mmd", "flowchart LR; A-->B", false),
-        ] {
-            std::fs::write(root.path().join(name), text).unwrap();
-            assert_eq!(
-                load_file(root.path(), Path::new(name), PdfTone::Original)
-                    .unwrap()
-                    .content,
-                editable(text, markdown)
-            );
-        }
-        std::fs::write(root.path().join("binary"), b"a\0b").unwrap();
-        assert_eq!(
-            load_file(root.path(), Path::new("binary"), PdfTone::Original)
-                .unwrap()
-                .content,
-            FileContent::ReadOnly(ReadOnlyReason::Binary)
-        );
-    }
-
-    fn editable(text: &str, markdown: bool) -> FileContent {
-        FileContent::Editable {
-            text: text.to_owned(),
-            content_hash: blake3::hash(text.as_bytes()),
-            markdown,
-        }
-    }
-
-    fn refused(link: &str, target: &str, refusal: LinkRefusal) -> LoadedFile {
-        loaded(
-            link,
-            FileContent::ReadOnly(ReadOnlyReason::Symlink {
-                target: PathBuf::from(target),
-                refusal,
-            }),
-        )
-    }
-
-    #[test]
-    fn a_link_inside_the_worktree_opens_its_target() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("docs/guide")).unwrap();
-        fs::write(root.path().join("CLAUDE.md"), "# Guidance\n").unwrap();
-        fs::write(root.path().join("docs/notes.txt"), "plain\n").unwrap();
-        symlink("CLAUDE.md", root.path().join("AGENTS.md")).unwrap();
-        symlink("../../CLAUDE.md", root.path().join("docs/guide/AGENTS.md")).unwrap();
-        symlink("./notes.txt", root.path().join("docs/README")).unwrap();
-        // A link names its target as the kernel resolves it: Darwin's
-        // temporary directory sits under the `/var` symlink.
-        symlink(
-            root.path().canonicalize().unwrap().join("docs/notes.txt"),
-            root.path().join("absolute"),
-        )
-        .unwrap();
-        symlink("AGENTS.md", root.path().join("chain")).unwrap();
-        symlink("docs/guide/../notes.txt", root.path().join("round-trip")).unwrap();
-        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 4]))
-            .save_with_format(root.path().join("docs/pixel.png"), image::ImageFormat::Png)
-            .unwrap();
-        symlink("docs/pixel.png", root.path().join("picture")).unwrap();
-
-        let load = |path: &str| load_file(root.path(), Path::new(path), PdfTone::Original).unwrap();
-        let guidance = loaded("CLAUDE.md", editable("# Guidance\n", true));
-        assert_eq!(load("AGENTS.md"), guidance);
-        // `..` inside the tree is unwound rather than refused.
-        assert_eq!(
-            load("round-trip"),
-            loaded("docs/notes.txt", editable("plain\n", false))
-        );
-        assert!(
-            matches!(
-                load("picture"),
-                LoadedFile { source, content: FileContent::Image { width: 1, height: 1, .. } }
-                    if source == Path::new("docs/pixel.png")
-            ),
-            "a link to an image is the image, from the image's own path"
-        );
-        // `..` climbs out of the link's own directory, not out of the root.
-        assert_eq!(load("docs/guide/AGENTS.md"), guidance);
-        // Whether the buffer is Markdown is a fact about the bytes, so it is
-        // decided by the target's name rather than the link's.
-        assert_eq!(
-            load("docs/README"),
-            loaded("docs/notes.txt", editable("plain\n", false))
-        );
-        // An absolute target is fine as long as it starts at the root.
-        assert_eq!(
-            load("absolute"),
-            loaded("docs/notes.txt", editable("plain\n", false))
-        );
-        assert_eq!(load("chain"), guidance);
-
-        // Saving to the source the load named edits the target and leaves
-        // the link a link; saving to the link's own name is refused, which
-        // is why the runtime never does it.
-        let loaded = load("AGENTS.md");
-        let FileContent::Editable { content_hash, .. } = loaded.content else {
-            unreachable!("asserted editable above");
-        };
-        assert!(matches!(
-            save_file(
-                root.path(),
-                &loaded.source,
-                "# Edited\n",
-                content_hash,
-                false
-            )
-            .unwrap(),
-            SaveOutcome::Saved { .. }
-        ));
-        assert_eq!(
-            fs::read_to_string(root.path().join("CLAUDE.md")).unwrap(),
-            "# Edited\n"
-        );
-        assert_eq!(
-            fs::read_link(root.path().join("AGENTS.md")).unwrap(),
-            Path::new("CLAUDE.md")
-        );
-        assert!(save_file(root.path(), Path::new("AGENTS.md"), "x", content_hash, true).is_err());
-        assert_eq!(
-            fs::read_link(root.path().join("AGENTS.md")).unwrap(),
-            Path::new("CLAUDE.md")
-        );
-    }
-
-    #[test]
-    fn a_link_that_cannot_be_followed_is_presented_with_the_reason() {
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        fs::write(outside.path().join("secret"), "outside\n").unwrap();
-        fs::create_dir(root.path().join("real")).unwrap();
-        fs::write(root.path().join("real/file"), "inside\n").unwrap();
-        symlink("../secret", root.path().join("climbs")).unwrap();
-        symlink("real/../../secret", root.path().join("climbs-late")).unwrap();
-        symlink(outside.path().join("secret"), root.path().join("absolute")).unwrap();
-        symlink("real", root.path().join("linked-dir")).unwrap();
-        symlink("linked-dir/file", root.path().join("through")).unwrap();
-        symlink("missing", root.path().join("dangling")).unwrap();
-        symlink("dangling", root.path().join("to-dangling")).unwrap();
-        symlink("loop-b", root.path().join("loop-a")).unwrap();
-        symlink("loop-a", root.path().join("loop-b")).unwrap();
-        symlink(".", root.path().join("self-dir")).unwrap();
-        symlink("real", root.path().join("directory")).unwrap();
-
-        let load = |path: &str| load_file(root.path(), Path::new(path), PdfTone::Original).unwrap();
-        for link in ["climbs", "climbs-late", "absolute"] {
-            let target = fs::read_link(root.path().join(link)).unwrap();
-            assert_eq!(
-                load(link),
-                refused(link, &target.to_string_lossy(), LinkRefusal::LeavesWorktree),
-                "{link}"
-            );
-        }
-        // A link through a linked directory is refused, not followed, because
-        // resolution beneath the root never traverses one: the directory's
-        // target was never checked.
-        assert_eq!(
-            load("through"),
-            refused("through", "linked-dir/file", LinkRefusal::LeavesWorktree)
-        );
-        assert_eq!(
-            load("dangling"),
-            refused("dangling", "missing", LinkRefusal::Dangling)
-        );
-        // A chain is reported against the link that actually fails.
-        assert_eq!(
-            load("to-dangling"),
-            refused("dangling", "missing", LinkRefusal::Dangling)
-        );
-        // The bound is even, so the loop is reported from where it started.
-        assert_eq!(
-            load("loop-a"),
-            refused("loop-a", "loop-b", LinkRefusal::TooManyLinks)
-        );
-        assert_eq!(
-            load("self-dir"),
-            loaded(
-                "self-dir",
-                FileContent::ReadOnly(ReadOnlyReason::NotRegularFile)
-            )
-        );
-        assert_eq!(
-            load("directory"),
-            loaded(
-                "real",
-                FileContent::ReadOnly(ReadOnlyReason::NotRegularFile)
-            )
-        );
-        // Nothing outside the root was read on the way.
-        assert_eq!(
-            fs::read(outside.path().join("secret")).unwrap(),
-            b"outside\n"
-        );
-    }
-
-    #[test]
-    fn ownership_transfer_refusal_preserves_destination_and_cleans_temporary() {
-        use std::os::unix::fs::MetadataExt;
-        // Only metadata is consulted; the installed executable is not read or changed.
-        let foreign = File::open("/usr/bin/true")
-            .or_else(|_| File::open("/bin/true"))
-            .unwrap();
-        let source = foreign.metadata().unwrap();
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("destination");
-        fs::write(&path, "before").unwrap();
-        let before = fs::metadata(&path).unwrap();
-        let parent = Root::open(directory.path()).unwrap();
-        let result = publish_replacement(
-            &parent,
-            Path::new("destination"),
-            &foreign,
-            b"after",
-            source.permissions(),
-            || Ok(()),
-            fs_safety::sync_directory,
-        );
-        match result {
-            Err(error) => {
-                assert!(error.to_string().contains("file ownership"), "{error}");
-                assert_eq!(fs::read(&path).unwrap(), b"before");
-                let after = fs::metadata(&path).unwrap();
-                assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
-            }
-            Ok(_) => {
-                // Privileged test runners may preserve a foreign owner; that is valid.
-                let after = fs::metadata(&path).unwrap();
-                assert_eq!((after.uid(), after.gid()), (source.uid(), source.gid()));
-                assert_eq!(fs::read(&path).unwrap(), b"after");
-            }
-        }
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-        assert_eq!(
-            (
-                foreign.metadata().unwrap().uid(),
-                foreign.metadata().unwrap().gid()
-            ),
-            (source.uid(), source.gid())
-        );
-    }
-
-    #[test]
-    fn atomic_save_preserves_shared_file_ownership_and_access_mode() {
-        use std::os::unix::fs::MetadataExt;
-        let root = tempdir().unwrap();
-        let path = root.path().join("shared.txt");
-        fs::write(&path, "before\n").unwrap();
-        let file = File::open(&path).unwrap();
-        let Some(group) = fs_safety::acl_fixture::shared_group(&file) else {
-            return;
-        };
-        fs::set_permissions(&path, Permissions::from_mode(0o660)).unwrap();
-        let before = file.metadata().unwrap();
-        let outcome = save_file(
-            root.path(),
-            Path::new("shared.txt"),
-            "after\n",
-            blake3::hash(b"before\n"),
-            false,
-        )
-        .unwrap();
-        assert!(matches!(outcome, SaveOutcome::Saved { .. }));
-        let after = fs::metadata(&path).unwrap();
-        assert_eq!((after.uid(), after.gid()), (before.uid(), group));
-        assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
-        assert_eq!(fs::read(&path).unwrap(), b"after\n");
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn atomic_save_preserves_mode_and_detects_external_changes() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("notes.md");
-        fs::write(&path, "before\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let expected = blake3::hash(b"before\n");
-
-        fs::write(&path, "external\n").unwrap();
-        assert!(matches!(
-            save_file(
-                root.path(),
-                Path::new("notes.md"),
-                "mine\n",
-                expected,
-                false
-            )
-            .unwrap(),
-            SaveOutcome::Conflict { .. }
-        ));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
-
-        let outcome =
-            save_file(root.path(), Path::new("notes.md"), "mine\n", expected, true).unwrap();
-        assert!(matches!(
-            outcome,
-            SaveOutcome::Saved {
-                durability: SaveDurability::Durable,
-                ..
-            }
-        ));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-    }
-
-    #[test]
-    fn failure_before_publication_leaves_destination_unchanged_and_removes_temporary() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("notes.txt");
-        fs::write(&path, "before\n").unwrap();
-        let expected = blake3::hash(b"before\n");
-
-        let result = save_file_with_hooks(
-            root.path(),
-            Path::new("notes.txt"),
-            "after\n",
-            expected,
-            false,
-            || Err(io::Error::other("injected failure before publication")),
-            |_| panic!("parent sync must not run when publication was not attempted"),
-        );
-
-        assert!(matches!(
-            result,
-            Err(FileIoError::Io(error)) if error.contains("injected failure before publication")
-        ));
-        assert_eq!(fs::read_to_string(path).unwrap(), "before\n");
-        assert_eq!(
-            fs::read_dir(root.path()).unwrap().count(),
-            1,
-            "a failed save must not leave its temporary file behind"
-        );
-    }
-
-    #[test]
-    fn parent_sync_failure_reports_replaced_but_unconfirmed_destination() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("notes.txt");
-        fs::write(&path, "before\n").unwrap();
-        let expected = blake3::hash(b"before\n");
-
-        let result = save_file_with_hooks(
-            root.path(),
-            Path::new("notes.txt"),
-            "after\n",
-            expected,
-            false,
-            || Ok(()),
-            |_| Err(io::Error::other("injected parent sync failure")),
-        )
-        .unwrap();
-
-        assert!(matches!(
-            result,
-            SaveOutcome::Saved {
-                content_hash,
-                durability: SaveDurability::Unconfirmed { error },
-            } if content_hash == blake3::hash(b"after\n")
-                && error.contains("injected parent sync failure")
-        ));
-        assert_eq!(fs::read_to_string(path).unwrap(), "after\n");
-    }
-
-    #[test]
-    fn save_preserves_set_id_bits_extended_attributes_and_reports_oversize_conflict() {
-        let root = tempdir().unwrap();
-        let path = root.path().join("notes.txt");
-        fs::write(&path, "before\n").unwrap();
-        // Group-executable plus set-group-ID: installing the mode before the
-        // content would have the write clear `S_ISGID` again. The mode is read
-        // back rather than assumed, because a kernel is allowed to refuse
-        // `S_ISGID` to a process that is not in the file's group.
-        fs::set_permissions(&path, Permissions::from_mode(0o2750)).unwrap();
-        let installed = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
-        // Darwin's xattr calls also take a resource-fork position and options.
-        fn set_attribute(file: &File, name: &std::ffi::CStr, value: &[u8]) -> bool {
-            let descriptor = std::os::fd::AsRawFd::as_raw_fd(file);
-            // SAFETY: the descriptor is live and both the name and the value
-            // outlive the call.
-            #[cfg(target_os = "linux")]
-            let result = unsafe {
-                libc::fsetxattr(
-                    descriptor,
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                )
-            };
-            // SAFETY: as above.
-            #[cfg(target_os = "macos")]
-            let result = unsafe {
-                libc::fsetxattr(
-                    descriptor,
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            };
-            result == 0
-        }
-        fn get_attribute(file: &File, name: &std::ffi::CStr, value: &mut [u8]) -> isize {
-            let descriptor = std::os::fd::AsRawFd::as_raw_fd(file);
-            // SAFETY: the descriptor is live, and the buffer length is passed
-            // exactly.
-            #[cfg(target_os = "linux")]
-            let read = unsafe {
-                libc::fgetxattr(
-                    descriptor,
-                    name.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                )
-            };
-            // SAFETY: as above.
-            #[cfg(target_os = "macos")]
-            let read = unsafe {
-                libc::fgetxattr(
-                    descriptor,
-                    name.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            };
-            read
-        }
-        let attribute = c"user.cagents.test";
-        let file = File::open(&path).unwrap();
-        let supported = set_attribute(&file, attribute, b"kept");
-        drop(file);
-
-        let outcome = save_file(
-            root.path(),
-            Path::new("notes.txt"),
-            "after\n",
-            blake3::hash(b"before\n"),
-            false,
-        )
-        .unwrap();
-        assert!(matches!(outcome, SaveOutcome::Saved { .. }));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-            installed,
-            "a save must not drop the destination's set-ID bits"
-        );
-        if supported {
-            let file = File::open(&path).unwrap();
-            let mut value = [0_u8; 8];
-            let read = get_attribute(&file, attribute, &mut value);
-            assert_eq!(read, 4, "a save must carry the user's attributes across");
-            assert_eq!(&value[..4], b"kept");
-        }
-
-        // A destination replaced by a file past the editable limit can never be
-        // the baseline a buffer was loaded from, so it conflicts rather than
-        // being read whole.
-        let huge = File::options().write(true).open(&path).unwrap();
-        huge.set_len(MAX_EDITABLE_FILE_BYTES + 1).unwrap();
-        drop(huge);
-        assert!(matches!(
-            save_file(
-                root.path(),
-                Path::new("notes.txt"),
-                "mine\n",
-                blake3::hash(b"after\n"),
-                false,
-            )
-            .unwrap(),
-            SaveOutcome::Conflict { .. }
-        ));
-    }
-
-    #[test]
-    fn file_operations_preserve_binary_contents_and_permissions_across_directories() {
-        let root = tempdir().unwrap();
-        fs::create_dir(root.path().join("copies")).unwrap();
-        fs::create_dir(root.path().join("renamed")).unwrap();
-        let contents = [0, 255, 1, 128].repeat(65_536);
-        fs::write(root.path().join("source.bin"), &contents).unwrap();
-        fs::set_permissions(
-            root.path().join("source.bin"),
-            Permissions::from_mode(0o751),
-        )
-        .unwrap();
-
-        copy_file(
-            root.path(),
-            Path::new("source.bin"),
-            Path::new("copies/file.bin"),
-        )
-        .unwrap();
-        assert_eq!(fs::read(root.path().join("source.bin")).unwrap(), contents);
-        assert_eq!(
-            fs::read(root.path().join("copies/file.bin")).unwrap(),
-            contents
-        );
-        rename_file(
-            root.path(),
-            Path::new("source.bin"),
-            Path::new("renamed/file.bin"),
-        )
-        .unwrap();
-        assert!(!root.path().join("source.bin").exists());
-        for path in ["copies/file.bin", "renamed/file.bin"] {
-            assert_eq!(fs::read(root.path().join(path)).unwrap(), contents);
-            assert_eq!(
-                fs::metadata(root.path().join(path))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o7777,
-                0o751
-            );
-        }
-        fs::write(root.path().join("copies/file.bin"), b"independent").unwrap();
-        assert_eq!(
-            fs::read(root.path().join("renamed/file.bin")).unwrap(),
-            contents
-        );
-    }
-
-    type FileOperation = fn(&Path, &Path, &Path) -> Result<(), FileIoError>;
-    const FILE_OPERATIONS: [FileOperation; 2] = [rename_file, copy_file];
-
-    #[test]
-    fn file_operations_never_replace_existing_entries() {
-        for operation in FILE_OPERATIONS {
-            let root = tempdir().unwrap();
-            fs::write(root.path().join("source"), b"source").unwrap();
-            fs::write(root.path().join("existing"), b"original destination").unwrap();
-            symlink("absent", root.path().join("dangling")).unwrap();
-            symlink("existing", root.path().join("link")).unwrap();
-            fs::create_dir(root.path().join("directory")).unwrap();
-            for destination in ["existing", "dangling", "link", "directory", "source"] {
-                assert!(
-                    operation(root.path(), Path::new("source"), Path::new(destination)).is_err()
-                );
-                assert_eq!(fs::read(root.path().join("source")).unwrap(), b"source");
-                assert_eq!(
-                    fs::read(root.path().join("existing")).unwrap(),
-                    b"original destination"
-                );
-            }
-            assert_eq!(
-                fs::read_link(root.path().join("dangling")).unwrap(),
-                Path::new("absent")
-            );
-            assert_eq!(
-                fs::read_link(root.path().join("link")).unwrap(),
-                Path::new("existing")
-            );
-            assert!(root.path().join("directory").is_dir());
-            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 5);
-        }
-    }
-
-    #[test]
-    fn file_operations_reject_traversal_and_symlink_boundaries() {
-        for operation in FILE_OPERATIONS {
-            let root = tempdir().unwrap();
-            let outside = tempdir().unwrap();
-            fs::write(root.path().join("source"), b"inside").unwrap();
-            fs::write(outside.path().join("source"), b"outside").unwrap();
-            fs::create_dir(root.path().join("real")).unwrap();
-            symlink(outside.path(), root.path().join("escape")).unwrap();
-            symlink("real", root.path().join("internal")).unwrap();
-            symlink("source", root.path().join("source-link")).unwrap();
-            for path in ["../source", "/source"] {
-                assert_eq!(
-                    operation(root.path(), Path::new(path), Path::new("destination")),
-                    Err(FileIoError::InvalidRepositoryPath)
-                );
-                assert_eq!(
-                    operation(root.path(), Path::new("source"), Path::new(path)),
-                    Err(FileIoError::InvalidRepositoryPath)
-                );
-            }
-            for source in ["source-link", "escape/source"] {
-                assert_eq!(
-                    operation(root.path(), Path::new(source), Path::new("destination")),
-                    Err(FileIoError::OutsideWorktree)
-                );
-            }
-            for destination in ["escape/destination", "internal/destination"] {
-                assert_eq!(
-                    operation(root.path(), Path::new("source"), Path::new(destination)),
-                    Err(FileIoError::OutsideWorktree)
-                );
-            }
-            assert_eq!(fs::read(root.path().join("source")).unwrap(), b"inside");
-            assert_eq!(fs::read(outside.path().join("source")).unwrap(), b"outside");
-            assert!(!outside.path().join("destination").exists());
-            assert!(!root.path().join("destination").exists());
-            assert!(!root.path().join("real/destination").exists());
-        }
-    }
-
-    #[test]
-    fn file_operations_fail_without_creating_parents_or_moving_non_files() {
-        for operation in FILE_OPERATIONS {
-            let root = tempdir().unwrap();
-            fs::write(root.path().join("source"), b"untouched").unwrap();
-            fs::create_dir(root.path().join("directory")).unwrap();
-            for (source, destination) in [
-                ("missing", "destination"),
-                ("directory", "destination"),
-                ("source", "missing/destination"),
-            ] {
-                assert!(operation(root.path(), Path::new(source), Path::new(destination)).is_err());
-            }
-            assert_eq!(fs::read(root.path().join("source")).unwrap(), b"untouched");
-            assert!(root.path().join("directory").is_dir());
-            assert!(!root.path().join("missing").exists());
-            assert!(!root.path().join("destination").exists());
-            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
-        }
-    }
-
-    #[test]
-    fn copy_collision_at_publication_preserves_both_files_and_removes_temporary() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("source"), b"source").unwrap();
-        let result = copy_file_before_publish(
-            root.path(),
-            Path::new("source"),
-            Path::new("destination"),
-            || fs::write(root.path().join("destination"), b"concurrent creation"),
-        );
-        assert!(result.is_err());
-        assert_eq!(fs::read(root.path().join("source")).unwrap(), b"source");
-        assert_eq!(
-            fs::read(root.path().join("destination")).unwrap(),
-            b"concurrent creation"
-        );
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn copy_failure_after_streaming_removes_partial_output() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("source"), b"source").unwrap();
-        let result = copy_file_before_publish(
-            root.path(),
-            Path::new("source"),
-            Path::new("destination"),
-            || Err(io::Error::other("injected publication failure")),
-        );
-        assert!(matches!(result, Err(FileIoError::Io(error)) if error.contains("injected")));
-        assert_eq!(fs::read(root.path().join("source")).unwrap(), b"source");
-        assert!(!root.path().join("destination").exists());
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn rename_publication_is_no_replace_between_pinned_parents() {
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        fs::create_dir(root.path().join("destination")).unwrap();
-        fs::write(root.path().join("source"), b"source").unwrap();
-        fs::write(root.path().join("destination/file"), b"existing").unwrap();
-        let source_parent = Root::open(root.path()).unwrap();
-        let destination_parent = Root::open(&root.path().join("destination")).unwrap();
-        fs::rename(root.path().join("destination"), root.path().join("pinned")).unwrap();
-        symlink(outside.path(), root.path().join("destination")).unwrap();
-
-        assert!(
-            fs_safety::rename_new_between(
-                &source_parent,
-                std::ffi::OsStr::new("source"),
-                &destination_parent,
-                std::ffi::OsStr::new("file"),
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(root.path().join("source")).unwrap(), b"source");
-        assert_eq!(
-            fs::read(root.path().join("pinned/file")).unwrap(),
-            b"existing"
-        );
-        assert!(!outside.path().join("file").exists());
-    }
-
-    #[test]
-    fn copy_publication_cannot_follow_a_replaced_parent_symlink() {
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        fs::write(root.path().join("source"), b"source").unwrap();
-        fs::create_dir(root.path().join("destination")).unwrap();
-        copy_file_before_publish(
-            root.path(),
-            Path::new("source"),
-            Path::new("destination/file"),
-            || {
-                fs::rename(root.path().join("destination"), root.path().join("pinned"))?;
-                symlink(outside.path(), root.path().join("destination"))
-            },
-        )
-        .unwrap();
-        assert_eq!(fs::read(root.path().join("source")).unwrap(), b"source");
-        assert_eq!(
-            fs::read(root.path().join("pinned/file")).unwrap(),
-            b"source"
-        );
-        assert!(!outside.path().join("file").exists());
-        assert_eq!(fs::read_dir(root.path().join("pinned")).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn rejects_traversal() {
-        let root = tempdir().unwrap();
-        assert_eq!(
-            load_file(root.path(), Path::new("../outside"), PdfTone::Original),
-            Err(FileIoError::InvalidRepositoryPath)
-        );
-    }
-}
+mod tests;

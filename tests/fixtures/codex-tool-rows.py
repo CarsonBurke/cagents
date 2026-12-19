@@ -34,7 +34,13 @@ resume a thread it doesn't know adopts it when its own home has that rollout,
 as after an account switch copied it there. The home that played the thread
 also keeps its last finished turn beside the rollout, which the peer that next
 resumes the thread there replays, as Codex replays a rollout: a conversation
-whose server died with its daemon comes back with what it had said.
+whose server died with its daemon comes back with what it had said. With
+CODEX_HOME/fixture-thread-history also present, it keeps and serves the
+thread's every finished turn, newest first, rather than only the last. Each
+finished turn is also appended to that rollout as Codex records it: the
+prompt and answer, an apply_patch call for each fileChange item, and the
+turn's command and file-change items, so a reader of the rollout alone, such
+as a finished automation run's history, sees the turn and its edits.
 With CODEX_HOME/fixture-plan present, the ordinary turn also publishes a plan
 with one step done, one in progress and one pending, and finishes it before
 completing. The file may hold whole seconds for the turn to stay working,
@@ -58,6 +64,14 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+An optional "running" object keeps the turn working instead: its items are
+reported completed at once, then its "plan" steps ({"step", "status"}), if
+any, and its own "items" as started, and the turn holds for its "seconds"
+(at most 3600) before they complete and it answers, so a capture shows an
+agent mid-task, such as a test run still going.
+CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
+"sandbox" a started or resumed thread reports, such as on-request with
+{"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -201,6 +215,8 @@ def items(child):
 # nickname, agent path and report.
 V2_CHILDREN = (("Arendt", "/root/review_tool_rows", "Reviewed the tool rows: each row names its tool and target."),
                ("Hume", "/root/check_docs_links", "Checked the docs links: every link resolves."))
+# Arendt's answer to the conversation's follow-up message.
+V2_FOLLOWUP_REPORT = "Rechecked the interrupt row: it now reads as stopped, not failed."
 
 
 def web_items():
@@ -228,6 +244,17 @@ def scripted_turn(codex_home):
             and all(isinstance(item, dict) and item.get("id") and item.get("type")
                     for item in turn["items"])):
         raise ValueError('fixture-turn.json needs a "name", an "answer" and "items" with ids and types')
+    running = turn.get("running")
+    if running is not None and not (
+            isinstance(running, dict) and isinstance(running.get("items"), list)
+            and all(isinstance(item, dict) and item.get("id") and item.get("type")
+                    for item in running["items"])
+            and isinstance(running.get("seconds"), (int, float)) and 0 <= running["seconds"] <= 3600
+            and all(isinstance(step, dict) and isinstance(step.get("step"), str)
+                    and step.get("status") in ("pending", "in_progress", "completed")
+                    for step in running.get("plan", []))):
+        raise ValueError('fixture-turn.json\'s "running" needs "items" with ids and types, "seconds" '
+                         'from 0 to 3600, and "plan" steps with a "step" and a status')
     return turn
 
 
@@ -276,6 +303,66 @@ def write_rollout(codex_home, thread, cwd):
     with open_fixture_write("CODEX_HOME", path, "w", permissions=0o600) as rollout_file:
         rollout_file.write(json.dumps(meta, separators=(",", ":")) + "\n")
         os.fchmod(rollout_file.fileno(), 0o600)
+
+
+def rollout_item(item, cwd):
+    """`item`, an app-server turn item, as Codex records it in a rollout's
+    item_completed event, or None for one this fixture doesn't record."""
+    status = item.get("status", "completed")
+    if item["type"] == "fileChange":
+        changes = {}
+        for change in item.get("changes", []):
+            kind = change.get("kind", {})
+            recorded = ({"type": kind["type"], "content": change.get("diff", "")}
+                        if kind.get("type") in ("add", "delete") else
+                        {"type": "update", "unified_diff": change.get("diff", ""),
+                         "move_path": kind.get("move_path") and str(Path(cwd, kind["move_path"]))})
+            changes[str(Path(cwd, change["path"]))] = recorded
+        return {"type": "FileChange", "id": item["id"], "changes": changes, "status": status,
+                "stdout": "", "stderr": ""}
+    if item["type"] == "commandExecution":
+        return {"type": "CommandExecution", "id": item["id"], "command": item.get("command", ""),
+                "cwd": item.get("cwd") or cwd, "status": status, "exit_code": item.get("exitCode"),
+                "aggregated_output": item.get("aggregatedOutput") or ""}
+    return None
+
+
+def append_turn(codex_home, thread, turn, prompt):
+    """Append finished `turn` to `thread`'s rollout as Codex records one."""
+    path = rollout(codex_home, thread)
+    if path is None or path.suffix != ".jsonl":
+        return
+    path = require_fixture_write_target("CODEX_HOME", path)
+    with open(path) as existing:
+        cwd = json.loads(existing.readline())["payload"]["cwd"]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+
+    def record(kind, payload):
+        return json.dumps({"timestamp": stamp, "type": kind, "payload": payload},
+                          separators=(",", ":")) + "\n"
+
+    def message(role, text):
+        return record("response_item", {"type": "message", "role": role, "content": [
+            {"type": "input_text" if role == "user" else "output_text", "text": text}]})
+
+    lines = [record("event_msg", {"type": "task_started", "turn_id": turn["id"]})]
+    if prompt:
+        lines.append(message("user", prompt))
+    for item in turn["items"]:
+        if item["type"] == "agentMessage":
+            lines.append(message("assistant", item.get("text", "")))
+            continue
+        recorded = rollout_item(item, cwd)
+        if recorded is None:
+            continue
+        if item["type"] == "fileChange":
+            lines.append(record("response_item", {"type": "custom_tool_call", "call_id": item["id"],
+                                                  "name": "apply_patch", "input": "*** Begin Patch"}))
+        lines.append(record("event_msg", {"type": "item_completed", "turn_id": turn["id"],
+                                          "item": recorded}))
+    lines.append(record("event_msg", {"type": "task_complete", "turn_id": turn["id"]}))
+    with open_fixture_write("CODEX_HOME", path, "a") as history:
+        history.write("".join(lines))
 
 
 def fail_handoff_on_close(codex_home, thread):
@@ -348,9 +435,17 @@ class Scenario:
         # parent.
         self.loaded = set()
         self.latest = None
+        # The main thread's finished turns before its latest, oldest first,
+        # which CODEX_HOME/fixture-thread-history has a resumed thread serve.
+        self.earlier = []
         self.child_latest = None
+        # Each subagent's turns, oldest first, as its thread/turns/list serves
+        # them. Only this process's playback adds to them.
+        self.child_turns = {}
         # The home of the last request, where a finished turn is kept.
         self.home = None
+        # Each main-thread turn's prompt, for the rollout it is appended to.
+        self.prompts = {}
         self.model = "fixture-mini"
         self.reasoning = None
         self.name = "Offline tool rows"
@@ -379,6 +474,7 @@ class Scenario:
                                   "grandchild": self.grandchild,
                                   "second": self.second, "second_latest": self.second_latest,
                                   "latest": self.latest, "child_latest": self.child_latest,
+                                  "child_turns": self.child_turns, "earlier": self.earlier,
                                   "model": self.model, "reasoning": self.reasoning,
                                   "interrupting": sorted(self.interrupting)})
 
@@ -394,6 +490,8 @@ class Scenario:
         self.second_latest = copy.deepcopy(state.get("second_latest"))
         self.latest = copy.deepcopy(state["latest"])
         self.child_latest = copy.deepcopy(state.get("child_latest"))
+        self.child_turns = copy.deepcopy(state.get("child_turns", {}))
+        self.earlier = copy.deepcopy(state.get("earlier", []))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
@@ -415,8 +513,15 @@ class Scenario:
         return None
 
     def _store(self, thread, turn):
+        if thread != self.thread:
+            turns = self.child_turns.setdefault(thread, [])
+            known = next((index for index, old in enumerate(turns) if old["id"] == turn["id"]), None)
+            if known is None:
+                turns.append(copy.deepcopy(turn))
+            else:
+                turns[known] = copy.deepcopy(turn)
         if thread == self.thread:
-            self.latest = copy.deepcopy(turn)
+            self._set_latest(turn)
         elif thread == self.second:
             self.second_latest = copy.deepcopy(turn)
         else:
@@ -424,6 +529,23 @@ class Scenario:
         if self.home and self.latest and self.latest["status"] != "inProgress" \
                 and (Path(self.home) / "fixture-rollouts").is_file():
             save_state(self.home, self.state())
+
+    def _set_latest(self, turn):
+        """`turn` as the main thread's latest, keeping the one it follows
+        where CODEX_HOME/fixture-thread-history asks for every turn."""
+        if self.latest and self.latest["id"] != turn["id"] and self.home \
+                and (Path(self.home) / "fixture-thread-history").is_file():
+            self.earlier.append(self.latest)
+        self.latest = copy.deepcopy(turn)
+
+    def _main_turns(self, codex_home, latest):
+        """The main thread's turns, newest first, as Codex pages them: every
+        one with CODEX_HOME/fixture-thread-history, else only the latest."""
+        if latest is None:
+            return []
+        if (Path(codex_home) / "fixture-thread-history").is_file():
+            return [latest, *reversed(self.earlier)]
+        return [latest]
 
     def _child_state(self, item):
         """A parent tool's history cannot overwrite its child's actual outcome."""
@@ -525,6 +647,9 @@ class Scenario:
             params["turn"] = turn
             self._store(thread, turn)
             self._published.add(key)
+            if (method == "turn/completed" and thread == self.thread and self.home
+                    and (Path(self.home) / "fixture-rollouts").is_file()):
+                append_turn(self.home, thread, turn, self.prompts.pop(turn_id, None))
             if thread == self.child and self.latest:
                 self.latest["items"] = [self._child_state(item) for item in self.latest["items"]]
             self._changed.notify_all()
@@ -569,6 +694,14 @@ class Scenario:
             if "_sleep" in response:
                 if not self._pause(response["_sleep"], generations):
                     return
+            elif "_begin" in response:
+                # A subagent's next turn within this playback, as the
+                # conversation's message starts one: its history opens it
+                # without fencing off the playback that plays it.
+                with self._changed:
+                    if self._generations.get(response["_begin"]) == generations.get(response["_begin"]):
+                        self._store(response["_begin"], {"id": response["turn"], "status": "inProgress",
+                                                         "items": []})
             else:
                 # Fencing, history publication and the wire send share the
                 # request lock, so interruption cannot race a late success.
@@ -591,6 +724,8 @@ class Scenario:
                     notify("error", turnId=turn, error={"message": raw}, willRetry=False),
                     notify("turn/completed", turn={"id": turn, "status": "failed", "items": [],
                                                    "error": {"message": raw}})]
+        if script and script.get("running"):
+            return self.held_notifications(turn, script, notify, user)
         started, completed = [], []
         pairs = (web_items() if web_rows
                  else [(None, item) for item in script["items"]] if script else items(self.child))
@@ -637,6 +772,30 @@ class Scenario:
                 notify("item/completed", turnId=turn, item=answer),
                 notify("turn/completed", turn={**finished,
                                                "items": [*settled, answer]})]
+
+    def held_notifications(self, turn, script, notify, user):
+        """A scripted turn caught mid-task: what it has done so far, its plan
+        and the items still running, held for the script's seconds."""
+        running = script["running"]
+        history, self.history = self.history, []
+        echoed = [] if user is None else [{"id": f"{turn}-user", "type": "userMessage", "content": user}]
+        done = [*history, *echoed, *script["items"]]
+        live = [{**item, "status": "inProgress"} for item in running["items"]]
+        settled = [{**item, "status": "completed"} for item in running["items"]]
+        answer = {"id": "answer", "type": "agentMessage", "text": script["answer"], "phase": None}
+        plan = running.get("plan", [])
+        def planned(steps):
+            return notify("turn/plan/updated", turnId=turn, plan={"explanation": None, "plan": steps})
+        return [notify("turn/started", turn={"id": turn, "status": "inProgress", "items": []}),
+                *(notify("item/completed", turnId=turn, item=item) for item in done),
+                *([planned(plan)] if plan else []),
+                *(notify("item/started", turnId=turn, item=item) for item in live),
+                {"_sleep": running["seconds"]},
+                *(notify("item/completed", turnId=turn, item=item) for item in settled),
+                *([planned([{**step, "status": "completed"} for step in plan])] if plan else []),
+                notify("item/completed", turnId=turn, item=answer),
+                notify("turn/completed", turn={"id": turn, "status": "completed",
+                                               "items": [*done, *settled, answer]})]
 
     def v2_notifications(self, turn, *, pause=PAUSE, user=None):
         """A turn of the second multi-agent version, in the order Codex 0.172
@@ -687,12 +846,35 @@ class Scenario:
                         notify("thread/status/changed", child, status={"type": "idle"}),
                         notify("turn/completed", child, turn=completed(child_turn, [message])),
                         notify("item/completed", turnId=turn, item=ended)]
+        # The conversation asks Arendt to look again; the message's text, as
+        # Codex keeps it, is encrypted and absent. Arendt's second turn reports.
+        _, path, _ = V2_CHILDREN[0]
+        followup_turn = f"{turn}-child-0-followup"
+        asked = {"id": f"{turn}-followup", "type": "subAgentActivity", "kind": "interacted",
+                 "agentThreadId": self.child, "agentPath": path, "model": None, "reasoningEffort": None,
+                 "startedAtMs": now, "completedAtMs": now}
+        followup = {"id": f"{followup_turn}-report", "type": "agentMessage", "phase": "final_answer",
+                    "text": V2_FOLLOWUP_REPORT}
+        answered = {"id": f"subagent-completed-{followup_turn}", "type": "subAgentActivity",
+                    "kind": "completed", "agentThreadId": self.child, "agentPath": path, "model": None,
+                    "reasoningEffort": None, "startedAtMs": now, "completedAtMs": now}
+        completions.append(asked)
+        completions.append(answered)
+        reports += [notify("item/completed", turnId=turn, item=asked),
+                    {"_begin": self.child, "turn": followup_turn},
+                    notify("thread/status/changed", self.child, status={"type": "active", "activeFlags": []}),
+                    notify("turn/started", self.child, turn=started(followup_turn)),
+                    notify("item/completed", self.child, turnId=followup_turn, item=followup),
+                    notify("thread/status/changed", self.child, status={"type": "idle"}),
+                    notify("turn/completed", self.child, turn=completed(followup_turn, [followup])),
+                    notify("item/completed", turnId=turn, item=answered)]
         wait = {"id": f"{turn}-wait", "type": "collabAgentToolCall", "tool": "wait", "status": "inProgress",
                 "senderThreadId": self.thread, "receiverThreadIds": [], "prompt": None, "model": None,
                 "reasoningEffort": None, "agentsStates": {}}
         waited = {**wait, "status": "completed"}
         answer = {"id": f"{turn}-answer", "type": "agentMessage", "phase": "final_answer",
-                  "text": "Both reviews are back: the tool rows and the docs links check out."}
+                  "text": "Both reviews are back: the tool rows and the docs links check out, "
+                          "and the interrupt row now reads as stopped."}
         return [*frames, notify("item/started", turnId=turn, item=wait), {"_sleep": pause}, *reports,
                 notify("item/completed", turnId=turn, item=waited),
                 notify("item/completed", turnId=turn, item=answer),
@@ -808,7 +990,7 @@ class Scenario:
                 if saved:
                     self._restore(saved)
                 else:
-                    self.thread, self.latest = thread, None
+                    self.thread, self.latest, self.earlier = thread, None, []
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
             if thread not in self._threads() and not nested:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -838,13 +1020,19 @@ class Scenario:
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
-                      "initialTurnsPage": {"data": [latest] if latest else [], "nextCursor": None}}
+                      "initialTurnsPage": {"data": self._main_turns(codex_home, latest) if thread == self.thread
+                                           else [latest] if latest else [], "nextCursor": None}}
             if adopted_idle:
                 self._store(thread, {**latest, "status": "completed"})
                 after = [{"method": "thread/status/changed", "params": {
                     "threadId": thread, "status": {"type": "idle"}}}]
             if (Path(codex_home) / "fixture-unconfirmed-model").is_file():
                 del result["model"]
+            permissions = Path(codex_home) / "fixture-permissions.json"
+            if permissions.is_file():
+                chosen = json.loads(permissions.read_text())
+                result["approvalPolicy"] = chosen["approvalPolicy"]
+                result["sandbox"] = chosen["sandbox"]
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
@@ -879,8 +1067,14 @@ class Scenario:
                 for thread in result["data"]:
                     thread["agentNickname"] = None
         elif method == "thread/turns/list":
-            latest = self._latest(params.get("threadId"))
-            result = {"data": [latest] if latest else [], "nextCursor": None}
+            thread = params.get("threadId")
+            latest = self._latest(thread)
+            # Newest first, as Codex pages them; a subagent's every turn, so
+            # each report its parent shows finds the answer it gave.
+            turns = list(reversed(self.child_turns.get(thread, []))) or (
+                self._main_turns(codex_home, latest) if thread == self.thread
+                else [latest] if latest else [])
+            result = {"data": turns, "nextCursor": None}
         elif method == "thread/prediction/request":
             # Prediction is optional; a successful request can produce no next
             # prompt. Keep the response and its notification on the real wire.
@@ -945,7 +1139,9 @@ class Scenario:
             if "effort" in params:
                 self.reasoning = params["effort"]
             result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
-            self.latest = copy.deepcopy(result["turn"])
+            self.prompts[turn] = "\n".join(part.get("text", "") for part in params.get("input", [])
+                                            if part.get("type") == "text")
+            self._set_latest(result["turn"])
             self._advance(self.thread)
             home = Path(codex_home)
             if (home / "fixture-enforce-usage").is_file():
@@ -1091,7 +1287,7 @@ class Scenario:
                 raise ValueError("every fixture-models.json model must have a nonempty model ID")
             return catalog
         return {"data": [{"id": "fixture-mini", "model": "fixture-mini",
-                          "displayName": "Offline fixture"}], "nextCursor": None}
+                          "displayName": "Fixture Codex"}], "nextCursor": None}
 
 
 def serve(connection, codex_home, scenario, request_lock, notifications=None):

@@ -357,21 +357,25 @@ fn answer_sync_fixture() -> (tempfile::TempDir, SharedHost, AnswerSync, Run, Han
     let (handle, replacement) = Handle::fixture_remote_attachment_pair();
     let mut state = HostState::new(fixture.source.proof.clone().unwrap());
     state.install_model(fixture.registry);
-    state.chats.insert(
-        fixture.source.id,
+    state.chats.insert(fixture.source.id, {
+        let __exec_instance = fixture.identity.instance;
+        let __session = fixture.source.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         super::super::Record {
-            execution_instance: fixture.identity.instance,
             console_recipe: None,
             paired_terminal: None,
-            session: fixture.source.clone(),
-            handle: handle.clone(),
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let host = Arc::new(HostLock::new(state));
     let registry = super::super::super::agent_execution::registry(&host).unwrap();
     let synchronization = AnswerSync {
@@ -412,9 +416,9 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                     .chats
                     .get_mut(&id)
                     .unwrap()
-                    .session
-                    .launch
-                    .session_id = Some(uuid::Uuid::new_v4().to_string())
+                    .with_session_mut(|session| {
+                        session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+                    });
             }
             "account" => {
                 // Physical admission correctly refuses a fabricated inode.
@@ -443,15 +447,20 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                     1
                 );
             }
-            "attachment" => host.lock().unwrap().chats.get_mut(&id).unwrap().handle = replacement,
-            "actor" => {
-                host.lock()
-                    .unwrap()
-                    .chats
-                    .get_mut(&id)
-                    .unwrap()
-                    .execution_instance = uuid::Uuid::new_v4()
-            }
+            "attachment" => host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&id)
+                .unwrap()
+                .set_handle_for_test(replacement),
+            "actor" => host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&id)
+                .unwrap()
+                .set_execution_instance_for_test(uuid::Uuid::new_v4()),
             _ => unreachable!(),
         }
         let registry = synchronization.registry.clone();
@@ -747,21 +756,25 @@ impl ScriptedActors {
         let mut state = HostState::new(template.proof.clone().unwrap());
         state.install_model(registry);
         for actor in &actors {
-            state.chats.insert(
-                actor.source.id,
+            state.chats.insert(actor.source.id, {
+                let __exec_instance = actor.identity.instance;
+                let __session = actor.source.clone();
+                let __handle = actor.handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    Default::default(),
+                    Default::default(),
+                );
                 super::super::Record {
-                    execution_instance: actor.identity.instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: actor.source.clone(),
-                    handle: actor.handle.clone(),
                     source_process: None,
-                    subscribers: Default::default(),
-                    observations: Default::default(),
                     completion_observed: false,
-                    returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
         let host = Arc::new(HostLock::new(state));
         let registry = super::super::super::agent_execution::registry(&host).unwrap();
@@ -806,7 +819,7 @@ impl ScriptedActors {
 impl Drop for ScriptedActors {
     fn drop(&mut self) {
         // Stop the outcome broker this HOST may have started.
-        self.host.lock().unwrap().shutting_down = true;
+        self.host.lock().unwrap().set_shutting_down(true);
     }
 }
 

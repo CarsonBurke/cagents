@@ -24,6 +24,14 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The systemd user manager's runtime directory, where `systemctl --user`,
+/// `systemd-run --user` and `busctl --user` reach it: the user's own, not the
+/// isolated one a development, fixture or test process may have in
+/// `XDG_RUNTIME_DIR`.
+pub fn user_manager_runtime() -> PathBuf {
+    PathBuf::from(format!("/run/user/{}", current_uid()))
+}
+
 pub fn runtime_directory() -> io::Result<PathBuf> {
     let path = runtime_base()?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not absolute")

@@ -39,7 +39,8 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{
-        Close, Icon, badge, icon_button, owned, placeholder, popover, popover_item,
+        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
+        popover_choice, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -251,7 +252,8 @@ pub enum Action {
     Dismiss(widget::Id),
     /// Shows one of the pane's other views instead.
     Layout(Layout),
-    /// Reads the list again: the poll, or the user.
+    /// Reads the list and the open page again: the poll, or Try again on
+    /// a list that couldn't be read.
     Refresh,
     /// Reads the open page again, not the list.
     RefreshPage,
@@ -316,6 +318,15 @@ impl Action {
             self,
             Self::Listed(..) | Self::Stats(_) | Self::Answer(..) | Self::Changed(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
+    }
+
+    /// Whether this answers a change the person asked for, such as a
+    /// dismissal, rather than a read. What it still owes them, such as
+    /// deleting a dismissed candidate's worktree or saying a dismissal
+    /// failed, follows even once the view that asked is gone.
+    pub fn answers_change(&self) -> bool {
+        matches!(self, Self::Changed(..))
+            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
     }
 }
 
@@ -426,7 +437,7 @@ pub struct State {
     local: bool,
     now_ms: u64,
     /// The window's syntax theme, which a page colours its diffs in.
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 impl State {
@@ -459,7 +470,7 @@ impl State {
     }
 
     /// The window's syntax theme, for the open page's diffs and code.
-    pub fn set_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) -> Vec<Effect> {
+    pub fn set_theme(&mut self, theme: crate::settings::SyntaxTheme) -> Vec<Effect> {
         self.theme = theme;
         self.page
             .as_mut()
@@ -559,6 +570,18 @@ impl State {
             return None;
         }
         self.read()
+    }
+
+    /// A read of the open page, when its last read started more than
+    /// `max_age` ago.
+    pub fn freshen_page(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
+        self.page
+            .as_mut()
+            .map(|page| page.freshen(max_age))
+            .unwrap_or_default()
+            .into_iter()
+            .map(Effect::Page)
+            .collect()
     }
 
     /// Whether a list read is in flight.
@@ -747,13 +770,21 @@ impl State {
                 }
                 // The page that asked is gone. Only what the person asked to
                 // happen beyond it still does: the worktree a dismissal was
-                // to delete.
+                // to delete, or word that the dismissal or feedback failed.
                 match action {
                     page::Action::Discarded(true, Ok(candidate)) if !candidate.worktree_gone => {
                         vec![Effect::Page(page::Effect::DeleteWorktree(
                             candidate.worktree,
                         ))]
                     }
+                    page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
+                        text: format!("The candidate couldn’t be dismissed: {error}"),
+                        warning: true,
+                    }],
+                    page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
+                        text: format!("Your feedback couldn’t be sent: {error}"),
+                        warning: true,
+                    }],
                     _ => Vec::new(),
                 }
             }
@@ -1274,13 +1305,13 @@ pub struct PullRequestPicker<Message> {
 
 /// The persistent with-or-without-a-pull-request filter, as a menu button
 /// showing the current choice. Candidates and Worktrees share it, so each
-/// says so under its choices with `note`.
+/// says so under its choices with `note`, while the other view is offered.
 pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
     id: &'static str,
     current: PullRequestFilter,
     open: bool,
     modal_open: bool,
-    note: &'static str,
+    note: Option<&'static str>,
     messages: PullRequestPicker<Message>,
 ) -> Element<'a, Message> {
     let label = match current {
@@ -1314,28 +1345,29 @@ pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
     let anchor = crate::interaction::tooltip(anchor, current.label());
     let choose = messages.choose;
     let content = (open && !modal_open).then(|| {
-        widget::column::with_children(
-            PullRequestFilter::ALL
-                .into_iter()
-                .map(|filter| {
-                    popover_item(
-                        match filter {
-                            PullRequestFilter::Any => Icon::Grid,
-                            PullRequestFilter::With => Icon::PullRequest,
-                            PullRequestFilter::Without => Icon::DraftPullRequest,
-                        }
-                        .handle(),
-                        filter.label(),
-                        note,
-                        choose(filter),
-                    )
-                    .selected(current == filter)
-                    .into()
-                })
-                .collect::<Vec<_>>(),
+        pointer_moves_focus(
+            widget::column::with_children(
+                PullRequestFilter::ALL
+                    .into_iter()
+                    .map(|filter| {
+                        popover_choice(
+                            match filter {
+                                PullRequestFilter::Any => Icon::Grid,
+                                PullRequestFilter::With => Icon::PullRequest,
+                                PullRequestFilter::Without => Icon::DraftPullRequest,
+                            }
+                            .handle(),
+                            filter.label(),
+                            note.unwrap_or_default(),
+                            current == filter,
+                            choose(filter),
+                        )
+                        .into()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .width(MENU_WIDTH),
         )
-        .width(MENU_WIDTH)
-        .into()
     });
     popover(
         anchor,
@@ -1472,7 +1504,9 @@ impl<'a> View<'a> {
         (!self.modal_open).then_some(action)
     }
 
-    fn header(&self) -> Element<'a, Action> {
+    /// The title with the pane's controls, which wrap beneath it in a
+    /// pane beside a chat rather than run past the pane's edge.
+    fn toolbar(&self) -> Element<'a, Action> {
         let state = self.state;
         let filter = state.filter.view(
             FILTER,
@@ -1481,34 +1515,26 @@ impl<'a> View<'a> {
             self.shortcuts,
             Action::Filter,
         );
-        let refresh: Element<'a, Action> = if state.reading() {
-            crate::interaction::tooltip(
-                widget::container(crate::ui_controls::activity_spinner(
-                    14.0,
-                    design::muted_color,
-                ))
-                .center(Length::Fixed(design::PRIMARY_CONTROL_SIZE)),
-                "Reading candidates…",
-            )
-        } else {
-            icon_button(Icon::Refresh, "Read candidates again")
-                .on_press_maybe(self.gated(Action::Refresh))
-                .into()
-        };
-        let toolbar = widget::row::with_children(vec![
-            design::title("Candidates")
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            self.project_picker(),
-            filter,
-            crate::work_ui::layout_switch(Layout::Candidates).map(|action| match action {
+        crate::ui_controls::pane_toolbar(
+            design::title("Candidates").wrapping(iced::widget::text::Wrapping::None),
+        )
+        .push(self.project_picker())
+        .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
+        .push(
+            crate::work_ui::layout_switch(Layout::Candidates, true).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 _ => Action::Layout(Layout::Candidates),
             }),
-            refresh,
-        ])
+        )
         .spacing(space::S)
-        .align_y(Alignment::Center);
+        .line_spacing(space::XS)
+        .line_height(design::PRIMARY_CONTROL_SIZE)
+        .into()
+    }
+
+    fn header(&self) -> Element<'a, Action> {
+        let state = self.state;
+        let toolbar = self.toolbar();
         let tabs = crate::ui_controls::view_tabs(
             [Tab::Open, Tab::Closed]
                 .into_iter()
@@ -1542,31 +1568,60 @@ impl<'a> View<'a> {
             true,
         );
         // While anything is selected, what can be done to it takes the
-        // filters' place, as a forge's list does.
+        // filters' place, as a forge's list does. In a pane beside a chat,
+        // the pickers move beneath the tabs rather than take their room.
         let options = if state.selection.is_empty() {
-            widget::row::with_children(vec![
-                self.select_all_box(),
-                widget::container(tabs).width(Length::Fill).into(),
-                self.pull_request_picker(),
-                self.sort_picker(),
-            ])
+            // Tabs wrapped onto two lines keep the box beside their first.
+            let inset =
+                (design::PRIMARY_CONTROL_SIZE - crate::ui_controls::view_tab_height(true)) / 2.0;
+            crate::ui_controls::pane_toolbar(
+                widget::row::with_children(vec![
+                    self.select_all_box(),
+                    widget::container(tabs)
+                        .padding(Padding {
+                            top: inset,
+                            ..Padding::ZERO
+                        })
+                        .into(),
+                ])
+                .spacing(space::S),
+            )
+            .push(self.pull_request_picker())
+            .push(self.sort_picker())
         } else {
             self.selection_bar()
         }
         .spacing(space::S)
-        .align_y(Alignment::Center);
+        .line_spacing(space::XS)
+        .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header =
-            widget::column::with_children(vec![toolbar.into(), options.into()]).spacing(space::XS);
+            widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
         if let Some(error) = &state.error {
-            header = header.push(
-                design::caption(if state.loaded {
-                    format!("Showing the candidates read earlier: {error}")
-                } else {
-                    error.clone()
-                })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .width(Length::Fill),
-            );
+            let caption = design::caption(if state.loaded {
+                format!("Showing the candidates read earlier: {error}")
+            } else {
+                error.clone()
+            })
+            .class(cosmic::theme::Text::Custom(design::warning_text))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .width(Length::Fill);
+            // A list that never loaded offers Try again in its body instead.
+            header = header.push(if state.loaded {
+                widget::row::with_children(vec![
+                    caption.into(),
+                    crate::ui_controls::button::quiet("Try again")
+                        .on_press_maybe(
+                            self.gated(Action::Refresh)
+                                .filter(|_| state.reading.is_none()),
+                        )
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                Element::from(caption)
+            });
         }
         widget::container(header)
             .padding(Padding::from([space::S, space::L]))
@@ -1661,19 +1716,19 @@ impl<'a> View<'a> {
         }
     }
 
-    /// What can be done to the selection: how many are selected, stewarding
-    /// and dismissing them, and clearing it.
-    fn selection_bar(&self) -> widget::Row<'a, Action, cosmic::Theme> {
+    /// What can be done to the selection: what is selected at the start,
+    /// the commands at the end, beneath it in a narrow pane.
+    fn selection_bar(&self) -> crate::ui_controls::PaneToolbar<'a, Action> {
         let state = self.state;
         let count = state.selection.len();
-        let mut parts = vec![
+        let mut selected = vec![
             self.select_all_box(),
             design::body(format!("{count} selected"))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
         ];
         if !state.selection.covers(&state.row_ids) {
-            parts.push(
+            selected.push(
                 widget::button::custom(
                     design::caption(format!("Select all {}", state.row_ids.len()))
                         .class(cosmic::theme::Text::Custom(design::accent_text))
@@ -1685,24 +1740,29 @@ impl<'a> View<'a> {
                 .into(),
             );
         }
-        parts.push(iced::widget::Space::new().width(Length::Fill).into());
+        let mut toolbar = crate::ui_controls::pane_toolbar(
+            widget::row::with_children(selected)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        );
         match state.bulk {
-            Some(bulk) => parts.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::activity_spinner(14.0, design::muted_color),
-                    design::caption(match bulk {
-                        Bulk::Steward(_) => "Queuing…",
-                        Bulk::Dismiss { .. } => "Dismissing…",
-                    })
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
-                .into(),
-            ),
+            Some(bulk) => {
+                toolbar = toolbar.push(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::activity_spinner(14.0, design::muted_color),
+                        design::caption(match bulk {
+                            Bulk::Steward(_) => "Queuing…",
+                            Bulk::Dismiss { .. } => "Dismissing…",
+                        })
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                    ])
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center),
+                )
+            }
             None => {
-                parts.push(self.steward_picker());
+                toolbar = toolbar.push(self.steward_picker());
                 let dismissable = state.dismiss_targets().len();
                 let dismiss = crate::ui_controls::button::secondary("Dismiss…")
                     .icon(Icon::ClosedPullRequest.handle())
@@ -1711,56 +1771,58 @@ impl<'a> View<'a> {
                             .then_some(Action::DismissSelected)
                             .and_then(|action| self.gated(action)),
                     );
-                parts.push(if dismissable == 0 {
+                toolbar = toolbar.push(if dismissable == 0 {
                     crate::interaction::tooltip(dismiss, "Only open candidates can be dismissed")
                 } else {
                     dismiss.into()
                 });
             }
         }
-        parts.push(
+        toolbar.push(
             icon_button(Icon::Close, "Clear selection")
                 .chord(Some("Escape"))
-                .on_press_maybe(self.gated(Action::ClearSelection))
-                .into(),
-        );
-        widget::row::with_children(parts)
+                .on_press_maybe(self.gated(Action::ClearSelection)),
+        )
     }
 
     fn steward_picker(&self) -> Element<'a, Action> {
         let state = self.state;
         let eligible = state.steward_targets().len();
         let selected = state.selection.len();
-        let picker = self.picker(
-            STEWARD_CONTROL_ID,
-            "Steward".to_owned(),
-            "Queue the selection for your steward automation",
-            Some(Icon::CheckRunning),
-            move || {
-                let scope = if eligible == selected {
-                    String::new()
-                } else {
-                    format!(" {eligible} of the {selected} selected are open and not queued.")
-                };
+        let rows = move || {
+            let scope = if eligible == selected {
+                String::new()
+            } else {
+                format!(" {eligible} of the {selected} selected are open and not queued.")
+            };
+            let soft = format!("Your steward automation keeps it moving, without merging.{scope}");
+            let merge = format!("Your steward automation takes it through to merge.{scope}");
+            pointer_moves_focus(
                 widget::column::with_children(vec![
                     popover_item(
                         Icon::CheckRunning.handle(),
                         "Steward",
-                        format!("Your steward automation keeps it moving, without merging.{scope}"),
+                        soft,
                         Action::Steward(StewardMode::Soft),
                     )
                     .into(),
                     popover_item(
                         Icon::MergedPullRequest.handle(),
                         "Steward to merge",
-                        format!("Your steward automation takes it through to merge.{scope}"),
+                        merge,
                         Action::Steward(StewardMode::Merge),
                     )
                     .into(),
                 ])
-                .width(MENU_WIDTH)
-                .into()
-            },
+                .width(MENU_WIDTH),
+            )
+        };
+        let picker = self.picker(
+            STEWARD_CONTROL_ID,
+            "Steward".to_owned(),
+            "Queue the selection for your steward automation",
+            Some(Icon::CheckRunning),
+            rows,
             Action::StewardMenu,
             eligible > 0,
         );
@@ -1790,30 +1852,32 @@ impl<'a> View<'a> {
             move || {
                 let mut items = vec![owned(
                     None::<PathBuf>,
-                    popover_item(
+                    popover_choice(
                         Icon::Grid.handle(),
                         "All projects",
                         candidates(state.candidates.len()),
+                        state.project.is_none(),
                         Action::Project(None),
-                    )
-                    .selected(state.project.is_none()),
+                    ),
                 )];
                 items.extend(projects.into_iter().map(|(project, name, count)| {
                     let selected = state.project.as_ref() == Some(&project);
                     owned(
                         Some(project.clone()),
-                        popover_item(
+                        popover_choice(
                             Icon::Folder.handle(),
                             name,
                             candidates(count),
+                            selected,
                             Action::Project(Some(project)),
-                        )
-                        .selected(selected),
+                        ),
                     )
                 }));
-                widget::scrollable(widget::column::with_children(items).width(MENU_WIDTH))
-                    .height(Length::Shrink)
-                    .into()
+                widget::scrollable(pointer_moves_focus(
+                    widget::column::with_children(items).width(MENU_WIDTH),
+                ))
+                .height(Length::Shrink)
+                .into()
             },
             Action::ProjectMenu,
             enabled,
@@ -1826,7 +1890,7 @@ impl<'a> View<'a> {
             self.state.pull_requests,
             self.state.menu == Some(PULL_REQUESTS_CONTROL_ID),
             self.modal_open,
-            "The Worktrees view lists the same",
+            Some("The Worktrees view lists the same"),
             PullRequestPicker {
                 toggle: Action::PullRequestMenu,
                 choose: Action::PullRequests,
@@ -1843,27 +1907,28 @@ impl<'a> View<'a> {
             "Sort candidates",
             None,
             move || {
-                widget::column::with_children(
-                    Sort::ALL
-                        .into_iter()
-                        .map(|sort| {
-                            popover_item(
-                                Icon::Filter.handle(),
-                                sort.label(),
-                                match sort {
-                                    Sort::Newest => "Filed most recently first",
-                                    Sort::Oldest => "Filed longest ago first",
-                                    Sort::Updated => "Changed most recently first",
-                                },
-                                Action::Sort(sort),
-                            )
-                            .selected(state.sort == sort)
-                            .into()
-                        })
-                        .collect::<Vec<_>>(),
+                pointer_moves_focus(
+                    widget::column::with_children(
+                        Sort::ALL
+                            .into_iter()
+                            .map(|sort| {
+                                popover_choice(
+                                    Icon::Filter.handle(),
+                                    sort.label(),
+                                    match sort {
+                                        Sort::Newest => "Filed most recently first",
+                                        Sort::Oldest => "Filed longest ago first",
+                                        Sort::Updated => "Changed most recently first",
+                                    },
+                                    state.sort == sort,
+                                    Action::Sort(sort),
+                                )
+                                .into()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .width(MENU_WIDTH),
                 )
-                .width(MENU_WIDTH)
-                .into()
             },
             Action::SortMenu,
             true,
@@ -2250,6 +2315,17 @@ impl State {
 
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
+    }
+
+    /// The ticket the list read in flight will answer with.
+    pub fn reading_ticket(&self) -> Option<u64> {
+        self.reading
+    }
+
+    /// Makes the list `by` older than it is.
+    pub fn age_list(&mut self, by: std::time::Duration) {
+        let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.listed_ms = self.listed_ms.saturating_sub(by);
     }
 }
 

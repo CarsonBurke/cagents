@@ -33,22 +33,20 @@ BUILD_CACHE_ID = (
     "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
 )
 SMOKE_CACHE_ID = (
-    "cagents-release-smoke-v5 ubuntu-24.04.3 amd64 "
+    "cagents-release-smoke-v6 ubuntu-24.04.3 amd64 "
     "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9\n"
 )
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
 HANG_GUARD = 60
 ARTIFACTS = (
     f"cagents_{VERSION}_amd64.deb",
-    f"cagents-browserless_{VERSION}_amd64.deb",
     f"cagents-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
-    f"cagents-browserless-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
     f"ceditor-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
 )
 APPIMAGE = f"cagents-{VERSION}-x86_64.AppImage"
 APPIMAGE_ALIAS = "cagents-x86_64.AppImage"
-EDITOR_ARTIFACTS = (ARTIFACTS[0], ARTIFACTS[2], ARTIFACTS[4], APPIMAGE)
-PAYLOAD_ARTIFACTS = (*ARTIFACTS[:4], APPIMAGE)
+EDITOR_ARTIFACTS = (*ARTIFACTS, APPIMAGE)
+PAYLOAD_ARTIFACTS = (*ARTIFACTS[:2], APPIMAGE)
 
 
 class SmokeBoundary(unittest.TestCase):
@@ -73,17 +71,26 @@ class SmokeBoundary(unittest.TestCase):
             "bundled=sys.argv[sys.argv.index('CAGENTS_SMOKE_BUNDLED_EDITOR')+1]=='1'\n"
             "scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
             "             if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
-            f"has_editor=artifact=={ARTIFACTS[4]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
+            f"has_editor=artifact=={ARTIFACTS[2]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
             "if has_editor and artifact!=os.environ.get('SMOKE_CONTRACT_NO_DIGEST'):\n"
             "    letter='b' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_EDITOR') else 'a'\n"
             "    pathlib.Path(scratch, 'ceditor.sha256').write_text(letter*64+'\\n')\n"
             f"if artifact in {PAYLOAD_ARTIFACTS!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
-            "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
+            "    letter='a'\n"
             "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
             "    report=f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n'\n"
             "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
             "        helper='d' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DICTATE') else letter\n"
             "        report+=f'{helper * 64}  cagents-dictate\\n'\n"
+            "    browser=sys.argv[sys.argv.index('CAGENTS_SMOKE_BROWSER_HOST')+1]=='1'\n"
+            "    if browser and letter=='a' and os.environ.get('SMOKE_CONTRACT_NO_BROWSER') != artifact:\n"
+            "        host='e' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_BROWSER') else letter\n"
+            "        report+=f'{host * 64}  browser/cagents-browser\\n'\n"
+            "        if os.environ.get('SMOKE_CONTRACT_NO_LIBCEF') != artifact:\n"
+            "            libcef='f' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_LIBCEF') else letter\n"
+            "            report+=f'{libcef * 64}  browser/libcef.so\\n'\n"
+            "    if artifact==os.environ.get('SMOKE_CONTRACT_BROWSER_FIRST'):\n"
+            "        report=f'{letter * 64}  browser/cagents-browser\\n'+report\n"
             "    if artifact==os.environ.get('SMOKE_CONTRACT_BAD_PAYLOAD'):\n"
             "        report=report.replace('cagentsd\\n', 'cagents-ui\\n')\n"
             "    pathlib.Path(scratch, 'payload.sha256').write_text(report)\n"
@@ -262,10 +269,10 @@ class SmokeBoundary(unittest.TestCase):
         self.assert_clean()
 
     def test_missing_editor_digest_fails_the_release_smoke(self):
-        result = self.invoke(SMOKE_CONTRACT_NO_DIGEST=ARTIFACTS[2])
+        result = self.invoke(SMOKE_CONTRACT_NO_DIGEST=ARTIFACTS[1])
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{ARTIFACTS[2]} produced no valid editor digest", result.stderr)
-        self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[2]}\n", result.stdout)
+        self.assertIn(f"{ARTIFACTS[1]} produced no valid editor digest", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[1]}\n", result.stdout)
         self.assert_clean()
 
     def test_missing_or_malformed_payload_digests_fail_the_release_smoke(self):
@@ -279,16 +286,15 @@ class SmokeBoundary(unittest.TestCase):
                 self.assert_clean()
 
     def test_portable_and_debian_packages_must_ship_the_same_daemon(self):
-        for debian, portable in zip(ARTIFACTS[:2], ARTIFACTS[2:4]):
-            with self.subTest(portable=portable):
-                result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
-                self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
-                self.assert_clean()
+        debian, portable = ARTIFACTS[0], ARTIFACTS[1]
+        result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
+        self.assert_clean()
 
     def test_portable_and_debian_packages_must_agree_on_the_optional_dictation_helper(self):
-        debian, portable = ARTIFACTS[1], ARTIFACTS[3]
+        debian, portable = ARTIFACTS[0], ARTIFACTS[1]
         for fault in ("SMOKE_CONTRACT_OTHER_DICTATE", "SMOKE_CONTRACT_NO_DICTATE"):
             with self.subTest(fault=fault):
                 result = self.invoke(**{fault: portable})
@@ -316,6 +322,31 @@ class SmokeBoundary(unittest.TestCase):
             self.assertIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
         for arguments in self.recorded():
             self.assertEqual(arguments[arguments.index("CAGENTS_SMOKE_BUNDLED_EDITOR") + 1], "0")
+        self.assert_clean()
+
+    def test_full_packages_must_ship_the_same_browser_host(self):
+        for fault in ("SMOKE_CONTRACT_OTHER_BROWSER", "SMOKE_CONTRACT_NO_BROWSER", "SMOKE_CONTRACT_OTHER_LIBCEF"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: ARTIFACTS[1]})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{ARTIFACTS[1]} ships different executable bytes from {ARTIFACTS[0]}",
+                              result.stderr)
+                self.assert_clean()
+        for fault in ("SMOKE_CONTRACT_BROWSER_FIRST", "SMOKE_CONTRACT_NO_LIBCEF"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: ARTIFACTS[0]})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{ARTIFACTS[0]} produced no valid payload digests", result.stderr)
+                self.assert_clean()
+
+    def test_releases_from_before_the_browser_host_smoke_without_it(self):
+        result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
+                                        "--rootfs", str(self.base), "--without-browser-host"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded = self.recorded()
+        self.assertEqual(len(recorded), len(ARTIFACTS))
+        for arguments in recorded:
+            self.assertEqual(arguments[arguments.index("CAGENTS_SMOKE_BROWSER_HOST") + 1], "0")
         self.assert_clean()
 
     def test_same_version_editor_with_different_bytes_fails_the_release_smoke(self):
@@ -497,7 +528,7 @@ class SmokeBoundary(unittest.TestCase):
         smoke_cache = self.directory / "old-runtime-cache"
         smoke_cache.mkdir(mode=0o700)
         marker = smoke_cache / ".cagents-release-smoke-cache"
-        marker.write_text(SMOKE_CACHE_ID.replace("v5", "v4", 1))
+        marker.write_text(SMOKE_CACHE_ID.replace("v6", "v5", 1))
         build_cache = self.directory / "build-cache"
         output = self.directory / "release-output"
 
@@ -668,6 +699,7 @@ class SmokeBoundary(unittest.TestCase):
         cache = self.build_cache()
         abandoned = cache / "run.ABC123"
         (abandoned / "build-tmp").mkdir(parents=True, mode=0o700)
+        (abandoned / "sccache-bin").mkdir(mode=0o700)
         abandoned.chmod(0o700)
         (abandoned / "build-tmp/link").symlink_to(self.base, target_is_directory=True)
         (cache / "run.DEF456").mkdir(mode=0o700)  # Interrupted just after mktemp.
@@ -728,7 +760,7 @@ class SmokeBoundary(unittest.TestCase):
         marker.write_text(SMOKE_CACHE_ID)
         (smoke_cache / "ubuntu-base.tar.gz").touch()
         (smoke_cache / "rootfs/opt").mkdir(parents=True)
-        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
         checksum = self.bin / "sha256sum"
         checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
         checksum.chmod(0o755)
@@ -792,6 +824,255 @@ signal.pause()
         self.assertIn("cache marker does not match this runtime", result.stderr)
         self.assertFalse(scratch.exists())
         self.assertEqual(list((self.directory / "out").iterdir()), [])
+
+    def test_release_builder_validates_and_binds_optional_sccache(self):
+        cache = self.build_cache()
+        (cache / "ubuntu-base.tar.gz").touch()
+        (cache / "rootfs/opt").mkdir(parents=True)
+        (cache / "rootfs/opt/.cagents-release-provisioned-v8").write_text("provisioned\n")
+        smoke_cache = self.directory / "smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "ubuntu-base.tar.gz").touch()
+        (smoke_cache / "rootfs/opt").mkdir(parents=True)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
+        checksum = self.bin / "sha256sum"
+        checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        boundary = self.bin / "bwrap"
+        boundary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,os,pathlib,sys\n"
+            "with pathlib.Path(os.environ['SMOKE_CONTRACT_CALLS']).open('a') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "sys.exit(17)\n"
+        )
+        boundary.chmod(0o755)
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+        command = ["--ref", "HEAD", "--notes", str(self.notes), "--output", str(self.directory / "out")]
+
+        sccache_bin = self.directory / "sccache"
+        sccache_bin.write_text("#!/bin/sh\nexit 0\n")
+        sccache_bin.chmod(0o755)
+        sccache_dir = self.directory / "sccache-cache"
+        bad_bin_link = self.directory / "sccache-link"
+        bad_bin_link.symlink_to(sccache_bin)
+        bad_dir_link = self.directory / "sccache-dir-link"
+        bad_dir_link.symlink_to(self.directory)
+        non_exec_bin = self.directory / "sccache-noexec"
+        non_exec_bin.write_text("not executable\n")
+        open_dir = self.directory / "sccache-open"
+        open_dir.mkdir(mode=0o755)
+        open_dir.chmod(0o755)
+
+        invalid_cases = [
+            ({"CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)}, "set both"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin)}, "set both"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(bad_bin_link), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)},
+             "invalid CAGENTS_RELEASE_SCCACHE_BIN"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(non_exec_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)},
+             "invalid CAGENTS_RELEASE_SCCACHE_BIN"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(bad_dir_link)},
+             "must not be a symlink"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": f"{bad_dir_link}/"},
+             "must not be a symlink"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(open_dir)},
+             "mode 0700"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir),
+              "CAGENTS_RELEASE_SCCACHE_SIZE": "2GB"}, "invalid CAGENTS_RELEASE_SCCACHE_SIZE"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir),
+              "CAGENTS_RELEASE_SCCACHE_SIZE": "0G"}, "invalid CAGENTS_RELEASE_SCCACHE_SIZE"),
+        ]
+        for extra_env, expected in invalid_cases:
+            with self.subTest(extra_env=extra_env):
+                result = self.invoke(BUILD, command, **extra_env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.recorded(), [])
+
+        # Symlink mount destination inside rootfs must also be rejected.
+        (cache / "rootfs/sccache").symlink_to(self.directory)
+        bad_mount = self.invoke(
+            BUILD, command,
+            CAGENTS_RELEASE_SCCACHE_BIN=str(sccache_bin),
+            CAGENTS_RELEASE_SCCACHE_DIR=str(sccache_dir),
+        )
+        self.assertNotEqual(bad_mount.returncode, 0)
+        self.assertIn("unsafe sccache mount point", bad_mount.stderr)
+        self.assertEqual(self.recorded(), [])
+        (cache / "rootfs/sccache").unlink()
+
+        # Valid configuration binds /opt/sccache (read-only) and /sccache and configures UDS.
+        result = self.invoke(
+            BUILD, command,
+            CAGENTS_RELEASE_SCCACHE_BIN=str(sccache_bin),
+            CAGENTS_RELEASE_SCCACHE_DIR=str(sccache_dir),
+            CAGENTS_RELEASE_SCCACHE_SIZE="2500M",
+        )
+        self.assertEqual(result.returncode, 17, result.stderr)
+        (bwrap_args,) = self.recorded()
+        binds = [(bwrap_args[i], bwrap_args[i + 1], bwrap_args[i + 2])
+                 for i, arg in enumerate(bwrap_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--bind", str(sccache_dir.resolve()), "/sccache"), binds)
+        opt_binds = [b for b in binds if b[2] == "/opt/sccache"]
+        self.assertEqual(len(opt_binds), 1)
+        self.assertEqual(opt_binds[0][0], "--ro-bind")
+        forwarded = {bwrap_args[i + 1]: bwrap_args[i + 2]
+                     for i, arg in enumerate(bwrap_args) if arg == "--setenv"}
+        self.assertEqual(forwarded["RUSTC_WRAPPER"], "/opt/sccache/sccache")
+        self.assertEqual(forwarded["SCCACHE_DIR"], "/sccache")
+        self.assertEqual(forwarded["SCCACHE_CACHE_SIZE"], "2500M")
+        self.assertEqual(forwarded["SCCACHE_IDLE_TIMEOUT"], "0")
+        self.assertEqual(forwarded["SCCACHE_SERVER_UDS"], "/tmp/sccache.sock")
+
+    def test_release_builder_validates_and_binds_sharded_modes_and_external_caches(self):
+        cache = self.build_cache()
+        (cache / "ubuntu-base.tar.gz").touch()
+        (cache / "rootfs/opt").mkdir(parents=True)
+        (cache / "rootfs/opt/.cagents-release-provisioned-v8").write_text("provisioned\n")
+        smoke_cache = self.directory / "smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "ubuntu-base.tar.gz").touch()
+        (smoke_cache / "rootfs/opt").mkdir(parents=True)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
+        checksum = self.bin / "sha256sum"
+        checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        boundary = self.bin / "bwrap"
+        boundary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,os,pathlib,sys\n"
+            "with pathlib.Path(os.environ['SMOKE_CONTRACT_CALLS']).open('a') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "sys.exit(17)\n"
+        )
+        boundary.chmod(0o755)
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+
+        shards_dir = self.directory / "shards"
+        shards_dir.mkdir()
+        shards_link = self.directory / "shards-link"
+        shards_link.symlink_to(shards_dir)
+        ghostty_dir = self.directory / "ghostty-cache"
+        ghostty_dir.mkdir(mode=0o700)
+        ghostty_open = self.directory / "ghostty-open"
+        ghostty_open.mkdir(mode=0o755)
+        ghostty_open.chmod(0o755)
+        sherpa_dir = self.directory / "sherpa-cache"
+        sherpa_dir.mkdir(mode=0o700)
+        sherpa_link = self.directory / "sherpa-link"
+        sherpa_link.symlink_to(sherpa_dir)
+        timings_file = self.directory / "timings-file"
+        timings_file.write_text("not a dir\n")
+        overlap_out = self.directory / "overlap-out"
+        overlap_out.mkdir()
+        nested_cache_parent = self.directory / "cache-parent"
+        nested_cache = nested_cache_parent / "cache"
+        nested_cache.mkdir(parents=True, mode=0o700)
+        nested_cache.chmod(0o700)
+        (nested_cache / ".cagents-release-cache").write_text(
+            (cache / ".cagents-release-cache").read_text()
+        )
+        cef_dir = self.directory / "cef-cache"
+        cef_dir.mkdir(mode=0o700)
+        cef_link = self.directory / "cef-link"
+        cef_link.symlink_to(cef_dir)
+
+        invalid = [
+            (["--ref", "HEAD", "--output", str(self.directory / "o1"), "--build-shard", "bogus"], {},
+             "unknown --build-shard"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o2"), "--build-shard", "core",
+              "--assemble-shards", str(shards_dir)], {}, "mutually exclusive"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o3"), "--assemble-shards", f"{shards_link}/"], {},
+             "invalid --assemble-shards"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o4"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_GHOSTTY_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o5"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_SHERPA_CACHE_DIR": f"{sherpa_link}/"}, "must not be a symlink"),
+            (["--timings-dir"], {}, "--timings-dir requires a value"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o6"), "--timings-dir", str(timings_file)], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o7"), "--timings-dir", f"{shards_link}/"], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o8"), "--timings-dir", "///"], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o9"), "--assemble-shards", str(shards_dir),
+              "--timings-dir", str(self.directory / "t9")], {},
+             "--timings cannot be used with --assemble-shards"),
+            (["--ref", "HEAD", "--output", str(overlap_out), "--build-shard", "core",
+              "--timings-dir", str(overlap_out / "nested-timings")], {},
+             "--timings-dir must not overlap --output"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o10"), "--build-shard", "core",
+              "--timings-dir", str(cache / "nested-timings")], {},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o11"), "--build-shard", "core",
+              "--timings-dir", str(cache)], {},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o12"), "--build-shard", "core",
+              "--timings-dir", str(nested_cache_parent)],
+             {"CAGENTS_RELEASE_CACHE": str(nested_cache)},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o13"), "--build-shard", "core",
+              "--timings-dir", str(self.directory)], {},
+             "--timings-dir must not overlap --output"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o14"), "--build-shard", "editor"],
+             {"CAGENTS_RELEASE_CEF_CACHE_DIR": f"{cef_link}/"}, "must not be a symlink"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o15"), "--build-shard", "editor"],
+             {"CAGENTS_RELEASE_CEF_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
+        ]
+        for args, extra, expected in invalid:
+            with self.subTest(args=args, extra=extra):
+                result = self.invoke(BUILD, args, **extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.recorded(), [])
+        # Rejected nested timings dir must not pollute --output before rejection.
+        self.assertEqual(list(overlap_out.iterdir()), [])
+        self.assertFalse((cache / "nested-timings").exists())
+
+        # --build-shard skips smoke runtime and binds external ghostty/sherpa caches + --timings-dir.
+        timings_dir = self.directory / "cargo-timings"
+        result = self.invoke(
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "shard-out"),
+                    "--build-shard", "core", "--timings-dir", str(timings_dir)],
+            CAGENTS_RELEASE_GHOSTTY_CACHE_DIR=str(ghostty_dir),
+            CAGENTS_RELEASE_SHERPA_CACHE_DIR=str(sherpa_dir),
+            CAGENTS_RELEASE_CEF_CACHE_DIR=str(cef_dir),
+        )
+        self.assertEqual(result.returncode, 17, result.stderr)
+        (bwrap_args,) = self.recorded()
+        self.assertEqual(bwrap_args[-2:], ["--build-shard", "core"])
+        binds = [(bwrap_args[i], bwrap_args[i + 1], bwrap_args[i + 2])
+                 for i, arg in enumerate(bwrap_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--bind", str(ghostty_dir.resolve()), "/ghostty-vt"), binds)
+        self.assertIn(("--bind", str(sherpa_dir.resolve()), "/sherpa-onnx"), binds)
+        self.assertIn(("--bind", str(timings_dir.resolve()), "/timings"), binds)
+        self.assertTrue((cache / "rootfs/timings").is_dir())
+        forwarded = {bwrap_args[i + 1]: bwrap_args[i + 2]
+                     for i, arg in enumerate(bwrap_args) if arg == "--setenv"}
+        self.assertEqual(forwarded["GHOSTTY_VT_CACHE_DIR"], "/ghostty-vt")
+        self.assertEqual(forwarded["CAGENTS_SHERPA_ONNX_CACHE_DIR"], "/sherpa-onnx")
+        self.assertEqual(forwarded["CAGENTS_RELEASE_CARGO_TIMINGS_DIR"], "/timings")
+        # A source with scripts/cef-dist links and ships the CEF distribution
+        # the caller keeps, or else the release cache's.
+        self.assertIn(("--bind", str(cef_dir.resolve()), "/cef"), binds)
+        self.assertEqual(forwarded["CEF_PATH"], "/cef")
+
+        # --assemble-shards mounts shards read-only at /shards and passes --assemble-shards /shards.
+        self.calls.unlink()
+        assemble = self.invoke(
+            BUILD, ["--ref", "HEAD", "--notes", str(self.notes),
+                    "--output", str(self.directory / "assemble-out"),
+                    "--assemble-shards", str(shards_dir)],
+        )
+        self.assertEqual(assemble.returncode, 17, assemble.stderr)
+        (assemble_args,) = self.recorded()
+        self.assertEqual(assemble_args[-2:], ["--assemble-shards", "/shards"])
+        assemble_binds = [(assemble_args[i], assemble_args[i + 1], assemble_args[i + 2])
+                          for i, arg in enumerate(assemble_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--ro-bind", str(shards_dir.resolve()), "/shards"), assemble_binds)
+        self.assertIn(("--bind", str(cache / "cef"), "/cef"), assemble_binds)
 
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"

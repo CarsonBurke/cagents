@@ -23,8 +23,8 @@ test("every platform falls back to its guide when the release can't be read", ()
       assert.deepEqual(link, { href: PLATFORMS[platform].fallback, direct: false });
     }
   }
-  assert.match(PLATFORMS.linux.fallback, /installation\.md#install-with-the-verified-installer$/);
-  assert.match(PLATFORMS.mac.fallback, /installation\.md#install-on-apple-silicon-macos$/);
+  assert.match(PLATFORMS.linux.fallback, /^\/docs\/installation\/#install-with-the-verified-installer$/);
+  assert.match(PLATFORMS.mac.fallback, /^\/docs\/installation\/#install-on-apple-silicon-macos$/);
 });
 
 test("an uploaded asset needs a valid published release tag", () => {

@@ -21,6 +21,7 @@ fn pane(kind: CardKind) -> Pane {
         id: CardId::new(),
         title: "pane".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         kind,
@@ -674,7 +675,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     {
         let mut state = host.lock().unwrap();
         let record = &state.chats[&agent_chat];
-        let (source, handle) = (record.session.clone(), record.handle.clone());
+        let (source, handle) = (record.session(), record.handle());
         for (id, holder) in [
             (plain, None),
             (held, Some(USER)),
@@ -683,21 +684,25 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         ] {
             let mut session = source.clone();
             session.id = id;
-            state.chats.insert(
-                id,
+            state.chats.insert(id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = session;
+                let __handle = handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    holder.into_iter().map(|client| (client, true)).collect(),
+                    Default::default(),
+                );
                 crate::host::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
                     console_recipe: None,
                     paired_terminal: None,
-                    session,
-                    handle: handle.clone(),
                     source_process: None,
-                    subscribers: holder.into_iter().map(|client| (client, true)).collect(),
-                    observations: Default::default(),
                     completion_observed: false,
-                    returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
     }
     edit(ModelEdit::OpenProject {
@@ -799,7 +804,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     assert_eq!(shown.id, plain);
     // The conversation's own title, or the provider's default without one.
     let title = host.lock().unwrap().chats[&plain]
-        .handle
+        .handle()
         .title()
         .filter(|title| !title.trim().is_empty());
     assert_eq!(opened.pane.title, title.as_deref().unwrap_or("Claude chat"));
@@ -809,7 +814,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         vec![(Scope::Channel(other), opened.pane.clone())]
     );
     assert!(
-        !host.lock().unwrap().chats[&plain].handle.is_completed(),
+        !host.lock().unwrap().chats[&plain].handle().is_completed(),
         "the conversation keeps running"
     );
     // Named again, it is the saved pane, already there.
@@ -827,6 +832,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         Pane {
             title: "Saved title".into(),
             user_title: Some("My title".into()),
+            agent_title: None,
             width_fraction: 0.62,
             scope: Some(canonical.clone()),
             ..pane(CardKind::Chat(descriptor))
@@ -1062,5 +1068,5 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         panic!("the conversation's pane is a chat");
     };
     assert_eq!(session.launch.recipe.working_directory, working);
-    assert!(!host.lock().unwrap().chats[&plain].handle.is_completed());
+    assert!(!host.lock().unwrap().chats[&plain].handle().is_completed());
 }

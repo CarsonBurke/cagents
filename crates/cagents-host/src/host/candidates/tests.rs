@@ -13,7 +13,7 @@ fn named_candidate_revision_changes_after_writes_and_git_observation() {
     use std::{os::unix::net::UnixStream, thread};
 
     let (_temp, host, _repo, worktree) = fixture();
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     handle.0.refresh.lock().unwrap().next = Some(Instant::now() + Duration::from_secs(60));
     let (stream, peer) = UnixStream::pair().unwrap();
     let daemon_host = Arc::clone(&host);
@@ -149,7 +149,7 @@ fn named_candidate_reads_require_negotiation() {
 fn list_filters_before_paging_through_closed_history() {
     let (_temp, host, repo, worktree) = fixture();
     let original = create(&host, Uuid::new_v4(), &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let mut stored = handle.store();
     let queued = Candidate {
         id: Uuid::new_v4(),
@@ -244,10 +244,12 @@ fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     let db = temp.path().join("candidates.sqlite3");
     let host = crate::host::service::test_host();
     let mut state = host.lock().unwrap();
-    state.candidates = Some(Handle::at(&db).unwrap());
+    state
+        .services
+        .set_candidates(Some(Handle::at(&db).unwrap()));
     state.register_client(USER);
     state.register_client(AGENT);
-    state.record_client_peer(AGENT, None, true);
+    state.record_client_peer(AGENT, None, true, None);
     drop(state);
     (temp, host, repo, worktree)
 }
@@ -397,7 +399,7 @@ fn candidate_history_survives_git_removal_and_a_daemon_restart() {
     git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
     git(&repo, &["branch", "-D", "work"]);
     let reopened = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
-    host.lock().unwrap().candidates = Some(reopened);
+    host.services().set_candidates(Some(reopened));
     let Response::List(page) = send(
         &host,
         Request::List {
@@ -485,7 +487,7 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
 
     let id = Uuid::new_v4();
     create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let read = || {
         handle
             .project_list_rows(&host, list(&host))
@@ -526,7 +528,7 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
         .execute_batch("DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;")
         .unwrap();
     let migrated = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
-    host.lock().unwrap().candidates = Some(migrated.clone());
+    host.services().set_candidates(Some(migrated.clone()));
     git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
     git(&repo, &["branch", "-D", "work"]);
     let read_migrated = || {
@@ -612,7 +614,7 @@ fn candidate_list_keeps_filed_author_identity_and_reports_live_activity() {
     .unwrap();
 
     let read = || {
-        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        let handle = host.services().candidates().unwrap();
         handle
             .project_list_rows(&host, list(&host))
             .unwrap()
@@ -650,7 +652,8 @@ fn candidate_list_keeps_filed_author_identity_and_reports_live_activity() {
             [],
         )
         .unwrap();
-    host.lock().unwrap().candidates = Some(Handle::at(&file).unwrap());
+    host.services()
+        .set_candidates(Some(Handle::at(&file).unwrap()));
     let row = read();
     assert_eq!(row.candidate.title, "Edited after downgrade");
     assert!(row.candidate.session_ended);
@@ -700,8 +703,8 @@ fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
 }
 
 fn install_execution_registry(host: &SharedHost, path: &Path) {
-    host.lock().unwrap().execution_registry =
-        Some(Arc::new(Mutex::new(Registry::at(path).unwrap())));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(Registry::at(path).unwrap()))));
 }
 
 fn install_feedback_author(
@@ -726,34 +729,38 @@ fn install_feedback_author(
     };
     let handle = {
         let mut state = host.lock().unwrap();
-        state.chats.insert(
-            session,
+        state.chats.insert(session, {
+            let __exec_instance = Uuid::new_v4();
+            let __session = crate::chat::Session {
+                id: session,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Omp,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let __handle = actor.handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             crate::host::chat::Record {
-                execution_instance: Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
-                session: crate::chat::Session {
-                    id: session,
-                    proof: None,
-                    terminal: None,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    launch: crate::chat::Launch {
-                        provider: crate::agent::Provider::Omp,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                },
-                handle: actor.handle.clone(),
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
-        state.candidates.clone().unwrap()
+                stream: __stream,
+            }
+        });
+        state.services.candidates().unwrap()
     };
     handle
         .store()
@@ -813,7 +820,7 @@ fn author_feedback_timeline_tracks_delivery_and_reposts_after_workspace_downgrad
     assert_delivery(Some(MailboxState::Pending));
     assert_eq!(post(), first);
 
-    drop(host.lock().unwrap().execution_registry.take());
+    drop(host.services().take_execution_registry());
     Registry::downgrade_at(&registry_path, 44).unwrap().unwrap();
     install_execution_registry(&host, &registry_path);
     assert_delivery(None);
@@ -886,7 +893,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     };
     let feedback = Feedback::Comment("Please preserve ordering.".into());
     let begin = |destination| {
-        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        let handle = host.services().candidates().unwrap();
         let feedback_id = Uuid::new_v4();
         handle
             .store()
@@ -956,8 +963,9 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
             description: None,
         },
     );
-    host.lock().unwrap().candidates =
-        Some(Handle::at(&temp.path().join("candidates.sqlite3")).unwrap());
+    host.services().set_candidates(Some(
+        Handle::at(&temp.path().join("candidates.sqlite3")).unwrap(),
+    ));
     repair_pending_feedback(&host);
     let repaired = timeline(&host, id, None, 50);
     let deliveries: HashMap<_, _> = repaired
@@ -1078,7 +1086,7 @@ fn lazy_channel_links_both_ways_and_reopens_a_closed_project() {
     );
     let id = Uuid::new_v4();
     let candidate = create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     assert_eq!(candidate.channel, None);
 
     // A reservation survives dying between the SQLite and workspace writes.
@@ -1198,21 +1206,25 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
             .unwrap();
         registry.register_agent_authority(&hosted).unwrap()
     };
-    host.lock().unwrap().chats.insert(
-        session.id,
+    host.lock().unwrap().chats.insert(session.id, {
+        let __exec_instance = Uuid::new_v4();
+        let __session = session.clone();
+        let __handle = ChatHandle::fixture_waiting_remote();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         Record {
-            execution_instance: Uuid::new_v4(),
             console_recipe: None,
             paired_terminal: None,
-            session: session.clone(),
-            handle: ChatHandle::fixture_waiting_remote(),
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let send_as_agent = |request| {
         client::process_request(
             &host,
@@ -1257,6 +1269,7 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
                 id: pane,
                 title: "Review session".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 scope: None,
@@ -1341,7 +1354,7 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
     let (_temp, host, _repo, worktree) = fixture();
     let id = Uuid::new_v4();
     create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let gate = client::control_gate(&host);
     let running = gate.shared();
     assert!(gate.exit_exclusive(true).is_none());
@@ -1361,4 +1374,98 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
             .unwrap_err();
         assert_eq!(error, ProtocolError::daemon_shutdown_committed());
     });
+}
+
+#[test]
+fn person_shell_acts_as_user_for_candidate_writes() {
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let shell_id = TerminalId::new();
+    let shell = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: worktree,
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let session = crate::model::TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: shell_id,
+        launch: shell.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: shell,
+            last_exit: None,
+        },
+    };
+    client::process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session,
+            options: crate::terminal_ipc::TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap();
+    let authority = agent_execution::registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(shell_id)
+        .unwrap();
+
+    let mut as_agent = authority.clone();
+    as_agent.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: shell_id,
+        agents: vec![],
+        root_is_agent: false,
+        person: false,
+    }));
+    assert!(matches!(
+        actor(&host, &as_agent).unwrap(),
+        Actor::Session { session, .. } if session == shell_id
+    ));
+
+    let mut mismatched = authority.clone();
+    mismatched.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: TerminalId::new(),
+        agents: vec![],
+        root_is_agent: false,
+        person: true,
+    }));
+    assert!(matches!(
+        actor(&host, &mismatched).unwrap(),
+        Actor::Session { session, .. } if session == shell_id
+    ));
+    assert!(
+        agent_execution::candidates::author(&host, &mismatched)
+            .unwrap()
+            .is_some()
+    );
+
+    let mut as_person = authority;
+    as_person.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: shell_id,
+        agents: vec![],
+        root_is_agent: false,
+        person: true,
+    }));
+    assert!(matches!(actor(&host, &as_person).unwrap(), Actor::User));
+    assert!(
+        agent_execution::candidates::author(&host, &as_person)
+            .unwrap()
+            .is_none(),
+        "a person's own shell must not stamp agent author metadata"
+    );
+
+    let _ = client::process_request(
+        &host,
+        USER,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: shell_id,
+        },
+    );
 }

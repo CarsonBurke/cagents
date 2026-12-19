@@ -16,17 +16,18 @@ import java.security.MessageDigest
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 
-/** What the person was writing to a conversation and hasn't sent. */
-data class Draft(val text: String = "", val image: ImageAttachment? = null) {
-    val isEmpty: Boolean get() = text.isEmpty() && image == null
+/** What the person was writing to a conversation and hasn't sent: its words and the photos going with them. */
+data class Draft(val text: String = "", val images: List<ImageAttachment> = emptyList()) {
+    val isEmpty: Boolean get() = text.isEmpty() && images.isEmpty()
 }
 
 /**
  * Drafts kept on disk, one per conversation of one computer, so leaving a
  * conversation, or Android ending the app meanwhile, loses nothing. Only
  * the [limit] most recently written are kept, and none older than [maxAge].
- * A draft's photo, up to about 700 KB, is a file of its own, written only
- * when the photo changes, so saving as the person types stays small.
+ * Each of a draft's photos, up to about 700 KB, is a file of its own,
+ * written only when that photo changes, so saving as the person types stays
+ * small.
  * Blocking: call it off the main thread. Safe to call from any thread.
  */
 class DraftStore(
@@ -40,14 +41,25 @@ class DraftStore(
         val computer: String,
         val session: String,
         val text: String,
+        /** The first photo, as a draft from before several were kept names it. */
         val imageName: String? = null,
-        /** A digest of the photo's file, so a photo from another write is never taken for this one's. */
         val imageDigest: String? = null,
+        val images: List<StoredImage>? = null,
+    ) {
+        /** The draft's photos in order, however it was written. */
+        fun photos(): List<StoredImage> = images ?: listOfNotNull(imageName?.let { StoredImage(it, imageDigest.orEmpty()) })
+    }
+
+    @Serializable
+    private class StoredImage(
+        val name: String,
+        /** A digest of the photo's file, so a photo from another write is never taken for this one's. */
+        val digest: String,
     )
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** The digest of the photo each draft's file holds, as far as this store has seen. */
+    /** The digest of the photo each of a draft's files holds, by [photoKey], as far as this store has seen. */
     private val photos = mutableMapOf<String, String>()
 
     /** The draft for [session] on [computer], or null when there is none or it can't be read. */
@@ -58,14 +70,15 @@ class DraftStore(
         val stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrNull() ?: return null
         if (stored.computer != computer || stored.session != session) return null
         if (now() - file.lastModified() > maxAge.inWholeMilliseconds) return null
-        val image = stored.imageName?.let { name ->
-            val content = runCatching { imageFile(key).readText() }.getOrNull() ?: return@let null
+        // A photo whose file is gone or was overwritten by another write is left out, not the draft.
+        val images = stored.photos().mapIndexedNotNull { index, photo ->
+            val content = runCatching { imageFile(key, index).readText() }.getOrNull() ?: return@mapIndexedNotNull null
             val digest = digest(content)
-            if (digest != stored.imageDigest) return@let null
-            photos[key] = digest
-            ImageAttachment(name, content)
+            if (digest != photo.digest) return@mapIndexedNotNull null
+            photos[photoKey(key, index)] = digest
+            ImageAttachment(photo.name, content)
         }
-        return Draft(stored.text, image).takeUnless { it.isEmpty }
+        return Draft(stored.text, images).takeUnless { it.isEmpty }
     }
 
     /** Keeps [draft] for [session] on [computer], or forgets the one kept when it is empty, as once it is sent. */
@@ -77,20 +90,21 @@ class DraftStore(
             return
         }
         dir.mkdirs()
-        val image = draft.image
-        val imageDigest = image?.let { digest(it.pngBase64) }
-        val photo = imageFile(key)
-        when {
-            imageDigest == null -> {
-                photo.delete()
-                photos -= key
-            }
-            photos[key] != imageDigest || !photo.exists() -> {
+        val stored = draft.images.mapIndexed { index, image ->
+            val digest = digest(image.pngBase64)
+            val photo = imageFile(key, index)
+            if (photos[photoKey(key, index)] != digest || !photo.exists()) {
                 writeWhole(photo, image.pngBase64)
-                photos[key] = imageDigest
+                photos[photoKey(key, index)] = digest
             }
+            StoredImage(image.name, digest)
         }
-        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, image?.name, imageDigest)))
+        // Photos taken off the end of the draft.
+        imageFiles(key).filter { imageIndex(key, it.name)?.let { index -> index >= stored.size } == true }.forEach { file ->
+            imageIndex(key, file.name)?.let { photos -= photoKey(key, it) }
+            file.delete()
+        }
+        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, images = stored)))
         prune()
     }
 
@@ -109,8 +123,8 @@ class DraftStore(
 
     private fun forget(key: String) {
         textFile(key).delete()
-        imageFile(key).delete()
-        photos -= key
+        imageFiles(key).forEach(File::delete)
+        photos.keys.removeAll { it.startsWith("$key#") }
     }
 
     /** Writes [content] to [file] whole, flushed to the disk, before it takes the old one's place. */
@@ -133,7 +147,7 @@ class DraftStore(
         val files = dir.listFiles().orEmpty()
         // Left by a write that never finished, or a photo whose draft is gone.
         val names = files.mapTo(HashSet()) { it.name }
-        files.filter { it.name.endsWith(PARTIAL) || (it.name.endsWith(IMAGE) && it.name.removeSuffix(IMAGE) + TEXT !in names) }
+        files.filter { it.name.endsWith(PARTIAL) || (it.name.endsWith(IMAGE) && ownerOf(it.name) + TEXT !in names) }
             .forEach { it.delete() }
         files.filter { it.name.endsWith(TEXT) }.sortedByDescending { it.lastModified() }.forEachIndexed { i, file ->
             if (i >= limit || file.lastModified() < oldest) forget(file.name.removeSuffix(TEXT))
@@ -141,7 +155,26 @@ class DraftStore(
     }
 
     private fun textFile(key: String) = File(dir, key + TEXT)
-    private fun imageFile(key: String) = File(dir, key + IMAGE)
+    /** The file of a draft's photo at [index]: the first keeps the name a draft of one photo had. */
+    private fun imageFile(key: String, index: Int) = File(dir, if (index == 0) key + IMAGE else "$key.$index$IMAGE")
+
+    private fun imageFiles(key: String) = dir.listFiles().orEmpty().filter { it.name.endsWith(IMAGE) && ownerOf(it.name) == key }
+
+    /** The index of the photo [name] holds for [key], or null when it isn't one of its photos. */
+    private fun imageIndex(key: String, name: String): Int? {
+        val rest = name.removeSuffix(IMAGE).removePrefix(key)
+        return when {
+            !name.startsWith(key) -> null
+            rest.isEmpty() -> 0
+            rest.startsWith('.') -> rest.drop(1).toIntOrNull()
+            else -> null
+        }
+    }
+
+    /** The draft a photo's file belongs to. */
+    private fun ownerOf(name: String) = name.removeSuffix(IMAGE).substringBefore('.')
+
+    private fun photoKey(key: String, index: Int) = "$key#$index"
 
     /** A file name for [session] on [computer], whatever characters they hold. */
     private fun keyFor(computer: String, session: String) = digest("$computer\u0000$session").take(32)

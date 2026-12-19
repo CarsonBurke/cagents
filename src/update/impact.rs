@@ -66,6 +66,7 @@ const DETACHED_WORK_CANNOT_CARRY: &str = "This update can't keep running any com
 /// own words.
 const TERMINAL_INPUT_SETTLING: &str =
     "Input sent to this terminal has not reached its program yet, so the update waits for it.";
+const IDLE_CANNOT_CARRY_PREFIX: &str = "Idle conversation cannot be carried: ";
 
 // These two values are encoded in the existing string slot. Reviews use
 // their own wording so they can describe either update choice.
@@ -104,6 +105,9 @@ pub enum SessionCause {
     AgentRunUnconfirmed {
         queued_prompts: QueuedPrompts,
     },
+    /// An idle, non-live conversation that cannot be checkpointed as-is and can
+    /// be parked explicitly to continue updating without stopping live work.
+    IdleCannotCarry(String),
     Detail(String),
 }
 
@@ -150,8 +154,32 @@ impl SessionCause {
                 QueuedPrompts::Continues => AGENT_RUN_CONTINUES,
                 QueuedPrompts::ContinuesWithQueue => AGENT_RUN_CONTINUES_WITH_QUEUE,
             },
-            Self::Detail(text) => text,
+            Self::IdleCannotCarry(text) | Self::Detail(text) => text,
         }
+    }
+
+    pub fn idle_cannot_carry(detail: impl AsRef<str>) -> Self {
+        let detail = detail.as_ref().trim();
+        let detail = detail
+            .strip_prefix(IDLE_CANNOT_CARRY_PREFIX)
+            .unwrap_or(detail);
+        Self::IdleCannotCarry(format!("{IDLE_CANNOT_CARRY_PREFIX}{detail}"))
+    }
+
+    pub fn idle_detail(&self) -> Option<&str> {
+        match self {
+            Self::IdleCannotCarry(text) => text.strip_prefix(IDLE_CANNOT_CARRY_PREFIX),
+            _ => None,
+        }
+    }
+
+    /// Only conversations explicitly marked by a daemon that proved the chat
+    /// is idle (no active turn, no queued delivery, no background subagents,
+    /// and no live paired terminal) are parkable. Legacy `UnrecordedConversation`
+    /// from older daemons (`v0.2.15`) stays non-parkable so busy/queued chats
+    /// on older sources are never misclassified.
+    pub fn is_parkable_idle(&self) -> bool {
+        matches!(self, Self::IdleCannotCarry(_))
     }
 
     pub fn unconfirmed_agent_run(&self) -> bool {
@@ -211,6 +239,7 @@ impl From<String> for SessionCause {
             AGENT_RUN_CONTINUES_WITH_QUEUE => Self::AgentRunUnconfirmed {
                 queued_prompts: QueuedPrompts::ContinuesWithQueue,
             },
+            _ if text.starts_with(IDLE_CANNOT_CARRY_PREFIX) => Self::IdleCannotCarry(text),
             _ => Self::Detail(text),
         }
     }
@@ -352,6 +381,15 @@ impl SessionImpact {
         }
     }
 
+    /// Whether this blocked session is an idle conversation with no live work
+    /// that can be parked explicitly to continue updating.
+    pub fn is_parkable_idle(&self) -> bool {
+        self.kind == SessionKind::NativeChat
+            && self.disposition == Disposition::Blocked
+            && self.interrupted_subagents.is_empty()
+            && self.reason.is_parkable_idle()
+    }
+
     /// Whether the source's checkpoint must carry this owner. Only a
     /// conversation whose provider already ended is reviewed without one.
     pub fn checkpointed(&self) -> bool {
@@ -446,10 +484,19 @@ impl SessionImpact {
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
                 SessionCause::PairedTerminalCannotCarry => "Its terminal cannot keep running through this update. Finish its work or close it before updating.".into(),
                 SessionCause::DetachedWorkCannotCarry => "This update can't keep running any commands its provider started in the background, so updating would stop this conversation and those commands.".into(),
-                _ => match self.kind {
-                    SessionKind::Terminal => "Its terminal could not be prepared for this update. Let its work finish, then try again; close the terminal if the problem continues.".into(),
-                    SessionKind::NativeChat => "Its conversation could not be prepared for this update. Let its work finish, then try again; close the conversation if the problem continues.".into(),
-                },
+                SessionCause::IdleCannotCarry(_) => {
+                    let detail = self.reason.idle_detail().unwrap_or_default();
+                    match known_detail_reason(detail) {
+                        Some(summary) => format!(
+                            "{summary} You can close or park this idle conversation to continue updating."
+                        ),
+                        None => "Its idle conversation could not be prepared for this update. You can close or park it to continue updating.".into(),
+                    }
+                }
+                SessionCause::Detail(detail) => known_detail_reason(detail)
+                    .unwrap_or_else(|| generic_blocked_reason(self.kind))
+                    .into(),
+                _ => generic_blocked_reason(self.kind).into(),
             },
         };
         if warns_about_agent_run
@@ -672,6 +719,64 @@ impl DaemonImpact {
                 .any(|session| session.disposition == Disposition::Blocked)
     }
 
+    /// Idle, non-live conversations that block checkpointing as-is and can be
+    /// parked explicitly without stopping live terminals or active turns.
+    pub fn parkable_idle_sessions(&self) -> Vec<&SessionImpact> {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_parkable_idle())
+            .collect()
+    }
+
+    /// Whether every blocker in this daemon impact is an idle, non-live
+    /// conversation that can be parked explicitly from the update review
+    /// without interrupting active turns or stopping live terminals.
+    pub fn parkable_idle_only(&self) -> bool {
+        self.blockers.is_empty()
+            && self
+                .sessions
+                .iter()
+                .any(|session| session.disposition == Disposition::Blocked)
+            && !self
+                .sessions
+                .iter()
+                .any(|session| session.disposition == Disposition::Interrupted)
+            && self.sessions.iter().all(|session| {
+                session.disposition != Disposition::Blocked || session.is_parkable_idle()
+            })
+    }
+
+    /// Exact digest binding explicit "park idle sessions" consent to this
+    /// source daemon and the exact set of parkable idle conversations.
+    pub fn parkable_idle_digest(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        if !self.parkable_idle_only() {
+            return None;
+        }
+        let mut sessions: Vec<_> = self
+            .parkable_idle_sessions()
+            .into_iter()
+            .map(|session| (session.id, session.identity.as_str()))
+            .collect();
+        sessions.sort_by_key(|(id, _)| *id);
+        let bytes = serde_json::to_vec(&(&self.capability.proof, &sessions)).ok()?;
+        Some(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    /// Action label when the only blockers are idle conversations that can be
+    /// parked explicitly to proceed with the update.
+    pub fn park_idle_action_label(&self) -> Option<String> {
+        if !self.parkable_idle_only() {
+            return None;
+        }
+        match self.parkable_idle_sessions().len() {
+            0 => None,
+            1 => Some("Update anyway (park 1 idle session)".into()),
+            count => Some(format!("Update anyway (park {count} idle sessions)")),
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.blockers.is_empty()
             && self.sessions.iter().all(|session| {
@@ -799,7 +904,35 @@ impl DaemonImpact {
             || current.len() != observed.sessions.len()
             || previous.keys().any(|key| !current.contains_key(key))
         {
-            return Some("its conversations and terminals are no longer those reviewed".into());
+            let added: Vec<&str> = observed
+                .sessions
+                .iter()
+                .filter(|session| !previous.contains_key(&(session.id, session.kind)))
+                .map(|session| session.title.as_str())
+                .take(3)
+                .collect();
+            let removed: Vec<&str> = self
+                .sessions
+                .iter()
+                .filter(|session| !current.contains_key(&(session.id, session.kind)))
+                .map(|session| session.title.as_str())
+                .take(3)
+                .collect();
+            let mut detail = Vec::new();
+            if !added.is_empty() {
+                detail.push(format!("added: {}", added.join(", ")));
+            }
+            if !removed.is_empty() {
+                detail.push(format!("removed: {}", removed.join(", ")));
+            }
+            return Some(if detail.is_empty() {
+                "its conversations and terminals are no longer those reviewed".into()
+            } else {
+                format!(
+                    "its conversations and terminals are no longer those reviewed ({})",
+                    detail.join("; ")
+                )
+            });
         }
         previous
             .iter()
@@ -1081,6 +1214,60 @@ pub(crate) fn its_background_tasks(tasks: usize) -> String {
     }
 }
 
+fn generic_blocked_reason(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Terminal => {
+            "Its terminal could not be prepared for this update. Let its work finish, then try again; close the terminal if the problem continues."
+        }
+        SessionKind::NativeChat => {
+            "Its conversation could not be prepared for this update. Let its work finish, then try again; close the conversation if the problem continues."
+        }
+    }
+}
+
+/// Map known source-daemon blocker details into concise, safe user-facing
+/// explanations. Unknown free-form diagnostics return `None` so transport
+/// errors, paths, or internal identifiers never leak into reviews or refusals.
+fn known_detail_reason(detail: &str) -> Option<&'static str> {
+    let normalized: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("still active and has not recorded a resume id") {
+        return Some("Its conversation is still active and has not recorded a resume ID yet.");
+    }
+    if lower.contains("no exact resumable provider identity")
+        || lower.contains("no exact resumable conversation")
+    {
+        return Some("Its conversation has no recorded resume ID yet.");
+    }
+    if lower.contains("execution environment cannot survive daemon upgrade") {
+        return Some("Its account or environment settings cannot be carried across this update.");
+    }
+    if lower.contains("continuity evidence is inconsistent")
+        || lower.contains("confirmed identity is inconsistent")
+        || lower.contains("source recipe is inconsistent")
+        || lower.contains("terminal ownership is inconsistent")
+    {
+        return Some("Its saved session state is out of sync with the running provider.");
+    }
+    if lower.contains("paired codex terminal ownership changed")
+        || lower.contains("paired codex chat has no confirmed source process")
+        || lower.contains("exact paired terminal owner changed")
+    {
+        return Some("Its paired terminal state could not be confirmed.");
+    }
+    if lower.contains("cannot preserve its live process through this update") {
+        return Some("Its running processes cannot be preserved through this update.");
+    }
+    if lower.contains("working directory")
+        && (lower.contains("no longer exists")
+            || lower.contains("does not exist")
+            || lower.contains("unavailable"))
+    {
+        return Some("Its working directory is no longer available.");
+    }
+    None
+}
+
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
@@ -1136,6 +1323,10 @@ pub(super) mod tests {
                 SessionCause::DetachedWorkCannotCarry,
             ),
             (
+                "Idle conversation cannot be carried: Account settings changed",
+                SessionCause::idle_cannot_carry("Account settings changed"),
+            ),
+            (
                 "an old diagnostic",
                 SessionCause::Detail("an old diagnostic".into()),
             ),
@@ -1154,6 +1345,146 @@ pub(super) mod tests {
             );
             assert_eq!(serde_json::to_string(&cause).unwrap(), legacy_json);
         }
+    }
+
+    #[test]
+    fn blocked_detail_surfaces_concise_causes_without_leaking_transport_diagnostics() {
+        let mut session = waiting().sessions.remove(0);
+        session.disposition = Disposition::Blocked;
+
+        session.reason = SessionCause::Detail(
+            "Native execution environment cannot survive daemon upgrade without losing selected credentials or account settings.".into(),
+        );
+        assert_eq!(
+            session.review().reason,
+            "Its account or environment settings cannot be carried across this update."
+        );
+
+        session.reason =
+            SessionCause::Detail("Upgrade native continuity evidence is inconsistent".into());
+        assert_eq!(
+            session.review().reason,
+            "Its saved session state is out of sync with the running provider."
+        );
+
+        session.reason =
+            SessionCause::Detail("Upgrade native terminal ownership is inconsistent".into());
+        assert_eq!(
+            session.review().reason,
+            "Its saved session state is out of sync with the running provider."
+        );
+
+        session.reason = SessionCause::Detail("Its working directory no longer exists".into());
+        assert_eq!(
+            session.review().reason,
+            "Its working directory is no longer available."
+        );
+
+        session.reason =
+            SessionCause::idle_cannot_carry("Native chat has no exact resumable provider identity");
+        assert_eq!(
+            session.review().reason,
+            "Its conversation has no recorded resume ID yet. You can close or park this idle conversation to continue updating."
+        );
+
+        // Unknown IdleCannotCarry fallback must use idle-appropriate wording
+        // (never telling the user to "Let its work finish").
+        session.reason = SessionCause::idle_cannot_carry("Source protocol transport failed");
+        let idle_fallback = session.review().reason;
+        assert!(!idle_fallback.contains("transport"), "{idle_fallback}");
+        assert!(
+            !idle_fallback.contains("Let its work finish"),
+            "{idle_fallback}"
+        );
+        assert!(idle_fallback.contains("close or park"), "{idle_fallback}");
+
+        // Unknown free-form diagnostics never reach the review or refusal.
+        for raw in [
+            "socket /run/private/token refused",
+            "Source protocol transport failed",
+            "Cannot join existing Codex daemon",
+        ] {
+            session.reason = SessionCause::Detail(raw.into());
+            let sanitized = session.review().reason;
+            assert_eq!(sanitized, generic_blocked_reason(SessionKind::NativeChat));
+        }
+    }
+
+    #[test]
+    fn parkable_idle_classification_protects_live_work_and_blockers() {
+        let mut daemon = waiting();
+        daemon.sessions[0].disposition = Disposition::Blocked;
+        daemon.sessions[0].reason =
+            SessionCause::idle_cannot_carry("Native chat has no exact resumable provider identity");
+        assert!(daemon.parkable_idle_only());
+        assert_eq!(
+            daemon.park_idle_action_label().as_deref(),
+            Some("Update anyway (park 1 idle session)")
+        );
+        let first_digest = daemon.parkable_idle_digest().expect("digest for 1 idle");
+
+        let mut second = daemon.sessions[0].clone();
+        second.id = TerminalId::new();
+        second.reason =
+            SessionCause::idle_cannot_carry("Upgrade native source recipe is inconsistent");
+        daemon.sessions.push(second);
+        assert!(daemon.parkable_idle_only());
+        assert_eq!(
+            daemon.park_idle_action_label().as_deref(),
+            Some("Update anyway (park 2 idle sessions)")
+        );
+        assert_ne!(
+            daemon.parkable_idle_digest().as_deref(),
+            Some(first_digest.as_str())
+        );
+
+        // Legacy UnrecordedConversation (from v0.2.15) must stay non-parkable
+        // because older daemons emit it even for busy/queued conversations.
+        let mut legacy_unrecorded = daemon.clone();
+        legacy_unrecorded.sessions[0].reason = SessionCause::UnrecordedConversation;
+        assert!(!legacy_unrecorded.sessions[0].is_parkable_idle());
+        assert!(!legacy_unrecorded.parkable_idle_only());
+
+        // Another conversation whose active turn would be interrupted under
+        // Policy::Interrupt must block park-idle-only classification.
+        let mut with_interrupted = daemon.clone();
+        let mut active = waiting().sessions.remove(0);
+        active.id = TerminalId::new();
+        active.disposition = Disposition::Interrupted;
+        with_interrupted.sessions.push(active);
+        assert!(!with_interrupted.parkable_idle_only());
+        assert!(with_interrupted.parkable_idle_digest().is_none());
+
+        // A live blocked terminal, daemon blocker, unsettled provider, or
+        // active detail reason must never be classified as idle-parkable-only.
+        let mut with_blocker = daemon.clone();
+        with_blocker
+            .blockers
+            .push("Wait for starting sessions to finish opening.".into());
+        assert!(!with_blocker.parkable_idle_only());
+        assert!(with_blocker.parkable_idle_digest().is_none());
+
+        let mut with_live_terminal = daemon.clone();
+        let mut terminal = carried_terminal().sessions.remove(0);
+        terminal.disposition = Disposition::Blocked;
+        terminal.reason = SessionCause::TerminalCannotCarry;
+        with_live_terminal.sessions.push(terminal);
+        assert!(!with_live_terminal.parkable_idle_only());
+
+        let mut with_unsettled = daemon.clone();
+        with_unsettled.sessions[0].reason = SessionCause::UnsettledProvider;
+        assert!(!with_unsettled.parkable_idle_only());
+
+        let mut with_active_detail = daemon.clone();
+        with_active_detail.sessions[0].reason =
+            SessionCause::Detail("Its conversation is still active.".into());
+        assert!(!with_active_detail.parkable_idle_only());
+
+        let mut with_subagent = daemon.clone();
+        with_subagent.sessions[0]
+            .interrupted_subagents
+            .push("subagent-1".into());
+        assert!(!with_subagent.parkable_idle_only());
     }
 
     pub(in crate::update) fn waiting() -> DaemonImpact {
@@ -2143,23 +2474,48 @@ impl Preview {
         self.consents(observed, Stage::Confirmed)
     }
 
+    /// What [`Self::covers`] finds no longer covered, including top-level
+    /// stopped outcomes, console capabilities, candidate, daemon presence,
+    /// and per-session changes.
+    pub fn uncovered(&self, observed: &Self) -> Option<String> {
+        self.consent_gap(observed, Stage::Confirmed)
+    }
+
     fn consents(&self, observed: &Self, stage: Stage) -> bool {
-        if !super::source_inspection::SourceInspection::same_outcomes(
-            &self.stopped,
-            &self.stopped_windows,
-            &observed.stopped,
-            &observed.stopped_windows,
-        ) || self.labels.details.console_capabilities
-            != observed.labels.details.console_capabilities
-            || self.candidate != observed.candidate
-            || self.replaces_daemon != observed.replaces_daemon
-            || !match (&self.daemon, &observed.daemon) {
-                (None, None) => true,
-                (Some(previous), Some(current)) => previous.consents(current, stage),
-                _ => false,
+        self.consent_gap(observed, stage).is_none()
+    }
+
+    fn consent_gap(&self, observed: &Self, stage: Stage) -> Option<String> {
+        if let Some(gap) = self.stopped_outcome_gap(observed) {
+            return Some(gap);
+        }
+        if let Some(gap) = self.console_capability_gap(observed) {
+            return Some(gap);
+        }
+        if self.candidate != observed.candidate {
+            return Some(if self.candidate.version != observed.candidate.version {
+                format!(
+                    "the target update build changed from {} to {}",
+                    self.candidate.version, observed.candidate.version
+                )
+            } else {
+                format!("the target update build {} changed", self.candidate.version)
+            });
+        }
+        if self.replaces_daemon != observed.replaces_daemon {
+            return Some("whether the update replaces the terminal service changed".into());
+        }
+        match (&self.daemon, &observed.daemon) {
+            (None, None) => {}
+            (Some(previous), Some(current)) => {
+                if let Some(gap) = previous.consent_gap(current, stage) {
+                    return Some(gap);
+                }
             }
-        {
-            return false;
+            (None, Some(_)) => {
+                return Some("the terminal service became active since review".into());
+            }
+            (Some(_), None) => return Some("the terminal service stopped since review".into()),
         }
 
         let mut settled = self.clone();
@@ -2178,7 +2534,10 @@ impl Preview {
                     .iter()
                     .find(|now| now.id == session.id && now.kind == session.kind)
                 else {
-                    return false;
+                    return Some(format!(
+                        "{} is no longer present in the observed sessions",
+                        session.title
+                    ));
                 };
                 // The daemon comparison above proved these are the same owners
                 // and only permitted activity settlement or shrinking task sets.
@@ -2207,6 +2566,171 @@ impl Preview {
                     .clone_from(&now.interrupted_subagents);
             }
         }
-        super::review::Review::from(&settled) == super::review::Review::from(observed)
+        if super::review::Review::from(&settled) != super::review::Review::from(observed) {
+            if let (Some(previous), Some(current)) = (&settled.daemon, &observed.daemon) {
+                for session in &previous.sessions {
+                    if let Some(now) = current
+                        .sessions
+                        .iter()
+                        .find(|now| now.id == session.id && now.kind == session.kind)
+                        && (session.title != now.title || session.reason != now.reason)
+                    {
+                        return Some(format!(
+                            "{}'s review details changed from \"{}\" to \"{}\"",
+                            now.title, session.reason, now.reason
+                        ));
+                    }
+                }
+            }
+            return Some("the update review details changed".into());
+        }
+        None
+    }
+
+    fn stopped_outcome_gap(&self, observed: &Self) -> Option<String> {
+        if super::source_inspection::SourceInspection::same_outcomes(
+            &self.stopped,
+            &self.stopped_windows,
+            &observed.stopped,
+            &observed.stopped_windows,
+        ) {
+            return None;
+        }
+        let mut previous_panes = BTreeMap::new();
+        for pane in &self.stopped {
+            if previous_panes
+                .insert((pane.pane, pane.kind), pane)
+                .is_some()
+            {
+                return Some(format!(
+                    "stopped pane \"{}\" was reported more than once in review",
+                    pane.label
+                ));
+            }
+        }
+        let mut current_panes = BTreeMap::new();
+        for pane in &observed.stopped {
+            if current_panes.insert((pane.pane, pane.kind), pane).is_some() {
+                return Some(format!(
+                    "stopped pane \"{}\" was reported more than once",
+                    pane.label
+                ));
+            }
+        }
+        for (key, pane) in &current_panes {
+            match previous_panes.get(key) {
+                None => {
+                    return Some(format!(
+                        "pane \"{}\" would now be stopped: {}",
+                        pane.label, pane.reason
+                    ));
+                }
+                Some(previous) if previous.reason != pane.reason => {
+                    return Some(format!(
+                        "stopped outcome for pane \"{}\" changed from \"{}\" to \"{}\"",
+                        pane.label, previous.reason, pane.reason
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, pane) in &previous_panes {
+            if !current_panes.contains_key(key) {
+                return Some(format!(
+                    "pane \"{}\" is no longer listed as stopped",
+                    pane.label
+                ));
+            }
+        }
+        let mut previous_windows = BTreeMap::new();
+        for window in &self.stopped_windows {
+            if previous_windows.insert(window.window, window).is_some() {
+                return Some(format!(
+                    "stopped window {} was reported more than once in review",
+                    window.window
+                ));
+            }
+        }
+        let mut current_windows = BTreeMap::new();
+        for window in &observed.stopped_windows {
+            if current_windows.insert(window.window, window).is_some() {
+                return Some(format!(
+                    "stopped window {} was reported more than once",
+                    window.window
+                ));
+            }
+        }
+        for (key, window) in &current_windows {
+            match previous_windows.get(key) {
+                None => {
+                    return Some(format!(
+                        "window {} would now be stopped: {}",
+                        window.window, window.reason
+                    ));
+                }
+                Some(previous) if previous.reason != window.reason => {
+                    return Some(format!(
+                        "stopped outcome for window {} changed from \"{}\" to \"{}\"",
+                        window.window, previous.reason, window.reason
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, window) in &previous_windows {
+            if !current_windows.contains_key(key) {
+                return Some(format!(
+                    "window {} is no longer listed as stopped",
+                    window.window
+                ));
+            }
+        }
+        Some("the stopped panes or windows changed".into())
+    }
+
+    fn console_capability_gap(&self, observed: &Self) -> Option<String> {
+        let previous = &self.labels.details.console_capabilities;
+        let current = &observed.labels.details.console_capabilities;
+        if previous == current {
+            return None;
+        }
+        let label_for = |id: &TerminalId| {
+            observed
+                .labels
+                .names
+                .get(id)
+                .or_else(|| self.labels.names.get(id))
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        };
+        for (id, now) in current {
+            match previous.get(id) {
+                None => {
+                    return Some(format!(
+                        "console capability for {} appeared ({:?})",
+                        label_for(id),
+                        now.capability
+                    ));
+                }
+                Some(prev) if prev != now => {
+                    return Some(format!(
+                        "console capability for {} changed from {:?} to {:?}",
+                        label_for(id),
+                        prev.capability,
+                        now.capability
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for id in previous.keys() {
+            if !current.contains_key(id) {
+                return Some(format!(
+                    "console capability for {} is no longer present",
+                    label_for(id)
+                ));
+            }
+        }
+        Some("console capabilities changed".into())
     }
 }

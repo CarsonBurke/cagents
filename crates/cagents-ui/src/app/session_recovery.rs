@@ -80,10 +80,10 @@ impl std::fmt::Debug for OpenIntent {
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    Open(OpenIntent),
+    Open(Box<OpenIntent>),
     Prepared {
         generation: u64,
-        result: Result<Review, String>,
+        result: Result<Box<Review>, String>,
     },
     Cancel,
     Confirm,
@@ -139,7 +139,7 @@ impl Cagents {
                 .name("Review recovery of the refused terminal from its closed pane")
                 .on_press_maybe(
                     (!self.modal_is_open())
-                        .then_some(Message::SessionRecovery(Action::Open(intent))),
+                        .then_some(Message::SessionRecovery(Action::Open(Box::new(intent)))),
                 ),
         ))
     }
@@ -198,7 +198,10 @@ impl Cagents {
                         .await
                         .map_err(|error| error.to_string())
                         .and_then(|result| result);
-                        Message::SessionRecovery(Action::Prepared { generation, result })
+                        Message::SessionRecovery(Action::Prepared {
+                            generation,
+                            result: result.map(Box::new),
+                        })
                     }),
                 ])
             }
@@ -209,7 +212,7 @@ impl Cagents {
                 self.session_recovery.preparing = false;
                 match result {
                     Ok(review) if self.session_recovery_review_is_current(&review) => {
-                        self.session_recovery.review = Some(review)
+                        self.session_recovery.review = Some(*review)
                     }
                     Ok(_) => {
                         self.session_recovery.error = Some(
@@ -270,7 +273,7 @@ impl Cagents {
                     Ok(()) => self.close_session_recovery(),
                     Err(error) => {
                         // An Enter held on Recover does not cancel what failed.
-                        self.held_key.forget();
+                        self.input_focus.held_key.forget();
                         self.session_recovery.error = Some(error);
                         self.session_recovery.focus = 0;
                         recovery_focus(0)
@@ -347,7 +350,7 @@ impl Cagents {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
-            && self.held_key.admits(
+            && self.input_focus.held_key.admits(
                 event,
                 held_key::Surface::SessionRecovery(self.session_recovery.generation),
             )
@@ -375,9 +378,19 @@ impl Cagents {
             ),
         ];
         if let Some(review) = &state.review {
+            let source_title = self
+                .card_state(review.recovery.alias)
+                .map(|card| self.card_display_title(card))
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&review.source_title);
+            let target_title = self
+                .card_state(review.recovery.canonical)
+                .map(|card| self.card_display_title(card))
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&review.target_title);
             rows.push(notice_detail(format!(
                 "Closed pane: “{}”\nLive pane: “{}”",
-                review.source_title, review.target_title
+                source_title, target_title
             )));
             rows.push(notice_detail("Only this exact closed owner's terminal will move to the live pane. Recovery does not start, stop, or replace the terminal. If either pane's identity or saved state changed, storage refuses the transfer."));
         }
@@ -488,10 +501,10 @@ mod tests {
         let CardKind::Terminal(terminal) = &app.card_state(card).unwrap().kind else {
             panic!("recovery fixture must hold a terminal");
         };
-        Action::Open(OpenIntent {
+        Action::Open(Box::new(OpenIntent {
             card,
             terminal: terminal.clone(),
-        })
+        }))
     }
 
     /// A long storage error scrolls; Cancel and Recover stay in reach at the

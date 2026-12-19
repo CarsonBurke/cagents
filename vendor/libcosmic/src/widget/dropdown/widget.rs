@@ -358,6 +358,12 @@ where
                 tree.state.downcast_mut::<State>(),
             );
         }
+        // An open menu offers its state, so an operation can close it
+        // through `operation::Dropdown`.
+        let state = tree.state.downcast_mut::<State>();
+        if state.is_open.load(Ordering::SeqCst) && !state.close_operation {
+            operation.custom(self.id.as_ref(), layout.bounds(), state);
+        }
     }
 
     fn id(&self) -> Option<Id> {
@@ -507,6 +513,11 @@ impl iced_core::widget::operation::Focusable for State {
 impl super::operation::Dropdown for State {
     fn close(&mut self) {
         self.close_operation = true;
+        // As losing focus does: a retained menu stops answering keys now,
+        // not at the dropdown's next update.
+        if self.is_open.load(Ordering::SeqCst) {
+            self.source_epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn open(&mut self) {

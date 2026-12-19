@@ -400,13 +400,9 @@ fn long_ascii_wrap_keeps_a_single_span_without_reserving_one_per_byte() {
 
     let lines = layout(&shaped, 180.0, Wrap::WordOrGlyph, Ellipsize::None);
     assert!(lines.len() > 100);
-    let glyphs = lines.iter().flat_map(|line| &line.glyphs);
+    let mut glyphs = lines.iter().flat_map(|line| &line.glyphs);
     assert_eq!(
-        glyphs
-            .filter(|glyph| glyph.start != glyph.end)
-            .last()
-            .unwrap()
-            .end,
+        glyphs.rfind(|glyph| glyph.start != glyph.end).unwrap().end,
         text.len(),
         "wrapping preserves the final source byte"
     );

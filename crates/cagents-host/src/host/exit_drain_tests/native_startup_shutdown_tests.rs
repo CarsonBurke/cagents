@@ -498,7 +498,7 @@ fn ordinary_exit_reaps_a_private_startup_without_an_execution_registry() {
     };
     let paths = RuntimePaths::discover().unwrap();
     let (host, completion, running) = run_host();
-    host.lock().unwrap().execution_registry = None;
+    host.services().set_execution_registry(None);
     let project = root.join("project");
     let mut source = provider_chat::fresh_session(
         Provider::Claude,
@@ -705,7 +705,7 @@ fn committed_startup_shutdown(cut: StartupCut) {
         ));
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .is_read_only_history()
         );
     }

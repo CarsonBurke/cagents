@@ -38,7 +38,6 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
-mod permission_review;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;
@@ -60,6 +59,7 @@ mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
 mod user_fixture;
+mod wake;
 mod work;
 mod workspace;
 mod worktree_removal;
@@ -394,7 +394,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
                 let chats = chat::chat_list_inventory(&state);
                 if chats.iter().any(|session| {
                     state.chats.get(&session.id).is_none_or(|record| {
-                        record.handle.is_completed() || !record.handle.owns_work()
+                        record.handle().is_completed() || !record.handle().owns_work()
                     })
                 }) {
                     return Err("An original conversation has not finished resuming".into());
@@ -436,7 +436,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
         state.retain_startup_recovery(detail.clone());
         tracing::error!(%detail, "restored startup owners were kept");
     }
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     state.recheck_history_readers();
     #[cfg(target_os = "linux")]
     {
@@ -531,7 +531,7 @@ fn activate_parked_terminals(
         state
             .chats
             .get(&session.id)
-            .is_none_or(|record| record.handle.is_completed() || !record.handle.owns_work())
+            .is_none_or(|record| record.handle().is_completed() || !record.handle().owns_work())
     }) {
         return Err("An original retained conversation is not ready".into());
     }
@@ -701,7 +701,7 @@ fn start_runtime_collection(
     let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         if model.is_none() {
-            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
                 model = writer
                     .lock()
@@ -731,11 +731,7 @@ fn start_runtime_collection(
                 .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()))
                 && *allowed
             {
-                let store = host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .upgrade_evidence
-                    .clone();
+                let store = host.upgrade_evidence();
                 if let Some(store) = store
                     && let Err(error) = service::attempt("recovered conversation archive collection", || {
                         store.collect_recovered_archives()
@@ -893,14 +889,12 @@ fn announce_compacted_views(
     sequence: u64,
     effects: &crate::workspace_model::delta::EditEffects,
 ) {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .announce_model_edit(
-            agent_execution::EXECUTION_CLIENT,
-            sequence,
-            &crate::workspace_model::ModelEdit::AgentsChanged,
-            effects,
-        );
+    host.announce_model_edit(
+        agent_execution::EXECUTION_CLIENT,
+        sequence,
+        &crate::workspace_model::ModelEdit::AgentsChanged,
+        effects,
+    );
 }
 
 /// Reserve and configure the serving socket before restore can take ownership
@@ -1208,7 +1202,7 @@ fn adopt_workspace_after_reopen(
     if stopping() {
         return true;
     }
-    let control_gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+    let control_gate = Arc::clone(host.control_gate());
     let Some(admission) = control_gate.try_shared() else {
         return false;
     };
@@ -1296,12 +1290,12 @@ fn initialize_serving_host(
     let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
+    host.services().set_chat_deliveries(chat_deliveries);
+    host.services().set_prompt_cache(prompt_cache);
+    host.set_codex_listeners(codex_listeners);
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.codex_listeners = codex_listeners;
         state.native_chat_capacity = native_chat_capacity;
-        state.chat_deliveries = chat_deliveries;
-        state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
         state.recovery_socket = Some(paths.socket.clone());
     }
@@ -1338,9 +1332,8 @@ fn initialize_serving_host(
         }
     };
     if let Some(broker) = &notification_broker {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.notifications = Some(broker.handle());
-        state.mobile_relay = broker.mobile_relay();
+        host.services().set_mobile_relay(broker.mobile_relay());
+        host.services().set_notifications(Some(broker.handle()));
     }
     collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
@@ -1494,14 +1487,19 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             || paths.directory.clone(),
             |dirs| dirs.data_dir().to_path_buf(),
         );
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state.device_id = Some(crate::device::load_or_create_id(&receipt_root)?);
+        state
+            .device_id
+            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
     }
-    state.exited_queue_archive = Arc::new(chat::queue_transfer::Archive::new(
-        &paths.directory,
-        state.proof().boot_id.clone(),
-    ));
+    state
+        .exited_queue_archive
+        .replace(Arc::new(chat::queue_transfer::Archive::new(
+            &paths.directory,
+            state.proof().boot_id.clone(),
+        )));
     #[cfg(not(target_os = "linux"))]
     let managed_candidate = false;
     #[cfg(target_os = "linux")]
@@ -1512,7 +1510,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         receipt_root.join("chat-close-receipts"),
         Arc::clone(&state.control_gate),
     );
-    state.background_chat_closes = Some(close_journal);
+    state
+        .services
+        .set_background_chat_closes(Some(close_journal));
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     #[cfg(target_os = "macos")]
     let mut local_publication = standby
@@ -1540,9 +1540,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             &parked.checkpoint,
         )
         .map_err(io::Error::other)?;
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         Some(parked)
     } else {
         None
@@ -1569,9 +1567,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .ok_or_else(|| {
                 io::Error::other("The selected checkpoint lost its exact terminal roster")
             })?;
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         parked_installed = Some(parked);
     }
     #[cfg(target_os = "macos")]
@@ -1711,7 +1707,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .terminals
                     .values()
                     .any(|record| !record.handle.is_completed())
-                    || state.chats.values().any(|record| record.handle.owns_work())
+                    || state
+                        .chats
+                        .values()
+                        .any(|record| record.handle().owns_work())
                 {
                     // Keep the real listener, lease and original owners. A
                     // failed restore is not permission to destroy accepted
@@ -1758,7 +1757,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 tracing::error!(%detail, "retained original terminal custody and checkpoint");
             }
             state.end_parked_update();
-            state.publishing_startup = false;
+            state.set_publishing_startup(false);
         }
         if confirmed {
             update_recovery::publish_archived_proof(&host);
@@ -1778,9 +1777,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let returning = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut pending_publication = if local_publication.is_some() || returning {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         Some(StartupPublication {
             publication: local_publication,
             _admission: admission,
@@ -1814,7 +1811,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "Codex listeners in the temporary directory will not be kept fresh");
     }
     let tally_host = Arc::downgrade(&host);
-    let tally_updates = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).tally_updates);
+    let tally_updates = Arc::clone(host.tally_updates());
     let _tray = crate::tray::start(tally_updates, move || {
         let host = tally_host.upgrade()?;
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1878,20 +1875,20 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     if !recovery_only {
         match candidates::Handle::open() {
-            Ok(candidates) => {
-                host.lock().unwrap_or_else(|p| p.into_inner()).candidates = Some(candidates)
-            }
+            Ok(candidates) => host.services().set_candidates(Some(candidates)),
             Err(error) => tracing::warn!(%error, "candidates are unavailable"),
         }
     }
     if !recovery_only && !workspace_reopening(&host) {
         candidates::repair_pending_feedback(&host);
     }
-    let mut permission_reviewer = if recovery_only || workspace_reopening(&host) {
+    let mut prompt_answering = if recovery_only || workspace_reopening(&host) {
         None
     } else {
-        permission_review::start(&host)
-            .inspect_err(|error| tracing::warn!(%error, "the Permission reviewer is unavailable"))
+        automations::prompts::start(&host)
+            .inspect_err(
+                |error| tracing::warn!(%error, "answering permission prompts is unavailable"),
+            )
             .ok()
     };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
@@ -1908,7 +1905,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         match work::Service::start(&host) {
             Ok(service) => {
-                host.lock().unwrap_or_else(|p| p.into_inner()).work = Some(service.handle());
+                host.services().set_work(Some(service.handle()));
                 Some(service)
             }
             Err(error) => {
@@ -2010,12 +2007,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
-    crate::update::settle_as_successor(
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .clone(),
-    );
+    crate::update::settle_as_successor(host.proof().clone());
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish_restored_selection(&host, &mut pending_publication);
@@ -2034,7 +2026,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     let mut chats = chat::chat_list_inventory(&state);
                     chats.retain(|session| {
                         state.chats.get(&session.id).is_some_and(|record| {
-                            record.handle.owns_work() && !record.handle.is_completed()
+                            record.handle().owns_work() && !record.handle().is_completed()
                         })
                     });
                     crate::update::CutoverLiveInventory {
@@ -2059,10 +2051,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let progress_epoch = ordinary_exit_drain
             .as_ref()
             .map(|drain| drain.progress_epoch());
-        let exit_requested = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_shutting_down();
+        let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
         }
@@ -2082,9 +2071,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "scheduled automations are unavailable"),
                     )
                     .ok();
-                permission_reviewer = permission_review::start(&host)
+                prompt_answering = automations::prompts::start(&host)
                     .inspect_err(
-                        |error| tracing::warn!(%error, "the Permission reviewer is unavailable"),
+                        |error| tracing::warn!(%error, "answering permission prompts is unavailable"),
                     )
                     .ok();
                 schedule_service = schedules::start(&host)
@@ -2176,11 +2165,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     #[cfg(target_os = "linux")]
                     drop(workspace_retry.take());
                     drop(stall_watch.take());
+                    // Before the broker, which starts its runs.
+                    drop(prompt_answering.take());
                     drop(automation_broker.take());
-                    drop(permission_reviewer.take());
                     drop(schedule_service.take());
                     drop(courier.take());
-                    host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+                    host.services().set_work(None);
                     drop(work_board.take());
                     tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
                         "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
@@ -2199,12 +2189,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .into_iter()
             .chain(cleanup_retries.retry_at)
             .min();
-        if !exit_requested
-            && host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_shutting_down()
-        {
+        if !exit_requested && host.is_shutting_down() {
             #[cfg(all(test, target_os = "linux"))]
             exit_drain_tests::lifecycle_retention_tests::observe_lifecycle_idle_shutdown();
             // A newly requested idle exit must try the writer before waiting
@@ -2285,6 +2270,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");
+    for stats in host.lock_contention_snapshot() {
+        if stats.contended_acquisitions > 0 {
+            tracing::info!(
+                lock = stats.name,
+                acquisitions = stats.acquisitions,
+                contended = stats.contended_acquisitions,
+                total_wait_ms = stats.total_wait_us / 1_000,
+                max_wait_ms = stats.max_wait_us / 1_000,
+                "daemon lock contention summary"
+            );
+        }
+    }
     if ordinary_exit_drain.is_some() {
         // Already fenced atomically with the final startup/core absence check.
         // Late accepted threads receive an already-closed queue, while the
@@ -2295,11 +2292,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         // The committed-successor path keeps its existing intentional transfer
         // behavior and never seals absence or closes reaper admission.
         drop(stall_watch);
+        drop(prompt_answering);
         drop(automation_broker);
-        drop(permission_reviewer);
         drop(schedule_service);
         drop(courier);
-        host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+        host.services().set_work(None);
         drop(work_board);
         finish_shutdown_owners(&host, &mut runtime_error, true);
     }
@@ -2452,12 +2449,7 @@ fn finish_shutdown_owners(
         }
     }
     if !close_deliveries {
-        let archive = Arc::clone(
-            &host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .exited_queue_archive,
-        );
+        let archive = host.exited_queue_archive();
         if let Err(error) = archive.preserve_on_exit() {
             *runtime_error = Some(io::Error::other(format!(
                 "could not preserve queued chat input before shutdown: {error}"
@@ -2508,9 +2500,9 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                 .values()
                 .map(|record| {
                     (
-                        record.session.clone(),
-                        record.handle.clone(),
-                        record.execution_instance,
+                        record.session(),
+                        record.handle(),
+                        record.execution_instance(),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -2561,8 +2553,8 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                     if state
                         .chats
                         .get(&session.id)
-                        .is_some_and(|record| record.handle.same_attachment(&chat))
-                        && let Some(notifications) = &state.notifications
+                        .is_some_and(|record| record.handle().same_attachment(&chat))
+                        && let Some(notifications) = state.services.notifications()
                     {
                         notifications.clear_session_waiting(session.id);
                     }

@@ -250,7 +250,14 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(scenario.latest["itemsView"], "full")
             self.assertEqual([item["kind"] for item in scenario.latest["items"]
                               if item["type"] == "subAgentActivity"],
-                             ["started", "started", "completed", "completed"])
+                             ["started", "started", "completed", "completed", "interacted", "completed"])
+            # Arendt answered a follow-up in a second turn; its history pages
+            # both, newest first, so each report finds its answer.
+            pages = scenario.request({"id": 4, "method": "thread/turns/list", "params": {
+                "threadId": children[0], "sortDirection": "desc"}}, str(home))[0]["result"]["data"]
+            self.assertEqual([turn["items"][0]["text"] for turn in pages],
+                             [PEER["V2_FOLLOWUP_REPORT"], PEER["V2_CHILDREN"][0][2]])
+            self.assertTrue(all(turn["status"] == "completed" for turn in pages))
             for child in children:
                 read = scenario.request({"id": 3, "method": "thread/resume", "params": {
                     "threadId": child}}, str(home))[0]["result"]
@@ -363,6 +370,42 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "tokenUsage": usage,
             })
 
+    def test_a_running_script_reports_its_work_then_holds_its_live_items(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            done = {"id": "find", "type": "commandExecution", "command": "rg race", "status": "completed"}
+            live = {"id": "suite", "type": "commandExecution", "command": "cargo test"}
+            plan = [{"step": "Write the test", "status": "completed"},
+                    {"step": "Run the suite", "status": "in_progress"}]
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Race", "answer": "Done.", "items": [done],
+                "running": {"seconds": 900, "plan": plan, "items": [live]},
+            }))
+            _, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            pause = next(index for index, event in enumerate(events) if "_sleep" in event)
+            self.assertEqual(events[pause], {"_sleep": 900})
+            before = [(event["method"], event["params"].get("item", {}).get("id"))
+                      for event in events[:pause]]
+            self.assertEqual(before, [("turn/started", None), ("item/completed", "find"),
+                                      ("turn/plan/updated", None), ("item/started", "suite")])
+            self.assertEqual(events[pause - 1]["params"]["item"]["status"], "inProgress")
+            self.assertEqual(events[pause - 2]["params"]["plan"]["plan"], plan)
+            finished = events[-1]["params"]["turn"]
+            self.assertEqual((finished["status"], [item["id"] for item in finished["items"]]),
+                             ("completed", ["find", "suite", "answer"]))
+
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Race", "answer": "Done.", "items": [],
+                "running": {"seconds": 7200, "items": [live]},
+            }))
+            with self.assertRaisesRegex(ValueError, "seconds"):
+                scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": scenario.thread}}, home)
+
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
@@ -443,6 +486,99 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(sorted(kept), sorted(
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
+
+    def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            Path(home, "fixture-thread-history").touch()
+            played = PEER["Scenario"]()
+            played.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                           str(home))
+            answers = ["First answer.", "Second answer."]
+            for number, answer in enumerate(answers, 2):
+                Path(home, "fixture-turn.json").write_text(json.dumps(
+                    {"name": "History", "items": [], "answer": answer}))
+                for reply in played.request({"id": number, "method": "turn/start", "params": {
+                        "threadId": played.thread}}, str(home)):
+                    if "_sleep" not in reply:
+                        played.observe(reply)
+                self.assertEqual(played.latest["status"], "completed")
+
+            def said(turns):
+                return [item["text"] for turn in turns for item in turn["items"]
+                        if item["type"] == "agentMessage"]
+
+            resume = {"id": 9, "method": "thread/resume", "params": {"threadId": played.thread}}
+            later = PEER["Scenario"]()
+            [resumed] = later.request(resume, str(home))
+            # Newest first, as Codex pages a resumed thread.
+            self.assertEqual(said(resumed["result"]["initialTurnsPage"]["data"]),
+                             list(reversed(answers)))
+            [listed] = later.request({"id": 10, "method": "thread/turns/list", "params": {
+                "threadId": played.thread}}, str(home))
+            self.assertEqual(said(listed["result"]["data"]), list(reversed(answers)))
+            # Without it, only the last turn comes back, as before, and a
+            # thread keeps no earlier turns.
+            Path(home, "fixture-thread-history").unlink()
+            [last] = PEER["Scenario"]().request(resume, str(home))
+            self.assertEqual(said(last["result"]["initialTurnsPage"]["data"]), answers[1:])
+            Path(home, "fixture-turn.json").write_text(json.dumps(
+                {"name": "History", "items": [], "answer": "Third answer."}))
+            for reply in played.request({"id": 11, "method": "turn/start", "params": {
+                    "threadId": played.thread}}, str(home)):
+                if "_sleep" not in reply:
+                    played.observe(reply)
+            self.assertEqual(len(played.earlier), 1, "only turns kept while it asked")
+
+    def test_a_finished_turn_is_appended_to_the_rollout_with_its_edits(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            Path(home, "fixture-turn-pause").write_text("0\n")
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Edits", "answer": "Done.", "items": [
+                    {"id": "edit", "type": "fileChange", "status": "completed", "changes": [
+                        {"path": "src/lib.rs", "kind": {"type": "update", "move_path": None},
+                         "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "fix.patch", "kind": {"type": "add"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "src/a.rs", "kind": {"type": "update", "move_path": "src/b.rs"},
+                         "diff": "@@ -2 +2 @@\n-c\n+d\n"}]}]}))
+            scenario = PEER["Scenario"]()
+            scenario.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                             str(home))
+            for reply in scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": scenario.thread,
+                    "input": [{"type": "text", "text": "Fix it"}]}}, str(home)):
+                if "_sleep" not in reply:
+                    scenario.observe(reply)
+            self.assertEqual(scenario.latest["status"], "completed")
+            [written] = home.glob(f"sessions/*/*/*/rollout-*-{scenario.thread}.jsonl")
+            records = [json.loads(line) for line in written.read_text().splitlines()]
+            kinds = [(record["type"], record["payload"].get("type")) for record in records]
+            self.assertEqual(kinds[0], ("session_meta", None))
+            self.assertEqual(kinds[1:3], [("event_msg", "task_started"), ("response_item", "message")])
+            self.assertEqual(records[2]["payload"]["content"][0]["text"], "Fix it")
+            self.assertEqual(kinds[-1], ("event_msg", "task_complete"))
+            call = kinds.index(("response_item", "custom_tool_call"))
+            self.assertEqual(records[call]["payload"]["name"], "apply_patch")
+            self.assertEqual(kinds[call + 1], ("event_msg", "item_completed"))
+            item = records[call + 1]["payload"]["item"]
+            self.assertEqual((item["type"], item["id"]), ("FileChange", records[call]["payload"]["call_id"]))
+            self.assertEqual(item["changes"], {
+                f"{directory}/src/lib.rs": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-a\n+b\n",
+                                            "move_path": None},
+                f"{directory}/fix.patch": {"type": "add", "content": "@@ -1 +1 @@\n-a\n+b\n"},
+                f"{directory}/src/a.rs": {"type": "update", "unified_diff": "@@ -2 +2 @@\n-c\n+d\n",
+                                          "move_path": f"{directory}/src/b.rs"},
+            })
+            self.assertIn(("response_item", "message"), kinds[call + 2:])
 
     def test_rollout_and_sidecar_refuse_a_redirected_file(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

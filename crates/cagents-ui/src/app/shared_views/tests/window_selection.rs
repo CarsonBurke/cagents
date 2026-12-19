@@ -84,7 +84,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
         &app.settings.keyboard_shortcuts,
         app.focused_pane(),
         false,
-        &app.input_trace,
+        &app.input_focus.input_trace,
         WIDTH,
         app.workspace_scroll_id.clone(),
         |context| app.workspace_card_view(context.id, context.focused, false),
@@ -93,7 +93,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
             viewport: move |event| Message::Viewport { generation, event },
             reads_on_scroll: |_| false,
             rests_on: None,
-            withheld: &[],
+            withheld: workspace_widget::ShortcutSet::EMPTY,
         },
     )
 }

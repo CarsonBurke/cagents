@@ -331,7 +331,7 @@ fn inline_box_lays_out_exactly_its_width_in_its_first_glyph() {
     let after = glyphs.iter().find(|glyph| glyph.1 == 2).unwrap();
     assert!((after.3 - (first.3 + 60.0)).abs() < 0.01);
     // The text before it is where it is without the box.
-    let before = glyphs.iter().filter(|glyph| glyph.1 == 0).last().unwrap();
+    let before = glyphs.iter().rfind(|glyph| glyph.1 == 0).unwrap();
     assert!((before.3 + before.4 - first.3).abs() < 0.01);
 }
 

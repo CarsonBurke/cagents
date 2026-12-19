@@ -228,6 +228,8 @@ impl Registry {
     ) -> Result<bool, String> {
         // Coordinate with the execution registry's separate SQLite connection,
         // not just this workspace writer's mutex. Capacity is already reserved.
+        // `live` locks the host inside the write transaction.
+        let _turn = self.take_write_turn();
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -998,6 +1000,7 @@ mod tests {
                     id: card,
                     title: "Idle pane".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.5,
                     kind: CardKind::Chat(source.clone()),
@@ -1105,6 +1108,7 @@ mod tests {
                     id: card,
                     title: "Starting chat".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.0,
                     kind: CardKind::Chat(source.clone()),

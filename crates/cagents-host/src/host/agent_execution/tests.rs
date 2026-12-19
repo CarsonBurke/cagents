@@ -6,10 +6,12 @@ mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
 mod pane_move;
+mod pane_names;
+mod person_shell;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
 mod retained_automation;
-pub(in crate::host) use retained_automation::isolated_retained;
+pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod transcript;
 mod working_directory;
 
@@ -491,21 +493,21 @@ fn owning_close_retires_a_restored_chat_without_a_ui_subscriber() {
         let record = state.chats.get_mut(&id).unwrap();
         // Startup restoration has no UI attachment. In particular, execution
         // ownership is not represented by a synthetic client-zero subscriber.
-        record.subscribers.clear();
+        record.stream().subscribers.clear();
         let confirmed = record
-            .handle
+            .handle()
             .confirmed_session_id()
             .expect("settled provider UUID");
-        record.session.launch.session_id = Some(confirmed);
+        record.set_launch_session_id(Some(confirmed));
         assert_ne!(
-            record.session.launch.session_id,
+            record.session().launch.session_id,
             model_source.launch.session_id
         );
         assert!(crate::agent_execution::same_chat_process(
-            &record.session,
+            &record.session(),
             &model_source
         ));
-        record.handle.clone()
+        record.handle()
     };
     let refusal = super::super::chat::process(&host, 0, ClientRequest::ChatClose { chat_id: id })
         .expect_err("unattached UI close unexpectedly succeeded");
@@ -515,7 +517,12 @@ fn owning_close_retires_a_restored_chat_without_a_ui_subscriber() {
     );
     assert!(refusal.message.contains("not attached"), "{refusal:?}");
     assert!(!handle.is_completed());
-    assert!(host.lock().unwrap().chats[&id].subscribers.is_empty());
+    assert!(
+        host.lock().unwrap().chats[&id]
+            .stream()
+            .subscribers
+            .is_empty()
+    );
     assert!(
         !registry(&host)
             .unwrap()
@@ -571,15 +578,16 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
     let (original, handle) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.subscribers.clear();
-        let original = record.session.clone();
-        record
-            .session
-            .launch
-            .recipe
-            .environment
-            .insert("CAGENTS_FIXTURE_CHANGED_OWNER".into(), "different".into());
-        (original, record.handle.clone())
+        record.stream().subscribers.clear();
+        let original = record.session();
+        record.with_session_mut(|session| {
+            session
+                .launch
+                .recipe
+                .environment
+                .insert("CAGENTS_FIXTURE_CHANGED_OWNER".into(), "different".into());
+        });
+        (original, record.handle())
     };
     let error = process(
         &host,
@@ -600,7 +608,12 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
     );
     assert!(host.lock().unwrap().chats.contains_key(&id));
     handle.command(Command::Refresh).unwrap();
-    host.lock().unwrap().chats.get_mut(&id).unwrap().session = original;
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .set_session_for_test(original);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -632,9 +645,10 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
     let (target, real_handle, session, instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let real_handle = std::mem::replace(&mut record.handle, first);
-        let session = record.session.clone();
-        let instance = record.execution_instance;
+        let real_handle = record.handle();
+        record.set_handle_for_test(first);
+        let session = record.session();
+        let instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(
             &state,
             &state.chats[&source.id],
@@ -650,7 +664,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .handle = second.clone();
+        .set_handle_for_test(second.clone());
     let error = super::super::chat::close_captured(&host, target).unwrap_err();
     assert_eq!(
         error.code,
@@ -660,9 +674,9 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
     {
         let state = host.lock().unwrap();
         let record = &state.chats[&source.id];
-        assert_eq!(record.session, session);
-        assert_eq!(record.execution_instance, instance);
-        assert!(record.handle.same_attachment(&second));
+        assert_eq!(record.session(), session);
+        assert_eq!(record.execution_instance(), instance);
+        assert!(record.handle().same_attachment(&second));
     }
     assert!(
         !registry(&host)
@@ -680,7 +694,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .handle = real_handle.clone();
+        .set_handle_for_test(real_handle.clone());
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -770,9 +784,10 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
     let (target, successor, original_source, original_instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let successor = std::mem::replace(&mut record.handle, blocking.clone());
-        let original_source = record.session.clone();
-        let original_instance = record.execution_instance;
+        let successor = record.handle();
+        record.set_handle_for_test(blocking.clone());
+        let original_source = record.session();
+        let original_instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(
             &state,
             &state.chats[&source.id],
@@ -801,8 +816,8 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
-            record.handle = successor.clone();
-            record.execution_instance = replacement_instance;
+            record.set_handle_for_test(successor.clone());
+            record.set_execution_instance_for_test(replacement_instance);
         }
         release.0.take().unwrap().send(()).unwrap();
         let error = worker.join().unwrap().unwrap_err();
@@ -811,9 +826,9 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
     {
         let state = host.lock().unwrap();
         let record = &state.chats[&source.id];
-        assert_eq!(record.session, original_source);
-        assert_eq!(record.execution_instance, replacement_instance);
-        assert!(record.handle.same_attachment(&successor));
+        assert_eq!(record.session(), original_source);
+        assert_eq!(record.execution_instance(), replacement_instance);
+        assert!(record.handle().same_attachment(&successor));
     }
     assert!(
         !registry(&host)
@@ -832,7 +847,7 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = original_instance;
+        .set_execution_instance_for_test(original_instance);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -861,8 +876,8 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         let record = &state.chats[&source.id];
         (
             super::super::chat::CloseTarget::for_execution(&state, record, &source).unwrap(),
-            record.handle.clone(),
-            record.execution_instance,
+            record.handle(),
+            record.execution_instance(),
         )
     };
     // A deterministic generation cutpoint: keep the same ID and attachment so
@@ -872,7 +887,7 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = uuid::Uuid::new_v4();
+        .set_execution_instance_for_test(uuid::Uuid::new_v4());
     let error = super::super::chat::close_captured(&host, target).unwrap_err();
     assert_eq!(
         error.code,
@@ -895,7 +910,7 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = original_instance;
+        .set_execution_instance_for_test(original_instance);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -1117,9 +1132,9 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
         .id();
     let mut state = host.lock().unwrap();
     let record = state.chats.get(&session).unwrap();
-    if record.session.launch.provider == Provider::Claude {
+    if record.session().launch.provider == Provider::Claude {
         let project: String = record
-            .session
+            .session()
             .launch
             .recipe
             .working_directory
@@ -1135,28 +1150,32 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
         std::fs::write(
             directory.join(format!(
                 "{}.jsonl",
-                record.handle.confirmed_session_id().unwrap()
+                record.handle().confirmed_session_id().unwrap()
             )),
             b"",
         )
         .unwrap();
     }
-    let execution = record.handle.execution_environment();
+    let execution = record.handle().execution_environment();
     assert!(
         execution
             .0
             .contains_key(crate::agent_execution::AUTHORITY_ENV)
     );
-    super::super::chat::validate_upgrade_environment(&record.session.launch, false, &record.handle)
-        .expect("daemon-owned authority and CLI PATH must not block recovery");
+    super::super::chat::validate_upgrade_environment(
+        &record.session().launch,
+        false,
+        &record.handle(),
+    )
+    .expect("daemon-owned authority and CLI PATH must not block recovery");
     for name in ["PATH", "ANTHROPIC_API_KEY"] {
-        let mut changed = record.session.launch.clone();
+        let mut changed = record.session().launch.clone();
         changed
             .recipe
             .environment
             .insert(name.into(), "different-selected-value".into());
         assert!(
-            super::super::chat::validate_upgrade_environment(&changed, false, &record.handle)
+            super::super::chat::validate_upgrade_environment(&changed, false, &record.handle())
                 .is_err(),
             "selected {name} must still be compared"
         );
@@ -1164,7 +1183,7 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
     use crate::update::impact::{Disposition, Policy};
     // The provider can finish draining between two reads of its activity, so
     // judge the impact only against activity that held across it.
-    let handle = record.handle.clone();
+    let handle = record.handle();
     let hang_guard = Instant::now() + Duration::from_secs(60);
     let (busy, impacts) = loop {
         let (busy, _) = handle.update_activity();
@@ -1222,7 +1241,7 @@ fn automatic_cleanup_is_exact_run_fenced_and_confirms_provider_retirement() {
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session_id].handle();
     let stale = handle.snapshot(None).unwrap().generation;
     assert_ne!(handle.usage().context_tokens, 424242);
     handle.command(Command::Refresh).unwrap();
@@ -1237,8 +1256,9 @@ fn automatic_cleanup_is_exact_run_fenced_and_confirms_provider_retirement() {
         assert!(Instant::now() < deadline, "fixture refresh did not settle");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        !handle.try_close_if_idle(stale).unwrap(),
+    assert_eq!(
+        handle.try_close_if_idle(stale).unwrap(),
+        crate::chat::runtime::IdleCloseOutcome::Changed,
         "idle metadata drift must defer without stopping the actor"
     );
     assert!(!handle.is_completed());
@@ -1329,7 +1349,7 @@ done
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session_id].handle();
     assert!(
         handle
             .interrupt_run(RunId::new())
@@ -1408,12 +1428,14 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             name: "Slow start fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -1431,6 +1453,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()
@@ -1608,12 +1631,14 @@ fn exercise_automation_takeover(deferred: bool) {
             name: "Interactive takeover fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -1632,6 +1657,7 @@ fn exercise_automation_takeover(deferred: bool) {
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()
@@ -1669,8 +1695,9 @@ fn exercise_automation_takeover(deferred: bool) {
         // The host contract exercises actual lock/reopen and holder adoption.
         // Keep this fixture focused on the adopted agent's deferred policy.
         let mut state = host.lock().unwrap();
-        let instance = state.chats[&session.id].execution_instance;
+        let instance = state.chats[&session.id].execution_instance();
         state.workspace_deferred_native.insert(session.id, instance);
+        state.chat_presentation.set_has_deferred_native(true);
         state.upgrade_chats.insert(
             session.id,
             vec![crate::upgrade::handoff::ChatSource {
@@ -1723,7 +1750,7 @@ fn exercise_automation_takeover(deferred: bool) {
     }
     #[cfg(target_os = "linux")]
     if deferred {
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
         eventually(|| handle.is_idle(), "the interactive turn stayed busy");
         assert!(
             !registry(&host)
@@ -1754,6 +1781,7 @@ fn exercise_automation_takeover(deferred: bool) {
                 },
                 None,
                 true,
+                None,
                 now(),
             )
             .unwrap()
@@ -1900,12 +1928,14 @@ fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations
             name: "Execution lifecycle fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -1926,6 +1956,7 @@ fn claim_fixture(host: &SharedHost, automation: &crate::automations::Automation)
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()
@@ -1947,6 +1978,108 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
             reconciliation => return reconciliation,
         }
     }
+}
+
+/// A reused agent idle past its automation's reuse time is stopped as a
+/// fresh run's is, and the automation's next run starts a new agent.
+#[test]
+fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() {
+    if isolated("a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew")
+        .is_some()
+    {
+        return;
+    }
+    use crate::host::automations::service;
+    let (host, request, _) = fixture();
+    let Destination::New(spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let automation = service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Reuse time fixture".into(),
+            prompt: request.prompt.clone(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: Some(1),
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let run_once = || {
+        let accepted = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        let done = settled(&host, accepted.run.id);
+        release_fixture(&host, &done);
+        done
+    };
+    let first = run_once();
+    let reused = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .automation(automation.id)
+            .unwrap()
+            .reuse_agent
+    };
+    assert_eq!(reused(), Some(first.agent));
+    let expires = first.finished_ms.unwrap() + 60_000;
+
+    let early =
+        service::retire_expired_reuse(&host, &registry(&host).unwrap(), None, expires - 1).unwrap();
+    assert_eq!(early.next, Some(expires));
+    assert!(early.failed.is_empty() && !early.settling);
+    assert_eq!(reused(), Some(first.agent), "not idle long enough yet");
+
+    let late = service::retire_expired_reuse(
+        &host,
+        &registry(&host).unwrap(),
+        Some(automation.id),
+        expires,
+    )
+    .unwrap();
+    assert!(late.failed.is_empty(), "{:?}", late.failed);
+    assert_eq!(late.next, None);
+    assert_eq!(reused(), None);
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert!(
+            registry.agent_process_ended(first.agent).unwrap(),
+            "its provider stopped"
+        );
+        // Its conversation stays for run history, as a fresh run's does.
+        assert!(!registry.agent(first.agent).unwrap().closed);
+    }
+
+    let second = run_once();
+    assert_ne!(second.agent, first.agent, "the next run starts a new agent");
+    assert_eq!(reused(), Some(second.agent));
 }
 
 fn release_fixture(host: &SharedHost, run: &Run) {
@@ -2162,6 +2295,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
             id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
             title: "Legacy ended console".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: crate::model::CardKind::Terminal(terminal),
@@ -2170,7 +2304,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
         (agent, pane, scope)
     };
     let source = agent.session.as_ref().unwrap().id();
-    let handle = host.lock().unwrap().chats[&source].handle.clone();
+    let handle = host.lock().unwrap().chats[&source].handle();
     let authority = store
         .lock()
         .unwrap()
@@ -2204,7 +2338,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source).unwrap();
-        record.session.terminal = Some(Box::new(descriptor.session));
+        record.set_terminal(Some(Box::new(descriptor.session)));
         record.paired_terminal = Some(terminal.clone());
     }
     // Seed the old store's projection only now. A current spawn publishes its
@@ -2299,7 +2433,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
     );
     assert!(
         host.lock().unwrap().chats[&source]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     assert_eq!(store.lock().unwrap().model().unwrap(), before);
@@ -2403,6 +2537,7 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
                 id: pane,
                 title: "Legacy ended console".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Terminal(ended.clone()),
@@ -2411,7 +2546,7 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
             closed: vec![],
         })
         .unwrap();
-    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     if let Err(error) = create_console(&host, &store, agent.id, &session, &handle, false) {
         panic!("opening the console failed: {:?}", error.run_failure());
     }
@@ -2589,6 +2724,7 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
             id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
             title: "Legacy adopted console".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: crate::model::CardKind::Terminal(terminal),
@@ -2636,6 +2772,195 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
     }
     detached.close().unwrap();
     assert!(!owner.root.is_current());
+}
+
+/// A session that started an agent and gives it more work is named as the
+/// sender of that prompt, to the agent and in its conversation, rather than
+/// passed off as the person's. The task it started the agent with, and
+/// what the person's own CLI sends, stay the prompt as written.
+#[test]
+fn an_owning_sessions_follow_up_arrives_as_its_message() {
+    use crate::agent_execution::mailbox::short;
+    if isolated("an_owning_sessions_follow_up_arrives_as_its_message").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let frames = || std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let parent_session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(parent.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(parent_session)
+        .unwrap();
+    let child = submit(
+        &host,
+        &authority,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let follow_up = |authority: &Authority, agent, prompt: &str, key: &str| {
+        let accepted = submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    follow_up(
+        &authority,
+        child.agent.id,
+        "Build on the review",
+        "owner-follow-up",
+    );
+    follow_up(
+        &Authority::default(),
+        parent.agent.id,
+        "Carry on yourself",
+        "person-follow-up",
+    );
+    // What a person types into the agent's console is accepted under the
+    // agent's own origin, as the console accepts it, and is theirs.
+    let typed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &child.agent.origin,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(child.agent.id),
+                prompt: "Typed at the console".into(),
+                idempotency_key: "console-input".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    dispatch_accepted(&host, typed.clone()).unwrap();
+    assert_eq!(settled(&host, typed.run.id).state, State::Succeeded);
+
+    let sent = frames();
+    let sent: Vec<_> = sent.lines().collect();
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    let parent_short = short(parent_session);
+    assert!(
+        sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
+        "the task is the agent's own: {}",
+        sent[1]
+    );
+    // Named by the session's title where it has one, after its ID.
+    assert!(
+        sent[2].contains(&format!("[cagents message from session {parent_short}"))
+            && sent[2].contains(
+                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn is the result they read]"
+            ),
+        "{}",
+        sent[2]
+    );
+    assert!(!sent[2].contains(" · seal "), "{}", sent[2]);
+    assert!(
+        sent[3].contains("\"Carry on yourself\"") && !sent[3].contains("[cagents "),
+        "the person's own prompt: {}",
+        sent[3]
+    );
+    assert!(
+        sent[4].contains("\"Typed at the console\"") && !sent[4].contains("[cagents "),
+        "console input is the person's: {}",
+        sent[4]
+    );
+
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(child.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let snapshot = handle.snapshot(None).unwrap();
+    let prompts: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.role == chat::Role::User)
+        .map(|item| item.content.clone())
+        .collect();
+    assert!(
+        matches!(&prompts[0], chat::ItemContent::Text { text, .. } if text == "Measure the gate"),
+        "{prompts:?}"
+    );
+    let chat::ItemContent::Delivery {
+        kind: chat::DeliveryKind::Message,
+        from,
+        sender,
+        summary,
+        body,
+    } = &prompts[1]
+    else {
+        panic!("the follow-up is the owner's message: {prompts:?}");
+    };
+    // The exact session that sent it.
+    assert_eq!(*sender, parent_short, "{from:?}");
+    assert_eq!(
+        (summary.as_str(), body.as_str()),
+        ("", "Build on the review")
+    );
+    assert!(
+        matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
+        "{prompts:?}"
+    );
+}
+
+/// Only an agent session's own follow-up is kept as its message: the
+/// person's has no session, and a sign-in retry repeats the agent's first
+/// task, whoever asked for it.
+#[test]
+fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
+    use crate::agent_execution::{OWNER_RUN_KEY, owner_run_session};
+    let session = TerminalId::new();
+    let owned = follow_up_key(Some(session), false, "follow-up".into());
+    assert!(owned.starts_with(OWNER_RUN_KEY), "{owned}");
+    assert_eq!(owner_run_session(&owned), Some(session));
+    // The same request maps to the same key, so a retry finds its run.
+    assert_eq!(
+        owned,
+        follow_up_key(Some(session), false, "follow-up".into())
+    );
+    assert_eq!(follow_up_key(None, false, "typed".into()), "typed");
+    let retry = format!("resume-sign-in:{}", RunId::new());
+    assert_eq!(follow_up_key(Some(session), true, retry.clone()), retry);
+    assert_eq!(owner_run_session(&retry), None);
+    // A key too long to keep beside the session is kept by its digest.
+    let long = "k".repeat(256);
+    let kept = follow_up_key(Some(session), false, long.clone());
+    assert!(kept.len() <= 256, "{}", kept.len());
+    assert_eq!(owner_run_session(&kept), Some(session));
+    assert_eq!(kept, follow_up_key(Some(session), false, long));
+    assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
 }
 
 #[test]
@@ -2728,6 +3053,7 @@ fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authori
                 id: pane_id,
                 title: "Review".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
                 kind: crate::model::CardKind::Chat(parent_chat.clone()),
@@ -2802,7 +3128,11 @@ fn graceful_daemon_restart_keeps_delegated_agents_that_close_without_their_proce
     assert!(!agent.closed);
 
     super::super::finish_chat_shutdown(&host).unwrap();
-    assert!(!host.lock().unwrap().chats[&source.id()].handle.owns_work());
+    assert!(
+        !host.lock().unwrap().chats[&source.id()]
+            .handle()
+            .owns_work()
+    );
     // The stop ends the process, not the agent: it stays listed and its card
     // can resume, but the stopped process can no longer act for it.
     {
@@ -2962,8 +3292,9 @@ fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std:
         .tempdir_in("/var/tmp")
         .unwrap();
     let (host, request, path) = fixture();
-    host.lock().unwrap().codex_listeners =
-        crate::host::chat::CodexListenerRoots::at(socket_root.path().to_owned());
+    host.set_codex_listeners(crate::host::chat::CodexListenerRoots::at(
+        socket_root.path().to_owned(),
+    ));
     (socket_root, host, request, path)
 }
 
@@ -3261,6 +3592,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     let id = bound.id;
     assert!(
         host.lock().unwrap().chats[&id]
+            .stream()
             .subscribers
             .iter()
             .all(|(client, visible)| *client == EXECUTION_CLIENT && !visible),
@@ -3278,6 +3610,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                 id: pane_id,
                 title: "Unshown Codex agent".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Chat(bound.clone()),
@@ -3428,7 +3761,8 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     // The source child has exited. No unrelated workstation processes belong
     // to this fixture's recovery census.
     let processes = root.join("processes");
@@ -3501,7 +3835,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
     );
     assert!(
         host.lock().unwrap().chats[&relaunched.id]
-            .handle
+            .handle()
             .actor_identity()
             .is_some()
     );
@@ -3718,7 +4052,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
     };
     assert_eq!(
         host.lock().unwrap().chats[&issued.id]
-            .handle
+            .handle()
             .native_continuity(),
         chat::NativeContinuity::ReconnectOnly
     );
@@ -3738,7 +4072,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
             .unwrap()
             .chats
             .values()
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .collect::<Vec<_>>();
         assert_eq!(providers.len(), 1, "the fixture owns exactly one provider");
         // A local holder-backed runtime does not populate provider_process().
@@ -4157,7 +4491,7 @@ fn changed_target_refuses_new_work_but_keeps_interrupt_and_close_available() {
         .chats
         .get(&agent.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     std::fs::rename(&directory, directory.with_file_name("original-project")).unwrap();
     std::fs::create_dir(&directory).unwrap();
@@ -4328,6 +4662,7 @@ fn a_worktree_callers_child_lands_in_a_channel_for_its_checkout() {
                     id: CardId::from_uuid(parent.agent.id.as_uuid()),
                     title: "Caller".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.0,
                     kind: CardKind::Chat(chat),
@@ -4564,6 +4899,7 @@ fn directory_lists_live_sessions_with_relations_and_without_granting_control() {
         id,
         title: "Parent".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         kind: crate::model::CardKind::Chat(parent_source.clone()),
@@ -4848,8 +5184,8 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         "This agent runs in default mode, so it can't start a child in bypassPermissions. Without --permission-mode it starts in default, and a person approves in cagents what it asks beyond that. Only a person can start it in that mode."
     );
     assert_eq!(
-        spawn(&agent, "unranked", Provider::Omp, Some("write"), "work").unwrap_err(),
-        "cagents can't compare Oh My Pi mode write with this agent's own, so an agent can't start a child in it; start it yourself."
+        spawn(&agent, "omp-looser", Provider::Omp, Some("write"), "work").unwrap_err(),
+        "This agent runs in default mode, so it can't start an Oh My Pi child in write. Without --permission-mode it starts in always-ask, and a person approves in cagents what it asks beyond that. Only a person can start it in that mode."
     );
     assert_eq!(
         spawn(
@@ -5258,7 +5594,7 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let handle = host.lock().unwrap().chats[&session].handle();
     let stale = handle.snapshot(None).unwrap().generation.wrapping_sub(1);
     assert!(
         handle.try_close_if_idle(stale).is_err(),
@@ -5413,7 +5749,7 @@ done
         .chats
         .get(&record.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     // The native provider controls can interrupt background work between
     // managed turns. The owner API correctly refuses general idle interrupts.
@@ -5630,7 +5966,7 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         .chats
         .get(&agent_record.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     handle
         .command(Command::Answer {
@@ -5842,6 +6178,7 @@ fn full_mailbox_replies_are_retryable_without_reclassifying_invalid_requests() {
         lineage: Some(Lineage(TerminalId::new())),
         session: None,
         title: Some("Busy recipient".into()),
+        device: None,
     };
     let message = |from, to, created_ms| Message {
         id: MessageId::new(),
@@ -5961,7 +6298,7 @@ fn full_mailbox_replies_are_retryable_without_reclassifying_invalid_requests() {
     assert!(refusal.retryable);
     assert_eq!(pending(), after);
 
-    host.lock().unwrap().execution_registry = None;
+    host.services().set_execution_registry(None);
     let refusal = invoke(Authority::default(), outgoing).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
     assert!(!refusal.retryable);
@@ -6169,6 +6506,7 @@ fn a_linked_computers_session_reads_only_its_own_mail() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to,
         reply_to: None,
@@ -6183,6 +6521,7 @@ fn a_linked_computers_session_reads_only_its_own_mail() {
             lineage: Some(peer),
             session: None,
             title: None,
+            device: None,
         },
         "For the linked session",
     );
@@ -6237,6 +6576,7 @@ fn disconnected_blocked_inbox_poll_keeps_mail_pending() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to: Party::user(),
         reply_to: None,
@@ -6338,7 +6678,7 @@ fn queued_mail_wakes_when_parent_settles_with_a_running_background_child() {
                 .unwrap()
                 .chats
                 .get(&session.id)
-                .map(|record| record.handle.clone())
+                .map(|record| record.handle())
             && root.join("courier-busy").exists()
             && handle.background_subagents().len() == 1
         {
@@ -6438,6 +6778,188 @@ fn queued_mail_wakes_when_parent_settles_with_a_running_background_child() {
     close(&host, &Authority::default(), accepted.agent.id).unwrap();
 }
 
+/// An automation that answers permission prompts quotes the requests it
+/// answers, so its sessions list only when the person asks for every one.
+#[test]
+fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_for() {
+    use crate::agent_execution::directory::Scope;
+    if isolated("a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_for")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let Destination::New(spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let user = submit(&host, &Authority::default(), request.clone()).unwrap();
+    settled(&host, user.run.id);
+    let automation = crate::host::automations::service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Prompt answering fixture".into(),
+            prompt: request.prompt.clone(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: None,
+            session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    settled(&host, accepted.run.id);
+    let session = |agent| {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(agent)
+            .unwrap()
+            .session
+            .unwrap()
+            .id()
+    };
+    let (ordinary, answering) = (session(user.agent.id), session(accepted.agent.id));
+    let listed = |scope| {
+        let Reply::SessionsWithPlacement(listing) = process(
+            &host,
+            Authority::default(),
+            Operation::SessionsWithPlacement(scope),
+        )
+        .unwrap() else {
+            panic!("sessions reply");
+        };
+        let listed = listing
+            .context
+            .sessions
+            .sessions
+            .iter()
+            .map(|member| member.session.id)
+            .collect::<Vec<_>>();
+        assert!(
+            listing
+                .placement
+                .keys()
+                .all(|session| listed.contains(session))
+        );
+        listed
+    };
+    assert!(
+        listed(Scope::Project(project.clone())).contains(&answering),
+        "a scheduled automation's session lists in its project"
+    );
+    // Only Codex may answer prompts, so the fixture's run becomes a prompt
+    // answerer's in its stored definition rather than through validation.
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        let mut answering = registry.automation(automation.id).unwrap();
+        answering.definition.when = crate::automations::When::PermissionPrompt {
+            scope: crate::automations::PromptScope::Project,
+        };
+        registry
+            .fixture_connection()
+            .execute(
+                "UPDATE automations SET record=?2 WHERE id=?1",
+                rusqlite::params![
+                    automation.id.to_string(),
+                    serde_json::to_string(&answering).unwrap()
+                ],
+            )
+            .unwrap();
+    }
+    for scope in [
+        Scope::Containing(project.clone()),
+        Scope::Project(project.clone()),
+    ] {
+        let listed = listed(scope);
+        assert!(listed.contains(&ordinary));
+        assert!(!listed.contains(&answering));
+    }
+    let everything = listed(Scope::All);
+    assert!(everything.contains(&ordinary));
+    assert!(everything.contains(&answering));
+    // The named listing says how many it left out, and lists them on request.
+    use crate::agent_execution::directory::{Listed, Listing};
+    let named = |listed, answerers| {
+        let reply =
+            super::session_listing(&host, &Authority::default(), listed, answerers).unwrap();
+        let sessions = match reply.listing {
+            Listing::Sessions(listing) => listing.context.sessions.sessions,
+            Listing::Members(members) => members.sessions,
+        };
+        (
+            sessions
+                .iter()
+                .map(|member| member.session.id)
+                .collect::<Vec<_>>(),
+            reply.answerers_left_out,
+        )
+    };
+    let (sessions, left_out) = named(Listed::Scope(Scope::Project(project.clone())), false);
+    assert!(sessions.contains(&ordinary) && !sessions.contains(&answering));
+    assert_eq!(left_out, 1);
+    let (sessions, left_out) = named(Listed::Scope(Scope::Project(project.clone())), true);
+    assert!(sessions.contains(&ordinary) && sessions.contains(&answering));
+    assert_eq!(left_out, 0);
+    let channel = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .channel()
+        .expect("an automation's agent runs in its channel");
+    let Reply::Members(members) = process(
+        &host,
+        Authority::default(),
+        Operation::Members(Some(channel)),
+    )
+    .unwrap() else {
+        panic!("members reply");
+    };
+    assert!(
+        !members
+            .sessions
+            .iter()
+            .any(|member| member.session.id == answering),
+        "a channel listing leaves it out"
+    );
+    let (sessions, left_out) = named(Listed::Channel(Some(channel)), false);
+    assert!(!sessions.contains(&answering));
+    assert_eq!(left_out, 1);
+    let (sessions, left_out) = named(Listed::Channel(Some(channel)), true);
+    assert!(sessions.contains(&answering));
+    assert_eq!(left_out, 0);
+    close(&host, &Authority::default(), user.agent.id).unwrap();
+}
+
 #[test]
 fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     use crate::agent_execution::mailbox::{Outgoing, State as Delivery, To};
@@ -6523,6 +7045,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
             .chats
             .get_mut(&session)
             .unwrap()
+            .stream()
             .subscribers
             .insert(subscriber, false);
         queue
@@ -6735,7 +7258,7 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         }
     };
     let transcript = |session: TerminalId, expected_sender: &str, expected_body: &str| {
-        let handle = host.lock().unwrap().chats[&session].handle.clone();
+        let handle = host.lock().unwrap().chats[&session].handle();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let snapshot = handle.snapshot(None).unwrap();
@@ -7280,6 +7803,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     const FULL: u64 = 5;
     host.lock().unwrap().register_client(FULL);
     authenticate(FULL, full).unwrap();
+    let asking_request = request.clone();
     let mut trusted = request.clone();
     trusted.idempotency_key = "trusted".into();
     let trusted = submit(&host, &authority(full), trusted).unwrap();
@@ -7368,7 +7892,8 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     );
     assert!(!host.lock().unwrap().is_live(&fenced_id));
 
-    // A limited agent cannot type into the provider CLI it already owns.
+    // A session that may run in a sandbox, as a plain shell may, cannot type
+    // into the provider CLI it already owns, which runs outside it.
     let mut provider = shell(TerminalId::new());
     provider.launch.program = root.join("bin/claude").display().to_string();
     let provider_id = provider.id;
@@ -7384,15 +7909,171 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     assert_eq!(
         error.message,
         format!(
-            "This agent can't type into Claude Code's terminal {provider_id} because its approvals are limited. A person can type there in cagents."
+            "This session runs as a program cagents doesn't recognise, which may keep it in a sandbox, and Claude Code's terminal {provider_id} runs outside it, so it can't type there. A person can type there in cagents."
         )
     );
     denied(input(AGENT, started));
     change(FULL, full).unwrap();
 
+    // An agent that asks, outside any sandbox, starts and types into its own
+    // terminals, as it could run tmux itself: its provider approved the
+    // command (#7855). Its own session may show its permission prompts, and a
+    // delegated agent's those of the child, so typing there still takes Full.
+    let asking = TerminalId::new();
+    let mut asker = shell(asking);
+    asker.launch.program = root.join("bin/claude").display().to_string();
+    asker.launch.arguments = vec!["--permission-mode".into(), "default".into()];
+    spawn_as(USER, asker).unwrap();
+    const ASKING: u64 = 6;
+    host.lock().unwrap().register_client(ASKING);
+    authenticate(ASKING, asking).unwrap();
+    let asking_started = TerminalId::new();
+    spawn_as(ASKING, shell(asking_started)).unwrap();
+    attach(ASKING, asking_started);
+    input(ASKING, asking_started).unwrap();
+    let error = change(ASKING, asking).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error
+            .message
+            .contains("could answer its own permission prompts"),
+        "{}",
+        error.message
+    );
+    let mut delegated = asking_request;
+    delegated.idempotency_key = "asking".into();
+    let delegated = submit(&host, &authority(asking), delegated).unwrap();
+    assert_eq!(settled(&host, delegated.run.id).state, State::Succeeded);
+    limited(change(ASKING, session_of(delegated.agent.id)));
+    // Nor another session's terminal.
+    denied(input(ASKING, full_started));
+    // A provider CLI it starts in a terminal is a child of its own, so it
+    // runs in no looser a mode than the agent's.
+    let claude_in = |arguments: &[&str]| {
+        let mut session = shell(TerminalId::new());
+        session.launch.program = root.join("bin/claude").display().to_string();
+        session.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
+        session
+    };
+    let error = spawn_as(ASKING, claude_in(&["--dangerously-skip-permissions"])).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert_eq!(
+        error.message,
+        "This agent runs in default mode, so it can't start a terminal running Claude Code in bypassPermissions mode. Start it in a mode within this agent's own, or ask the person to start the terminal."
+    );
+    let within = claude_in(&["--permission-mode", "plan"]);
+    let within_id = within.id;
+    spawn_as(ASKING, within).unwrap();
+
+    // A sandboxed agent's terminal would run outside its sandbox.
+    let codex = root.join("bin/codex");
+    std::fs::write(&codex, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sandboxed = TerminalId::new();
+    let mut boxed = shell(sandboxed);
+    boxed.launch.program = codex.display().to_string();
+    boxed.launch.arguments = [
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "workspace-write",
+    ]
+    .map(String::from)
+    .into();
+    spawn_as(USER, boxed).unwrap();
+    const SANDBOXED: u64 = 7;
+    host.lock().unwrap().register_client(SANDBOXED);
+    authenticate(SANDBOXED, sandboxed).unwrap();
+    let error = spawn_as(SANDBOXED, shell(TerminalId::new())).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Codex's workspace-write sandbox, and a terminal cagents starts would run outside it"),
+        "{}",
+        error.message
+    );
+    // An Antigravity terminal under cagents' review policy counts as asking
+    // and starts its own terminals (#7859), until its account's settings
+    // sandbox it.
+    let agy = root.join("bin/agy");
+    std::fs::write(
+        &agy,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.5.22 && exit 0\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let agy_home = root.join("agy-home");
+    let agy_settings = agy_home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_settings).unwrap();
+    let mut reviewed = shell(TerminalId::new());
+    reviewed.launch.program = agy.display().to_string();
+    reviewed.launch.arguments = [
+        "--mode",
+        "auto",
+        "--settings",
+        crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+    ]
+    .map(String::from)
+    .into();
+    reviewed.launch.environment = [("HOME".into(), agy_home.display().to_string())].into();
+    let reviewed_id = reviewed.id;
+    spawn_as(USER, reviewed).unwrap();
+    const REVIEWED: u64 = 10;
+    host.lock().unwrap().register_client(REVIEWED);
+    authenticate(REVIEWED, reviewed_id).unwrap();
+    let reviewed_started = TerminalId::new();
+    spawn_as(REVIEWED, shell(reviewed_started)).unwrap();
+    std::fs::write(
+        agy_settings.join("settings.json"),
+        r#"{"enableTerminalSandbox": true}"#,
+    )
+    .unwrap();
+    let error = spawn_as(REVIEWED, shell(TerminalId::new())).unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Antigravity's sandbox"),
+        "{}",
+        error.message
+    );
+
+    // Muse keeps its sandbox in every mode until its launch turns it off.
+    let muse = root.join("bin/muse");
+    std::fs::write(&muse, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&muse, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let muse_in = |arguments: &[&str]| {
+        let mut session = shell(TerminalId::new());
+        session.launch.program = muse.display().to_string();
+        session.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
+        session
+    };
+    let boxed_muse = muse_in(&["--approval-mode", "never"]);
+    let boxed_muse_id = boxed_muse.id;
+    spawn_as(USER, boxed_muse).unwrap();
+    const MUSE: u64 = 8;
+    host.lock().unwrap().register_client(MUSE);
+    authenticate(MUSE, boxed_muse_id).unwrap();
+    let error = spawn_as(MUSE, shell(TerminalId::new())).unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Muse's sandbox"),
+        "{}",
+        error.message
+    );
+    let open_muse = muse_in(&["--approval-mode", "never", "--disable-sandbox"]);
+    let open_muse_id = open_muse.id;
+    spawn_as(USER, open_muse).unwrap();
+    const OPEN_MUSE: u64 = 9;
+    host.lock().unwrap().register_client(OPEN_MUSE);
+    authenticate(OPEN_MUSE, open_muse_id).unwrap();
+    let open_muse_started = TerminalId::new();
+    spawn_as(OPEN_MUSE, shell(open_muse_started)).unwrap();
+
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
-    for terminal in [
+    let terminals = [
         agent,
         peer,
         started,
@@ -7400,22 +8081,25 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         full,
         provider_id,
         racing,
-    ] {
+        asking,
+        asking_started,
+        within_id,
+        sandboxed,
+        boxed_muse_id,
+        open_muse_id,
+        open_muse_started,
+        reviewed_id,
+        reviewed_started,
+    ];
+    for terminal in terminals {
         attach(USER, terminal);
         input(USER, terminal).unwrap();
     }
     host.lock().unwrap().unregister_client(AGENT);
-    assert!(!host.lock().unwrap().agent_clients.contains_key(&AGENT));
+    assert!(!host.client_standing().is_agent(AGENT));
     close(&host, &authority(agent), child.agent.id).unwrap();
-    for terminal in [
-        agent,
-        peer,
-        started,
-        full_started,
-        full,
-        provider_id,
-        racing,
-    ] {
+    close(&host, &authority(asking), delegated.agent.id).unwrap();
+    for terminal in terminals {
         request_as(
             USER,
             ClientRequest::ShutdownTerminal {
@@ -7491,15 +8175,9 @@ fn execution_gates_reclaim_failed_and_repeated_close_churn() {
                 .unwrap()
                 .closed
         );
-        assert!(host.lock().unwrap().execution_gates.len() <= 1);
+        assert!(host.execution().agent_gates_len() <= 1);
     }
-    assert!(
-        host.lock()
-            .unwrap()
-            .execution_gates
-            .values()
-            .all(|gate| gate.upgrade().is_none())
-    );
+    assert!(!host.execution().has_live_agent_gates());
     assert!(!path.parent().unwrap().join("spawns").exists());
 }
 
@@ -7527,7 +8205,7 @@ fn execution_gates_preserve_waiters_during_reclamation() {
         let current = agent_gate(&host, agent);
         assert!(Arc::ptr_eq(&holder, &current));
         assert!(current.try_lock().is_err());
-        assert!(host.lock().unwrap().execution_gates.len() <= 2);
+        assert!(host.execution().agent_gates_len() <= 2);
     }
     drop(held);
     drop(holder);
@@ -7539,7 +8217,7 @@ fn execution_gates_preserve_waiters_during_reclamation() {
     drop(current);
     assert!(waiter.upgrade().is_none());
     drop(agent_gate(&host, AgentId::new()));
-    assert!(!host.lock().unwrap().execution_gates.contains_key(&agent));
+    assert!(!host.execution().contains_agent_gate(&agent));
 }
 
 #[test]
@@ -7616,6 +8294,7 @@ fn console_lines_summarize_steps_without_their_payloads() {
         path: path.into(),
         kind,
         diff: "+SECRET_DIFF".into(),
+        patch_too_large: false,
     };
     let changes = |changes| {
         item(
@@ -8016,6 +8695,7 @@ fn console_counts_the_files_a_paged_edit_adds_in_each_part() {
         path: path.into(),
         kind: chat::ChangeKind::Updated,
         diff: String::new(),
+        patch_too_large: false,
     };
     let part = |id: &str, paths: &[&str]| {
         std::sync::Arc::new(chat::Item {
@@ -8140,7 +8820,7 @@ fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
         }));
     });
     assert!(matches!(
-        dispatch(&host, &accepted, None),
+        dispatch(&host, &accepted, None, false),
         Err((State::Interrupted, _))
     ));
     assert_eq!(prompts(path.parent().unwrap()), 0);
@@ -8248,7 +8928,8 @@ fn retained_agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     requeue_resumed_turn(&host, request, path.parent().unwrap(), true);
 }
 
@@ -8278,7 +8959,7 @@ fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retaine
     BEFORE_DISPATCH_INPUT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
     });
-    dispatch(host, &accepted, None).unwrap();
+    dispatch(host, &accepted, None, false).unwrap();
     assert!(
         registry
             .lock()
@@ -8391,7 +9072,7 @@ fn assert_update_defers_delivery(start_courier: bool) {
     let first = submit(&host, &Authority::default(), request.clone()).unwrap();
     assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
     let courier = start_courier.then(|| mailbox::Courier::start_with_update_fence(&host).unwrap());
-    assert_eq!(host.lock().unwrap().mailbox.is_some(), start_courier);
+    assert_eq!(host.services().mailbox().is_some(), start_courier);
     let agent_request = |operation| {
         crate::host::client::process_request(
             &host,
@@ -8581,7 +9262,7 @@ fn a_message_waiting_as_a_run_goes_after_the_persons_followups() {
                 .unwrap()
                 .chats
                 .get(&session.id)
-                .is_some_and(|record| record.handle.is_idle())
+                .is_some_and(|record| record.handle().is_idle())
         },
         "the conversation never became idle",
     );
@@ -9901,7 +10582,7 @@ fn mailbox_start_receipt(start: MailboxStart, read: bool) -> MailboxStartReceipt
         match start {
             MailboxStart::CrashBeforePrompt => {
                 // Lose the provider before the competing dispatch writes.
-                let handle = host.lock().unwrap().chats[&session].handle.clone();
+                let handle = host.lock().unwrap().chats[&session].handle();
                 let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
                     .unwrap()
                     .trim()
@@ -10056,6 +10737,7 @@ fn locked_mailbox_requests_are_retryable_without_accepting_or_consuming_mail() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to: Party::user(),
         reply_to: None,
@@ -10159,6 +10841,47 @@ fn an_acp_agent_s_launch_names_its_mode_in_its_own_words() {
     );
 }
 
+/// Antigravity bypasses through its launch switch, which the launch places
+/// in place of a mode value (#7753).
+#[test]
+fn an_antigravity_agent_bypasses_through_its_launch_switch() {
+    use crate::agent::{Provider, antigravity::BYPASS_SWITCH};
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Antigravity,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: None,
+        permission_mode: Some(crate::chat::ANTIGRAVITY_BYPASS.into()),
+        reasoning_effort: None,
+    };
+    assert!(launches_by_switch(&spec));
+    assert!(launch_options(&spec).is_empty());
+    let mut recipe = crate::model::LaunchRecipe {
+        program: "agy".into(),
+        arguments: launch_options(&spec),
+        working_directory: "/work".into(),
+        // Not the person's own settings, which may restrict it.
+        environment: [("HOME".into(), "/nonexistent-home".into())].into(),
+        unset_environment: Default::default(),
+    };
+    assert!(crate::chat::apply_native_permission_mode(
+        &mut recipe,
+        Provider::Antigravity,
+        crate::chat::ANTIGRAVITY_BYPASS
+    ));
+    assert_eq!(recipe.arguments, [BYPASS_SWITCH]);
+    assert_eq!(
+        crate::agent_execution::permission::Ceiling::launched(&recipe).tier(),
+        crate::agent_execution::permission::Tier::Full
+    );
+}
+
 #[test]
 fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
     use crate::agent::Provider;
@@ -10191,12 +10914,12 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
     );
 }
 
-/// A session the person limits stops driving browser panes: its open CDP
-/// connection closes, though limiting its permission mode edits nothing the
-/// bridge would otherwise be woken by.
+/// Driving browser panes is a session's own work, which its provider gates:
+/// one the person moves to a mode that asks keeps its open CDP connection,
+/// and may still mint another (#7855).
 #[test]
-fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
-    if isolated("limiting_a_sessions_permission_mode_closes_its_browser_connections").is_some() {
+fn a_session_that_asks_keeps_driving_its_browser_panes() {
+    if isolated("a_session_that_asks_keeps_driving_its_browser_panes").is_some() {
         return;
     }
     use crate::{browser_agent, terminal_ipc::ClientRequest};
@@ -10249,25 +10972,34 @@ fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
         .chats
         .get(&agent.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
-    let limited = Instant::now();
     handle
         .command(Command::SetPermissionMode {
             mode: "manual".into(),
         })
         .unwrap();
-    let reason = loop {
-        match socket.read() {
-            Ok(Message::Close(frame)) => break frame.map(|frame| frame.reason.to_string()),
-            Ok(_) => continue,
-            Err(error) => panic!("the connection stayed open or broke: {error}"),
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle
+        .permission_mode()
+        .is_none_or(|mode| mode == "bypassPermissions")
+    {
+        assert!(Instant::now() < deadline, "the mode never changed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(terminals::may_drive_browsers(&host, &authority));
+    terminals::admit(&host, client, &endpoint).unwrap();
+    socket
+        .send(Message::text(r#"{"id":2,"method":"Target.getTargets"}"#))
+        .unwrap();
+    let reply = loop {
+        match socket.read().unwrap() {
+            Message::Text(text) if text.contains(r#""id":2"#) => break text,
+            Message::Close(frame) => panic!("the connection closed: {frame:?}"),
+            _ => continue,
         }
     };
-    let reason = reason.unwrap_or_default();
-    assert!(reason.contains("approvals are now limited"), "{reason}");
-    assert!(limited.elapsed() < Duration::from_secs(5));
-    assert!(!terminals::may_drive_browsers(&host, &authority));
+    assert!(reply.contains("targetInfos"), "{reply}");
 }
 
 #[test]
@@ -10478,7 +11210,11 @@ fn only_the_person_approves_removes_or_overrides_an_agents_saved_commands() {
     ) else {
         panic!("the person approves the proposal");
     };
-    let ProposalState::Approved { command, revision } = approved.state else {
+    let ProposalState::Approved {
+        target: command,
+        revision,
+    } = approved.state
+    else {
         panic!("{approved:?}");
     };
     let Response::Command(saved) = request(&agent, Request::Show { id: command }) else {
@@ -10527,4 +11263,304 @@ fn only_the_person_approves_removes_or_overrides_an_agents_saved_commands() {
         ),
         Response::Removed
     ));
+}
+
+#[test]
+fn a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies() {
+    use crate::{
+        agent_execution::{
+            Lineage,
+            mailbox::{Message, Party, State as Delivery},
+        },
+        device_trust::{
+            LinkKey, Relay, RelayReply, RelayedMail, Request, peer_lineage, relay_proof,
+        },
+        host::{agent_execution::mailbox::relay::serve_at, device_trust},
+        model::MessageId,
+        terminal_ipc::ProtocolErrorCode,
+    };
+
+    if isolated("a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies")
+        .is_some()
+    {
+        return;
+    }
+    let (host, _, registry_path) = fixture();
+    let registry = registry(&host).unwrap();
+    let trust = registry_path.with_file_name("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    device_trust::process_at(
+        &trust,
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key: key.clone(),
+        },
+    )
+    .unwrap();
+    let client = 51;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let relay = |request| serve_at(&trust, &host, client, request);
+    // A watch in a thread of its own, as the linked computer's daemon waits.
+    let watching = || {
+        let (trust, host) = (trust.clone(), host.clone());
+        std::thread::spawn(move || {
+            serve_at(&trust, &host, client, Relay::Watch { refused: vec![] })
+        })
+    };
+
+    // Nothing is relayed before the connection proves itself, and a
+    // session's proof for the same nonce is no relay proof.
+    let watch = || relay(Relay::Watch { refused: vec![] });
+    let refused = watch().unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let forged = relay(Relay::Authenticate {
+        peer,
+        proof: relay_proof(&LinkKey::generate().unwrap(), &nonce, peer),
+    })
+    .unwrap_err();
+    assert_eq!(forged.code, ProtocolErrorCode::PermissionDenied);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    assert_eq!(
+        relay(Relay::Authenticate {
+            peer,
+            proof: relay_proof(&key, &nonce, peer),
+        })
+        .unwrap(),
+        RelayReply::Authenticated
+    );
+
+    // A session of the linked computer proved itself here; a session here
+    // answers what it asked while it waits, and asks it something else.
+    let (laptop, device) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let linked = peer_lineage(peer, laptop);
+    registry
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, laptop, linked, 1)
+        .unwrap();
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let message = |from, to, reply_to, wait_until_ms, body: &str| Message {
+        id: MessageId::new(),
+        from: party(from),
+        to: party(to),
+        reply_to,
+        body: body.into(),
+        wait_until_ms,
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    let asked = message(linked, device, None, Some(now() + 600_000), "Still there?");
+    let held = message(device, linked, Some(asked.id), None, "Yes");
+    let answer = message(
+        device,
+        linked,
+        None,
+        Some(now() + 60_000),
+        "Found it in parse()",
+    );
+    {
+        let mut registry = registry.lock().unwrap();
+        for message in [&asked, &held, &answer] {
+            registry.post_message(message).unwrap();
+        }
+    }
+    let mail = |reply| match reply {
+        Ok(RelayReply::Mail(mail)) => mail,
+        other => panic!("{other:?}"),
+    };
+    // The reply held for an asker waiting here, as `cagents --device`
+    // waits, stays here for it.
+    let given = mail(watch());
+    assert_eq!(
+        given
+            .iter()
+            .map(|mail| (mail.lineage, mail.id))
+            .collect::<Vec<_>>(),
+        [(laptop, answer.id)]
+    );
+    assert_eq!(given[0].sender_lineage, Some(device));
+    assert!(given[0].waiting_ms.is_some_and(|left| left <= 60_000));
+    // Given again until the linked computer says it kept it, unless it
+    // refuses mail for the session now.
+    let ids = |mail: Vec<RelayedMail>| mail.iter().map(|mail| mail.id).collect::<Vec<_>>();
+    assert_eq!(ids(mail(watch())), [answer.id]);
+    let other = Lineage(TerminalId::new());
+    let desk = peer_lineage(peer, other);
+    registry
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, other, desk, 1)
+        .unwrap();
+    let elsewhere = message(device, desk, None, None, "And you?");
+    registry.lock().unwrap().post_message(&elsewhere).unwrap();
+    let given = mail(relay(Relay::Watch {
+        refused: vec![laptop],
+    }));
+    assert_eq!(
+        given
+            .iter()
+            .map(|mail| (mail.lineage, mail.id))
+            .collect::<Vec<_>>(),
+        [(other, elsewhere.id)]
+    );
+    relay(Relay::Acknowledge {
+        lineage: other,
+        ids: vec![elsewhere.id],
+    })
+    .unwrap();
+    assert_eq!(
+        relay(Relay::Acknowledge {
+            lineage: laptop,
+            ids: vec![answer.id],
+        })
+        .unwrap(),
+        RelayReply::Acknowledged
+    );
+    // It acknowledges only for its own sessions.
+    let foreign = relay(Relay::Acknowledge {
+        lineage: Lineage(TerminalId::new()),
+        ids: vec![answer.id],
+    })
+    .unwrap_err();
+    assert_eq!(foreign.code, ProtocolErrorCode::PermissionDenied);
+
+    // Once nothing waits, a watch waits, and mail left meanwhile ends it.
+    let waiting = watching();
+    let later = message(device, linked, None, None, "One more thing");
+    registry.lock().unwrap().post_message(&later).unwrap();
+    let given = mail(waiting.join().unwrap());
+    assert_eq!(
+        given.iter().map(|mail| mail.id).collect::<Vec<_>>(),
+        [later.id]
+    );
+    relay(Relay::Acknowledge {
+        lineage: laptop,
+        ids: vec![later.id],
+    })
+    .unwrap();
+
+    // The linked computer's session replies through the relay, named by the
+    // link's label for that computer.
+    let id = MessageId::new();
+    let reply_once = || {
+        relay(Relay::Reply {
+            id,
+            lineage: laptop,
+            title: Some("Lead".into()),
+            reply_to: answer.id,
+            body: "Thanks, fixing it".into(),
+            wait_ms: Some(60_000),
+        })
+    };
+    let replied = reply_once().unwrap();
+    assert!(matches!(replied, RelayReply::Replied { .. }), "{replied:?}");
+    // Relayed again after its answer was lost, it is kept once, and held for
+    // the session here that waits on it, as a reply from this computer is.
+    assert_eq!(reply_once().unwrap(), replied);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .deliverable_to(device, now())
+            .unwrap()
+            .iter()
+            .any(|message| message.id == id)
+    );
+    let reply = registry.lock().unwrap().message(id).unwrap().unwrap();
+    assert_eq!(reply.reply_to, Some(answer.id));
+    assert_eq!(reply.to.lineage, Some(device));
+    assert_eq!(reply.from.lineage, Some(linked));
+    assert_eq!(reply.from.title.as_deref(), Some("Lead"));
+    assert_eq!(reply.from.device.as_deref(), Some("laptop"));
+    let frame = crate::agent_execution::mailbox::frame(&reply, now());
+    assert!(frame.contains("; sent from laptop"), "{frame}");
+    // An answer to it goes at once, though its sender waits: it waits on its
+    // own computer, which holds the answer for it.
+    let back = message(device, linked, Some(id), None, "Thanks");
+    registry.lock().unwrap().post_message(&back).unwrap();
+    assert_eq!(ids(mail(watch())), [back.id]);
+    relay(Relay::Acknowledge {
+        lineage: laptop,
+        ids: vec![back.id],
+    })
+    .unwrap();
+    // It answers only as a session of its computer that proved itself here.
+    let stranger = relay(Relay::Reply {
+        id: MessageId::new(),
+        lineage: Lineage(TerminalId::new()),
+        title: None,
+        reply_to: answer.id,
+        body: "Not mine".into(),
+        wait_ms: None,
+    })
+    .unwrap_err();
+    assert_eq!(stranger.code, ProtocolErrorCode::PermissionDenied);
+
+    // The relay's connection may do nothing else.
+    let error = crate::host::client::process_request(
+        &host,
+        client,
+        crate::terminal_ipc::ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::List,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{error:?}");
+
+    // Forgetting the computer ends its relay at once, and a watch under way.
+    let waiting = watching();
+    device_trust::process_with(&host, &trust, Request::ForgetPeer { peer }).unwrap();
+    let ended = waiting.join().unwrap().unwrap_err();
+    assert!(ended.message.contains("capability has ended"), "{ended:?}");
+    assert!(registry.lock().unwrap().peer_of(linked).unwrap().is_none());
+}
+
+#[test]
+fn a_session_connection_cannot_become_a_relay() {
+    use crate::{
+        device_trust::{LinkKey, Relay, Request, relay_proof},
+        host::{agent_execution::mailbox::relay::serve_at, device_trust},
+        terminal_ipc::ProtocolErrorCode,
+    };
+
+    if isolated("a_session_connection_cannot_become_a_relay").is_some() {
+        return;
+    }
+    let (host, _, registry_path) = fixture();
+    let trust = registry_path.with_file_name("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    device_trust::process_at(
+        &trust,
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key: key.clone(),
+        },
+    )
+    .unwrap();
+    let client = 52;
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(client, crate::agent_execution::Lineage(TerminalId::new()));
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let error = serve_at(
+        &trust,
+        &host,
+        client,
+        Relay::Authenticate {
+            peer,
+            proof: relay_proof(&key, &nonce, peer),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }

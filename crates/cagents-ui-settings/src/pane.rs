@@ -1,9 +1,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use cagents::{
-    account, agent,
-    design::{self, space},
-    instance, notifications,
+    account, agent, instance, notifications,
     settings::{
         self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
         PullRequestOpenTarget,
@@ -11,6 +9,7 @@ use cagents::{
     terminal, version,
 };
 use cagents_ui_kit::{
+    design::{self, space},
     dictation, interaction,
     settings_widgets::{self, Group, Setting, field as setting_field, group as settings_group},
     sidebar,
@@ -51,7 +50,8 @@ pub enum Action {
     CopyInstallerCommand,
     ReviewUpdate,
     CheckForUpdates,
-    #[cfg(feature = "integrated-browser")]
+    OpenUpdateLog,
+    #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
     RemoveDictationModel(&'static str),
@@ -73,7 +73,12 @@ pub struct UpdateSummary {
     pub status: String,
     /// Whether `status` reports a failed check or update.
     pub failed: bool,
-    /// Whether "Check for updates" can run now.
+    /// The check button's label, when the page offers one: only to recover
+    /// from a failure, or to check while automatic checks are off.
+    pub check_label: Option<&'static str>,
+    /// Whether the page offers the log of an update that failed.
+    pub open_log: bool,
+    /// Whether the check button can run now.
     pub can_check: bool,
     /// A newer release: its version and release notes.
     pub available: Option<(String, String)>,
@@ -247,7 +252,7 @@ fn experiment_setting<'a>(
     settings_widgets::toggle(
         experiment.title(),
         detail,
-        draft.experiments.get(&experiment).copied().unwrap_or(false),
+        draft.experiment(experiment),
         move |enabled| Action::SettingsChanged {
             field: SettingsField::Experiment(experiment),
             value: enabled.to_string(),
@@ -362,6 +367,8 @@ pub struct SettingsContext<'a> {
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
     pub updates: UpdateSummary,
+    /// How CEF browser frames are currently drawn, if a CEF host has reported it.
+    pub browser_frames: Option<Cow<'a, str>>,
     pub testing_notification: bool,
     pub dictation: DictationSettings<'a>,
     /// How wide the workspace's panes are laid out, for saying how many fit
@@ -506,67 +513,89 @@ fn settings_category_controls<'a>(
                         .into(),
                 );
             } else {
-                update_row.push(
-                    ui_controls::button::secondary("Check for updates")
-                        .id(widget::Id::new("settings.updates.check"))
-                        .on_press_maybe(
-                            updates
-                                .can_check
-                                .then_some(Action::CheckForUpdates),
-                        )
-                        .into(),
+                if updates.open_log {
+                    update_row.push(
+                        ui_controls::button::secondary("Open update log")
+                            .id(widget::Id::new("settings.updates.log"))
+                            .on_press(Action::OpenUpdateLog)
+                            .into(),
+                    );
+                }
+                if let Some(label) = updates.check_label {
+                    update_row.push(
+                        ui_controls::button::secondary(label)
+                            .id(widget::Id::new("settings.updates.check"))
+                            .on_press_maybe(
+                                updates.can_check.then_some(Action::CheckForUpdates),
+                            )
+                            .into(),
+                    );
+                }
+            }
+            let mut fields = vec![setting_field(
+                "Window version",
+                "The application build running in this window.",
+                design::body(version).into(),
+            )];
+            if let Some(browser_frames) = &context.browser_frames {
+                fields.push(
+                    setting_field(
+                        "Browser frames",
+                        "How in-app browser pages are drawn.",
+                        design::body(browser_frames.as_ref().to_owned())
+                            .wrapping(iced::widget::text::Wrapping::Word)
+                            .width(Length::Fill)
+                            .into(),
+                    )
+                    .keywords("cef software gpu rendering"),
                 );
             }
+            fields.push(setting_field(
+                "Updates",
+                match updates.apply_blocker {
+                    Some(reason) => format!("{} {reason}", updates.detail),
+                    None => updates.detail.clone(),
+                },
+                {
+                    let row = widget::row::with_children(update_row)
+                        .align_y(Alignment::Center)
+                        .spacing(space::S)
+                        .width(Length::Fill);
+                    // The command is shown, across the whole field,
+                    // as well as copied: the person sees what they
+                    // will run.
+                    match &updates.installer {
+                        Some((_, command)) => widget::column::with_children(vec![
+                            row.into(),
+                            design::body(command.clone())
+                                .font(iced::Font::MONOSPACE)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .width(Length::Fill)
+                        .into(),
+                        None => row.into(),
+                    }
+                },
+            ));
+            fields.push(
+                settings_widgets::toggle(
+                    "Check for updates automatically",
+                    "Look for a new release at startup, every six hours, and when you open About and the last check is over 15 minutes old. A check that cannot reach the server is retried quietly.",
+                    draft.check_for_updates,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::CheckForUpdates,
+                        value: enabled.to_string(),
+                    },
+                )
+                .keywords("check_for_updates"),
+            );
             vec![settings_group(
                 "cagents",
                 "The build you are running and how it stays current.",
-                vec![
-                    setting_field(
-                        "Window version",
-                        "The application build running in this window.",
-                        design::body(version).into(),
-                    ),
-                    setting_field(
-                        "Updates",
-                        match updates.apply_blocker {
-                            Some(reason) => format!("{} {reason}", updates.detail),
-                            None => updates.detail.clone(),
-                        },
-                        {
-                            let row = widget::row::with_children(update_row)
-                                .align_y(Alignment::Center)
-                                .spacing(space::S)
-                                .width(Length::Fill);
-                            // The command is shown, across the whole field,
-                            // as well as copied: the person sees what they
-                            // will run.
-                            match &updates.installer {
-                                Some((_, command)) => widget::column::with_children(vec![
-                                    row.into(),
-                                    design::body(command.clone())
-                                        .font(iced::Font::MONOSPACE)
-                                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                                        .width(Length::Fill)
-                                        .into(),
-                                ])
-                                .spacing(space::S)
-                                .width(Length::Fill)
-                                .into(),
-                                None => row.into(),
-                            }
-                        },
-                    ),
-                    settings_widgets::toggle(
-                        "Check for updates automatically",
-                        "Look for a new release at startup and every six hours. A check that cannot reach the server is retried quietly; only one you ask for reports a failure.",
-                        draft.check_for_updates,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::CheckForUpdates,
-                            value: enabled.to_string(),
-                        },
-                    )
-                    .keywords("check_for_updates"),
-                ],
+                fields,
             )]
         }
         SettingsCategory::Accounts => {
@@ -749,16 +778,33 @@ fn settings_category_controls<'a>(
                 SettingsField::WorkStaleAfterDays,
                 invalid,
             );
+            let candidates = settings_widgets::toggle(
+                "Show candidates",
+                "Work that agents hand you to review before it becomes a pull request. When off, the Candidates view, its button, shortcut and links are hidden. Agents can still submit candidates, and they come back when you turn this on.",
+                draft.candidates_enabled,
+                |enabled| Action::SettingsChanged {
+                    field: SettingsField::CandidatesEnabled,
+                    value: enabled.to_string(),
+                },
+            )
+            .keywords("candidates_enabled review draft pull request");
             vec![
                 settings_group(
                     "Worktrees",
                     "Locations, ordering and the first pane in a worktree.",
-                    vec![sidebar_worktrees, directory, worktree_pane, cleanup, order],
+                    // The sidebar lists no checkouts while their
+                    // experiment is off, so there is no mode to choose.
+                    draft
+                        .experiment(settings::Experiment::SidebarCheckouts)
+                        .then_some(sidebar_worktrees)
+                        .into_iter()
+                        .chain([directory, worktree_pane, cleanup, order])
+                        .collect(),
                 ),
                 settings_group(
-                    "Work board",
-                    "How the board sorts work that has gone quiet.",
-                    vec![stale],
+                    "Work",
+                    "The Work pane's candidates, and when its board calls work stale.",
+                    vec![candidates, stale],
                 ),
                 settings_group(
                     "Workspace",
@@ -797,13 +843,7 @@ fn settings_category_controls<'a>(
         }
         SettingsCategory::NativeChat => {
             let messages = settings_group(
-                // Alone, the group is the page and takes its name; beside
-                // Dictation it is about the messages themselves.
-                if context.dictation.available {
-                    "Messages"
-                } else {
-                    "Native chat"
-                },
+                "Messages",
                 "Message composition and conversation presentation.",
                 vec![
                     settings_widgets::toggle(
@@ -832,7 +872,40 @@ fn settings_category_controls<'a>(
                     .keywords("tool_groups"),
                 ],
             );
-            std::iter::once(messages)
+            let status_bar_toggles = settings::ComposerStatusBarItem::ALL
+                .into_iter()
+                .map(|item| {
+                    let synonyms = match item {
+                        settings::ComposerStatusBarItem::Branch => "git worktree",
+                        settings::ComposerStatusBarItem::Account => "usage ring provider",
+                        settings::ComposerStatusBarItem::Model => "reasoning effort",
+                        settings::ComposerStatusBarItem::Permissions => "approval mode",
+                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
+                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
+                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring next run",
+                    };
+                    settings_widgets::toggle(
+                        item.label(),
+                        item.description(),
+                        draft.composer_status_bar.shows(item),
+                        move |shown| Action::SettingsChanged {
+                            field: SettingsField::ComposerStatusBar(item),
+                            value: shown.to_string(),
+                        },
+                    )
+                    .keywords(format!(
+                        "composer status bar footer {} {synonyms}",
+                        item.key()
+                    ))
+                })
+                .collect();
+            let composer_status_bar = settings_group(
+                "Composer status bar",
+                "Choose which details appear beneath the chat composer. Keyboard shortcuts still open hidden pickers.",
+                status_bar_toggles,
+            );
+            [messages, composer_status_bar]
+                .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -888,6 +961,19 @@ fn settings_category_controls<'a>(
                         },
                     )
                     .keywords("Show mentioned pull requests show_mentioned_pull_requests"),
+                    settings_choice(
+                        "Copy pull requests as",
+                        "What the Work section's copy button copies. Right-click the button, a pull request or the Merged row for other formats.",
+                        SettingsField::PullRequestCopyFormat,
+                        settings::PullRequestCopyFormat::ALL.map(|format| {
+                            (
+                                format.label(),
+                                format.key(),
+                                draft.pull_request_copy_format == format,
+                            )
+                        }),
+                    )
+                    .keywords("copy pull requests numbers links urls markdown clipboard pull_request_copy_format"),
                 ],
             ),
         ],
@@ -958,7 +1044,7 @@ fn settings_category_controls<'a>(
                 vec![
                     setting_field(
                         "App theme",
-                        "Colors for the entire application. Terminal and syntax palettes are independent.",
+                        "Colors for the entire application, including terminals and syntax colors that follow the app theme.",
                         ui_controls::field::select(
                             AppTheme::ALL
                                 .iter()
@@ -1104,6 +1190,21 @@ fn settings_category_controls<'a>(
                         "×",
                     ),
                     terminal_theme_choice(&draft.terminal_theme, draft.has_custom_terminal_theme),
+                    settings_choice(
+                        "Minimum text contrast",
+                        "3:1 is the default. Raise low-contrast and dim terminal text to at least 3:1 or 4.5:1 against its cell background, or choose Off to show exact program colors. Box-drawing lines stay as designed.",
+                        SettingsField::TerminalMinimumContrast,
+                        cagents::terminal::TerminalMinimumContrast::ALL.map(|level| {
+                            (
+                                level.label(),
+                                level.key(),
+                                draft.terminal_minimum_contrast == level.key(),
+                            )
+                        }),
+                    )
+                    .keywords(
+                        "terminal_minimum_contrast contrast wcag dim faint legibility readability",
+                    ),
                     settings_widgets::toggle(
                         "Confirm multiline paste",
                         "Warn before pasting multiple lines when the program does not support bracketed paste.",
@@ -1184,7 +1285,7 @@ fn settings_category_controls<'a>(
                     SettingsField::BrowserSearchUrl,
                     invalid,
                 ),
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 setting_field(
                     "Browser logins",
                     "Choose sites from local browser profiles to import into this app session.",
@@ -1874,7 +1975,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ToggleCheckouts
         | Action::OpenProject
         | Action::OpenSettings
-        | Action::OpenWorktrees => "Navigation",
+        | Action::OpenWorktrees
+        | Action::OpenCandidates => "Navigation",
         _ => "Panes",
     }
 }
@@ -2778,12 +2880,15 @@ mod keyboard_table_tests {
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
+                check_label: None,
+                open_log: false,
                 can_check: false,
                 available: None,
                 installer: None,
                 apply_blocker: None,
                 detail: String::new(),
             },
+            browser_frames: None,
             testing_notification: false,
             dictation,
             workspace_width: 0.0,
@@ -2804,9 +2909,19 @@ mod keyboard_table_tests {
         query: &str,
         dictation: DictationSettings<'_>,
     ) -> Vec<Announced> {
+        announced_from(&AppSettings::default(), category, query, dictation)
+    }
+
+    /// [`announced`], for a page drafted from `settings`.
+    fn announced_from(
+        settings: &AppSettings,
+        category: SettingsCategory,
+        query: &str,
+        dictation: DictationSettings<'_>,
+    ) -> Vec<Announced> {
         use iced::advanced::{Layout, layout, mouse, widget::Tree};
         let renderer = ui_controls::accessibility_probe::headless_renderer();
-        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let draft = SettingsDraft::from_settings(settings);
         let invalid = HashMap::new();
         let context = test_context(&invalid, dictation);
         let mut element = settings_layout(category, &draft, query, &context, 900.0);
@@ -2840,6 +2955,60 @@ mod keyboard_table_tests {
             .iter()
             .find(|control| control.name == name)
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    /// While the sidebar's checkouts experiment is off, Settings offers
+    /// neither their mode nor their shortcut, as the window offers neither.
+    #[test]
+    fn sidebar_checkout_settings_wait_for_their_experiment() {
+        let mut settings = AppSettings::default();
+        for enabled in [false, true] {
+            settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
+            for (category, name) in [
+                (SettingsCategory::General, "Checkouts in sidebar"),
+                (SettingsCategory::Keyboard, "Show or hide checkouts"),
+            ] {
+                let controls =
+                    announced_from(&settings, category, "", DictationSettings::default());
+                assert_eq!(
+                    controls.iter().any(|control| control.name.contains(name)),
+                    enabled,
+                    "{name}, experiment {enabled}: {:#?}",
+                    controls
+                        .iter()
+                        .map(|control| &control.name)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// General always offers the candidates toggle, on by default; Keyboard
+    /// lists their shortcut only while they are on, as the window offers it.
+    #[test]
+    fn the_candidates_shortcut_waits_for_candidates() {
+        let mut settings = AppSettings::default();
+        for enabled in [true, false] {
+            settings.set_candidates_enabled(enabled);
+            let names = |category| {
+                announced_from(&settings, category, "", DictationSettings::default())
+                    .into_iter()
+                    .map(|control| control.name)
+                    .collect::<Vec<_>>()
+            };
+            let general = names(SettingsCategory::General);
+            assert!(
+                general.iter().any(|name| name.contains("Show candidates")),
+                "{general:#?}"
+            );
+            let keyboard = names(SettingsCategory::Keyboard);
+            assert_eq!(
+                keyboard.iter().any(|name| name.contains("Open candidates")),
+                enabled,
+                "candidates {enabled}: {keyboard:#?}"
+            );
+            assert!(keyboard.iter().any(|name| name.contains("Open worktrees")));
+        }
     }
 
     /// The filters are kit buttons named for what they do, and in the
@@ -3293,6 +3462,97 @@ mod keyboard_table_tests {
             .len(),
             2,
             "filter controls and fixed Reset font size remain visible"
+        );
+    }
+
+    #[test]
+    fn about_shows_browser_frames_diagnostic_only_when_reported() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        let render_labels = |query: &str, browser_frames: Option<&str>| -> Vec<String> {
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let draft = SettingsDraft::from_settings(&AppSettings::default());
+            let invalid = HashMap::new();
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.browser_frames = browser_frames.map(Cow::Borrowed);
+            let mut element =
+                settings_layout(SettingsCategory::About, &draft, query, &context, 900.0);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect()
+        };
+
+        let without = render_labels("", None);
+        assert!(
+            !without.iter().any(|label| label.contains("Browser frames")),
+            "{without:#?}"
+        );
+
+        let diagnostic = "software (Chromium drew no frame on the GPU)";
+        let with = render_labels("", Some(diagnostic));
+        assert!(
+            with.iter().any(|label| label.contains("Browser frames")),
+            "{with:#?}"
+        );
+        assert!(
+            with.iter().any(|label| label.contains(diagnostic)),
+            "{with:#?}"
+        );
+
+        let searched = render_labels("software", Some(diagnostic));
+        assert!(
+            searched.iter().any(|label| label.contains(diagnostic)),
+            "{searched:#?}"
+        );
+    }
+
+    #[test]
+    fn native_chat_settings_expose_composer_status_bar_toggles_and_search() {
+        let controls = announced(
+            SettingsCategory::NativeChat,
+            "",
+            DictationSettings::default(),
+        );
+        for item in settings::ComposerStatusBarItem::ALL {
+            let toggle = find(&controls, item.label());
+            assert!(toggle.enabled, "{} should be enabled", item.label());
+        }
+        let searched = announced(
+            SettingsCategory::General,
+            "composer status bar",
+            DictationSettings::default(),
+        );
+        for item in settings::ComposerStatusBarItem::ALL {
+            let toggle = find(&searched, item.label());
+            assert!(
+                toggle.enabled,
+                "{} should match composer status bar search",
+                item.label()
+            );
+        }
+        let cost_only = announced(
+            SettingsCategory::General,
+            "dollars",
+            DictationSettings::default(),
+        );
+        assert!(find(&cost_only, "Cost").enabled);
+        assert!(
+            !cost_only.iter().any(|control| control.name == "Branch"),
+            "searching dollars should narrow to Cost: {cost_only:#?}"
         );
     }
 }

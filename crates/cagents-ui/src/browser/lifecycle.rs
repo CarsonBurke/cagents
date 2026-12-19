@@ -66,7 +66,7 @@ impl LifecycleMachine {
         if allowed.contains(&self.state) {
             Ok(())
         } else {
-            Err(BrowserError::Servo(format!(
+            Err(BrowserError::Host(format!(
                 "invalid browser lifecycle transition from {:?}",
                 self.state
             )))

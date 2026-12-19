@@ -147,7 +147,7 @@ pub(super) struct ToolText {
     /// Whether every line can wrap within the pane: a line past
     /// [`prose::CodeBlock::PARAGRAPH`] is shaped whole and only scrolls.
     wraps: bool,
-    syntax: std::cell::RefCell<Option<(crate::settings::EditorSyntaxTheme, prose::CodeBlock)>>,
+    syntax: std::cell::RefCell<Option<(crate::settings::SyntaxTheme, prose::CodeBlock)>>,
 }
 
 /// Whether every line of `text` is short enough to wrap.
@@ -169,7 +169,7 @@ pub(super) struct Preview {
     language: Language,
     /// The text drawn in each palette, drawn from on every frame.
     spans: [Arc<[iced::widget::text::Span<'static, markdown::Uri>]>; 2],
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 /// How far back from the end of a failed command's output its diagnostic is
@@ -309,7 +309,7 @@ fn names_exception(line: &str) -> bool {
 }
 
 impl Preview {
-    pub(super) fn empty(theme: crate::settings::EditorSyntaxTheme) -> Self {
+    pub(super) fn empty(theme: crate::settings::SyntaxTheme) -> Self {
         Self {
             text: String::new(),
             tail: String::new(),
@@ -336,7 +336,7 @@ impl Preview {
         previous: Option<Self>,
         content: &ItemContent,
         title: Option<&super::tool_title::Title>,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) -> Self {
         let (source, language, output) = match content {
             // Only a shell command is shell: a read's or a search's command
@@ -409,7 +409,7 @@ impl Preview {
         }
     }
 
-    pub(super) fn rehighlight(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub(super) fn rehighlight(&mut self, theme: crate::settings::SyntaxTheme) {
         self.theme = theme;
         self.spans = prose::CodeBlock::drawn(self.language.token(), &self.text, theme);
     }
@@ -535,7 +535,7 @@ impl ToolText {
     #[cfg(test)]
     pub(super) fn view(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         limit: Option<f32>,
         target: Target,
         find: Option<&str>,
@@ -554,7 +554,7 @@ impl ToolText {
     /// Patches and read results open at their first line.
     pub(super) fn view_from_start(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         height: f32,
         target: Target,
         find: Option<&str>,
@@ -574,7 +574,7 @@ impl ToolText {
     /// its end.
     pub(super) fn view_logical_with_reader(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         limit: Option<(f32, bool)>,
         target: Target,
         find: Option<&str>,
@@ -599,7 +599,7 @@ impl ToolText {
     /// scans arguments, where an output's columns are worth keeping.
     pub(super) fn view_wrapped_with_reader(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         limit: Option<(f32, bool)>,
         target: Target,
         find: Option<&str>,
@@ -625,7 +625,7 @@ impl ToolText {
 
     fn surface(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         limit: Option<(f32, bool)>,
         target: Target,
         find: Option<&str>,
@@ -789,7 +789,7 @@ mod tests {
     fn preview_of(
         previous: Option<Preview>,
         content: &ItemContent,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) -> Preview {
         let title = match content {
             ItemContent::Tool {
@@ -859,7 +859,7 @@ mod tests {
             }
         }
         let renderer = crate::app::tests::headless_renderer();
-        let theme = crate::settings::EditorSyntaxTheme::default();
+        let theme = crate::settings::SyntaxTheme::default();
         let target = Target {
             card: CardId::new(),
             generation: 0,
@@ -1014,7 +1014,7 @@ mod tests {
             let memory = scroll::Memory::default();
             let make = || {
                 scroll::viewport(block.view_logical_with_reader(
-                    crate::settings::EditorSyntaxTheme::Auto,
+                    crate::settings::SyntaxTheme::Auto,
                     limit,
                     target,
                     None,
@@ -1124,7 +1124,7 @@ mod tests {
         );
         let make = || {
             block.view_logical_with_reader(
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
                 Some((120.0, false)),
                 target,
                 None,
@@ -1238,7 +1238,7 @@ mod tests {
             }
         }
         let renderer = crate::app::tests::headless_renderer();
-        let theme = crate::settings::EditorSyntaxTheme::default();
+        let theme = crate::settings::SyntaxTheme::default();
         let target = Target {
             card: CardId::new(),
             generation: 0,
@@ -1309,12 +1309,8 @@ mod tests {
                 .tool_output
                 .as_ref()
                 .expect("actual expanded tool output");
-            let mut element = block.view_from_start(
-                crate::settings::EditorSyntaxTheme::Auto,
-                320.0,
-                target,
-                query,
-            );
+            let mut element =
+                block.view_from_start(crate::settings::SyntaxTheme::Auto, 320.0, target, query);
             let mut tree = Tree::new(&element);
             element
                 .as_widget_mut()
@@ -1346,10 +1342,11 @@ mod tests {
                 path: "src/example.rs".into(),
                 kind: chat::ChangeKind::Updated,
                 diff: diff.clone(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Succeeded,
         };
-        let theme = crate::settings::EditorSyntaxTheme::default();
+        let theme = crate::settings::SyntaxTheme::default();
         let collapsed = CachedItem::updated(&item, theme, None, false, false, None);
         assert!(collapsed.patches.is_empty());
         let expanded = CachedItem::updated(&item, theme, Some(collapsed), true, false, None);
@@ -1392,7 +1389,7 @@ mod tests {
     #[test]
     fn output_follows_a_step_without_replacing_what_it_is() {
         use chat::CommandAction::{Read, Run};
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         for (content, text, language, tail) in [
             (
                 command("", "cargo test", Run, ""),
@@ -1483,7 +1480,7 @@ mod tests {
     /// it ended on; a running or finished one follows its last line.
     #[test]
     fn a_failed_command_previews_its_diagnostic() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let cargo = "   Compiling app v0.1.0\n\
             error[E0308]: mismatched types\n --> src/main.rs:2:18\n\
             \x20 |\n2 |     let x: u8 = \"a\";\n\n\
@@ -1613,7 +1610,7 @@ mod tests {
 
     #[test]
     fn generic_tool_payloads_stay_in_disclosure_across_streaming_and_completion() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let input = serde_json::json!({
             "path": "src/app.rs",
             "prompt": "Internal framing\n".repeat(600),
@@ -1678,7 +1675,7 @@ mod tests {
     /// beside its duration.
     #[test]
     fn only_an_unsettled_step_names_its_status() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let detail = |content: &ItemContent| {
             CachedItem::updated(content, theme, None, false, false, None)
                 .detail
@@ -1737,7 +1734,7 @@ mod tests {
                 output: "Attempted read\nPermission denied\n".into(),
                 status,
             };
-            let preview = preview_of(None, &content, crate::settings::EditorSyntaxTheme::Auto);
+            let preview = preview_of(None, &content, crate::settings::SyntaxTheme::Auto);
             assert_eq!(preview.text, "src/app.rs");
             assert_eq!(preview.tail, "Permission denied");
         }
@@ -1766,7 +1763,7 @@ mod tests {
         let source = format!("{{\"text\":\"{}\"}}", "λ".repeat(700));
         let shown = format!("text: {}", "λ".repeat(700));
         let mut item = tool(&source);
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let cached = CachedItem::updated(&item, theme, None, false, false, None);
         assert!(cached.tool_input.is_none());
         assert!(cached.tool_output.is_none());
@@ -1807,7 +1804,7 @@ mod tests {
             duration_ms: None,
             output: String::new(),
         };
-        let preview = preview_of(None, &content, crate::settings::EditorSyntaxTheme::Auto);
+        let preview = preview_of(None, &content, crate::settings::SyntaxTheme::Auto);
         assert_eq!(preview.text.as_str(), "cat > tests.rs <<'EOF'");
         assert_eq!(
             copy_text(CopyPart::Input, &content).as_deref(),
@@ -1815,7 +1812,7 @@ mod tests {
         );
         let cached = CachedItem::updated(
             &content,
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             None,
             true,
             false,
@@ -1840,32 +1837,19 @@ mod tests {
         let block = ToolText::update(None, &large, Language::Json);
         assert_eq!(block.language, Language::Plain);
         assert_eq!(block.text.as_ref(), large);
-        let preview = preview_of(
-            None,
-            &tool(&large),
-            crate::settings::EditorSyntaxTheme::Auto,
-        );
+        let preview = preview_of(None, &tool(&large), crate::settings::SyntaxTheme::Auto);
         assert_eq!(preview.text, "");
         // A partial JSON stream can consist entirely of whitespace; it is
         // still bounded before inspecting any of those bytes.
         let whitespace = " ".repeat(CachedItem::HIGHLIGHT_LIMIT + 1);
         assert_eq!(
-            preview_of(
-                None,
-                &tool(&whitespace),
-                crate::settings::EditorSyntaxTheme::Auto
-            )
-            .text,
+            preview_of(None, &tool(&whitespace), crate::settings::SyntaxTheme::Auto).text,
             ""
         );
         assert!(
-            preview_of(
-                None,
-                &tool(" \n\t"),
-                crate::settings::EditorSyntaxTheme::Auto
-            )
-            .text
-            .is_empty()
+            preview_of(None, &tool(" \n\t"), crate::settings::SyntaxTheme::Auto)
+                .text
+                .is_empty()
         );
     }
 
@@ -1874,14 +1858,14 @@ mod tests {
         let mut preview = preview_of(
             None,
             &command("", "cargo test --locked", chat::CommandAction::Run, ""),
-            crate::settings::EditorSyntaxTheme::InspiredGitHub,
+            crate::settings::SyntaxTheme::InspiredGitHub,
         );
         assert_eq!(preview.language, Language::Shell);
         for dark in [false, true] {
             assert!(preview.spans[usize::from(dark)].len() > 1);
         }
         let previous = preview.spans[1].clone();
-        preview.rehighlight(crate::settings::EditorSyntaxTheme::SolarizedDark);
+        preview.rehighlight(crate::settings::SyntaxTheme::SolarizedDark);
         assert_ne!(*preview.spans[1], *previous);
     }
 
@@ -1905,7 +1889,7 @@ mod tests {
             let preview = preview_of(
                 None,
                 &command("", &text, chat::CommandAction::Run, ""),
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
             );
             let mut element = preview.view();
             let mut tree = Tree::new(element.as_widget());
@@ -1924,7 +1908,7 @@ mod tests {
         let preview = preview_of(
             None,
             &command("", "short", chat::CommandAction::Run, ""),
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let mut element = preview.view();
         let mut tree = Tree::new(element.as_widget());

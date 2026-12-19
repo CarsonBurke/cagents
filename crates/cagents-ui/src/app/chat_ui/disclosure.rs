@@ -1,7 +1,94 @@
 //! One scan line for transcript activity and content disclosures.
 
 use super::*;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
+
+/// Shared handle to a conversation's latest [`chat::client::SourceClock`].
+///
+/// Mounted [`ElapsedLabel`] widgets read through this cell on redraw without
+/// needing the row's widget tree or fingerprint to rebuild when the clock
+/// advances or refreshes.
+#[derive(Clone, Default)]
+pub(super) struct SharedSourceClock(Rc<Cell<Option<chat::client::SourceClock>>>);
+
+impl std::fmt::Debug for SharedSourceClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedSourceClock")
+            .field(&self.0.get())
+            .finish()
+    }
+}
+
+impl PartialEq for SharedSourceClock {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedSourceClock {}
+
+impl SharedSourceClock {
+    pub(super) fn set(&self, clock: Option<chat::client::SourceClock>) {
+        self.0.set(clock);
+    }
+
+    pub(super) fn at(&self, now: std::time::Instant) -> Option<u64> {
+        self.0
+            .get()
+            .map(|clock| clock.at(now))
+            .or_else(chat::now_ms)
+    }
+}
+
+/// Duration shown in a disclosure row's trailing column.
+///
+/// Settled items carry a fixed formatted string; live items carry only their
+/// start timestamp and shared clock so [`ElapsedLabel`] ticks on redraw
+/// without invalidating `TranscriptMemo` or `retained::kept`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Elapsed {
+    Static(String),
+    Live {
+        start_ms: u64,
+        clock: SharedSourceClock,
+    },
+}
+
+impl Elapsed {
+    pub(super) fn live(start_ms: u64, clock: SharedSourceClock) -> Self {
+        Self::Live { start_ms, clock }
+    }
+
+    pub(super) fn static_text(&self) -> Option<&str> {
+        match self {
+            Self::Static(text) => Some(text),
+            Self::Live { .. } => None,
+        }
+    }
+    /// The time as a caption in the timeline's ink: a live one counts on by
+    /// itself, a second at a time, without the view being built again.
+    pub(super) fn view(self) -> Element<'static, Message> {
+        match self {
+            Self::Static(text) => design::caption(text)
+                .class(cosmic::theme::Text::Custom(design::timeline_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            Self::Live { start_ms, clock } => Element::new(ElapsedLabel { start_ms, clock }),
+        }
+    }
+}
+
+impl From<String> for Elapsed {
+    fn from(text: String) -> Self {
+        Self::Static(text)
+    }
+}
+
+impl From<&str> for Elapsed {
+    fn from(text: &str) -> Self {
+        Self::Static(text.to_owned())
+    }
+}
 
 pub(super) fn duration(millis: u64) -> String {
     let seconds = millis / 1_000;
@@ -16,11 +103,6 @@ pub(super) fn duration(millis: u64) -> String {
 /// beside a finished mark and would read as no time at all.
 pub(super) fn shown_duration(millis: u64) -> Option<String> {
     (millis >= 1_000).then(|| duration(millis))
-}
-
-/// A tool's own interval, never the time spent waiting for the next tool.
-pub(super) fn item_duration(item: &chat::Item, now: Option<u64>) -> Option<String> {
-    item_duration_ms(item, now).and_then(shown_duration)
 }
 
 /// Unformatted timing for retained rows, hashed at the displayed second cadence.
@@ -38,6 +120,31 @@ pub(super) fn item_duration_ms(item: &chat::Item, now: Option<u64>) -> Option<u6
     let start = item.started_at?;
     let end = if running { now } else { item.at }?;
     Some(end.saturating_sub(start))
+}
+
+/// A step's trailing elapsed time: live while running, fixed once settled.
+pub(super) fn item_elapsed(item: &chat::Item, clock: &SharedSourceClock) -> Option<Elapsed> {
+    if item.content.status() == Some(chat::ToolStatus::Running) {
+        item.started_at
+            .map(|start_ms| Elapsed::live(start_ms, clock.clone()))
+    } else {
+        item_duration_ms(item, None)
+            .and_then(shown_duration)
+            .map(Elapsed::Static)
+    }
+}
+
+/// Stable fingerprint input for a step's duration: invariant across elapsed
+/// seconds while running, and capturing the settled duration once finished.
+pub(super) fn item_duration_fingerprint(item: &chat::Item) -> (bool, Option<u64>) {
+    if item.content.status() == Some(chat::ToolStatus::Running) {
+        (true, item.started_at)
+    } else {
+        (
+            false,
+            item_duration_ms(item, None).map(|millis| millis / 1_000),
+        )
+    }
 }
 
 /// How a row's work stands, or how a group's steps stand together.
@@ -92,6 +199,13 @@ pub(super) enum Mark {
     Stopped,
     WaitingOnBackgroundWork,
     Denied,
+    /// Taken in, but not yet by whom it is for, such as a message queued
+    /// for its agent's next step: a clock, which a narrow row keeps where
+    /// its words give way.
+    Pending,
+    /// Known only from a listing, its own record not loaded: the mark the
+    /// inspector gives such an agent.
+    NotLoaded,
     /// Something for the person to look at, such as a message not yet
     /// confirmed: a still dot in the warning colour.
     Attention,
@@ -122,6 +236,8 @@ impl Mark {
             Self::Stopped => "stopped",
             Self::WaitingOnBackgroundWork => "waiting on background work",
             Self::Denied => "denied",
+            Self::Pending => "pending",
+            Self::NotLoaded => "not loaded",
             Self::Attention => "needs attention",
             Self::Waiting(_) => "waiting",
         }
@@ -156,6 +272,8 @@ impl Mark {
                 crate::ui_controls::passive_icon(Icon::AgentBackground, size)
             }
             Self::Denied => crate::ui_controls::passive_icon(Icon::Unavailable, size),
+            Self::Pending => crate::ui_controls::passive_icon(Icon::Pending, size),
+            Self::NotLoaded => crate::ui_controls::passive_icon(Icon::History, size),
         }
     }
 }
@@ -167,7 +285,7 @@ impl Mark {
 pub(super) struct Trailing {
     pub(super) detail: Option<String>,
     pub(super) mark: Option<Mark>,
-    pub(super) elapsed: Option<String>,
+    pub(super) elapsed: Option<Elapsed>,
 }
 
 impl Trailing {
@@ -176,6 +294,10 @@ impl Trailing {
     }
 
     /// What the column says, after the row's name: " · finished · 3m 2s".
+    ///
+    /// Live durations are omitted from the button's static name and instead
+    /// exposed through [`ElapsedLabel::a11y_nodes`] so the button label never
+    /// freezes on a stale second.
     pub(super) fn described(&self) -> String {
         let mut words = String::new();
         if let Some(detail) = &self.detail {
@@ -183,7 +305,7 @@ impl Trailing {
         } else if let Some(mark) = self.mark {
             words.push_str(&format!(" · {}", mark.word()));
         }
-        if let Some(elapsed) = &self.elapsed {
+        if let Some(elapsed) = self.elapsed.as_ref().and_then(Elapsed::static_text) {
             words.push_str(&format!(" · {elapsed}"));
         }
         words
@@ -192,11 +314,6 @@ impl Trailing {
     /// The column, and what of it stays where the row's name needs the
     /// room: its mark, but for a finish, without the words or the time.
     pub(super) fn view(self) -> (Element<'static, Message>, Option<Element<'static, Message>>) {
-        let caption = |text: String| {
-            design::caption(text)
-                .class(cosmic::theme::Text::Custom(design::timeline_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-        };
         let mut cells: Vec<Element<'static, Message>> = Vec::new();
         // Narrow, a finish gives way with the rest: it is how work most
         // often stands, so a row without a mark reads as finished, and the
@@ -217,7 +334,7 @@ impl Trailing {
             cells.push(mark.view());
         }
         if let Some(elapsed) = self.elapsed {
-            cells.push(caption(elapsed).into());
+            cells.push(elapsed.view());
         }
         (
             widget::row::with_children(cells)
@@ -226,6 +343,274 @@ impl Trailing {
                 .into(),
             compact,
         )
+    }
+}
+
+type CaptionParagraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
+
+fn shape_elapsed(content: &str, font: cosmic::iced::Font) -> CaptionParagraph {
+    use iced::{
+        Pixels, Size,
+        advanced::text::{self, Paragraph as _},
+    };
+    CaptionParagraph::with_text(text::Text {
+        content,
+        bounds: Size::new(f32::INFINITY, f32::INFINITY),
+        size: Pixels(design::TEXT_CAPTION),
+        line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
+        font,
+        align_x: text::Alignment::Left,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsize: text::Ellipsize::None,
+    })
+}
+
+fn font_system_version() -> iced::advanced::graphics::text::Version {
+    iced::advanced::graphics::text::font_system()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .version()
+}
+
+/// Whether `bounds` lies within `viewport`, including zero-size `< 1s` bounds
+/// whose anchor position is inside a visible row.
+fn elapsed_visible(bounds: iced::Rectangle, viewport: &iced::Rectangle) -> bool {
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return false;
+    }
+    if bounds.width > 0.0 && bounds.height > 0.0 {
+        bounds.intersects(viewport)
+    } else {
+        bounds.x >= viewport.x
+            && bounds.x <= viewport.x + viewport.width
+            && bounds.y >= viewport.y
+            && bounds.y <= viewport.y + viewport.height
+    }
+}
+
+/// Self-updating elapsed caption that ticks on whole-second boundaries from
+/// [`SharedSourceClock`] without triggering an application update, view
+/// rebuild, or `Tree::diff`.
+struct ElapsedLabel {
+    start_ms: u64,
+    clock: SharedSourceClock,
+}
+
+struct ElapsedLabelState {
+    a11y_id: iced_accessibility::Id,
+    font_version: Option<iced::advanced::graphics::text::Version>,
+    font: cosmic::iced::Font,
+    shown_secs: Option<u64>,
+    text: String,
+    paragraph: Option<CaptionParagraph>,
+    laid_out_size: iced::Size,
+    pending_layout_now: Option<std::time::Instant>,
+}
+
+impl Default for ElapsedLabelState {
+    fn default() -> Self {
+        Self {
+            a11y_id: iced_accessibility::Id::unique(),
+            font_version: None,
+            font: cosmic::font::default(),
+            shown_secs: None,
+            text: String::new(),
+            paragraph: None,
+            laid_out_size: iced::Size::ZERO,
+            pending_layout_now: None,
+        }
+    }
+}
+
+impl ElapsedLabelState {
+    fn sync(
+        &mut self,
+        start_ms: u64,
+        clock: &SharedSourceClock,
+        now: std::time::Instant,
+    ) -> iced::Size {
+        use iced::advanced::text::Paragraph as _;
+
+        let elapsed_ms = clock
+            .at(now)
+            .map(|now_ms| now_ms.saturating_sub(start_ms))
+            .unwrap_or(0);
+        let next_secs = (elapsed_ms >= 1_000).then_some(elapsed_ms / 1_000);
+        let font_version = font_system_version();
+        let font = cosmic::font::default();
+        let font_changed = self.font_version != Some(font_version) || self.font != font;
+
+        if self.shown_secs != next_secs
+            || font_changed
+            || (next_secs.is_some() && self.paragraph.is_none())
+        {
+            self.shown_secs = next_secs;
+            self.font_version = Some(font_version);
+            self.font = font;
+            match next_secs {
+                Some(secs) => {
+                    self.text = duration(secs.saturating_mul(1_000));
+                    self.paragraph = Some(shape_elapsed(&self.text, font));
+                }
+                None => {
+                    self.text.clear();
+                    self.paragraph = None;
+                }
+            }
+        }
+        match &self.paragraph {
+            Some(paragraph) => {
+                let bounds = paragraph.min_bounds();
+                iced::Size::new(
+                    bounds.width.ceil(),
+                    bounds.height.max(design::LINE_CAPTION).ceil(),
+                )
+            }
+            None => iced::Size::ZERO,
+        }
+    }
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> for ElapsedLabel {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<ElapsedLabelState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(ElapsedLabelState::default())
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.state
+            .downcast_mut::<ElapsedLabelState>()
+            .pending_layout_now = None;
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        _renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let state = tree.state.downcast_mut::<ElapsedLabelState>();
+        let now = state
+            .pending_layout_now
+            .take()
+            .unwrap_or_else(std::time::Instant::now);
+        let size = state.sync(self.start_ms, &self.clock, now);
+        state.laid_out_size = size;
+        if size == iced::Size::ZERO {
+            iced::advanced::layout::Node::new(iced::Size::ZERO)
+        } else {
+            iced::advanced::layout::atomic(limits, size.width, size.height)
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        _renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        let state = tree.state.downcast_ref::<ElapsedLabelState>();
+        if state.shown_secs.is_some() && !state.text.is_empty() {
+            operation.text(None, layout.bounds(), &state.text);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            if !elapsed_visible(layout.bounds(), viewport) {
+                return;
+            }
+            let Some(now_ms) = self.clock.at(*now) else {
+                return;
+            };
+            let elapsed_ms = now_ms.saturating_sub(self.start_ms);
+            let rem = elapsed_ms % 1_000;
+            shell.request_redraw_at(*now + std::time::Duration::from_millis(1_000 - rem));
+
+            let state = tree.state.downcast_mut::<ElapsedLabelState>();
+            let size = state.sync(self.start_ms, &self.clock, *now);
+            let width_changed = size.width > state.laid_out_size.width
+                || (size.width - state.laid_out_size.width).abs() > 0.25;
+            let height_changed = size.height > state.laid_out_size.height
+                || (size.height - state.laid_out_size.height).abs() > 0.25;
+            if width_changed || height_changed {
+                state.pending_layout_now = Some(*now);
+                shell.invalidate_layout();
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::text::Renderer as _;
+
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        let state = tree.state.downcast_ref::<ElapsedLabelState>();
+        let Some(paragraph) = &state.paragraph else {
+            return;
+        };
+        let color = design::timeline_text(theme)
+            .color
+            .unwrap_or(style.text_color);
+        renderer.fill_paragraph(paragraph, bounds.position(), color, clip);
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        _cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::{
+            A11yTree,
+            accesskit::{Node, Rect, Role},
+        };
+
+        let state = tree.state.downcast_ref::<ElapsedLabelState>();
+        if state.shown_secs.is_none() || state.text.is_empty() {
+            return A11yTree::default();
+        }
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::Paragraph);
+        node.set_label(state.text.clone().into_boxed_str());
+        node.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        ));
+        A11yTree::leaf(node, state.a11y_id.clone())
     }
 }
 
@@ -238,9 +623,14 @@ pub(super) const STATUS_CHARS: usize = super::view::AGENT_CAPTION_CHARS;
 /// start of the path give way instead, behind a verb that always shows.
 pub(super) enum Headline {
     Text(String),
-    /// Who a row is about, such as the agent that reported: emphasised by
-    /// weight, as an agent's name is wherever a row names one.
-    Name(String),
+    /// Words whose start, `kept`, tells the row apart, such as the verb and
+    /// whom a message went to before what it said: drawn as one run, as
+    /// [`Self::Text`] is, but any words the row's state needs give way to
+    /// that start rather than to the whole of it.
+    Line {
+        text: String,
+        kept: String,
+    },
     Path {
         verb: String,
         path: String,
@@ -262,29 +652,19 @@ impl Headline {
         match self {
             // The fade is in the glyphs themselves, so it is right on the
             // row's resting, hovered, pressed and focused paint alike.
-            Self::Text(text) => line(text).width(Length::Fill).into(),
-            Self::Name(name) => crate::ui_controls::FadeText::transcript(name)
-                .font(design::transcript_name_font())
-                .width(Length::Fill)
-                .into(),
+            Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
             Self::Path { verb, path } => {
-                let (anchor, rest) = path.split_at(anchor(&path));
-                let mut path = vec![];
-                if !anchor.is_empty() {
-                    path.push(line(anchor.to_owned()).into());
-                }
-                path.push(
-                    line(rest.to_owned())
-                        .edge(crate::ui_controls::FadeEdge::Start)
-                        .width(Length::Fill)
-                        .into(),
-                );
-                let path = widget::row::with_children(path).width(Length::Fill);
+                // Uniform middle elision across every path-bearing tool row
+                // and edit card: keeps both the leading path prefix (`~/`,
+                // `/`, `.worktrees/...`) and the trailing file name intact,
+                // eliding the middle at whole glyphs with `…` rather than
+                // cutting a letter in half right next to the verb.
+                let path = line(path)
+                    .edge(super::edit_card::PATH_FADE_EDGE)
+                    .width(Length::Fill);
                 if verb.is_empty() {
                     return path.into();
                 }
-                // The gap stands for the space between the words, outside
-                // the path, so the fade never takes it.
                 widget::row::with_children(vec![line(verb).into(), path.into()])
                     .spacing(space::XS)
                     .width(Length::Fill)
@@ -298,7 +678,7 @@ impl Headline {
     /// What the headline says, as one line of plain text.
     pub(super) fn plain(&self) -> String {
         match self {
-            Self::Text(text) | Self::Name(text) => text.clone(),
+            Self::Text(text) | Self::Line { text, .. } => text.clone(),
             Self::Path { verb, path } => format!("{verb} {path}"),
         }
     }
@@ -311,7 +691,7 @@ impl Headline {
         };
         match self {
             Self::Text(text) => line(text).into(),
-            Self::Name(name) => line(name).font(design::transcript_name_font()).into(),
+            Self::Line { kept, .. } => line(kept).into(),
             Self::Path { verb, path } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
@@ -321,21 +701,6 @@ impl Headline {
     }
 }
 
-/// How much of a shown path, from its start, says where it lies outside
-/// the working directory: `~/`, `/`, or a run of `../`. A row keeps it in
-/// view, so the path still reads as outside once the rest of it fades.
-fn anchor(path: &str) -> usize {
-    let anchor = if path.starts_with("~/") {
-        2
-    } else if path.starts_with('/') {
-        1
-    } else {
-        path.len() - path.trim_start_matches("../").len()
-    };
-    // A path that is nothing but its anchor is shown whole.
-    if anchor < path.len() { anchor } else { 0 }
-}
-
 /// One disclosure row. Its accessible name carries what its trailing
 /// column marks, which is drawn in a cell of its own.
 pub(super) fn row(
@@ -343,7 +708,7 @@ pub(super) fn row(
     name: String,
     icon: Icon,
     status: Option<Status>,
-    elapsed: Option<String>,
+    elapsed: Option<Elapsed>,
     expanded: Option<bool>,
     toggle: Option<Action>,
 ) -> Element<'static, Message> {
@@ -416,11 +781,11 @@ pub(super) fn row_named(
     let mut cells = vec![indicator];
     if trailing.is_empty() {
         cells.push(label.view());
-    } else if trailing.detail.is_some() || matches!(label, Headline::Name(_)) {
-        // Words about the state, and the time beside an agent's name, give
-        // way to the headline where both no longer fit: the row's name is
-        // what a reader needs. Its mark stays, and the words stay in the
-        // row's accessible name and tooltip.
+    } else if trailing.detail.is_some() || matches!(label, Headline::Line { .. }) {
+        // Words about the state, and the time beside a line's start, give
+        // way to the headline where both no longer fit: what the row is
+        // about is what a reader needs. Its mark stays, and the words stay
+        // in the row's accessible name and tooltip.
         let measure = label.measure();
         let (column, compact) = trailing.view();
         cells.push(crate::ui_controls::yielding(
@@ -490,13 +855,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_keeps_what_says_it_lies_outside_in_view() {
-        assert_eq!(anchor("~/.claude/settings.json"), 2);
-        assert_eq!(anchor("/etc/hosts"), 1);
-        assert_eq!(anchor("../../other/a.rs"), 6);
-        assert_eq!(anchor("src/a.rs"), 0);
-        assert_eq!(anchor("/"), 0);
-        assert_eq!(anchor("../"), 0);
+    fn path_headlines_use_the_shared_middle_elision_edge() {
+        assert_eq!(
+            super::edit_card::PATH_FADE_EDGE,
+            crate::ui_controls::FadeEdge::Middle
+        );
     }
 
     #[test]
@@ -646,7 +1009,10 @@ mod tests {
         let renderer = crate::app::tests::headless_renderer();
         let drawn = |width: f32| {
             let mut element = row_named(
-                Headline::Name("Consolidate the directions".into()),
+                Headline::Line {
+                    text: "Consolidate the directions".into(),
+                    kept: "Consolidate the directions".into(),
+                },
                 "Agent \"Consolidate the directions\" waiting on scripts/check".into(),
                 Icon::Chat,
                 None,
@@ -669,5 +1035,183 @@ mod tests {
         };
         assert_eq!(drawn(160.0), 1, "narrow, the mark stays");
         assert_eq!(drawn(600.0), 1, "wide, the mark shows with its words");
+    }
+
+    #[test]
+    fn elapsed_label_ticks_live_and_relayouts_only_on_width_changes() {
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse, text::Paragraph as _, widget::Tree,
+        };
+        use iced::{Event, Point, Rectangle, Size, window};
+        use std::time::{Duration, Instant};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
+        let t0 = Instant::now();
+        let clock = SharedSourceClock::default();
+        clock.set(Some(chat::client::SourceClock::for_test(10_000, t0)));
+
+        let mut element: Element<'static, Message> = Element::new(ElapsedLabel {
+            start_ms: 10_000,
+            clock: clock.clone(),
+        });
+        let mut tree = Tree::new(element.as_widget());
+
+        let measure = |element: &mut Element<'static, Message>, tree: &mut Tree| {
+            element
+                .as_widget_mut()
+                .layout(tree, &renderer, &limits)
+                .move_to(Point::new(20.0, 12.0))
+        };
+        let a11y_label = |element: &Element<'static, Message>,
+                          tree: &Tree,
+                          node: &layout::Node|
+         -> Option<String> {
+            let accessible =
+                element
+                    .as_widget()
+                    .a11y_nodes(Layout::new(node), tree, mouse::Cursor::Unavailable);
+            accessible.root().first().and_then(|node| {
+                assert!(
+                    node.node().live().is_none(),
+                    "elapsed caption must stay readable on demand without live-region announcement spam"
+                );
+                node.node().label().map(str::to_owned)
+            })
+        };
+        let redraw = |element: &mut Element<'static, Message>,
+                      tree: &mut Tree,
+                      node: &layout::Node,
+                      now: Instant|
+         -> (window::RedrawRequest, bool) {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &Event::Window(window::Event::RedrawRequested(now)),
+                Layout::new(node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            (shell.redraw_request(), shell.is_layout_invalid())
+        };
+
+        // Initially < 1s: Size::ZERO, no a11y label.
+        let mut node = measure(&mut element, &mut tree);
+        assert_eq!(node.size(), Size::ZERO);
+        assert_eq!(a11y_label(&element, &tree, &node), None);
+
+        // Redraw at +250ms: still hidden, schedules exact whole-second boundary (+750ms).
+        let t_250 = t0 + Duration::from_millis(250);
+        let (req, invalid) = redraw(&mut element, &mut tree, &node, t_250);
+        assert_eq!(
+            req,
+            window::RedrawRequest::At(t_250 + Duration::from_millis(750))
+        );
+        assert!(!invalid);
+        assert_eq!(a11y_label(&element, &tree, &node), None);
+
+        // Transition "" -> "1s": invalidates layout and updates a11y node.
+        let t_1s = t0 + Duration::from_secs(1);
+        let (req, invalid) = redraw(&mut element, &mut tree, &node, t_1s);
+        assert_eq!(
+            req,
+            window::RedrawRequest::At(t_1s + Duration::from_secs(1))
+        );
+        assert!(invalid, "appearing at 1s must request relayout");
+        node = measure(&mut element, &mut tree);
+        assert!(node.size().width > 0.0 && node.size().height > 0.0);
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("1s"));
+
+        // Ticking between same-width single digits ("2s" -> "3s") does NOT invalidate layout.
+        let t_2s = t0 + Duration::from_secs(2);
+        let (_, invalid_2s) = redraw(&mut element, &mut tree, &node, t_2s);
+        if invalid_2s {
+            node = measure(&mut element, &mut tree);
+        }
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("2s"));
+
+        let w2 = shape_elapsed("2s", cosmic::font::default())
+            .min_bounds()
+            .width
+            .ceil();
+        let w3 = shape_elapsed("3s", cosmic::font::default())
+            .min_bounds()
+            .width
+            .ceil();
+        let t_3s = t0 + Duration::from_secs(3);
+        let (req_3s, invalid_3s) = redraw(&mut element, &mut tree, &node, t_3s);
+        assert_eq!(
+            req_3s,
+            window::RedrawRequest::At(t_3s + Duration::from_secs(1))
+        );
+        if (w3 - w2).abs() <= 0.25 {
+            assert!(
+                !invalid_3s,
+                "same-width digit tick 2s -> 3s must not request relayout"
+            );
+        }
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("3s"));
+
+        // "9s" -> "10s" widens and invalidates layout.
+        let t_9s = t0 + Duration::from_secs(9);
+        let (_, invalid_9s) = redraw(&mut element, &mut tree, &node, t_9s);
+        if invalid_9s {
+            node = measure(&mut element, &mut tree);
+        }
+        let w_9s = node.size().width;
+        let t_10s = t0 + Duration::from_secs(10);
+        let (_, invalid_10s) = redraw(&mut element, &mut tree, &node, t_10s);
+        assert!(invalid_10s, "9s -> 10s must request relayout");
+        node = measure(&mut element, &mut tree);
+        assert!(node.size().width > w_9s);
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("10s"));
+
+        // "59s" -> "1m 0s" widens and invalidates layout.
+        let t_59s = t0 + Duration::from_secs(59);
+        let (_, invalid_59s) = redraw(&mut element, &mut tree, &node, t_59s);
+        if invalid_59s {
+            node = measure(&mut element, &mut tree);
+        }
+        let w_59s = node.size().width;
+        let t_60s = t0 + Duration::from_secs(60);
+        let (_, invalid_60s) = redraw(&mut element, &mut tree, &node, t_60s);
+        assert!(invalid_60s, "59s -> 1m 0s must request relayout");
+        node = measure(&mut element, &mut tree);
+        assert!(node.size().width > w_59s);
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("1m 0s"));
+
+        // SharedSourceClock updates are observed without rebuilding the widget.
+        clock.set(Some(chat::client::SourceClock::for_test(135_000, t_60s)));
+        let (_, invalid_jump) = redraw(&mut element, &mut tree, &node, t_60s);
+        if invalid_jump {
+            node = measure(&mut element, &mut tree);
+        }
+        assert_eq!(a11y_label(&element, &tree, &node).as_deref(), Some("2m 5s"));
+
+        // Off-viewport skips wakeups completely.
+        let offscreen = layout::Node::new(node.size()).move_to(Point::new(20.0, 900.0));
+        let (req_off, invalid_off) = redraw(
+            &mut element,
+            &mut tree,
+            &offscreen,
+            t_60s + Duration::from_secs(5),
+        );
+        assert_eq!(req_off, window::RedrawRequest::Wait);
+        assert!(!invalid_off);
+
+        // Zero-size bounds off-viewport also skip wakeups.
+        let zero_offscreen = layout::Node::new(Size::ZERO).move_to(Point::new(20.0, 900.0));
+        let (req_zero_off, _) = redraw(
+            &mut element,
+            &mut tree,
+            &zero_offscreen,
+            t_60s + Duration::from_secs(6),
+        );
+        assert_eq!(req_zero_off, window::RedrawRequest::Wait);
     }
 }

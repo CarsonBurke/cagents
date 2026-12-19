@@ -312,14 +312,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let output = self.executor.execute(&command, cancellation);
         match output {
             Ok(output) if output.success => {}
-            Ok(output) => return Err(ProcessFailure {
-                kind: ProcessFailureKind::Exit, program: self.git.clone(),
-                exit_code: output.exit_code, signal: output.signal,
-                stdout: Vec::new(), stderr: Vec::new(), started: true,
-                message: "Fetching the reviewed PR source failed; inspect the remote and refresh the review".into(),
-            }.into()),
+            Ok(output) => {
+                return Err(ProcessFailure {
+                    kind: ProcessFailureKind::Exit,
+                    program: self.git.clone(),
+                    exit_code: output.exit_code,
+                    signal: output.signal,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    started: true,
+                    message:
+                        "Fetching the reviewed PR source failed; inspect the remote and try again"
+                            .into(),
+                }
+                .into());
+            }
             Err(mut failure) => {
-                failure.stdout.clear(); failure.stderr.clear();
+                failure.stdout.clear();
+                failure.stderr.clear();
                 failure.message = "Fetching the reviewed PR source did not complete; refresh and inspect the checkout".into();
                 return Err(failure.into());
             }
@@ -331,7 +341,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         )?;
         if fetched.as_ref() != Some(&consent.expected_head) {
             return Err(ValidationError::InvalidBase(
-                "The fetched PR branch differs from the reviewed commit; refresh the review. No worktree was created".into(),
+                "The fetched PR branch differs from the reviewed commit; wait for the review to update and try again. No worktree was created".into(),
             ).into());
         }
         Ok(())

@@ -15,7 +15,7 @@ const digest = (seed) => seed.repeat(64).slice(0, 64);
 
 // The latest release as GitHub's API describes it, trimmed to what the build reads.
 const names = [
-  "cagents-x86_64.AppImage", "cagents_0.2.6_amd64.deb", "cagents-browserless_0.2.6_amd64.deb",
+  "cagents-x86_64.AppImage", "cagents_0.2.6_amd64.deb",
   "cagents-0.2.6-x86_64-unknown-linux-gnu.tar.gz", "ceditor-0.2.6-x86_64-unknown-linux-gnu.tar.gz",
   "Cagents-arm64.dmg", "cagents-0.2.6-aarch64-apple-darwin.tar.gz", "SHA256SUMS", "SHA256SUMS-macos",
   "install.sh", "install-macos.sh",
@@ -32,7 +32,7 @@ test("each platform offers the release's own file, with its size, and the other 
   const html = render(release);
   assert.ok(html.includes(`<a class="button primary" href="${download("cagents-x86_64.AppImage")}">Download the AppImage<span class="button-meta">154 MB</span></a>`));
   assert.ok(html.includes(`href="${download("Cagents-arm64.dmg")}">Download the disk image`));
-  for (const name of names.slice(1, 5)) assert.ok(html.includes(`<a class="file-link" href="${download(name)}">`), name);
+  for (const name of names.slice(1, 4)) assert.ok(html.includes(`<a class="file-link" href="${download(name)}">`), name);
   assert.match(html, /Version 0\.2\.6, released <time datetime="2026-11-29">November 29, 2026<\/time>/);
   assert.ok(html.includes('href="/releases/#v0.2.6"'), "it links the release's notes");
   assert.doesNotMatch(html, /%%|<!--(?:download|install|verify)-/);
@@ -46,7 +46,7 @@ test("the checksum table lists every offered file with GitHub's SHA-256, and its
   const html = render(release);
   const files = releaseFiles(release);
   const offered = [...files.linux.files, ...files.mac.files];
-  assert.equal(offered.length, 7);
+  assert.equal(offered.length, 6);
   const table = html.match(/<div class="support-table checksum-table">[\s\S]*?<\/table>/)[0];
   for (const file of offered) {
     assert.ok(table.includes(`<th scope="row">${file.name}<span`), file.name);
@@ -94,7 +94,7 @@ test("without a readable release, the page links to the guides and names no vers
   // The guide's macOS command names its own release; nothing else does.
   const text = html.replace(/<pre[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>|<script[\s\S]*?<\/script>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/);
-  assert.match(html, /<a class="button primary" href="[^"]+installation\.md#install-with-the-verified-installer">Install steps<\/a>/);
+  assert.match(html, /<a class="button primary" href="\/docs\/installation\/#install-with-the-verified-installer">Install steps<\/a>/);
   assert.ok(html.includes("curl -fsSLO https://github.com/CarsonBurke/cagents/releases/latest/download/SHA256SUMS\n"));
   assert.match(html, /See the latest release(?:'|&#39;)s <span class="arrow-tail">files/);
   assert.doesNotMatch(html, /class="digest"/);

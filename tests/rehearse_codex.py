@@ -330,6 +330,66 @@ class PersistenceTests(unittest.TestCase):
             self.assertNotEqual(resumed.thread, probe.thread)
 
 
+class PermissionReviewerTests(unittest.TestCase):
+    """--permission-reviewer: one Codex peer plays the reviewer, the chat whose
+    request it answers and every other conversation exactly as before."""
+
+    def scenario(self, directory):
+        Path(directory, ".cagents-fixture-root").touch()
+        answering = adapter.answering_peer(module("rehearsal_review", "codex-permission-review.py"))
+        scenario = adapter.scenario_class(answering, Path(directory) / "state", Path("/chat/control.sock"))()
+        scenario.request({"id": 1, "method": "thread/start", "params": {}}, directory)
+        return answering, scenario
+
+    def prompt(self, scenario, text, directory):
+        return scenario.request({"id": 2, "method": "turn/start", "params": {
+            "threadId": scenario.thread, "input": [{"type": "text", "text": text}]}}, directory)
+
+    def test_the_rehearsal_prompt_waits_on_an_approval_its_answer_finishes(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            _, scenario = self.scenario(directory)
+            request = self.prompt(scenario, "Permission rehearsal: run the test suite", directory)[-1]
+            self.assertEqual(request["method"], "item/commandExecution/requestApproval")
+            self.assertEqual(request["params"]["command"], "cargo test --workspace")
+            # Another reply goes to the tool rows, and finishes nothing.
+            self.assertEqual(scenario.request({"id": "other", "result": {}}, directory), [])
+            self.assertEqual(scenario.latest["status"], "inProgress")
+            finished = scenario.request({"id": request["id"], "result": {"decision": "accept"}}, directory)
+            self.assertEqual(finished[-1]["method"], "turn/completed")
+            self.assertEqual(finished[-2]["params"]["item"]["text"], "All 214 tests pass.")
+            # Its finished turn is saved, as a resumed listener reads it.
+            resumed = adapter.scenario_class(peer, Path(directory) / "state", Path("/chat/control.sock"))()
+            self.assertEqual(resumed.latest["status"], "completed")
+
+    def test_the_reviewers_turn_approves_running_the_tests(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            _, scenario = self.scenario(directory)
+            # As 0.2.12's src/permission_review.rs writes the reviewer's prompt.
+            text = ("You are the Permission reviewer. The person who owns these agent sessions is away. "
+                    "Each prompt below is a permission request or question that one of their sessions is "
+                    "blocked on.\n\n## Prompt P1\nSession: Permission rehearsal\nTask (written by the person):\n"
+                    "~~~~\nPermission rehearsal: run the test suite\n~~~~\nDetails:\n~~~~\n"
+                    "cargo test --workspace\n~~~~\nActions (choose one id):\n- `accept`: accept\n"
+                    "- `decline`: decline\n")
+            frames = self.prompt(scenario, text, directory)
+            self.assertEqual(frames[-1]["method"], "turn/completed")
+            reply = json.loads(frames[-2]["params"]["item"]["text"])
+            self.assertEqual([(row["ref"], row["decision"], row.get("action")) for row in reply["prompts"]],
+                             [("P1", "answer", "accept")])
+
+    def test_other_conversations_play_the_tool_rows(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            _, scenario = self.scenario(directory)
+            frames = self.prompt(scenario, "Offline Codex rehearsal", directory)
+            plain = peer.Scenario()
+            plain.request({"id": 1, "method": "thread/start", "params": {}}, directory)
+            expected = plain.request({"id": 2, "method": "turn/start", "params": {
+                "threadId": plain.thread, "input": [{"type": "text", "text": "Offline Codex rehearsal"}]}}, directory)
+            self.assertEqual([frame.get("method") for frame in frames], [frame.get("method") for frame in expected])
+            self.assertNotIn("item/commandExecution/requestApproval", [frame.get("method") for frame in frames])
+            self.assertIsNone(scenario.approval)
+
+
 class StdioProbeTests(unittest.TestCase):
     def test_account_probe_answers_without_stderr_or_persisted_conversation(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

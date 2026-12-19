@@ -399,7 +399,11 @@ mod tests {
                 id: 1,
                 page: None,
                 commands: None,
-                session: None
+                session: None,
+                start: None,
+                worktree: None,
+                channel: None,
+                agent: None,
             }
         );
         assert!(

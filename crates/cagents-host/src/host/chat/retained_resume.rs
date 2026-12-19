@@ -100,6 +100,15 @@ pub(super) fn settings_for_successor(
     Ok(None)
 }
 
+/// Whether `source` uses the retained JSON-lines resume verification path
+/// (either because its provider always retains JSON-lines actors or because the
+/// saved descriptor itself carries retained-actor continuity).
+pub(super) fn uses_retained_resume(source: &Session) -> bool {
+    crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
+        && (source.native_continuity.is_retained_actor()
+            || crate::chat::runtime::retained_continuity(source.launch.provider).retains_provider())
+}
+
 // Evidence is projected only from a VerifiedRetirement on the production path.
 // A holder awaiting its parent's wait is not executing provider work.
 fn validate_retired_identity(
@@ -126,7 +135,8 @@ fn validate_retired_identity(
     })?;
     let registered = ownership.scope().map_err(str::to_owned)?;
     let retired = retirement.scope().map_err(str::to_owned)?;
-    if captured.provider != Provider::Claude
+    if !crate::chat::runtime::supports_retained_json_lines(captured.provider)
+        || captured.provider != evidence.source.launch.provider
         || !same_scope(captured, registered)
         || !same_scope(captured, retired)
     {
@@ -205,15 +215,15 @@ fn current_admission(
     expected: &HostSessionProof,
 ) -> Result<(), SetupError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down
+    if state.shutting_down()
         || state.proof() != expected
         || state.native_closing.contains_key(&source.id)
         || state.native_actor_startups.contains_key(&source.id)
         || state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.confirmed_session_id();
-            (record.session.id == source.id || super::same_conversation(&launch, &source.launch))
-                && record.handle.owns_work()
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().confirmed_session_id();
+            (record.session().id == source.id || super::same_conversation(&launch, &source.launch))
+                && record.handle().owns_work()
         })
         || state.chat_spawning.values().any(|pending| {
             pending.id == source.id || super::same_conversation(&pending.launch, &source.launch)
@@ -240,13 +250,13 @@ fn same_account_home_for_start(
     Ok(())
 }
 
-/// The physical Claude account home `source`'s launch would select now.
+/// The physical account home `source`'s launch would select now.
 fn selected_account_home_for_start(source: &Session) -> Result<LaunchAccountScope, SetupError> {
+    let provider = source.launch.provider;
     let launch = super::prepare_native_process_launch(
         &source.launch,
         Some(crate::model::agent_recovery::fresh_native_environment(
-            Provider::Claude,
-            false,
+            provider, false,
         )),
         &Default::default(),
         None,
@@ -259,7 +269,7 @@ fn selected_account_home_for_start(source: &Session) -> Result<LaunchAccountScop
         }
     })?;
     LaunchAccountScope::resolve_for_start(
-        Provider::Claude,
+        provider,
         &launch.recipe.working_directory,
         &launch.recipe.arguments,
         |name| {
@@ -306,12 +316,7 @@ pub(super) fn ensure_prior_boot_account_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<(), SetupError> {
-    let boot = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .boot_id
-        .clone();
+    let boot = host.proof().boot_id.clone();
     let newest = super::super::agent_execution::registry(host)
         .map_err(SetupError::Unavailable)?
         .lock()
@@ -353,7 +358,8 @@ fn abandoned_for_start(
     if ownership.is_pending()
         || issued.id != source.id
         || ownership.owner().terminal != source.id
-        || issued.launch.provider != Provider::Claude
+        || !crate::chat::runtime::supports_retained_json_lines(issued.launch.provider)
+        || issued.launch.provider != source.launch.provider
         || issued.launch.recipe != source.launch.recipe
         || issued
             .launch
@@ -442,10 +448,7 @@ pub(super) fn confirmed_retired_queue(
 }
 
 fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetirement, SetupError> {
-    if !matches!(
-        source.native_continuity,
-        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) {
+    if !source.native_continuity.is_supported_retained_actor() {
         return Ok(ResumeRetirement::Unclassified);
     }
     let proof = host
@@ -585,10 +588,10 @@ pub(super) fn unstarted_for_start(
         }
         // An idle process on the conversation can still write to it.
         if state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.confirmed_session_id();
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().confirmed_session_id();
             super::same_conversation(&launch, &source.launch)
-                || super::same_conversation(&record.session.launch, &source.launch)
+                || super::same_conversation(&record.session().launch, &source.launch)
         }) {
             return Err(SetupError::Unavailable(OPEN_ELSEWHERE.into()));
         }
@@ -672,7 +675,7 @@ pub(super) fn unnamed_conversation_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<Option<String>, SetupError> {
-    if !source.has_unnamed_retained_claude_actor() {
+    if !source.has_unnamed_retained_actor() {
         return Err("Only an unnamed retained Claude pane resumes without its conversation".into());
     }
     let proof = host
@@ -782,13 +785,11 @@ pub(super) fn prepare_resume_verified_for_start(
     source: &Session,
     mut verified: Option<crate::chat::runtime::VerifiedRetirement>,
 ) -> Result<bool, SetupError> {
-    if source.launch.provider != Provider::Claude {
+    if !uses_retained_resume(source) {
         return Ok(false);
     }
-    if !matches!(
-        source.native_continuity,
-        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) || !source.has_valid_native_continuity()
+    if !source.native_continuity.is_supported_retained_actor()
+        || !source.has_valid_native_continuity()
         || source.launch.session_id.is_none()
     {
         return Err("Saved Claude resume requires supported exact retained-actor evidence".into());
@@ -1157,5 +1158,51 @@ mod tests {
             .unwrap_err()
             .contains("Pending cleanup intent")
         );
+    }
+
+    #[test]
+    fn uses_retained_resume_classifies_providers_and_continuity() {
+        let make = |provider, continuity| Session {
+            id: TerminalId::new(),
+            proof: None,
+            terminal: None,
+            native_continuity: continuity,
+            owned_codex_listener: None,
+            launch: crate::chat::Launch {
+                provider,
+                recipe: crate::model::LaunchRecipe {
+                    program: "agent".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/tmp".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("session-1".into()),
+                draft_model: None,
+            },
+        };
+        let retained = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        assert!(uses_retained_resume(&make(
+            Provider::Claude,
+            crate::chat::NativeContinuity::ReconnectOnly
+        )));
+        assert!(uses_retained_resume(&make(
+            Provider::Claude,
+            retained.clone()
+        )));
+        for provider in [Provider::Omp, Provider::Antigravity, Provider::Muse] {
+            assert!(!uses_retained_resume(&make(
+                provider,
+                crate::chat::NativeContinuity::ReconnectOnly
+            )));
+            assert!(uses_retained_resume(&make(provider, retained.clone())));
+        }
+        assert!(!uses_retained_resume(&make(
+            Provider::Codex,
+            crate::chat::NativeContinuity::ReconnectOnly
+        )));
+        assert!(!uses_retained_resume(&make(Provider::Codex, retained)));
     }
 }

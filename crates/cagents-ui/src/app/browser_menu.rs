@@ -513,7 +513,7 @@ impl Cagents {
         let (popup, highlight) = (open.popup, open.highlight);
         let surface = held_key::Surface::BrowserMenu(popup);
         match highlight {
-            Some(index) if self.held_key.admits(event, surface) => {
+            Some(index) if self.input_focus.held_key.admits(event, surface) => {
                 self.update_browser_menu(popup, Action::Choose(index))
             }
             _ => Task::none(),
@@ -759,7 +759,6 @@ pub(super) mod tests {
                 address_focused: false,
                 address_error: false,
                 cursor: None,
-                progress_phase: 0.0,
                 load_state: None,
                 document: None,
                 profile: None,
@@ -779,32 +778,6 @@ pub(super) mod tests {
 
     fn open_id(app: &Cagents) -> Option<u64> {
         app.browser_menu.open.as_ref().map(|open| open.menu.id)
-    }
-
-    #[test]
-    fn only_an_address_chosen_in_the_app_has_a_cookie_site_when_loading_is_deferred() {
-        let (mut app, _) = app_with_page();
-        let target = Url::parse("https://example.test/article").unwrap();
-        assert!(app.browser_factory.is_none());
-
-        drop(app.update(Message::OpenBrowserFromPage(target.clone())));
-        let from_page = app.durable.focused.unwrap();
-        assert_eq!(
-            app.pending_browser_cookie_site(from_page, &target),
-            InitialCookieSite::Opaque
-        );
-
-        drop(app.add_browser(target.clone()));
-        let from_app = app.durable.focused.unwrap();
-        assert_ne!(from_app, from_page);
-        assert_eq!(
-            app.pending_browser_cookie_site(from_app, &target),
-            InitialCookieSite::Destination
-        );
-        assert_eq!(
-            app.pending_browser_cookie_site(from_app, &target),
-            InitialCookieSite::Opaque
-        );
     }
 
     fn press(key: keyboard::Key) -> keyboard::Event {

@@ -1283,6 +1283,7 @@ mod tests {
                             offset: 0,
                             total_bytes: 3,
                             diff: "+a\n".into(),
+                            patch_too_large: false,
                         }],
                         next: None,
                         error: None,

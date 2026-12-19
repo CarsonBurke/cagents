@@ -10,8 +10,12 @@
          see WakeWorker.getForegroundInfo. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- Only to read a computer's pairing code, while the pairing screen is open. -->
+    <!-- To read a computer's pairing code, while the pairing screen is open,
+         and, because the app holds it, for the camera app to take a photo
+         for a message. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Only while the person dictates a message. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <queries>
@@ -21,6 +25,10 @@
         </intent>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <!-- A camera app to take a photo for a message. -->
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
     </queries>
 
@@ -53,6 +61,16 @@
                 <data android:scheme="cagents-mobile" android:host="pair" />
             </intent-filter>
         </activity>
+        <!-- Hands the camera app a file to write a message's photo to. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.photos"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/photo_paths" />
+        </provider>
         <!-- Opens a conversation for the app's own notifications. Not exported:
              another app can't start it, nor pass a session to MainActivity. -->
         <activity

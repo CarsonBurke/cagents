@@ -346,30 +346,30 @@ fn validate_publication(
     proof: &HostSessionProof,
     source: &chat::Session,
 ) -> Result<(), String> {
+    let provider = receipt.source.launch.provider;
+    let installed_continuity = super::transport::retained_continuity(provider);
+    let requires_uuid = super::transport::requires_uuid_session_id(provider);
     if identity.instance.is_nil()
         || &receipt.identity != identity
         || &receipt.proof != proof
         || receipt.source.id != identity.record.terminal
-        || receipt.source.launch.provider != crate::agent::Provider::Claude
+        || !super::transport::supports_retained_json_lines(provider)
+        || provider != source.launch.provider
         || receipt.source.owned_codex_listener.is_some()
-        || !matches!(
-            (&receipt.source.native_continuity, receipt.installed),
-            (chat::NativeContinuity::ReconnectOnly, _)
-                | (
-                    chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL },
-                    true
-                )
-        )
-        || receipt
-            .source
-            .launch
-            .session_id
-            .as_ref()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
-        || receipt
-            .confirmed_session
-            .as_ref()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+        || !((receipt.installed && receipt.source.native_continuity == installed_continuity)
+            || receipt.source.native_continuity == chat::NativeContinuity::ReconnectOnly)
+        || (requires_uuid
+            && receipt
+                .source
+                .launch
+                .session_id
+                .as_ref()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_err()))
+        || (requires_uuid
+            && receipt
+                .confirmed_session
+                .as_ref()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_err()))
         || receipt
             .source
             .proof
@@ -549,6 +549,9 @@ fn validate_retirement(
     proof: &HostSessionProof,
     expected_identity: Option<&ActorIdentity>,
 ) -> Result<(), String> {
+    let provider = receipt.receipt.source.launch.provider;
+    let installed_continuity = super::transport::retained_continuity(provider);
+    let requires_uuid = super::transport::requires_uuid_session_id(provider);
     if receipt.protocol != PROTOCOL
         || !receipt.semantic_acknowledged
         || receipt.receipt.identity.instance.is_nil()
@@ -556,14 +559,15 @@ fn validate_retirement(
         || expected_identity.is_some_and(|expected| expected != &receipt.receipt.identity)
         || &receipt.receipt.proof != proof
         || receipt.receipt.source.id != record.terminal
-        || receipt.receipt.source.launch.provider != crate::agent::Provider::Claude
+        || !super::transport::supports_retained_json_lines(provider)
         || !receipt.receipt.source.has_valid_native_continuity()
         || receipt.receipt.source.owned_codex_listener.is_some()
-        || receipt
-            .receipt
-            .confirmed_session
-            .as_ref()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+        || (requires_uuid
+            && receipt
+                .receipt
+                .confirmed_session
+                .as_ref()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_err()))
         || receipt
             .receipt
             .source
@@ -572,23 +576,19 @@ fn validate_retirement(
             .as_ref()
             .zip(receipt.receipt.confirmed_session.as_ref())
             .is_some_and(|(issued, confirmed)| issued != confirmed)
-        || receipt
-            .receipt
-            .source
-            .launch
-            .session_id
-            .as_ref()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
-        || !matches!(
-            (
-                receipt.receipt.installed,
-                &receipt.receipt.source.native_continuity
-            ),
-            (
-                true,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-            ) | (false, chat::NativeContinuity::ReconnectOnly)
-        )
+        || (requires_uuid
+            && receipt
+                .receipt
+                .source
+                .launch
+                .session_id
+                .as_ref()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_err()))
+        || !((receipt.receipt.installed
+            && receipt.receipt.source.native_continuity == installed_continuity)
+            || (!receipt.receipt.installed
+                && receipt.receipt.source.native_continuity
+                    == chat::NativeContinuity::ReconnectOnly))
         || receipt
             .receipt
             .source
@@ -599,10 +599,7 @@ fn validate_retirement(
             .receipt
             .launch_account_scope
             .as_ref()
-            .is_ok_and(|scope| {
-                scope.provider != crate::agent::Provider::Claude
-                    || !scope.canonical_home.is_absolute()
-            })
+            .is_ok_and(|scope| scope.provider != provider || !scope.canonical_home.is_absolute())
     {
         return Err(
             "Retained semantic retirement receipt belongs to another actor or attachment".into(),

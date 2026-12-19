@@ -1,9 +1,12 @@
-//! Real registry wire fixture, not a compositor/Servo rendering substitute.
+//! Real registry wire fixture, not a compositor/browser rendering substitute.
 //! Only this owned test connection reads; production probing never reads.
 use super::*;
+use crate::browser::PhysicalViewport;
+use raw_window_handle::{DisplayHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle};
 use std::{
     os::fd::{AsFd, AsRawFd},
     os::unix::net::UnixStream,
+    ptr::NonNull,
     time::{Duration, Instant},
 };
 use wayland_protocols::wp::viewporter::server::wp_viewporter as server_viewporter;
@@ -337,7 +340,6 @@ fn each_missing_global_is_exact_and_engine_registration_is_refused() {
             scroll_y: 0.0,
             scale_factor: 1.0,
             viewport: PhysicalViewport::new(200, 100),
-            initial_cookie_site: crate::browser::InitialCookieSite::Opaque,
         };
         assert!(
             matches!(crate::browser::BrowserHandle::spawn(restore, None, true, Some(factory.clone())),

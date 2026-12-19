@@ -12,11 +12,23 @@
 
 pub mod agent;
 #[cfg(feature = "engine")]
+pub mod blitter_state;
+#[cfg(feature = "engine")]
+pub mod clipboard;
+pub mod cookies;
+#[cfg(feature = "engine")]
 pub mod drag;
 pub mod frames;
 #[cfg(feature = "engine")]
+pub mod keyring;
+#[cfg(feature = "engine")]
 pub mod keys;
+#[cfg(feature = "engine")]
+pub mod profile_state;
 pub mod protocol;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+pub mod sandbox;
 pub mod snapshot;
+pub mod touch;
 #[cfg(target_os = "linux")]
 pub mod transport;

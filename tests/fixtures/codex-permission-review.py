@@ -45,7 +45,9 @@ def load(name, filename):
 
 peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
-REVIEWER = "You are the Permission reviewer."
+# Every run that answers permission prompts is told this, whatever its
+# automation's own prompt says: src/automations/prompts.rs's CONTRACT.
+ANSWERING = "Each prompt below is a permission request or question"
 SCENARIO = "Offline permission review"
 # A prompt whose task says this keeps the reviewer deciding for a while, so
 # the prompt shows that it is.
@@ -122,7 +124,7 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
-        if text.startswith(REVIEWER):
+        if ANSWERING in text:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
             if SLOW in text.lower():

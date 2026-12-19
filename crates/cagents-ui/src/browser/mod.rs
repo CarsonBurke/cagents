@@ -1,45 +1,38 @@
-//! GPU-only Servo browser embedding for libcosmic on Wayland.
+//! Browser cards embedded in libcosmic on Wayland.
 //!
-//! One shared, dedicated engine thread owns a single `servo::Servo` and one
-//! `WebView` per browser card. Each webview keeps its own rendering context, so
-//! it renders directly into its own child `wl_surface` while the constellation,
-//! resource threads and font/image caches behind the engine are shared. The
-//! iced widget supplies input, IME, visibility, and logical geometry but does
-//! not import or draw browser pixels.
-//!
-//! `CAGENTS_BROWSER_ENGINE=cef` instead serves every card from the CEF
-//! browser host, a separate process; see [`cef`].
+//! Every card registers with one engine thread that all cards share; see
+//! [`engine`]. The CEF browser host, a separate process, serves them; see
+//! [`cef`]. The iced widget supplies input, IME, visibility, and logical
+//! geometry, and the engine presents the page on the card's own child
+//! `wl_surface`: the widget does not import or draw browser pixels.
 
 mod cef;
 mod content;
-mod download;
-mod fallback;
+mod downloads;
+mod engine;
+mod file;
 mod handle;
 mod history;
 mod import;
 mod input;
 mod lifecycle;
-mod runtime;
+mod subsurface;
 mod types;
 mod widget;
 
 pub use content::{UnrenderableDocument, is_pdf_type};
-#[cfg(test)]
-pub(crate) use download::tests::fetch_preview_fixture;
-pub use download::{FetchFailure, FetchMode, FetchProgress, Fetched, fetch_document, save_into};
-pub use fallback::{
-    CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory, WaylandSubsurfaceLease,
-};
+pub use downloads::BrowserDownloadsHandle;
+pub use engine::ProcessShutdown;
+pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};
 pub use handle::BrowserHandle;
-pub use import::{ImportReport, ImportRequest};
-pub use runtime::ProcessShutdown;
-pub(crate) use types::InitialCookieSite;
+pub use import::{ImportOffer, ImportReport, ImportRequest};
+pub use subsurface::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
 pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,
     ContextMenu, ContextMenuCommand, DelegateRequest, DelegateRequestId, DevicePoint,
-    DocumentArrival, EditingAction, ImeInput, InputMethodState, PhysicalViewport, SurfacePlacement,
-    TouchState, WheelUnit,
+    DocumentArrival, DownloadDecision, DownloadId, DownloadUpdate, EditingAction, ImeInput,
+    InputMethodState, PdfFetchUpdate, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
 };
 pub use widget::BrowserWidget;
 
@@ -57,28 +50,8 @@ pub struct AgentPane {
     pub driven: bool,
 }
 
-/// Why an agent's pane doesn't load under an engine without profiles,
-/// such as Servo, which is also integrated.
-pub const AGENT_ENGINE_NEEDED: &str = "This browser engine can't open agents' pages";
-
-/// Whether this process's engine runs each agent's pages in a profile of its
-/// own. Servo has one profile for every page, so it opens no agent's pane.
-pub fn separates_profiles() -> bool {
-    #[cfg(test)]
-    if let Some(separates) = SEPARATE_PROFILES.with(std::cell::Cell::get) {
-        return separates;
-    }
-    cef::selected()
-}
-
-#[cfg(test)]
-thread_local! {
-    static SEPARATE_PROFILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Answers [`separates_profiles`] on this thread as CEF (`true`) or Servo
-/// (`false`) would, or as the selected engine does again (`None`).
-#[cfg(test)]
-pub(crate) fn assume_profiles_separate(separates: Option<bool>) {
-    SEPARATE_PROFILES.with(|cell| cell.set(separates));
+/// How CEF browser frames are currently drawn, if the CEF host has reported it,
+/// for Settings → About diagnostics (#8090).
+pub(crate) fn frame_mode_diagnostic() -> Option<String> {
+    cef::frame_mode_diagnostic()
 }

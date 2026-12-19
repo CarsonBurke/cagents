@@ -1,5 +1,33 @@
 //! Shared ranking for already case-folded navigation and command labels.
 //! Lower values rank first. Callers retain stable order for equally good matches.
+
+/// A lowercased query compiled once for scoring many candidates without
+/// reallocating the KMP prefix table per candidate.
+pub struct PreparedQuery<'a> {
+    query: &'a str,
+    prefix: Vec<usize>,
+}
+
+impl<'a> PreparedQuery<'a> {
+    pub fn new(query: &'a str) -> Self {
+        let needle = query.as_bytes();
+        let prefix = if needle.len() >= 2 {
+            kmp_prefix(needle)
+        } else {
+            Vec::new()
+        };
+        Self { query, prefix }
+    }
+
+    pub fn score(&self, candidate: &str) -> Option<usize> {
+        score_with_prefix(candidate, self.query, &self.prefix)
+    }
+
+    pub fn contiguous_range(&self, candidate: &str) -> Option<std::ops::Range<usize>> {
+        contiguous_range_with_prefix(candidate, self.query, &self.prefix)
+    }
+}
+
 pub fn score(candidate: &str, query: &str) -> Option<usize> {
     if query.is_empty() || candidate == query {
         return Some(0);
@@ -18,6 +46,31 @@ pub fn score(candidate: &str, query: &str) -> Option<usize> {
         };
         return Some(tier + range.start.min(999));
     }
+    subsequence_score(candidate, query)
+}
+
+fn score_with_prefix(candidate: &str, query: &str, prefix: &[usize]) -> Option<usize> {
+    if query.is_empty() || candidate == query {
+        return Some(0);
+    }
+    if candidate.starts_with(query) {
+        return Some(1_000 + candidate.len().saturating_sub(query.len()).min(999));
+    }
+    if query.len() > candidate.len() {
+        return None;
+    }
+    if let Some(range) = contiguous_range_with_prefix(candidate, query, prefix) {
+        let tier = if starts_at_boundary(candidate, range.start) {
+            2_000
+        } else {
+            3_000
+        };
+        return Some(tier + range.start.min(999));
+    }
+    subsequence_score(candidate, query)
+}
+
+fn subsequence_score(candidate: &str, query: &str) -> Option<usize> {
     let mut remaining = candidate.chars();
     let mut skipped = 0;
     for expected in query.chars() {
@@ -36,15 +89,55 @@ pub fn score(candidate: &str, query: &str) -> Option<usize> {
 /// Inputs are already lowercased; the result indexes their UTF-8 bytes.
 /// Prefer a prefix, then the earliest word boundary, then the earliest match.
 pub fn contiguous_range(candidate: &str, query: &str) -> Option<std::ops::Range<usize>> {
-    if query.is_empty() || query.len() > candidate.len() {
+    let needle = query.as_bytes();
+    if needle.is_empty() || needle.len() > candidate.len() {
         return None;
     }
     if candidate.starts_with(query) {
-        return Some(0..query.len());
+        return Some(0..needle.len());
     }
-    // KMP keeps overlapping matches linear even for a long repeated query.
-    // Each prefix entry is the border to retry after a mismatch or full match.
+    if needle.len() == 1 {
+        return contiguous_single_byte(candidate, needle[0]);
+    }
+    let prefix = kmp_prefix(needle);
+    contiguous_kmp(candidate, needle, &prefix)
+}
+
+fn contiguous_range_with_prefix(
+    candidate: &str,
+    query: &str,
+    prefix: &[usize],
+) -> Option<std::ops::Range<usize>> {
     let needle = query.as_bytes();
+    if needle.is_empty() || needle.len() > candidate.len() {
+        return None;
+    }
+    if candidate.starts_with(query) {
+        return Some(0..needle.len());
+    }
+    if needle.len() == 1 {
+        return contiguous_single_byte(candidate, needle[0]);
+    }
+    contiguous_kmp(candidate, needle, prefix)
+}
+
+fn contiguous_single_byte(candidate: &str, needle: u8) -> Option<std::ops::Range<usize>> {
+    let mut contiguous = None;
+    for (index, &byte) in candidate.as_bytes().iter().enumerate() {
+        if byte == needle {
+            let range = index..index + 1;
+            if starts_at_boundary(candidate, index) {
+                return Some(range);
+            }
+            contiguous.get_or_insert(range);
+        }
+    }
+    contiguous
+}
+
+// KMP keeps overlapping matches linear even for a long repeated query.
+// Each prefix entry is the border to retry after a mismatch or full match.
+fn kmp_prefix(needle: &[u8]) -> Vec<usize> {
     let mut prefix = vec![0; needle.len()];
     for index in 1..needle.len() {
         let mut matched = prefix[index - 1];
@@ -56,6 +149,14 @@ pub fn contiguous_range(candidate: &str, query: &str) -> Option<std::ops::Range<
         }
         prefix[index] = matched;
     }
+    prefix
+}
+
+fn contiguous_kmp(
+    candidate: &str,
+    needle: &[u8],
+    prefix: &[usize],
+) -> Option<std::ops::Range<usize>> {
     let mut contiguous = None;
     let mut matched = 0;
     for (index, &byte) in candidate.as_bytes().iter().enumerate() {
@@ -171,5 +272,58 @@ mod tests {
         candidate.push_str(&query);
         assert_eq!(score(&candidate, &query), Some(2_999));
         assert_eq!(score("å", &query), None);
+    }
+
+    #[test]
+    fn prepared_query_matches_direct_score_and_contiguous_range() {
+        let candidates = [
+            "",
+            "a",
+            "ba",
+            "b a",
+            "ba a",
+            "éa",
+            "🦀 a",
+            "feat",
+            "feature login",
+            "task feat",
+            "alpha-feat",
+            "defeated",
+            "fast elegant audit trail",
+            "xa-a-a",
+            "xxxx a-a",
+            "éxa-a-a",
+            "xå-å-å",
+            "x🦀-🦀-🦀",
+            "xååå",
+            "xåzå",
+        ];
+        let queries = [
+            "",
+            "a",
+            "x",
+            "feat",
+            "a-a",
+            "å",
+            "åå",
+            "🦀-🦀",
+            "missing",
+            "fbr",
+        ];
+        for query in queries {
+            let prepared = PreparedQuery::new(query);
+            for candidate in candidates {
+                assert_eq!(
+                    prepared.score(candidate),
+                    score(candidate, query),
+                    "score mismatch for candidate={candidate:?} query={query:?}"
+                );
+                assert_eq!(
+                    prepared.contiguous_range(candidate),
+                    contiguous_range(candidate, query),
+                    "range mismatch for candidate={candidate:?} query={query:?}"
+                );
+            }
+        }
     }
 }

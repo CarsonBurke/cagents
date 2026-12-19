@@ -1,5 +1,6 @@
 //! On-demand status shared by a conversation's transcript, tab and inspector.
 
+use super::view::OutcomeIcon as _;
 use super::*;
 use crate::agent::ActivityState;
 use std::sync::Weak;
@@ -235,6 +236,7 @@ impl Runtime {
         let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
+        let silently_parked = self.silently_parked();
         let state = State {
             provider: self.session.launch.provider,
             closed: self
@@ -248,8 +250,10 @@ impl Runtime {
                 == Some(super::blocked_recovery::Reopen::UpdateRecovery)
                 && self.update_wait == super::update_recovery::UpdateWait::Restoring,
             disconnected: self.disconnected,
-            exited: snapshot.exited,
-            owns_listener: snapshot.exited && self.session.owns_codex_listener(),
+            exited: snapshot.exited && !silently_parked,
+            owns_listener: snapshot.exited
+                && !silently_parked
+                && self.session.owns_codex_listener(),
             wait,
             limited: self.usage_limit.is_some(),
             busy: snapshot.busy,
@@ -261,7 +265,7 @@ impl Runtime {
                     .map_or_else(|| view::TurnOutcome::of(snapshot), |stamp| stamp.outcome)
             }),
             draft: self.is_draft(),
-            ready: snapshot.ready,
+            ready: snapshot.ready || silently_parked,
             children,
         };
         let text = Text {

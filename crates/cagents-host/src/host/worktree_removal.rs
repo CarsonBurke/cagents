@@ -115,10 +115,8 @@ impl Reservation {
     ) -> Result<Self, ProtocolError> {
         super::client::ensure_control_open(host)?;
         let scope = Arc::new(Scope::capture(path).map_err(refusal)?);
-        let (gate, map) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (state.control_gate.clone(), state.worktree_removals.clone())
-        };
+        let gate = Arc::clone(host.control_gate());
+        let map = Arc::clone(host.worktree_removals());
         let writer = gate
             .exclusive_when_free_until(std::time::Instant::now() + patience)
             .ok_or_else(super::control_gate::busy)?;
@@ -159,7 +157,7 @@ impl Reservation {
     pub(super) fn ensure_unoccupied(&self, host: &SharedHost) -> Result<(), String> {
         // An agent observation running in the worktree was admitted before
         // this reservation, since later ones are refused. Wait for it to end.
-        let probes = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let inside = probes
             .running()
             .into_iter()
@@ -185,10 +183,10 @@ impl Reservation {
                 }
             }
             for record in state.chats.values() {
-                if record.handle.owns_work() {
+                if record.handle().owns_work() {
                     hosted.push((
                         "A chat",
-                        record.session.launch.recipe.working_directory.clone(),
+                        record.session().launch.recipe.working_directory.clone(),
                     ));
                 }
             }
@@ -198,11 +196,8 @@ impl Reservation {
                     session.launch.recipe.working_directory.clone(),
                 ));
             }
-            for binding in state.chat_bindings.values() {
-                hosted.push((
-                    "An agent being adopted",
-                    binding.working_directory().to_owned(),
-                ));
+            for directory in state.chat_bindings.working_directories() {
+                hosted.push(("An agent being adopted", directory));
             }
             for handoff in state.chat_handoffs.values() {
                 for directory in handoff.working_directories() {
@@ -215,8 +210,8 @@ impl Reservation {
             for startup in state.native_actor_startups.values() {
                 hosted.push(("A starting chat", startup.working_directory().to_owned()));
             }
-            for (session, _) in state.execution_startups.values() {
-                let directory = match session {
+            for session in state.execution_startups.sessions() {
+                let directory = match &session {
                     crate::agent_execution::HostedSession::Chat(session) => {
                         &session.launch.recipe.working_directory
                     }
@@ -363,12 +358,8 @@ fn existing_ancestors(path: &Path) -> Result<BTreeSet<(u64, u64)>, String> {
 }
 
 fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
-    let map = host
+    host.worktree_removals()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .worktree_removals
-        .clone();
-    map.lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
         .cloned()

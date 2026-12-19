@@ -38,6 +38,8 @@ pub enum ChatSendRefusal {
     CommandNotAdmitted,
     ProviderConversationChanged,
     SubmissionRejected,
+    /// No longer written: no provider limits how many files a message
+    /// carries, or refuses its images. Kept so a recorded file still reads.
     QueuedAttachmentLimit,
     ImagesRefused,
 }

@@ -1,6 +1,7 @@
 //! A conversation's subagents, as its inspector's Agents section lists
-//! them, and the header above a subagent's transcript that says whose it is
-//! and leads back to the conversation.
+//! them, and the bar over the composer while a subagent's transcript is
+//! shown, which says whose it is, how it stands, and leads back to the
+//! conversation.
 //!
 //! The section groups what asks something of the reader first, then what is
 //! still at work, then what finished, each newest first. Every row is one
@@ -11,7 +12,7 @@
 //! few, so live work stays on top.
 use super::*;
 use crate::agent_execution::children::Child;
-use view::{CHILD_LABEL_CHARS, CONTROL_PADDING};
+use view::CHILD_LABEL_CHARS;
 
 /// Where a child is listed: what asks something of the reader first, then
 /// what is still going, what finished, and what is known only from an
@@ -77,17 +78,21 @@ fn rank(child: &chat::Subagent) -> u8 {
 const FINISHED: u8 = 3;
 const EARLIER: u8 = 4;
 
+fn child_usage_limit(child: &chat::Subagent, provider: Provider) -> bool {
+    matches!(
+        child.status,
+        chat::ToolStatus::Failed | chat::ToolStatus::Running
+    ) && chat::failure::Failure::parse(provider, &child.detail)
+        .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
+}
+
 fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
     if child.unloaded().is_some() {
         return Icon::History;
     }
     // Stopped by a usage limit, whether it failed on it or waits it out: the
     // limit's own mark, as its conversation's tab and its transcript say.
-    if (child.status == chat::ToolStatus::Failed
-        || (child.status == chat::ToolStatus::Running && child.waiting))
-        && chat::failure::Failure::parse(provider, &child.detail)
-            .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
-    {
+    if child_usage_limit(child, provider) {
         return Icon::UsageLimit;
     }
     match child.status {
@@ -174,8 +179,9 @@ pub(super) fn more_control(folded: bool) -> &'static str {
 /// more each press of its "Show more" row adds.
 pub(super) const PAGE: usize = 50;
 
-/// The control IDs of the header over a subagent's transcript: its way back
-/// to the conversation and its Stop control.
+/// The control IDs of the bar over the composer while a subagent's
+/// transcript is shown: its way back to the conversation and its Stop
+/// control.
 pub(super) const BACK_CONTROL: &str = "chat-subagent-back";
 pub(super) const HEADER_STOP_CONTROL: &str = "chat-subagent-stop";
 
@@ -183,9 +189,18 @@ pub(super) const HEADER_STOP_CONTROL: &str = "chat-subagent-stop";
 /// namesakes, told apart by their numbers.
 pub(super) const NAMESAKE_CHARS: usize = 24;
 
-/// Below this width the header's way back says only "Back", leaving the
-/// room to the subagent's name.
-const BACK_LABEL_WIDTH: f32 = 520.0;
+/// From these widths of the subagent bar, see [`BarFit`]. Below the first, a
+/// pane beside an open inspector, the room goes to the subagent's name and
+/// state.
+const BAR_NORMAL_WIDTH: f32 = 380.0;
+const BAR_ROOMY_WIDTH: f32 = 600.0;
+
+/// How wide the subagent's name stays on its bar however much its state has
+/// to say: a few words of it, enough to tell which subagent it is.
+const NAME_KEEPS: f32 = 96.0;
+
+/// How many characters of what a waiting subagent waits on its bar shows.
+const STATE_CHARS: usize = 60;
 
 /// What a name shows of `name` before any number: the name itself, or its
 /// first [`NAMESAKE_CHARS`] characters, which are then marked as cut. Two
@@ -766,20 +781,12 @@ fn keys(entries: &[Entry<'_>]) -> Vec<String> {
 }
 
 impl Runtime {
-    /// What the conversation itself is doing, in the glyph and words its
-    /// status line uses, for the pane's inspector. Its subagents are listed
-    /// in the inspector's Agents section, though while they alone are at
-    /// work it says so rather than Ready.
-    pub(in crate::app) fn inspector_status(&self) -> (Option<Icon>, String) {
-        self.own_conversation_status()
-    }
-
     /// While a subagent's transcript is open, the main conversation's own
     /// work, a question for the reader, a usage limit or a failure is marked
     /// on the way back to it, since its transcript is not there to say so.
     /// What its subagents do is in their own rows, so it is not repeated
-    /// here. It is the status the inspector gives the conversation, so a
-    /// usage limit reads as one rather than as a bare error.
+    /// here. It is the conversation's own status, so a usage limit reads
+    /// as one rather than as a bare error.
     pub(super) fn parent_tab_state(&self) -> Option<(Icon, String)> {
         let (glyph, label) = self.own_conversation_status();
         match glyph? {
@@ -1018,6 +1025,7 @@ impl Runtime {
                     ))
                     .note("The conversation and its other subagents carry on"),
                 )
+                .dense()
                 .id(card_control_id(target.card, &stop_control(&child.id)))
                 .on_press_maybe(available.then(|| {
                     action(Action::Command(
@@ -1195,14 +1203,18 @@ impl Runtime {
             children.push((
                 key(b"fold\0", ""),
                 crate::ui_controls::list_row(None, format!("{count} finished"))
-                    .icon_element(crate::ui_controls::passive_icon(
-                        if shown {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        design::COMPACT_ICON_SIZE,
-                    ))
+                    .trailing(
+                        widget::container(crate::ui_controls::passive_icon(
+                            if shown {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            design::COMPACT_ICON_SIZE,
+                        ))
+                        .center_x(Length::Fixed(design::list::ICON))
+                        .center_y(Length::Fill),
+                    )
                     .name(format!(
                         "{count} finished {}, {}",
                         self.agents_noun(count),
@@ -1233,12 +1245,67 @@ impl Runtime {
         })
     }
 
-    /// The header over a subagent's transcript, while one is shown: the way
-    /// back to the conversation, marked while the conversation itself needs
-    /// the reader, then whose transcript it is, by its state's glyph and its
-    /// name, and its Stop control while it can be stopped, which
-    /// `available` enables.
-    pub(super) fn subagent_header(
+    /// How the subagent whose transcript is shown stands, in the words its
+    /// bar says it: the state every row and tab gives it, what it waits on
+    /// where that is the reader (its permission, an answer or a usage
+    /// limit), or how it ended; and whether that asks something of the
+    /// reader, which the bar marks in the warning ink.
+    pub(super) fn subagent_state(&self, child: &chat::Subagent) -> (String, bool) {
+        if child.is_running()
+            && (child.waiting || child_usage_limit(child, self.session.launch.provider))
+        {
+            let detail = child.detail.trim();
+            let words = match chat::failure::Failure::parse(self.session.launch.provider, detail) {
+                Some(failure) if !detail.is_empty() => failure.summary,
+                _ if !detail.is_empty() => Self::short_description(detail, STATE_CHARS),
+                _ => self.native_child_status(child).to_owned(),
+            };
+            return (words, true);
+        }
+        if let Some(error) = self.child_error(child) {
+            return (
+                chat::failure::summary(self.session.launch.provider, error).into_owned(),
+                false,
+            );
+        }
+        if child.is_running() {
+            return (view::items_activity(&child.items).to_owned(), false);
+        }
+        if child.is_live() {
+            return (self.native_child_status(child).to_owned(), false);
+        }
+        (self.child_outcome(child), false)
+    }
+
+    /// The bar over the composer while a subagent's transcript is shown in
+    /// the conversation's place: the way back to the conversation, which
+    /// Escape takes too and which is marked while the conversation itself
+    /// needs the reader; which subagent it is and how it stands, with the
+    /// time it has been at work while it still is; and its Stop while it can
+    /// be stopped, which `available` enables.
+    ///
+    /// It sits where the reader's hands already are, on the composer's own
+    /// surface above any queue, as the queue's heading does, so the two read
+    /// as one place rather than two strips. The composer below it still
+    /// writes to the main agent, as its placeholder says.
+    ///
+    /// It is laid out for the room the composer actually has, which an
+    /// inspector beside the transcript narrows: words give way to their
+    /// glyphs, and the subagent's name fades, before its state does.
+    pub(super) fn subagent_bar(&self, available: bool) -> Option<Element<'_, Message>> {
+        self.selected_child()?;
+        Some(
+            crate::ui_controls::responsive(move |size| {
+                self.subagent_bar_at(size.width, available)
+                    .unwrap_or_else(|| widget::Space::new().into())
+            })
+            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .into(),
+        )
+    }
+
+    /// [`Self::subagent_bar`] laid out `width` wide.
+    pub(super) fn subagent_bar_at(
         &self,
         width: f32,
         available: bool,
@@ -1248,12 +1315,23 @@ impl Runtime {
         let label = self.child_label(child, CHILD_LABEL_CHARS);
         let description = self.child_description(child, &label);
         let parent = self.parent_tab_state();
+        let fit = BarFit::for_width(width);
+        let child_glyph = child_icon(child, self.session.launch.provider);
+        let (state, asks) = self.subagent_state(child);
+        // While the subagent waits on the reader, what it waits for takes
+        // the room its time would.
+        let elapsed = (child.is_live() && !asks)
+            .then(|| view::agent_elapsed(child, &self.shared_source_clock))
+            .flatten();
+
+        // The way back leads: where a reader looks for it, and away from the
+        // composer's own Stop below the bar's end.
         let mut back = vec![crate::ui_controls::passive_icon(
             Icon::ChevronLeft,
             design::COMPACT_ICON_SIZE,
         )];
         back.push(
-            design::caption(if width >= BACK_LABEL_WIDTH {
+            design::heading(if fit >= BarFit::Roomy {
                 "Back to the conversation"
             } else {
                 "Back"
@@ -1261,78 +1339,165 @@ impl Runtime {
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
         );
-        if let Some((glyph, _)) = &parent {
+        // Show at most one spinner on the bar: when both the conversation and
+        // the open subagent are working, keep only the subagent's spinner and
+        // still show non-working attention marks (waiting, error, limit) on Back.
+        if let Some((glyph, _)) = &parent
+            && !(*glyph == Icon::AgentWorking && child_glyph == Icon::AgentWorking)
+        {
             back.push(crate::sidebar::status_glyph(
                 *glyph,
                 design::COMPACT_ICON_SIZE,
             ));
         }
+        if fit >= BarFit::Normal {
+            back.push(crate::interaction::key_caps(
+                &crate::interaction::KeyChord::new("Escape"),
+            ));
+        }
         let back = widget::button::custom(
-            widget::row::with_children(back)
-                .spacing(space::XXS)
-                .align_y(Alignment::Center),
+            widget::container(
+                widget::row::with_children(back)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center),
+            )
+            .class(design::transparent())
+            .center_y(Length::Fill),
         )
         .name(match &parent {
             Some((_, state)) => format!("Back to the conversation: {state}"),
             None => "Back to the conversation".to_owned(),
         })
         .id(card_control_id(target.card, BACK_CONTROL))
-        .class(crate::ui_controls::control_style(false, None))
-        .padding(CONTROL_PADDING)
+        .class(crate::ui_controls::button::soft_class())
+        .padding([0.0, space::S])
+        .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));
         let mut tip =
             crate::interaction::RichTip::new("Back to the conversation").shortcut("Escape");
         if let Some((_, state)) = &parent {
             tip = tip.note(format!("The conversation: {state}"));
         }
-        let mut row = vec![
-            crate::interaction::tooltip(back, tip),
-            // Whose transcript it is says the rest to a pointer that rests
-            // on it, and to assistive technology as its name.
-            crate::interaction::tooltip(
-                crate::ui_controls::labelled(
-                    widget::row::with_children(vec![
-                        crate::sidebar::status_glyph(
-                            child_icon(child, self.session.launch.provider),
-                            design::COMPACT_ICON_SIZE,
-                        ),
-                        crate::ui_controls::fade_text(label.clone()).into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                    description.clone(),
-                ),
-                description,
+        tip = tip.note("Messages you write go to the main agent");
+        let mut row = vec![crate::interaction::tooltip(back, tip)];
+
+        // Whose transcript it is: that it is a subagent's, its state's glyph,
+        // its name, which fades where the bar runs short, then how it
+        // stands, which stays whole beside it.
+        let state = crate::ui_controls::FadeText::caption(state).class(
+            cosmic::theme::Text::Custom(if asks {
+                design::warning_text
+            } else {
+                design::timeline_text
+            }),
+        );
+        // The time stays whole; what the state says gives way before it.
+        let status: Element<'_, Message> = match elapsed {
+            Some(elapsed) => crate::ui_controls::trailing(
+                state,
+                widget::row![
+                    design::caption("·").class(cosmic::theme::Text::Custom(design::timeline_text)),
+                    elapsed.view(),
+                ]
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+                space::XS,
             ),
-        ];
+            None => state.into(),
+        };
+        let named = widget::row![
+            crate::sidebar::status_glyph(child_glyph, design::COMPACT_ICON_SIZE),
+            crate::ui_controls::trailing_keeping(
+                crate::ui_controls::FadeText::heading(label.clone()),
+                status,
+                space::S,
+                NAME_KEEPS,
+            ),
+        ]
+        .spacing(space::XS + space::XXS)
+        .align_y(Alignment::Center);
+        // "Subagent" says whose transcript this is where the bar has room
+        // for it after the state, and drops out whole before the state
+        // fades: what the subagent waits for matters more.
+        let identity: Element<'_, Message> = if fit >= BarFit::Normal {
+            crate::ui_controls::trailing(
+                crate::ui_controls::FadeText::caption("Subagent")
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .least(f32::INFINITY),
+                named,
+                space::XS + space::XXS,
+            )
+        } else {
+            named.into()
+        };
+        // Whose transcript it is says the rest to a pointer that rests on
+        // it, and to assistive technology as its name.
+        row.push(crate::interaction::tooltip(
+            crate::ui_controls::labelled(
+                widget::container(identity)
+                    .padding([0.0, step::GAP_XS])
+                    .width(Length::Fill),
+                description.clone(),
+            ),
+            description,
+        ));
+
+        // Its Stop says so in words at every width, so it is not taken for
+        // the composer's, which stops the whole turn, just below it.
         if self.stoppable(child) {
-            row.push(
-                crate::ui_controls::icon_button(
-                    Icon::Stop,
-                    crate::interaction::RichTip::new(format!("Stop {label}"))
-                        .note("The conversation and its other subagents carry on"),
-                )
+            const CARRY_ON: &str = "The conversation and its other subagents carry on";
+            let mut button = crate::ui_controls::button::quiet("Stop")
+                .icon(Icon::Stop)
                 .compact()
-                .id(card_control_id(target.card, HEADER_STOP_CONTROL))
-                .on_press_maybe(available.then(|| {
-                    action(Action::Command(
-                        target,
-                        Command::StopSubagent {
-                            id: child.id.clone(),
-                        },
-                    ))
-                }))
-                .into(),
+                .name(format!("Stop {label}"))
+                .description(CARRY_ON)
+                .id(card_control_id(target.card, HEADER_STOP_CONTROL));
+            if available {
+                button = button.on_press(action(Action::Command(
+                    target,
+                    Command::StopSubagent {
+                        id: child.id.clone(),
+                    },
+                )));
+            }
+            let stop = crate::interaction::tooltip(
+                button,
+                crate::interaction::RichTip::new(format!("Stop {label}")).note(CARRY_ON),
             );
+            row.push(stop);
         }
+
         Some(
             widget::row::with_children(row)
-                .spacing(space::S)
+                .spacing(step::GAP_XS)
                 .align_y(Alignment::Center)
                 .width(Length::Fill)
                 .into(),
         )
+    }
+}
+
+/// How much the subagent bar spells out at the width it is laid out at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BarFit {
+    /// The way back says only "Back".
+    Tight,
+    /// The way back shows its key, and the bar says "Subagent" where its
+    /// state leaves room.
+    Normal,
+    /// The way back says where it goes.
+    Roomy,
+}
+
+impl BarFit {
+    fn for_width(width: f32) -> Self {
+        if width >= BAR_ROOMY_WIDTH {
+            Self::Roomy
+        } else if width >= BAR_NORMAL_WIDTH {
+            Self::Normal
+        } else {
+            Self::Tight
+        }
     }
 }
 
@@ -1359,7 +1524,7 @@ impl Cagents {
     }
 
     /// Escape on a pane showing a subagent's transcript goes back to the
-    /// conversation, as the header's way back does, once nothing drawn over
+    /// conversation, as the bar's way back does, once nothing drawn over
     /// the transcript, such as an open image, answers it first. A control
     /// that took the key, such as the composer, answers it itself.
     pub(in crate::app) fn pane_subagent_key(
@@ -1385,10 +1550,10 @@ impl Cagents {
         ))
     }
 
-    /// Back in the conversation, the keyboard on the header that went with
-    /// the subagent's transcript moves to the composer rather than being
-    /// lost with it.
-    pub(super) fn leave_subagent_header(card: CardId) -> Task<Message> {
+    /// Back in the conversation, the keyboard on the bar that went with the
+    /// subagent's transcript moves to the composer rather than being lost
+    /// with it.
+    pub(super) fn leave_subagent_bar(card: CardId) -> Task<Message> {
         let composer = card_control_id(card, "chat-composer");
         Task::batch([BACK_CONTROL, HEADER_STOP_CONTROL].map(|control| {
             let composer = composer.clone();

@@ -5,8 +5,6 @@ here executes another repository suite, Cargo or the network.
 """
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -21,11 +19,11 @@ import unittest
 import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SCRIPT = ROOT / "scripts/script-contracts"
-loader = importlib.machinery.SourceFileLoader("script_contracts", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-contracts = importlib.util.module_from_spec(spec)
-loader.exec_module(contracts)
+contracts = script_loader.load_script("script_contracts", SCRIPT)
 Job, Suite = contracts.Job, contracts.Suite
 
 # A fixture that records how it was started, then exits with EXIT.

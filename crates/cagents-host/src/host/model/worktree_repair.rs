@@ -19,31 +19,25 @@ use crate::workspace_model::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 
-/// The channel a strip's panes move to.
-#[derive(Clone, Debug, PartialEq)]
-struct Home {
-    /// `None` for the project's main checkout. A worktree that no longer
-    /// exists keeps its recorded path.
-    checkout: Option<PathBuf>,
-    /// The branch, else the checkout's directory name.
-    title: String,
-}
+/// The checkout a strip's panes move to: `None` for the project's main
+/// checkout, else the linked worktree and the name its new channel takes, the
+/// branch, else the checkout's directory name. A worktree that no longer
+/// exists keeps its recorded path.
+type Home = Option<(PathBuf, String)>;
 
-impl Home {
-    fn of(repository: &Path, path: &Path) -> Self {
-        let checkout = match canonical_channel_checkout(repository, path) {
-            Ok(checkout) => checkout,
-            Err(_) if main_checkout_location(repository, path) => None,
-            Err(_) => Some(path.to_path_buf()),
-        };
-        let title = checkout_branch(repository, path)
-            .or_else(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| path.display().to_string());
-        Self { checkout, title }
-    }
+fn home(repository: &Path, path: &Path) -> Home {
+    let checkout = match canonical_channel_checkout(repository, path) {
+        Ok(checkout) => checkout,
+        Err(_) if main_checkout_location(repository, path) => None,
+        Err(_) => Some(path.to_path_buf()),
+    }?;
+    let title = checkout_branch(repository, path)
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    Some((checkout, title))
 }
 
 /// What the repair changed.
@@ -82,7 +76,7 @@ impl Registry {
         let homes: Vec<(Scope, Home)> = strips
             .into_iter()
             .map(|(repository, path)| {
-                let home = Home::of(&repository, &path);
+                let home = home(&repository, &path);
                 (Scope::Worktree { repository, path }, home)
             })
             .collect();
@@ -165,8 +159,8 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
     let (channel, created) = checkout_channel(
         transaction,
         repository,
-        home.checkout.as_deref(),
-        &home.title,
+        home.as_ref()
+            .map(|(checkout, title)| (checkout.as_path(), title.as_str())),
     )?;
     let destination = Scope::Channel(channel);
     let mut recorder = views::Recorder::default();
@@ -210,21 +204,24 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
 
 /// The channel work in a checkout goes to, and whether it was made now.
 ///
-/// A linked worktree's is its oldest channel recording that checkout. The
-/// main checkout's is its oldest channel named after it, `title`, that no
-/// checkout or prompt named: it gets a channel of its own rather than joining
-/// whichever conversation happens to be oldest. Without one, a channel named
-/// `title` is made. Windows adopting panes only they held choose the same way
-/// (`Cagents::adopt_strip_cards`), so the repair and they never split one
-/// checkout's panes across two channels.
+/// A linked worktree's is its oldest channel recording that checkout, or
+/// else a new one named `title`, given with the checkout. The main
+/// checkout's, `None`, is its oldest channel nothing has named yet, or else a
+/// new unnamed one, which its conversation names as it does one made with New
+/// channel: it gets a channel of its own rather than joining whichever named
+/// conversation happens to be oldest. Windows adopting panes only they held
+/// choose the same way (`Cagents::adopt_strip_cards`), so the repair and they
+/// never split one checkout's panes across two channels.
 pub(super) fn checkout_channel(
     transaction: &Transaction<'_>,
     repository: &Path,
-    checkout: Option<&Path>,
-    title: &str,
+    checkout: Option<(&Path, &str)>,
 ) -> Result<(ChannelId, bool), String> {
     let key = repository_key(repository)?;
-    let title = crate::workspace_model::channel_title(title).unwrap_or_else(|| title.to_owned());
+    let title = checkout.map_or_else(String::new, |(_, title)| {
+        crate::workspace_model::channel_title(title).unwrap_or_else(|| title.to_owned())
+    });
+    let checkout = checkout.map(|(checkout, _)| checkout);
     let existing: Option<String> = match checkout {
         Some(checkout) => transaction.query_row(
             "SELECT id FROM channels WHERE repository = ?1 AND checkout = ?2
@@ -234,9 +231,10 @@ pub(super) fn checkout_channel(
         ),
         None => transaction.query_row(
             "SELECT id FROM channels
-              WHERE repository = ?1 AND checkout IS NULL AND title = ?2 AND title_source = ?3
+              WHERE repository = ?1 AND checkout IS NULL AND internal = 0
+                AND title = '' AND agent_title IS NULL
              ORDER BY ordinal, id LIMIT 1",
-            params![key, title, ChannelTitleSource::Manual as i64],
+            params![key],
             |row| row.get(0),
         ),
     }
@@ -363,6 +361,7 @@ mod tests {
             id: CardId::new(),
             title: "browser".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: width,
             scope: Some(filing.to_path_buf()),
@@ -530,20 +529,39 @@ mod tests {
         assert_eq!(store.view(&Scope::Channel(channel.id)), panes);
     }
 
-    /// The main checkout's strip becomes a channel of its own, named after
-    /// it, rather than joining an unrelated conversation.
+    /// The main checkout's strip becomes a channel of its own, unnamed until
+    /// its conversation names it, rather than joining an unrelated
+    /// conversation, a channel an agent named, or a channel named only after
+    /// the branch.
     #[test]
     fn the_main_checkouts_strip_becomes_its_own_channel() {
         let mut store = Store::new();
         let existing = ChannelId::new();
+        let agent_named = ChannelId::new();
+        for (id, title_source) in [
+            (existing, ChannelTitleSource::Prompt),
+            (agent_named, ChannelTitleSource::Prompt),
+        ] {
+            store
+                .registry
+                .apply(&ModelEdit::CreateChannel {
+                    id,
+                    repository: store.checkout.repository.clone(),
+                    title: if id == existing {
+                        "conversation".into()
+                    } else {
+                        String::new()
+                    },
+                    title_source,
+                    checkout: None,
+                })
+                .unwrap();
+        }
         store
             .registry
-            .apply(&ModelEdit::CreateChannel {
-                id: existing,
-                repository: store.checkout.repository.clone(),
-                title: "conversation".into(),
-                title_source: ChannelTitleSource::Prompt,
-                checkout: None,
+            .apply(&ModelEdit::AgentRetitleChannel {
+                id: agent_named,
+                title: "Reviewer".into(),
             })
             .unwrap();
         let main = store.checkout.main.clone();
@@ -555,20 +573,22 @@ mod tests {
         let channel = store
             .channels()
             .into_iter()
-            .find(|channel| channel.id != existing)
+            .find(|channel| channel.id != existing && channel.id != agent_named)
             .expect("the main checkout's channel");
         assert_eq!(channel.checkout, None);
-        assert_eq!(channel.title_source, ChannelTitleSource::Manual);
+        assert_eq!(channel.title, "");
         assert_eq!(store.view(&Scope::Channel(channel.id)), panes);
         assert!(store.view(&Scope::Channel(existing)).is_empty());
+        assert!(store.view(&Scope::Channel(agent_named)).is_empty());
 
-        // Panes found in the strip later join that channel, not a second one
-        // of the same name, as a window's adoption of its own panes does.
+        // Panes found in the strip later join that channel while it is still
+        // unnamed, not a second one, as a window's adoption of its own panes
+        // does.
         let later = pane(1.0, &main);
         store.seed(&strip, vec![later.clone()]);
         let adopted = store.registry.adopt_worktree_views().unwrap();
         assert_eq!((adopted.strips, adopted.created_channels), (1, 0));
-        assert_eq!(store.channels().len(), 2);
+        assert_eq!(store.channels().len(), 3);
         assert_eq!(
             store.view(&Scope::Channel(channel.id)),
             [panes, vec![later]].concat()

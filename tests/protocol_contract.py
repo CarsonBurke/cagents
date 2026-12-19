@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Private source/ledger fixtures for the selected IPC contract guard."""
 
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -12,15 +10,14 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 CHECKER = ROOT / "scripts/check-protocol-contract"
 
 
 def load(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return script_loader.load_script(name, path, register=False)
 
 
 SOURCE = load("protocol_contract_source", ROOT / "scripts/protocol_contract_source.py")

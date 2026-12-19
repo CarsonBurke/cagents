@@ -220,7 +220,7 @@ refuse_contender() {
         --publish-only -- "$ROOT/contender-ran" > "$ROOT/contender.log" 2>&1; then
         fail "a second publisher entered during $publication"
     fi
-    [ ! -e "$ROOT/contender-ran" ] && grep -qiE 'temporarily unavailable|another .*install' "$ROOT/contender.log" \
+    [ ! -e "$ROOT/contender-ran" ] && grep -qiE 'temporarily unavailable|another (.*install|update or window launch)' "$ROOT/contender.log" \
         || { cat "$ROOT/contender.log" >&2; fail "the second publisher was not refused during $publication"; }
 }
 

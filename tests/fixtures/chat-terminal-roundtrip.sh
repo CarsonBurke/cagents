@@ -4,10 +4,10 @@ trap 'evidence drive observe; evidence shot chat-terminal-roundtrip-failed' ERR
 
 evidence env sh -c 'printf "1\n" >"$CLAUDE_CONFIG_DIR/fixture-first-turn-seconds"
     printf "The conversation is ready.\n" >"$CLAUDE_CONFIG_DIR/fixture-reply.md"'
-channel=$(evidence cli --json channel spawn --repository '{fixture}/project' \
+channel=$(evidence cli --json channel spawn --repository '{fixture}/home/project' \
     --title 'Round trip' | jq -er '.data.channel.id')
 agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-    --channel "$channel" --repository '{fixture}/project' --wait \
+    --channel "$channel" --repository '{fixture}/home/project' --wait \
     'Keep this conversation through the round trip.' | jq -er '.data.agent.id')
 
 read_pane() {

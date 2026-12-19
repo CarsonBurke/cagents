@@ -12,6 +12,14 @@ select_payload() {
     if [[ -e $binaries/cagents-dictate || -L $binaries/cagents-dictate ]]; then
         payload+=(cagents-dictate)
     fi
+    # The full package ships the CEF browser host beside its runtime; running
+    # it shows the loader finds libcef and every library the package's
+    # dependencies must provide.
+    if [[ $product == cagents && $CAGENTS_SMOKE_BROWSER_HOST == 1 ]]; then
+        payload+=(browser/cagents-browser)
+    elif [[ -e $binaries/browser || -L $binaries/browser ]]; then
+        fail "unexpected browser host in $product"
+    fi
 }
 
 require_executable() {
@@ -19,7 +27,13 @@ require_executable() {
 }
 
 write_payload_report() {
-    (cd "$binaries" && sha256sum -- "${payload[@]}")
+    local -a files=("${payload[@]}")
+    if [[ ${payload[*]} == *browser/cagents-browser* ]]; then
+        [[ -f $binaries/browser/libcef.so && ! -L $binaries/browser/libcef.so ]] \
+            || fail 'missing browser runtime: libcef.so'
+        files+=(browser/libcef.so)
+    fi
+    (cd "$binaries" && sha256sum -- "${files[@]}")
 }
 
 if [[ $artifact == *.AppImage ]]; then
@@ -83,10 +97,17 @@ if [[ $artifact == *.AppImage ]]; then
     same_process "$window_pid" "$binaries/cagents-ui" "$window_start" &&
         same_process "$daemon_pid" "$binaries/cagentsd" "$daemon_start" ||
         fail 'second launch replaced a running process'
+    product=cagents
     select_payload
     for executable in "${payload[@]}"; do
         require_executable "$binaries/$executable"
     done
+    if [[ ${payload[*]} == *browser/cagents-browser* ]]; then
+        [[ $("$binaries/browser/cagents-browser" --version) == "cagents-browser $version" ]] \
+            || fail 'the installed browser host does not run'
+        "$binaries/browser/cagents-browser" --help > /tmp/help
+        [[ -s /tmp/help ]] || fail 'empty help: browser/cagents-browser'
+    fi
     write_payload_report > /tmp/payload.sha256
     if [[ $CAGENTS_SMOKE_BUNDLED_EDITOR == 1 ]]; then
         digest=$(sha256sum -- "$binaries/ceditor")
@@ -125,7 +146,6 @@ cleanup() {
 }
 trap cleanup EXIT
 case $artifact in
-    cagents-browserless*) product=cagents-browserless ;;
     cagents*) product=cagents ;;
     ceditor*) product=ceditor ;;
     *) fail 'unexpected artifact' ;;
@@ -180,7 +200,7 @@ fi
 for executable in "${executables[@]}"; do
     require_executable "$binaries/$executable"
     actual=$("$binaries/$executable" --version)
-    [[ $actual == "$executable $version" ]] || fail "wrong shipped version: $actual"
+    [[ $actual == "${executable##*/} $version" ]] || fail "wrong shipped version: $actual"
     "$binaries/$executable" --help > /tmp/help
     [[ -s /tmp/help ]] || fail "empty help: $executable"
 done

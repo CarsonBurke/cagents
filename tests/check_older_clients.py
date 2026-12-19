@@ -1,18 +1,18 @@
 """Contracts for scripts/check-older-clients."""
 
-import importlib.machinery
-import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check-older-clients"
-loader = importlib.machinery.SourceFileLoader("check_older_clients", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-checker = importlib.util.module_from_spec(spec)
-loader.exec_module(checker)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+SCRIPT = ROOT / "scripts" / "check-older-clients"
+checker = script_loader.load_script("check_older_clients", SCRIPT)
 
 
 class OlderClientProof(unittest.TestCase):

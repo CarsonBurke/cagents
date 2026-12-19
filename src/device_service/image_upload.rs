@@ -218,13 +218,13 @@ mod receive {
         ) -> Result<Received, String> {
             self.expire_idle(now);
             let key = (connection, part.upload);
-            let max_bytes = crate::chat::AttachmentRules::for_provider(part.provider)
-                .max_image_bytes
-                .min(MAX_IMAGE_BYTES);
+            // Whatever the provider takes inline, its driver sends a larger
+            // image by its path; only the image store bounds what is kept.
+            let max_bytes = MAX_IMAGE_BYTES;
             if part.total == 0 || part.total > max_bytes {
                 self.0.remove(&key);
                 return Err(format!(
-                    "This conversation takes images of up to {} MiB.",
+                    "The device keeps images of up to {} MiB.",
                     max_bytes / (1024 * 1024)
                 ));
             }
@@ -630,15 +630,24 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_size_rule_and_the_upload_budget_bound_what_is_held() {
+    fn the_store_size_rule_and_the_upload_budget_bound_what_is_held() {
         let bytes = large_png();
-        let mut uploads = Uploads::default();
         let now = Instant::now();
-        // Claude takes images of at most 5 MiB.
+        // An image past what Claude takes inline is still kept; its driver
+        // sends it by its path.
+        let mut larger = parts(&bytes, Provider::Claude).remove(0);
+        larger.total = 6 * 1024 * 1024;
+        let mut uploads = Uploads::default();
+        assert_eq!(
+            uploads.receive(1, larger, now),
+            Ok(Received::Part(PART_BYTES as u64))
+        );
+        // Past what the store keeps, it is refused before anything is held.
+        let mut uploads = Uploads::default();
         let mut oversized = parts(&bytes, Provider::Claude).remove(0);
-        oversized.total = 6 * 1024 * 1024;
+        oversized.total = crate::chat::attachment_assets::MAX_IMAGE_BYTES + 1;
         let error = uploads.receive(1, oversized, now).unwrap_err();
-        assert!(error.contains("5 MiB"), "{error}");
+        assert!(error.contains("32 MiB"), "{error}");
         assert_eq!(uploads.held(), 0);
 
         let mut past_end = parts(&bytes, Provider::Codex).remove(0);

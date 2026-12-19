@@ -173,9 +173,15 @@ fn missing_worker_receipt_can_only_probe_a_shared_live_terminal() {
         host_incarnation: "fixture-incarnation".into(),
     };
     let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(CardKind::Terminal(source)));
-    app.uncertain_terminal_proofs.remove(&pane.id);
+    app.terminal_close_state.uncertain_proofs.remove(&pane.id);
     drop(app.begin_card_close(pane.id));
-    assert!(app.terminal_close.as_ref().unwrap().is_probe_only());
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .unwrap()
+            .is_probe_only()
+    );
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
 }
 
@@ -853,7 +859,7 @@ fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
                 error: "The registry did not insert this pane".into(),
             }
         };
-        drop(app.update(Message::WorkspaceModelObserved(answer)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(answer))));
         app.publish_view_changes();
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         if inserted {
@@ -864,7 +870,7 @@ fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
                         && *operation == saved.operation.as_uuid() && change == &saved.change
             ));
             let committed = commit_fixture_view_edit(&mut registry, removal);
-            drop(app.update(Message::WorkspaceModelObserved(committed)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(committed))));
         }
         assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
         assert_no_detached_close_publication(&requests, pane.id);
@@ -926,13 +932,13 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
         assert!(!app.workspace.order().any(|id| id == card));
 
         // Repeating the refusal can be retried again, from a notice with its own ID.
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::ViewRefused {
                 scope: scope.clone(),
                 operation,
                 error: "still held".into(),
-            })),
-        );
+            },
+        ))));
         let next = retry_notice(&app);
         assert_ne!(next, notice);
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
@@ -965,9 +971,11 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
                 uuid::Uuid::new_v4(),
                 update,
             );
-            drop(app.update(Message::WorkspaceModelObserved(observe_views(
-                &before, &after, edit, effects,
-            ))));
+            drop(
+                app.update(Message::WorkspaceModelObserved(Box::new(observe_views(
+                    &before, &after, edit, effects,
+                )))),
+            );
             drop(app.update(Message::RetrySharedWorktreeClose(next)));
             assert!(requests.try_recv_request().is_err());
             assert!(view_holding(&app, &scope).panes.contains(&successor));
@@ -984,12 +992,14 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
             held.apply(&change).unwrap();
             advance_views(&mut after, std::slice::from_ref(&scope));
             let effects = view_effects(&before, &after, std::slice::from_ref(&scope));
-            drop(app.update(Message::WorkspaceModelObserved(commit_view_edit(
-                &before,
-                &after,
-                final_retry,
-                effects,
-            ))));
+            drop(
+                app.update(Message::WorkspaceModelObserved(Box::new(commit_view_edit(
+                    &before,
+                    &after,
+                    final_retry,
+                    effects,
+                )))),
+            );
             assert!(view_holding(&app, &scope).panes.is_empty());
         }
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(card)));
@@ -1045,22 +1055,20 @@ fn a_replacement_registry_clears_refused_and_retrying_worktree_close_notices() {
         let mut replacement = (*app.workspace_model).clone();
         replacement.identity = uuid::Uuid::new_v4();
         let identity = replacement.identity;
-        drop(
-            app.update(Message::WorkspaceModelObserved(test_server::connected(
-                replacement,
-            ))),
-        );
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            test_server::connected(replacement),
+        ))));
         assert_eq!(app.workspace_model.identity, identity);
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
 
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::ViewRefused {
                 scope,
                 operation,
                 error: "Refused by the old registry".into(),
-            })),
-        );
+            },
+        ))));
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         assert_no_detached_close_publication(&requests, pane.id);
@@ -1506,7 +1514,8 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
     app.workspace_model_tx = tx;
     drop(app.update(Message::CloseCard(card)));
     let intent = app
-        .terminal_close
+        .terminal_close_state
+        .intent
         .clone()
         .expect("the Close asks the daemon to end the terminal");
     let authority = app.terminal_cleanup_authority(card);
@@ -1517,7 +1526,7 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome: CloseOutcome::ClosedWithBasis(receipt),
+        outcome: Box::new(CloseOutcome::ClosedWithBasis(receipt)),
     }));
     drop(app.update(Message::CommitClose(card)));
     app.publish_view_changes();
@@ -1539,11 +1548,11 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
         "nothing attaches the closed terminal"
     );
     assert!(
-        !app.closed_terminal_cards.contains(&card) && !app.terminal_close_pending(card),
+        !app.terminal_close_state.closed_cards.contains(&card) && !app.terminal_close_pending(card),
         "the closed pane is no longer closing"
     );
     assert!(
-        app.terminal_close.is_none(),
+        app.terminal_close_state.intent.is_none(),
         "the daemon is not asked again"
     );
     assert_eq!(resent_close(&app, card, operation), None);
@@ -1661,14 +1670,14 @@ fn shared_pane_owing_its_release() -> (
     app.workspace_model_tx = tx;
 
     drop(app.update(Message::CloseCard(pane.id)));
-    assert_eq!(app.completed_release, Some(pane.id));
+    assert_eq!(app.terminal_close_state.completed_release, Some(pane.id));
     assert!(matches!(
         app.terminal_cleanup_authority(pane.id),
         TerminalCleanupAuthority::Shared { .. }
     ));
     drop(app.update(Message::CompletedTerminalClosed {
         card: pane.id,
-        session: source,
+        session: Box::new(source),
         allow_active: false,
         result: Err("the daemon went away".into()),
     }));
@@ -2385,7 +2394,7 @@ fn a_deferred_removal_survives_a_restart() {
     // The restarted window.
     app.durable = Arc::new(saved);
     app.shared_views = State::for_workspace(&app.durable);
-    app.terminal_releases = Default::default();
+    app.terminal_recovery.releases = Default::default();
     let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     drop(app.release_owed_terminals());
@@ -2449,7 +2458,10 @@ fn a_running_listed_terminal_whose_capture_is_refused_stays() {
         );
         assert!(app.workspace.pending_close().is_none(), "{change}");
         assert!(!app.closes_here_only(pane.id), "{change}");
-        assert!(!app.closed_terminal_cards.contains(&pane.id), "{change}");
+        assert!(
+            !app.terminal_close_state.closed_cards.contains(&pane.id),
+            "{change}"
+        );
         assert!(
             notices(&app).iter().any(|notice| notice == PANE_KEPT),
             "{change}: it says so: {:?}",

@@ -6,7 +6,7 @@
 
 #[cfg(any(test, feature = "test-support"))]
 pub use super::editable::padding_fade_geometry;
-pub use super::editable::{TextEditor, TextInput};
+pub use super::editable::{InlineChip, TextEditor, TextInput};
 use std::borrow::Cow;
 
 use cosmic::{
@@ -74,20 +74,18 @@ pub fn clear<'a, Message: Clone + 'a>(on_clear: Message) -> Element<'a, Message>
     crate::interaction::tooltip(control, "Clear")
 }
 
-/// A choice among a few named options, at the shell's type size.
+/// A choice among a few named options, in the shell's own shape.
 pub fn select<'a, S, Message>(
     options: impl Into<Cow<'a, [S]>>,
     selected: Option<usize>,
-    on_select: impl Fn(usize) -> Message + Send + Sync + 'static,
-) -> widget::Dropdown<'a, S, Message, Message>
+    on_select: impl Fn(usize) -> Message + 'static,
+) -> super::select::Select<'a, S, Message>
 where
-    S: AsRef<str> + Clone + Send + Sync + 'static,
+    S: AsRef<str> + Clone + 'static,
     [S]: ToOwned,
     Message: Clone + 'static,
 {
-    widget::dropdown(options, selected, on_select)
-        .text_size(design::TEXT_BODY)
-        .padding([INSET_Y, space::S])
+    super::select::select(options, selected, on_select)
 }
 
 /// A labelled yes/no choice. Add the label with `.label(..)`.
@@ -105,6 +103,16 @@ pub fn toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
         .size(design::STATUS_ICON_SIZE)
         .text_size(design::TEXT_BODY)
         .spacing(space::M)
+}
+
+/// A compact toggle for dense popover footers and inline rows (such as
+/// `Fast mode`), sized proportionally to 12–13px labels instead of a heavy
+/// settings-page switch.
+pub fn compact_toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
+    widget::toggler(on)
+        .size(design::ROW_ICON_SIZE)
+        .text_size(design::TEXT_DESCRIPTION)
+        .spacing(space::S)
 }
 
 /// What a field is doing, which sets its edge and fill.

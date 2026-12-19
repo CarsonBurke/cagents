@@ -242,6 +242,7 @@ cmd_init() {
     install -m 755 "$tool_root/tests/fixtures/rehearsal-codex.sh" "$bin/codex"
     install -m 755 "$tool_root/tests/fixtures/rehearsal-codex.py" "$root/libexec/codex/"
     install -m 755 "$tool_root/tests/fixtures/codex-tool-rows.py" "$root/libexec/codex/"
+    install -m 755 "$tool_root/tests/fixtures/codex-permission-review.py" "$root/libexec/codex/"
     install -m 755 "$tool_root/tests/fixtures/terminal-escape-codex.py" "$root/libexec/codex/"
     chmod 755 "$bin/curl" "$bin/codex"
     local project

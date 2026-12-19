@@ -1,0 +1,1080 @@
+use super::*;
+
+impl Cagents {
+    pub(super) fn handle_chat_ready(&mut self, target: Target, ready: Ready) -> Task<Message> {
+        let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
+        let Some(result) = result else {
+            return Task::none();
+        };
+        if let Some(session) = self.chat_ui.abandoned.remove(&target) {
+            // The card was closed while this start was in flight.
+            // Whatever the start produced is given up now; a failed
+            // start is still checked against the inventory, because a
+            // lost reply is not proof the daemon started nothing.
+            if let Some(rollback) = self.chat_ui.first_send_rollbacks.get_mut(&target.card)
+                && rollback.target == target
+            {
+                if let Ok(handle) = &result {
+                    rollback.started = handle.session();
+                }
+                return self.end_chat_at(target, result.ok(), Some(session), retire_conversation);
+            }
+            return self.retire_chat(target.card, result.ok(), Some(session));
+        }
+        // Drain replica-only debt while the current start phase still
+        // supplies the snapshot's admission projection. Recovery below
+        // can commit identity authority without a complete snapshot.
+        if matches!(self.chat_ui.phases.get(&target.card),
+            Some(Phase::Starting(attempt)) if attempt.target == target)
+        {
+            self.materialize_replica_snapshot();
+        }
+        let Some(Phase::Starting(mut attempt)) = self
+            .chat_ui
+            .finish(target, |phase| matches!(phase, Phase::Starting(_)))
+        else {
+            return Task::none();
+        };
+        let (account_source, account_committed, automatic_submit) = match attempt.recovery.take() {
+            Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
+            None => (None, false, None),
+        };
+        let upgrade = result
+            .as_ref()
+            .ok()
+            .and_then(|handle| handle.authenticated_upgrade_recovery());
+        let resumed_source = result
+            .as_ref()
+            .ok()
+            .and_then(|handle| handle.resumed_from())
+            .cloned();
+        if !self.card_state(target.card).is_some_and(|card| {
+            card.existence.is_open()
+                && match &card.kind {
+                    CardKind::Chat(session) => {
+                        attempt.shared_attachment.as_ref().map_or_else(
+                            || {
+                                account_source
+                                    .as_ref()
+                                    .or(upgrade.map(|recovery| recovery.source()))
+                                    .or(resumed_source.as_ref())
+                                    .map_or(session.id == attempt.session.id, |source| {
+                                        session == source
+                                            || upgrade.is_some_and(|recovery| {
+                                                // The workspace can publish the exact
+                                                // successor before this reply arrives.
+                                                source == recovery.source()
+                                                    && session == recovery.replacement()
+                                            })
+                                    })
+                            },
+                            |attachment| session == attachment.session(),
+                        )
+                    }
+                    CardKind::Terminal(session) => {
+                        attempt.session.terminal.as_ref().is_some_and(|source| {
+                            source.id == session.id && source.launch == session.launch
+                        })
+                    }
+                    _ => false,
+                }
+        }) {
+            if let Some(attachment) = &attempt.shared_attachment {
+                // A late handle can only detach. The new projection
+                // must qualify independently before using this draft.
+                drop(result);
+                let retained = self.retain_shared_upgrade_source(target.card, attachment.session());
+                self.persist();
+                return retained.0;
+            }
+            let terminal_changed = self.card_state(target.card).is_some_and(|card| {
+                card.existence.is_open()
+                    && matches!(&card.kind, CardKind::Terminal(current)
+                        if attempt.session.terminal.as_ref().is_some_and(|source|
+                            source.id != current.id || source.launch != current.launch))
+            });
+            // The conversation may have started, but this card can no longer
+            // hold it. Leaving it alone left a daemon writer and its
+            // provider process running with nothing on screen able to
+            // reach them, so the start is undone here.
+            let cleanup = match result {
+                Ok(handle) if self.shared_views.attached.contains(&target.card) => {
+                    // This was an attachment to a daemon-owned shared actor.
+                    // A peer removing its pane only detaches this client.
+                    drop(handle);
+                    Task::none()
+                }
+                Ok(handle) => self.retire_chat(target.card, Some(handle), None),
+                Err(_) => {
+                    // A winning peer may have gained proof while this start was
+                    // pending. Finish the attachment its model edge deferred.
+                    self.adopt_stored_draft_session(target.card)
+                }
+            };
+            if terminal_changed {
+                return Task::batch([
+                    cleanup,
+                    self.drain_terminal(target.card, 0),
+                    self.report_switch_failed(
+                        target.card,
+                        "The terminal changed while connecting. Try switching again.",
+                        chat::Recovery::Retry,
+                    ),
+                ]);
+            }
+            return cleanup;
+        }
+        self.startup_gate.initial_panes.settled(
+            target.card,
+            attempt
+                .shared_attachment
+                .as_ref()
+                .map_or(attempt.session.id, |attachment| attachment.session().id),
+        );
+        let result = match &attempt.shared_attachment {
+            Some(SharedChatAttachment::Reissued(canonical)) => result.and_then(|handle| {
+                if handle.session() != *canonical
+                    || handle.proof() != canonical.proof
+                    || handle.snapshot().session_id != canonical.launch.session_id
+                {
+                    return Err("The daemon did not confirm the reissued conversation.".into());
+                }
+                Ok(handle)
+            }),
+            _ => result,
+        };
+        if result.is_err() && attempt.shared_attachment.is_some() {
+            // Unproved lineage cannot bind the saved Content to the
+            // canonical actor. Keep it as an inert copy and leave
+            // reconnection explicit; no provider restart is authorized.
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                runtime.connection = Connection::AwaitingAdmission;
+            }
+            if let Some(pane) = self
+                .workspace_model
+                .views
+                .iter()
+                .flat_map(|view| &view.panes)
+                .find(|pane| {
+                    pane.id == target.card
+                        && matches!(&pane.kind, CardKind::Chat(session)
+                        if Some(session) == attempt.shared_attachment.as_ref().map(SharedChatAttachment::session))
+                })
+                .cloned()
+            {
+                let retained = self.retain_unresolved_shared_upgrade(&pane);
+                self.persist();
+                return retained.0;
+            }
+            return Task::none();
+        }
+        // The card never learned its conversation, but its open agent
+        // did: the provider named the thread after the card's
+        // descriptor was written. The card takes that exact ID and
+        // reopens the conversation instead of reporting it lost. An
+        // account recovery's own start is not redirected.
+        if let Err(failure) = &result
+            && account_source.is_none()
+            && failure.recovery == chat::Recovery::Fresh
+            && let Some(named) = self.open_agent_conversation(target.card, &attempt.session)
+        {
+            tracing::info!(card = %target.card, "reopening the conversation the card's agent names");
+            if let Some(state) = self.card_state_mut(target.card) {
+                state.kind = CardKind::Chat(named.clone());
+            }
+            self.persist();
+            return self.start_chat(target.card, named, attempt.intent, None, false);
+        }
+        let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
+        match result {
+            Ok(handle) => {
+                if let Some(SharedChatAttachment::Upgrade(canonical)) = &attempt.shared_attachment
+                    && handle.upgrade_recovery().is_none_or(|(source, resolved)| {
+                        source != &attempt.session || resolved != canonical
+                    })
+                {
+                    self.status = Some(TransientNotice::error(
+                        "The shared conversation did not confirm its saved upgrade lineage.",
+                    ));
+                    return Task::none();
+                }
+                if let Some(recovery) = handle.authenticated_upgrade_recovery() {
+                    let source = recovery.source();
+                    let resolved = recovery.replacement();
+                    let replacement = handle.session();
+                    if account_source.is_some()
+                        || source != &attempt.session
+                        || &replacement != resolved
+                        || !recovery.validate()
+                        || handle.snapshot().session_id != replacement.launch.session_id
+                    {
+                        self.status = Some(TransientNotice::error(
+                            "The provider did not confirm the exact upgraded conversation. Its saved identity is retained.",
+                        ));
+                        return Task::none();
+                    }
+                    if !attempt.upgrade_committed {
+                        let receipt = self
+                            .session
+                            .as_ref()
+                            .ok_or_else(|| {
+                                crate::session::ChatRebindError::Failed(
+                                    "Session storage is unavailable".into(),
+                                )
+                            })
+                            .and_then(|writer| {
+                                writer.rebind_authenticated_chat_upgrade(
+                                    target.card,
+                                    recovery.clone(),
+                                )
+                            });
+                        self.chat_ui
+                            .phases
+                            .insert(target.card, Phase::Starting(attempt));
+                        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+                        return cosmic::task::future(async move {
+                            let result = rebind_receipt(receipt)
+                                .await
+                                .map_err(|error| error.to_string());
+                            Message::ChatUi(Action::UpgradeCommitted(target, ready, result))
+                        });
+                    }
+                }
+                if let Some(source) = &resumed_source {
+                    let replacement = handle.session();
+                    if account_source.is_some()
+                        || source != &attempt.session
+                        || !chat::is_retained_resume_commit(source, &replacement)
+                        // A successor started on a saved conversation
+                        // names it in its first snapshot; one that the
+                        // daemon proved has none starts its own.
+                        || replacement.launch.session_id.as_ref().is_some_and(|id| {
+                            handle.snapshot().session_id.as_ref() != Some(id)
+                        })
+                    {
+                        self.status = Some(TransientNotice::error(
+                            "The reopened conversation did not match the saved one. Its saved identity is retained.",
+                        ));
+                        return self.retire_chat(target.card, Some(handle), None);
+                    }
+                    if !attempt.resume_committed {
+                        let receipt = self
+                            .session
+                            .as_ref()
+                            .ok_or_else(|| {
+                                crate::session::ChatRebindError::Failed(
+                                    "Session storage is unavailable".into(),
+                                )
+                            })
+                            .and_then(|writer| {
+                                writer.rebind_chat_resume(target.card, source.clone(), replacement)
+                            });
+                        self.chat_ui
+                            .phases
+                            .insert(target.card, Phase::Starting(attempt));
+                        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+                        return cosmic::task::future(async move {
+                            let result = rebind_receipt(receipt)
+                                .await
+                                .map_err(|error| error.to_string());
+                            Message::ChatUi(Action::ResumeCommitted(target, ready, result))
+                        });
+                    }
+                }
+                if let Some(source) = &account_source {
+                    let replacement = handle.session();
+                    if !chat::is_account_recovery(source, &replacement)
+                        || handle.snapshot().session_id != source.launch.session_id
+                    {
+                        self.status = Some(TransientNotice::error(
+                            "The provider did not confirm the saved conversation. Its original account and identity are retained.",
+                        ));
+                        return self.retire_chat(target.card, Some(handle), None);
+                    }
+                    if !account_committed {
+                        attempt.recovery = Some(AccountRecovery {
+                            source: source.clone(),
+                            committed: false,
+                            submit: automatic_submit,
+                        });
+                        self.chat_ui
+                            .phases
+                            .insert(target.card, Phase::Starting(attempt));
+                        let receipt = self
+                            .session
+                            .as_ref()
+                            .ok_or_else(|| {
+                                crate::session::ChatRebindError::Failed(
+                                    "Session storage is unavailable".into(),
+                                )
+                            })
+                            .and_then(|writer| {
+                                writer.rebind_chat_account(target.card, source.clone(), replacement)
+                            });
+                        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+                        return cosmic::task::future(async move {
+                            let result = rebind_receipt(receipt)
+                                .await
+                                .map_err(|error| error.to_string());
+                            Message::ChatUi(Action::AccountCommitted(target, ready, result))
+                        });
+                    }
+                }
+                if attempt.shared_attachment.is_some() {
+                    Arc::make_mut(&mut self.durable)
+                        .pending_chat_admissions
+                        .remove(&target.card);
+                }
+                self.chat_ui.fresh_offers.remove(&target.card);
+                self.chat_ui.blocked_starts.remove(&target.card);
+                self.chat_ui.removed_accounts.remove(&target.card);
+                self.chat_ui.restorable_accounts.remove(&target.card);
+                let mut session = handle.session();
+                session.proof = handle.proof();
+                let completed = self.take_completed_chat_queues(target, &session);
+                let completed_here = completed.iter().any(|receipt| receipt.current);
+                let snapshot = handle.snapshot();
+                self.reclaim_terminal_return_draft(target.card, &attempt.session, &session);
+                // A saved proof names the daemon that hosted the
+                // conversation. Another daemon started its provider
+                // afresh, with none of the queue the last one held.
+                let other_daemon =
+                    attempt.session.proof.is_none() || attempt.session.proof != session.proof;
+                let saved = self
+                    .chat_ui
+                    .waiting
+                    .remove(&target.card)
+                    .unwrap_or_default();
+                // A queue saved under an earlier daemon than the one
+                // this conversation last connected through is older
+                // than that connection: a build that keeps no queue
+                // ran in between, and the queue is no longer news.
+                // What a close stopped while its provider still held it
+                // is held nowhere now, and comes back with the reopened
+                // conversation unless the conversation shows it arrived.
+                let stopped_in_place = saved.stopped && attempt.session.id == session.id;
+                let (mut waiting, stopped) = if saved.stopped {
+                    (Vec::new(), saved.messages)
+                } else if saved.host.is_some() && saved.host == attempt.session.proof {
+                    (saved.messages, Vec::new())
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let channel_name = self.observe_channel_name(target, &snapshot);
+                let title = channel_name.as_ref().map(|(title, _)| title.clone());
+                let activity = Activity::new(session.launch.provider, handle.take_activity());
+                handle.take_observed();
+                let visible =
+                    self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let attached_account =
+                    self.chat_account(session.launch.provider, &session.launch.recipe);
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    // A provider that ended took its queue with it,
+                    // whichever daemon starts the next one.
+                    let previous = runtime.latest_snapshot();
+                    if previous.exited
+                        || runtime.resume_failed
+                        || other_daemon
+                        || resumed_source.is_some()
+                    {
+                        for message in runtime.waiting_messages_in(&previous) {
+                            if !waiting.iter().any(|saved| saved.id == message.id) {
+                                waiting.push(message);
+                            }
+                        }
+                    } else {
+                        waiting.clear();
+                    }
+                    runtime.preparation.clear();
+                    runtime.forget_local_presentations();
+                    if runtime.retains_source_body() {
+                        // The validated successor owns a new source,
+                        // even if its generation and item IDs repeat.
+                        runtime.warm = None;
+                        runtime.release_transcript_caches();
+                    }
+                    runtime.retarget(target);
+                    runtime.changes.reconnected();
+                    runtime.connection = Connection::Live(handle);
+                    runtime.model_picker = None;
+                    runtime.close_account_picker();
+                    if runtime.session.id != session.id {
+                        runtime.restored_queue = None;
+                        runtime.account_route_notice = None;
+                    } else if runtime
+                        .account_route_notice
+                        .as_ref()
+                        .is_some_and(|notice| attached_account.as_ref() != Some(&notice.account_id))
+                    {
+                        runtime.account_route_notice = None;
+                    }
+                    runtime.complete_exit_queue = false;
+                    let previous_session = std::mem::replace(&mut runtime.session, session.clone());
+                    runtime.set_disconnected(false);
+                    // Whatever the old handle was still sending may
+                    // or may not have arrived. It comes back to the
+                    // composer, which lets go of it if the
+                    // conversation shows it did.
+                    let after = runtime.commands.reconnecting_draft_position();
+                    let unsent = runtime.commands.abandon();
+                    if !unsent.is_empty() {
+                        runtime.restore_outgoing(unsent);
+                        if let Some(after) = after {
+                            runtime.await_reconnected_draft_echo(&previous_session, after);
+                        }
+                    }
+                    // Request generations belong to the old handle. A
+                    // restarted daemon can begin again at generation 1.
+                    runtime.page_request = None;
+                    runtime.deferred_page = None;
+                    runtime.earlier_page_failed = false;
+                    // A seek the old handle took may never have
+                    // reached the daemon, so the same one is sent
+                    // again rather than awaited.
+                    runtime.sought = None;
+                    runtime.earlier_asked = None;
+                    runtime.later_asked = None;
+                    runtime.error = None;
+                    runtime.capacity_refusal = None;
+                    runtime.resume_failed = false;
+                    if attempt.intent == chat::Intent::Resume || !snapshot.exited {
+                        runtime.terminal_handoff_stopped = false;
+                    }
+                    runtime.start_blocked = None;
+                    runtime.logical_prose.release();
+                    runtime.resume_source_pinned = false;
+                    runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+                    runtime.show(visible);
+                    // Show the new connection's state at once, as a
+                    // new runtime does, rather than the ended one's
+                    // until the next publication: a resumed card must
+                    // not offer Resume again in between.
+                    runtime.refresh();
+                } else {
+                    let mut runtime = Runtime::new(
+                        target,
+                        session.clone(),
+                        Connection::Live(handle),
+                        visible,
+                        self.settings.syntax_theme(),
+                    );
+                    // Whatever was typed before this card last left the
+                    // chat surface comes back with it.
+                    self.restore_saved_draft(target.card, &mut runtime);
+                    // Prompts an update held were written before
+                    // anything this window can send here, so they
+                    // are queued before anything can be.
+                    if let Some(prompts) = self.chat_ui.held_for_update.remove(&target.card) {
+                        runtime.hold_update_prompts(prompts);
+                    }
+                    runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+                    runtime.show(visible);
+                    if let Some(CardRuntime::Terminal(terminal)) = self
+                        .cards
+                        .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
+                    {
+                        self.retire_switched_terminal(terminal, &session);
+                    }
+                    // The same daemon still hosts the provider that
+                    // held the saved queue, and lists what it holds.
+                    if !other_daemon && resumed_source.is_none() {
+                        waiting.clear();
+                    }
+                }
+                // What the new provider lists is still waiting there,
+                // and what its history shows sent has arrived. The
+                // rest may never have reached the agent, or may have
+                // just before the last one went: either way it is the
+                // reader's to send again, edit or discard.
+                for message in stopped {
+                    if !waiting.iter().any(|saved| saved.id == message.id) {
+                        waiting.push(message);
+                    }
+                }
+                let waiting = if completed_here && attempt.session.id == session.id {
+                    Vec::new()
+                } else {
+                    waiting.retain(|message| {
+                        !completed.iter().any(|receipt| {
+                            receipt
+                                .messages
+                                .iter()
+                                .any(|returned| returned.id == message.id)
+                        })
+                    });
+                    unaccounted(&snapshot, waiting)
+                };
+                let mut restored_waiting = !waiting.is_empty();
+                let mut draft_echo_settled = false;
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
+                    if stopped_in_place {
+                        restored_waiting |= runtime.restore_confirmed_queue(
+                            &snapshot,
+                            &waiting,
+                            RecoveredDelivery::Uncertain,
+                        );
+                    } else {
+                        runtime.restore_waiting(waiting);
+                    }
+                    if !completed_here {
+                        restored_waiting |= runtime.restore_exited_queue();
+                    }
+                }
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {
+                    session = runtime.session.clone();
+                }
+                if matches!(
+                    attempt.intent,
+                    chat::Intent::Start | chat::Intent::RestoreExisting
+                ) && self.saved_history_resume_matches(target.card, &attempt.session)
+                    && session.id == attempt.session.id
+                    && session.launch.session_id == attempt.session.launch.session_id
+                    && session.native_continuity.retains_provider()
+                    && session
+                        .proof
+                        .as_ref()
+                        .is_some_and(HostSessionProof::is_complete)
+                    && snapshot.read_only_reason.is_none()
+                {
+                    // Only a confirmed provider replacement turns the
+                    // saved reader back into an ordinary conversation.
+                    Arc::make_mut(&mut self.durable)
+                        .history_chat_readers
+                        .remove(&target.card);
+                }
+                let confirmed_idle_resume = !snapshot.exited
+                    && (resumed_source.is_some()
+                        || (attempt.intent == chat::Intent::Resume
+                            && session.id == attempt.session.id
+                            && snapshot.session_id == attempt.session.launch.session_id));
+                self.chat_ui.explicit_starts.remove(&target.card);
+                self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                if account_source.is_some()
+                    || resumed_source.is_some()
+                    || attempt.shared_attachment.is_some()
+                {
+                    // Shared projection may already hold the canonical
+                    // descriptor. Still save the confirmed draft and
+                    // removal of its pending marker after the receipt.
+                    self.install_chat_session(target.card, session.clone());
+                    self.persist();
+                } else {
+                    self.commit_chat_session(target.card, session);
+                }
+                let queue_cleanup =
+                    self.restore_completed_chat_queues(target.card, completed, true);
+                // The draft that now holds them and the queue saved
+                // without them are written together.
+                if title.is_some_and(|title| self.apply_reported_title(target.card, title))
+                    || restored_waiting
+                    || draft_echo_settled
+                {
+                    self.persist();
+                }
+                if let Some((name, source)) = channel_name {
+                    self.publish_observed_channel_name(target, name, source);
+                }
+                let opening_name = self.request_opening_name(target).unwrap_or_else(Task::none);
+                let activity = match self.cards.get(&target.card) {
+                    Some(CardRuntime::Chat(runtime)) => runtime.observed_activity(activity.state),
+                    _ => activity,
+                };
+                self.observe_agent_activity_for_card(target.card, Some(activity));
+                // The client may have cached a limit or agent addresses
+                // before it attached, or their wakes were discarded while
+                // startup was pending. Read both from the installed handle
+                // once the sidebar's activity entry exists.
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
+                    && let Some(handle) = runtime.handle().cloned()
+                {
+                    runtime.usage_limit = handle.limit();
+                    runtime.set_agent_addresses(handle.agent_addresses());
+                    self.sidebar_state
+                        .set_card_limited(target.card, runtime.usage_limit.is_some());
+                    self.sidebar_state
+                        .set_card_schedule(target.card, handle.schedule());
+                }
+                // A new request can reject before its first Changed
+                // wake reaches this window. Historical reopen alone
+                // does not manufacture a fresh limit occurrence.
+                if matches!(
+                    attempt.intent,
+                    chat::Intent::Start | chat::Intent::RetryStart | chat::Intent::Resume
+                ) && let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
+                    && matches!(
+                        runtime.session.launch.provider,
+                        Provider::Claude | Provider::Codex
+                    )
+                    && runtime.failure_ui.active_account_limit()
+                {
+                    runtime.limit_refresh_pending = true;
+                }
+                let limits = self.refresh_chat_limit_accounts();
+                // Reports that raced the attachment woke nothing.
+                let usage = self.take_chat_account_usage(target);
+                let cancelled = automatic_submit.as_ref().and_then(|send| send.cancelled);
+                // Cancelling while the switch waited closed this
+                // connection's sending side, so the daemon ends it
+                // after this answer. The conversation is attached
+                // again over a new one, as Reconnect would, rather
+                // than reported as a lost connection.
+                let reattach = cancelled == Some(Cancelled::WhileWaiting);
+                let disconnect = attempt.disconnect.filter(|_| !reattach).or_else(|| {
+                    let handle = self.chat_runtime_mut(target)?.handle()?;
+                    (!reattach && !handle.is_connected())
+                        .then(|| "Conversation connection closed".into())
+                });
+                // Use the ordinary disconnect path after installing
+                // the handle and any complete queue receipts, before
+                // trying to send the draft on that handle.
+                let disconnected = disconnect.is_some() || reattach;
+                let disconnect_task = disconnect.map_or_else(Task::none, |error| {
+                    self.handle_chat_ui_inner(Action::Wake(target, Wake::Disconnected(error)))
+                });
+                if cancelled.is_some() {
+                    // The switch went ahead before the person's
+                    // cancel reached it. The conversation stays on
+                    // the account that now holds it; only the send
+                    // is taken back.
+                    self.note_cancelled_account_send(target);
+                }
+                let idle_resume_action = match self.cards.get_mut(&target.card) {
+                    Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume && !disconnected => {
+                        let matches = runtime
+                            .idle_resume
+                            .as_ref()
+                            .is_some_and(|(attempt_target, _)| *attempt_target == target);
+                        if !matches {
+                            runtime.idle_resume = None;
+                            None
+                        } else if runtime.snapshot.ready {
+                            runtime.idle_resume.take().map(|(_, pending)| pending)
+                        } else {
+                            // Wait for the resumed provider's first ready Wake::Changed.
+                            None
+                        }
+                    }
+                    Some(CardRuntime::Chat(runtime)) => {
+                        runtime.idle_resume = None;
+                        None
+                    }
+                    _ => None,
+                };
+                let automatic_mode = automatic_submit
+                    .filter(|send| !disconnected && send.cancelled.is_none())
+                    .and_then(|send| self.automatic_send_after_switch(target, send));
+                let submitted = if let Some(mode) = automatic_mode {
+                    self.handle_chat_ui(Action::Submit(target, mode))
+                } else if let Some(pending) = idle_resume_action {
+                    self.dispatch_idle_resume(target, pending)
+                } else {
+                    Task::none()
+                };
+                // The focused pane's input takes the keyboard once it
+                // is drawn, unless the person chose another control
+                // while it attached. An attachment that finishes
+                // behind another pane leaves the keyboard with the
+                // one in use.
+                if self.workspace.focused() == Some(target.card) {
+                    self.input_focus.keyboard_owed = Some(target.card);
+                }
+                let restored_queue = self.check_saved_reopened_queue_scope(target.card);
+                if reattach {
+                    // What would go over this connection goes over
+                    // the next one, once it is attached.
+                    let session = match self.cards.get(&target.card) {
+                        Some(CardRuntime::Chat(runtime)) => Some(runtime.session.clone()),
+                        _ => None,
+                    };
+                    let attach = session.map_or_else(Task::none, |session| {
+                        self.start_chat(target.card, session, chat::Intent::Restore, None, false)
+                    });
+                    // A pane held for a reopen attaches with it.
+                    // Any other that can't attach now is left to
+                    // the window's own reconnecting, as after any
+                    // lost connection.
+                    let lost =
+                        if self.chat_start_pending(target.card) || self.holds_reopen(target.card) {
+                            Task::none()
+                        } else {
+                            self.handle_chat_ui_inner(Action::Wake(
+                                target,
+                                Wake::Disconnected("Conversation connection closed".into()),
+                            ))
+                        };
+                    return Task::batch([
+                        self.observe_update_resume_advance(target.card),
+                        self.check_update_resume_history(),
+                        usage,
+                        limits,
+                        opening_name,
+                        restored_queue,
+                        queue_cleanup,
+                        attach,
+                        lost,
+                    ]);
+                }
+                Task::batch([
+                    self.observe_update_resume_advance(target.card),
+                    self.check_update_resume_history(),
+                    submitted,
+                    disconnect_task,
+                    usage,
+                    limits,
+                    opening_name,
+                    restored_queue,
+                    queue_cleanup,
+                    self.list_chat_models(target.card),
+                    self.dispatch_queued(target),
+                    self.show_refusal_on_reopen(target.card),
+                ])
+            }
+            Err(failure)
+                if matches!(
+                    self.cards.get(&target.card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.is_draft()
+                ) =>
+            {
+                // A draft whose first message could not start it
+                // stays a draft, with the message back where it was
+                // written. Whatever the start left in the daemon is
+                // given up, since a lost answer is not proof it
+                // started nothing; the next send starts afresh under
+                // an identity of its own.
+                // Each refusal follows the reader's own send, so
+                // each one asks for its account to be restored.
+                let account_refused = matches!(failure.recovery, chat::Recovery::Account(_))
+                    && attempt.session.launch.provider == Provider::Antigravity
+                    && chat_account_home(&attempt.session).is_some();
+                if account_refused {
+                    // The local account list can still be catching up
+                    // with the daemon's refusal.
+                    self.chat_ui.removed_accounts.insert(target.card);
+                }
+                let needs_link = account_refused
+                    && !self.chat_account_is_listed(
+                        Provider::Antigravity,
+                        &attempt.session.launch.recipe,
+                    );
+                let mut returning = None;
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    returning = runtime.queued.as_ref().and_then(|queued| {
+                        queued
+                            .shared_source
+                            .clone()
+                            .map(|source| (runtime.target, queued.draft.clone(), source))
+                    });
+                    runtime.unqueue();
+                    runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
+                        .then(|| failure.message.clone());
+                    runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
+                    // The relink controls explain this refusal and
+                    // disappear when the home becomes available again.
+                    runtime.error = (!needs_link).then_some(failure.message);
+                }
+                let retire = if let Some((composer, draft, shared_source)) = returning {
+                    self.chat_ui.first_send_rollbacks.insert(
+                        target.card,
+                        FirstSendRollback {
+                            target,
+                            composer,
+                            draft,
+                            started: attempt.session.clone(),
+                            shared_source,
+                        },
+                    );
+                    self.persist();
+                    self.end_chat_at(
+                        target,
+                        None,
+                        Some(attempt.session.clone()),
+                        retire_conversation,
+                    )
+                } else {
+                    self.retire_chat(target.card, None, Some(attempt.session.clone()))
+                };
+                let restore = match failure.recovery {
+                    chat::Recovery::Account(removed) => self.offer_chat_account_restore(
+                        target.card,
+                        &attempt.session,
+                        removed,
+                        true,
+                    ),
+                    chat::Recovery::UpdateRecovery => self.update_refused(),
+                    _ => Task::none(),
+                };
+                Task::batch([retire, restore])
+            }
+            Err(failure)
+                if failure.recovery == chat::Recovery::AccountSwitchSourceClosed
+                    && automatic_submit.is_some()
+                    && account_source.is_some() =>
+            {
+                // The daemon proved the original stopped and refused
+                // before the alternate provider started. Resume from
+                // the original descriptor without the switch's submit.
+                let source = account_source.expect("checked account switch source");
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    runtime.refresh();
+                    runtime.set_session(source.clone());
+                    runtime.resume_failed = true;
+                    runtime.error = Some(failure.message);
+                }
+                self.start_chat(target.card, source, chat::Intent::Resume, None, false)
+            }
+            Err(failure)
+                if matches!(
+                    failure.recovery,
+                    chat::Recovery::Busy
+                        | chat::Recovery::Unresponsive
+                        | chat::Recovery::Unreached
+                        | chat::Recovery::NotAdmitted
+                ) && account_source.is_some()
+                    && automatic_submit.is_some() =>
+            {
+                // The daemon never admitted the automatic switch, so
+                // nothing moved: the conversation is still on its own
+                // account and the candidate never started, so there
+                // is nothing to retire and no account to restore.
+                // A send the person cancelled was withdrawn as they
+                // asked, and needs no explanation.
+                tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the daemon did not admit an automatic account switch");
+                let cancelled = automatic_submit
+                    .as_ref()
+                    .is_some_and(|send| send.cancelled.is_some());
+                self.keep_unswitched_conversation(target.card, (!cancelled).then_some(&failure));
+                Task::none()
+            }
+            Err(failure)
+                if failure.recovery == chat::Recovery::NotAdmitted
+                    && account_source.is_some()
+                    && automatic_submit.is_none() =>
+            {
+                // A refused recovery never started a candidate. Keep
+                // the original account problem and its recovery controls.
+                let note =
+                    if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
+                        WAITING_FOR_WORKSPACE
+                    } else {
+                        &failure.message
+                    };
+                self.say_in_chat(target.card, note);
+                Task::none()
+            }
+            Err(failure)
+                if failure.recovery == chat::Recovery::Fresh
+                    && attempt.session.launch.session_id.is_none()
+                    && attempt.session.terminal.is_none()
+                    && matches!(
+                        self.card_state(target.card).map(|state| &state.kind),
+                        Some(CardKind::Chat(_))
+                    )
+                    // An agent ran there, and giving up its card
+                    // would end the agent and its conversation.
+                    && !self.chat_runs_as_open_agent(target.card, &attempt.session)
+                    // Nobody asked for this attempt, so it may not
+                    // take the pane's transcript away either.
+                    && !self.chat_ui.reattach.attaching(target) =>
+            {
+                // A conversation its provider never named, and that
+                // no CLI terminal of the reader's holds, has nothing
+                // to resume, so there is nothing to ask the reader
+                // about: the card opens as a draft, as it would have
+                // if nothing had started it. Chats opened before a
+                // first message started anything come back this way
+                // after an update.
+                // Nothing is left to reopen, so an earlier report
+                // that reopening failed no longer applies.
+                self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                let mut draft = attempt.session.clone();
+                draft.reset_owned_codex_listener();
+                draft.proof = None;
+                self.chat_ui.fresh_offers.remove(&target.card);
+                self.chat_forget(target.card);
+                self.replace_chat_conversation(target.card, draft.clone());
+                let skills = self.open_chat_draft(target.card, draft);
+                Task::batch([
+                    skills,
+                    self.end_chat(
+                        target.card,
+                        None,
+                        Some(attempt.session),
+                        give_up_failed_start,
+                    ),
+                ])
+            }
+            Err(mut failure) => {
+                // Starting over would give up the agent's card, so its
+                // conversation is refused for good, with Close to end it.
+                let unnamed_agent = failure.recovery == chat::Recovery::Fresh
+                    && attempt.session.launch.session_id.is_none()
+                    && self.chat_runs_as_open_agent(target.card, &attempt.session);
+                if unnamed_agent {
+                    failure.recovery = chat::Recovery::Blocked;
+                    failure.message = unnamed_agent_conversation(&attempt.session);
+                }
+                let blocked = if unnamed_agent {
+                    Some(blocked_recovery::Reopen::UnnamedAgent)
+                } else {
+                    blocked_recovery::Reopen::of(failure.recovery)
+                };
+                let mut running = Task::none();
+                let update_refused = blocked == Some(blocked_recovery::Reopen::UpdateRecovery);
+                if let Some(reopen) = blocked {
+                    self.chat_ui.blocked_starts.insert(
+                        target.card,
+                        blocked_recovery::BlockedStart {
+                            source: attempt.session.clone(),
+                            reopen,
+                            liveness: Default::default(),
+                        },
+                    );
+                    if unnamed_agent {
+                        running =
+                            self.ask_unnamed_agent_running(target.card, attempt.session.clone());
+                    }
+                } else {
+                    self.chat_ui.blocked_starts.remove(&target.card);
+                }
+                let account_removed = matches!(failure.recovery, chat::Recovery::Account(_))
+                    || account_source.is_some();
+                if account_removed {
+                    self.chat_ui.removed_accounts.insert(target.card);
+                }
+                let restore_account = match failure.recovery {
+                    chat::Recovery::Account(removed) if account_source.is_none() => Some(removed),
+                    _ => None,
+                };
+                // A card that cannot resume has to say what refused it
+                // and offer the action that answers that refusal, so
+                // the classification travels with the message rather
+                // than being re-guessed from its wording.
+                if failure.recovery == chat::Recovery::Fresh {
+                    self.chat_ui.fresh_offers.insert(target.card);
+                } else {
+                    self.chat_ui.fresh_offers.remove(&target.card);
+                }
+                let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
+                    self.cards.get_mut(&target.card)
+                {
+                    runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
+                        .then(|| failure.message.clone());
+                    runtime.error = Some(failure.message);
+                    runtime.start_blocked = blocked;
+                    // A resume that failed leaves its card where it
+                    // was, stopped with its conversation kept, so it
+                    // tries again. Reconnecting instead would look for
+                    // the actor the resume may already have ended.
+                    runtime.resume_failed =
+                        attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
+                    runtime
+                        .idle_resume
+                        .take_if(|(attempt_target, _)| *attempt_target == target);
+                    runtime.set_disconnected(!runtime.resume_failed);
+                    self.observe_agent_activity_for_card(target.card, None);
+                    Task::none()
+                } else if matches!(
+                    self.card_state(target.card).map(|state| &state.kind),
+                    Some(CardKind::Chat(_))
+                ) {
+                    if failure.recovery == chat::Recovery::Capacity {
+                        self.chat_ui.capacity_offers.insert(target.card);
+                    } else {
+                        self.chat_ui.capacity_offers.remove(&target.card);
+                    }
+                    self.fail_runtime_with(
+                        target.card,
+                        failure.message.clone(),
+                        terminal_failure::Failure::ChatStart {
+                            source: Box::new(attempt.session.clone()),
+                            message: failure.message.clone(),
+                        },
+                    );
+                    if update_refused || blocked.is_some_and(blocked_recovery::Reopen::reopens) {
+                        // The pane says what the update did to it and
+                        // offers what works now, so an error that it
+                        // could not reopen would only alarm.
+                        self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                    } else {
+                        // The notice says what the reader lost in their
+                        // terms; the pane keeps the daemon's reason, and
+                        // the attempt that succeeds withdraws the notice.
+                        let pane = self
+                            .notice_pane_name(target.card)
+                            .unwrap_or_else(|| "a conversation".to_owned());
+                        // A launch that names no conversation had none to
+                        // reopen: starting it is what failed.
+                        // An agent's conversation that ran is reopened,
+                        // even though it was never named.
+                        let verb = if attempt.intent == chat::Intent::Start
+                            && attempt.session.launch.session_id.is_none()
+                            && !unnamed_agent
+                        {
+                            "start"
+                        } else {
+                            "reopen"
+                        };
+                        self.status = Some(
+                            TransientNotice::error(format!("Could not {verb} {pane}."))
+                                .with_details(failure.message)
+                                .with_key(NoticeKey::ChatAttach(target.card)),
+                        );
+                    }
+                    Task::none()
+                } else {
+                    // Failed recognition/attachment must never replace or
+                    // tear down the user's still-running terminal.
+                    self.report_switch_failed(target.card, failure.message, failure.recovery)
+                };
+                let cleanup = if account_source.is_some() {
+                    self.retire_chat(target.card, None, Some(attempt.session.clone()))
+                } else {
+                    Task::none()
+                };
+                // A start that lost the shared pane to a conversation
+                // another window began shows that conversation, not
+                // the refused one, whose only action would close it.
+                let moved_on = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .flat_map(|view| &view.panes)
+                    .any(|pane| {
+                        pane.id == target.card
+                            && matches!(&pane.kind, CardKind::Chat(canonical)
+                                if self.chat_shows_replaced_conversation(target.card, canonical))
+                    });
+                // A superseded attempt cannot restore its account on
+                // behalf of the conversation this pane now holds.
+                let restore = if !moved_on && let Some(removed) = restore_account {
+                    self.offer_chat_account_restore(target.card, &attempt.session, removed, false)
+                } else {
+                    Task::none()
+                };
+                Task::batch([
+                    self.drain_terminal(target.card, 0),
+                    if moved_on {
+                        self.reconcile_shared_views()
+                    } else {
+                        Task::none()
+                    },
+                    cleanup,
+                    running,
+                    if update_refused && !moved_on {
+                        self.update_refused()
+                    } else {
+                        Task::none()
+                    },
+                    switch_notice,
+                    if account_removed {
+                        self.reload_registry()
+                    } else {
+                        Task::none()
+                    },
+                    restore,
+                ])
+            }
+        }
+    }
+}

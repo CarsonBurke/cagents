@@ -328,9 +328,7 @@ impl Drop for Reservation {
             .remove(&self.token)
             .is_some_and(|entry| entry.restores.is_none());
         if changed && let Some(host) = self.host.upgrade() {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .recheck_history_readers();
+            host.recheck_history_readers();
         }
     }
 }
@@ -366,17 +364,9 @@ impl Reservation {
         removing: bool,
         patience: std::time::Duration,
     ) -> Result<Self, ProtocolError> {
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         super::client::ensure_control_open(host)?;
-        let map = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .account_lifecycle
-            .clone();
+        let map = Arc::clone(host.account_lifecycle());
         let homes = accounts
             .iter()
             .map(|account| {
@@ -537,7 +527,7 @@ impl Reservation {
         // outside that lock and outside the global control writer.
         // An agent observation reading a reserved home was admitted before the
         // token, since later ones are refused. Wait for it to end.
-        let probes = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let reading = probes
             .running()
             .into_iter()
@@ -586,16 +576,16 @@ impl Reservation {
                 state
                     .chats
                     .values()
-                    .filter(|record| record.handle.owns_work())
+                    .filter(|record| record.handle().owns_work())
                     .map(|record| {
                         (
-                            record.session.launch.recipe.working_directory.clone(),
-                            record.handle.execution_environment().0,
+                            record.session().launch.recipe.working_directory.clone(),
+                            record.handle().execution_environment().0,
                             crate::account::launch_credential_overrides(
-                                &record.session.launch.recipe,
+                                &record.session().launch.recipe,
                             ),
                             false,
-                            crate::agent::antigravity::launch_home(&record.session.launch.recipe)
+                            crate::agent::antigravity::launch_home(&record.session().launch.recipe)
                                 .map(|path| path.map(Path::to_path_buf)),
                         )
                     }),
@@ -761,11 +751,7 @@ impl Reservation {
         let Some(host) = self.host.upgrade() else {
             return false;
         };
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         drop(host);
         gate.exclusive_when_free_until(deadline).is_some()
     }
@@ -895,11 +881,7 @@ impl Reservation {
         }
         let mut updated = (**original).clone();
         updated.homes[index] = actual;
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         let writer = gate
             .try_exclusive()
             .ok_or_else(|| crate::account::home::EnrollmentRefused::Busy.into_error())?;
@@ -1115,12 +1097,8 @@ pub(super) fn reserve_restore(
     };
     let restoring = || {
         target.is_some_and(|target| {
-            let map = host
+            host.account_lifecycle()
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .account_lifecycle
-                .clone();
-            map.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
                 .any(|reserved| reserved.restores == Some(target))
@@ -1179,12 +1157,8 @@ pub(super) fn ensure_paths(
     host: &SharedHost,
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), ProtocolError> {
-    let map = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    let mut reserved: Vec<_> = map
+    let mut reserved: Vec<_> = host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
@@ -1349,12 +1323,11 @@ fn require_absolute_roots(
 }
 
 fn reservations_active(host: &SharedHost) -> bool {
-    let map = host
+    !host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    !map.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        .is_empty()
 }
 
 /// Legacy adopted terminals have no newly observed process environment or cwd.
@@ -1388,12 +1361,8 @@ pub(super) fn ensure_update(host: &SharedHost, proposed: &Registry) -> Result<()
 }
 
 pub(super) fn ensure_idle(host: &SharedHost) -> Result<(), ProtocolError> {
-    let map = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    if map
+    if host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
@@ -2395,7 +2364,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&home).unwrap();
         let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), home.clone());
         let host = host();
-        let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let probe = |home: &Path| super::super::activity::Probe {
             working_directory: root.path().to_path_buf(),
             environment: BTreeMap::from([

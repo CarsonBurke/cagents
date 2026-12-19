@@ -5,7 +5,6 @@ caller_cwd=$PWD
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-browserless=false
 dictation_product=
 browser_product=
 debug=false
@@ -27,13 +26,11 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         # Internal: the watcher an instance's launch leaves behind.
         __watch-instance) watch_instance=true; shift; break ;;
-        --browserless) browserless=true ;;
         --dictation) dictation_product=cagents-dictate ;;
-        --cef) browser_product=cagents-browser ;;
+        --browser|--cef) browser_product=cagents-browser ;;
         --debug) debug=true ;;
         --fresh-daemon) fresh_daemon=true ;;
-        --hot) hot=true; browserless=true ;;
-        --hot-integrated) hot=true; browserless=false ;;
+        --hot) hot=true ;;
         --instance|--stop-instance)
             if [ "$1" = --stop-instance ]; then stop_instance=true; else stop_instance=false; fi
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
@@ -105,14 +102,12 @@ while [ "$#" -gt 0 ]; do
 Usage: scripts/run-development [OPTIONS] [-- UI_ARGUMENTS...]
 
 Options:
-  --browserless    Build without Servo and open saved browser URLs externally
+  --browser        Also build the CEF browser host beside the UI (without hot reload)
+  --cef            Alias for --browser
   --dictation      Also build the speech recognition helper (without hot reload)
-  --cef            Render browser panes with the CEF browser host instead of
-                   Servo, building it too (without --browserless or hot reload)
   --debug          Enable cagents debug logs and Rust backtraces
   --fresh-daemon   Stop development sessions and background subagents after building
-  --hot            Experimental browserless Linux hot reload (pinned cargo-hot/bwrap)
-  --hot-integrated  Explicit embedded-browser hot reload
+  --hot            Experimental Linux hot reload (pinned cargo-hot/bwrap)
   --log-file PATH  Append UI tracing output to PATH (relative to caller)
   --daemon-log PATH
                    Append the development daemon's tracing output to PATH
@@ -172,8 +167,8 @@ if [ -n "$dictation_product" ] && [ "$hot" = true ]; then
     printf '%s\n' "--dictation is unavailable with hot reload" >&2
     exit 2
 fi
-if [ -n "$browser_product" ] && { [ "$hot" = true ] || [ "$browserless" = true ]; }; then
-    printf '%s\n' "--cef needs the integrated browser, without --browserless or hot reload" >&2
+if [ -n "$browser_product" ] && [ "$hot" = true ]; then
+    printf '%s\n' "--browser is unavailable with hot reload" >&2
     exit 2
 fi
 
@@ -924,13 +919,6 @@ else
     unset CAGENTS_DEVELOPMENT_DAEMON_LOG
 fi
 
-# The flag chooses the browser engine, never an inherited environment.
-if [ -n "$browser_product" ]; then
-    export CAGENTS_BROWSER_ENGINE=cef
-else
-    unset CAGENTS_BROWSER_ENGINE
-fi
-
 if [ "$debug" = true ]; then
     export CAGENTS_LOCAL_DEBUG=1
     export RUST_BACKTRACE=${RUST_BACKTRACE:-1}
@@ -1120,22 +1108,14 @@ if [ "$hot" = true ]; then
     set -- -- "$@"
     [ -z "$log_file" ] || set -- --log-file "$log_file" "$@"
     [ "$fresh_daemon" = false ] || set -- --fresh-daemon "$@"
-    [ "$browserless" = false ] || set -- --browserless "$@"
     exec "$root/scripts/hot-development" "$@"
 fi
 
-# Only the UI differs between the lanes. The CLI and daemon are built
-# without `full`, which selects the shipped product's application ID, peer
-# package and self-update, none of which a development build uses, so both
-# lanes share one build of each.
-# The UI is its own package, whose default is the browserless UI.
-if [ "$browserless" = true ]; then
-    ui_features='-p cagents-ui --features development'
-    ui_feature=ui
-else
-    ui_features='-p cagents-ui --features development,integrated-browser'
-    ui_feature=integrated-browser
-fi
+# The CLI, daemon and UI are built without `full`, which selects the shipped
+# product's application ID, peer package and self-update, none of which a
+# development build uses.
+ui_features='--no-default-features -p cagents-ui --features development'
+ui_feature=ui
 
 # Where Cargo places the dev-runtime executables. They are run directly: a
 # `cargo run` would check the build again outside any build slot.

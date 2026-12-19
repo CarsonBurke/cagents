@@ -30,7 +30,7 @@ impl Owners {
 
     pub(super) fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         let target = CloseTarget::capture(state, record)?;
-        let paired = match (&record.session.terminal, &record.paired_terminal) {
+        let paired = match (&record.session().terminal, &record.paired_terminal) {
             (None, None) => None,
             (Some(source), Some(worker)) => {
                 if !state.terminals.get(&source.id).is_some_and(|current| {
@@ -41,7 +41,8 @@ impl Owners {
                         "The original paired terminal changed; its replacement was preserved",
                     ));
                 }
-                if record.handle.actor_identity().is_some() && worker.holder_identity().is_none() {
+                if record.handle().actor_identity().is_some() && worker.holder_identity().is_none()
+                {
                     return Err(unavailable(
                         "The retained actor's paired terminal lacks authenticated cleanup ownership",
                     ));
@@ -66,7 +67,7 @@ impl Owners {
         state: &HostState,
         closing: &capacity::Reservation,
     ) -> Result<(), ProtocolError> {
-        if state.shutting_down
+        if state.shutting_down()
             || state.proof() != &self.proof
             || !closing.holds(state, self.target.source.id)
             || state.chat_handoffs.contains_key(&self.target.source.id)

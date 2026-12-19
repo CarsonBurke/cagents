@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 import fcntl
-import importlib.machinery
-import importlib.util
 import os
 import re
 from pathlib import Path
@@ -17,6 +15,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 TOOL = ROOT / "scripts/memory-capped"
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
@@ -43,10 +44,7 @@ def real_scopes_work():
 
 class LeftoverLogTests(unittest.TestCase):
     def setUp(self):
-        loader = importlib.machinery.SourceFileLoader("memory_capped", str(TOOL))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        self.cap = importlib.util.module_from_spec(spec)
-        loader.exec_module(self.cap)
+        self.cap = script_loader.load_script("memory_capped", TOOL, register=False)
         directory = tempfile.TemporaryDirectory(prefix="memory-capped-logs-")
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": directory.name}))

@@ -60,6 +60,23 @@ impl OpenRow {
 }
 
 impl Cagents {
+    /// Whether the sidebar lists checkouts, which their experiment decides.
+    pub(super) fn sidebar_checkouts_enabled(&self) -> bool {
+        self.settings
+            .experiment(crate::settings::Experiment::SidebarCheckouts)
+    }
+
+    /// Gives the sidebar how the settings show checkouts, and whether it
+    /// may show them at all.
+    pub(super) fn sync_sidebar_checkouts(&mut self) {
+        self.sidebar_state
+            .set_sidebar_worktrees(self.settings.sidebar_worktrees);
+        self.sidebar_state
+            .set_worktree_overrides(self.settings.sidebar_worktree_overrides.clone());
+        self.sidebar_state
+            .withhold_checkouts(!self.sidebar_checkouts_enabled());
+    }
+
     fn first_sidebar_result(&self) -> Option<SelectionRow> {
         let rows = self.visible_sidebar_rows();
         rows.iter()
@@ -125,14 +142,35 @@ impl Cagents {
     fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
         // In the workspace, a channel or checkout puts its focused pane in
         // the marked slot.
+        let name = match &target {
+            OpenRow::Channel { id, .. } => self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == *id)
+                .map(|channel| channel.title.clone()),
+            // A checkout by the name its row shows: the project's, or the
+            // worktree's branch.
+            OpenRow::Checkout { row, .. } => match Current::find(&self.sidebar_model, *row) {
+                Some(Current::Project(project)) => Some(project.name.clone()),
+                Some(Current::Worktree(_, worktree)) => Some(worktree.label().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
         if matches!(target, OpenRow::Checkout { .. } | OpenRow::Channel { .. }) {
+            self.slots_ui.arrived_empty = false;
             self.arrive_in_slots(slots::Arrival::ScopeFocus);
         }
         let (accepted, task) = self.open_sidebar_row_target(target);
+        if accepted {
+            self.report_empty_arrival(name);
+        }
+        self.slots_ui.arrived_empty = false;
         // An arrival no scope took, as when the row was refused, does not
         // wait for a later one, nor does a placement no slot took.
-        self.slots_arrival = None;
-        self.slots_placement = slots::Placement::default();
+        self.slots_ui.arrival = None;
+        self.slots_ui.placement = slots::Placement::default();
         (accepted, task)
     }
 
@@ -144,7 +182,7 @@ impl Cagents {
         row: SelectionRow,
         placement: slots::Placement,
     ) -> (bool, Task<Message>) {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return (false, Task::none());
         }
         // A checkout's row names a place rather than a pane; Put in slot N
@@ -163,7 +201,7 @@ impl Cagents {
         if self.refuse_slot_past_most(row, placement) {
             return (false, Task::none());
         }
-        self.slots_placement = placement;
+        self.slots_ui.placement = placement;
         self.open_sidebar_row(target)
     }
 
@@ -292,7 +330,7 @@ impl Cagents {
         // The pointer's coming and going is reported whatever is open, so a
         // hold does not outlast the dialog.
         if self.modal_is_open()
-            && !answers_discard_confirmation(&action)
+            && !action.answers_confirmation()
             && !matches!(action, SidebarAction::ListHover(_))
         {
             return ControlFlow::Break(Task::none());
@@ -318,7 +356,7 @@ impl Cagents {
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
-                if self.source_control_is_bound(key)
+                if self.source_control_is_active(key)
         ) {
             self.device_source_activity(false);
         }
@@ -351,12 +389,12 @@ impl Cagents {
             | SidebarAction::CommitEditorCursor { key, .. }
             | SidebarAction::CommitSubjectEditorAction { key, .. }
             | SidebarAction::CommitEditorAction { key, .. }
-            | SidebarAction::AmendChanged { key, .. } if !self.source_control_is_bound(key))
+            | SidebarAction::AmendChanged { key, .. } if !self.source_control_is_active(key))
         {
             return ControlFlow::Break(Task::none());
         }
-        let action = if matches!(action, SidebarAction::ChangeGroup { .. }) {
-            let Some(source) = &self.sidebar_model.source_control else {
+        let action = if let SidebarAction::ChangeGroup { key, .. } = &action {
+            let Some(source) = self.source_control_model(key) else {
                 return ControlFlow::Break(Task::none());
             };
             let Some(resolved) = sidebar::resolve_group_command(source, &action) else {
@@ -406,6 +444,22 @@ impl Cagents {
             SidebarAction::OpenInNewSlot(row) => {
                 return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New).1);
             }
+            SidebarAction::OpenPaletteResultInNewSlot(SelectionRow::Card(card))
+                if self.slots_ui.installed =>
+            {
+                if self.refuse_palette_pane(card)
+                    || self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New)
+                {
+                    return ControlFlow::Continue(self.finish_palette_new_slot(
+                        SelectionRow::Card(card),
+                        false,
+                        Task::none(),
+                    ));
+                }
+                return ControlFlow::Continue(
+                    self.open_palette_pane_in_slot(card, slots::Placement::New),
+                );
+            }
             SidebarAction::OpenPaletteResultInNewSlot(row) => {
                 let (accepted, task) = self.open_row_in_slot(row, slots::Placement::New);
                 return ControlFlow::Continue(self.finish_palette_new_slot(row, accepted, task));
@@ -414,17 +468,7 @@ impl Cagents {
         };
         // Only the confirmation the mounted dialog describes may run; a
         // stale or forged one does nothing.
-        if matches!(
-            action,
-            SidebarAction::ConfirmStageConflictMarkers { .. }
-                | SidebarAction::ConfirmAbortOperation { .. }
-        ) && self
-            .sidebar_state
-            .pending_git_confirmation()
-            .map(sidebar::GitConfirmation::confirm_action)
-            .as_ref()
-            != Some(&action)
-        {
+        if !self.sidebar_state.accepts_confirmation(&action) {
             return ControlFlow::Break(Task::none());
         }
         self.sidebar_state.apply(&action);
@@ -599,7 +643,7 @@ impl Cagents {
                 project_id,
                 worktree,
             } => {
-                let Some(repository) = self.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
+                let Some(repository) = self.repository_load.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
                 else {
                     self.status = Some(TransientNotice::warning(
                         "This repository is not associated with an authenticated GitHub remote",
@@ -628,9 +672,9 @@ impl Cagents {
                         )
                     })
                     .unwrap_or_default();
-                self.pull_request_dialog_generation =
-                    self.pull_request_dialog_generation.wrapping_add(1);
-                self.pull_request_dialog = Some(PullRequestDialog {
+                self.dialogs.pull_request_generation =
+                    self.dialogs.pull_request_generation.wrapping_add(1);
+                self.dialogs.pull_request = Some(PullRequestDialog {
                     project_id,
                     repository,
                     worktree,
@@ -651,8 +695,11 @@ impl Cagents {
             SidebarAction::DeleteChannel { channel_id } => {
                 self.handle_channel_ui(channel_ui::Action::Delete(channel_id))
             }
-            SidebarAction::FilesPage { key, .. } => Self::reset_files_scroll(&key),
+            SidebarAction::FilesPage { key, .. } => {
+                Self::reset_files_scroll_for(self.inspector_panel_scope(), &key)
+            }
             SidebarAction::FilesQueryChanged { key, .. } => {
+                let scope = self.inspector_panel_scope();
                 let reload = if !self.folder_scope(&key) {
                     Task::none()
                 } else if crate::device::is_remote() {
@@ -661,11 +708,12 @@ impl Cagents {
                 } else {
                     self.reload_source_control(&key)
                 };
-                Task::batch([Self::reset_files_scroll(&key), reload])
+                Task::batch([Self::reset_files_scroll_for(scope, &key), reload])
             }
             SidebarAction::ToggleFilesFilter { key } => {
+                let scope = self.inspector_panel_scope();
                 let followup = if self.sidebar_state.files_filter_open() {
-                    widget::text_input::focus(sidebar::files_filter_focus_id(&key))
+                    widget::text_input::focus(sidebar::files_filter_focus_id_for(scope, &key))
                         .map(cosmic::Action::App)
                 } else if self.folder_scope(&key) {
                     // Closing the filter clears its query. Folder rows
@@ -674,7 +722,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([Self::reset_files_scroll(&key), followup])
+                Task::batch([Self::reset_files_scroll_for(scope, &key), followup])
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
@@ -697,23 +745,28 @@ impl Cagents {
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
-                if self.source_control_is_bound(&key) {
+                if self.source_control_is_active(&key) {
                     self.history_ui.cancel();
-                    if let Some(source) = self.sidebar_model.source_control.as_mut() { source.commit_changes = None; }
+                    if let Some(source) = self.source_control_model_mut(&key) {
+                        source.commit_changes = None;
+                    }
                 }
                 Task::none()
             }
             SidebarAction::ShowMoreCommitFiles { key, oid } => {
-                if self.source_control_is_bound(&key)
-                    && let Some(changes) = self.sidebar_model.source_control.as_mut().and_then(|source| source.commit_changes.as_mut())
-                    && changes.commit.oid == oid {
+                if self.source_control_is_active(&key)
+                    && let Some(changes) = self
+                        .source_control_model_mut(&key)
+                        .and_then(|source| source.commit_changes.as_mut())
+                    && changes.commit.oid == oid
+                {
                     changes.visible_files = changes.visible_files.saturating_add(200);
                 }
                 Task::none()
             }
             SidebarAction::OpenCommitFile { key, oid, path } => self.open_commit_file(key, oid, path),
-            SidebarAction::ToggleDirectory { key, path } if self.sidebar_model.source_control.as_ref().is_some_and(|source| source.files.iter().any(|row| row.path == path && row.ignored)) => {
-                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+            SidebarAction::ToggleDirectory { key, path } if self.source_control_model(&key).is_some_and(|source| source.files.iter().any(|row| row.path == path && row.ignored)) => {
+                if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directory(&path);
                 }
                 self.reload_source_control(&key)
@@ -765,10 +818,9 @@ impl Cagents {
                 }
             }
             SidebarAction::RefreshWorktree { key } => {
-                if self.source_control_is_bound(&key)
-                    && let Some(source) = self.sidebar_model.source_control.as_mut() {
-                        source.retry_ignored_directories();
-                    }
+                if let Some(source) = self.source_control_model_mut(&key) {
+                    source.retry_ignored_directories();
+                }
                 self.reload_source_control(&key)
             },
             SidebarAction::OpenFile { key, path } => {
@@ -776,7 +828,7 @@ impl Cagents {
                 self.route_panel_open(&key, &path, opener)
             }
             SidebarAction::OpenFileInEditor { key, path, editor_id } => {
-                if !self.source_control_is_bound(&key) {
+                if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());
                 }
                 self.open_file_in_editor(
@@ -841,7 +893,7 @@ impl Cagents {
                 // which starts as the stopped commit's own; once the step is
                 // done, that draft is settled as a commit's is.
                 let message = (kind == cagents::repository::OperationKind::Rebase)
-                    .then(|| self.sidebar_state.commit_message().to_owned());
+                    .then(|| self.sidebar_state.commit_message_for(&key).to_owned());
                 let revision = message.as_deref().and_then(|message| {
                     self.sidebar_state
                         .submitted_commit_revision(&key, message, false)
@@ -868,7 +920,7 @@ impl Cagents {
                 // The draft was for the dropped step.
                 let revision = self.sidebar_state.submitted_commit_revision(
                     &key,
-                    self.sidebar_state.commit_message(),
+                    self.sidebar_state.commit_message_for(&key),
                     false,
                 );
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Skip, revision)
@@ -953,17 +1005,34 @@ impl Cagents {
             // shows the list, and the form takes focus, so it is in view.
             SidebarAction::OpenPublish { key, .. } => {
                 self.context_sections.changes_shown = true;
-                widget::text_input::focus(sidebar::publish_branch_focus_id(&key))
+                widget::text_input::focus(sidebar::publish_branch_focus_id_for(
+                    self.inspector_panel_scope(),
+                    &key,
+                ))
             }
             SidebarAction::LoadMoreHistory { key, page } => {
-                if !self.source_control_is_bound(&key) {
+                if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());
                 }
-                if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                    if source.history_loading || source.next_history_page != page { return ControlFlow::Break(Task::none()); }
+                let head = {
+                    let Some(source) = self.source_control_model_mut(&key) else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    if source.history_loading || source.next_history_page != page {
+                        return ControlFlow::Break(Task::none());
+                    }
                     source.mark_history_requested();
-                }
-                Self::source_control_history_task(self.history_ui.next_page_request(), key, self.sidebar_model.source_control.as_ref().and_then(|source| source.head_oid.as_deref()).and_then(|oid| crate::repository::Oid::parse_object(oid).ok()), page)
+                    source
+                        .head_oid
+                        .as_deref()
+                        .and_then(|oid| crate::repository::Oid::parse_object(oid).ok())
+                };
+                let generation = if self.source_control_is_bound(&key) {
+                    self.history_ui.next_page_request()
+                } else {
+                    self.history_ui.next_page_request_for(&key)
+                };
+                Self::source_control_history_task(generation, key, head, page)
             }
             SidebarAction::CloseControls => self.save_window_view_soon(),
             SidebarAction::ToggleControls => {
@@ -983,16 +1052,14 @@ impl Cagents {
             // needs regardless of file management.
             SidebarAction::FileCommand { key, path, command } => match command {
                 sidebar::FileCommand::RevealInFileManager => {
-                    if !self.source_control_is_bound(&key) {
+                    if !self.source_control_is_active(&key) {
                         return ControlFlow::Break(Task::none());
                     }
                     // This computer's file manager can't reach a device's
                     // files, so the device's file browser shows the folder.
                     if crate::device::is_remote() {
                         let directory = self
-                            .sidebar_model
-                            .source_control
-                            .as_ref()
+                            .source_control_model(&key)
                             .is_some_and(|source| {
                                 source.files.iter().any(|row| row.path == path && row.directory)
                             });
@@ -1034,6 +1101,13 @@ impl Cagents {
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
             SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
+            // Nothing offers these while checkouts are withheld; one sent
+            // anyway, as from another window's stale menu, changes nothing.
+            SidebarAction::ToggleCheckouts | SidebarAction::SetWorktreeDisplay { .. }
+                if !self.sidebar_checkouts_enabled() =>
+            {
+                Task::none()
+            }
             // The settings page edits the same default, so this goes
             // through its path: the page's draft, the save and the
             // sidebar all follow.

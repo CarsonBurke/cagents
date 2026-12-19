@@ -49,6 +49,15 @@ fn command(id: &str, output: &str) -> chat::Item {
     }
 }
 
+/// A conversation in `/home/person/project`, on a computer whose home is
+/// `/home/person`.
+fn place() -> Place {
+    Place {
+        directory: "/home/person/project".into(),
+        home: Some("/home/person".into()),
+    }
+}
+
 fn snapshot(items: Vec<chat::Item>) -> chat::Snapshot {
     chat::Snapshot {
         generation: 1,
@@ -86,7 +95,7 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 
 #[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let first = mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -129,7 +138,7 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let held = snapshot(vec![text("a", "Hello")]);
     mirror.update("s", &held, true).unwrap();
     let mut republished = held.clone();
@@ -139,7 +148,7 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 
 #[test]
 fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let mut streaming = snapshot(vec![text("a", "The answer")]);
     streaming.busy = true;
     mirror.update("s", &streaming, true).unwrap();
@@ -156,7 +165,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
 
 #[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -184,7 +193,7 @@ fn long_tool_output_keeps_its_end() {
         output: sent,
         clipped,
         ..
-    } = item(&command("b", &output)).body
+    } = item(&command("b", &output), &place()).body
     else {
         panic!("a command stays a command");
     };
@@ -211,15 +220,17 @@ fn a_file_change_counts_lines_without_the_patch_headers() {
         diff: "--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n+added\n same\n"
             .into(),
         lines: chat::LineOrigin::File,
+        patch_too_large: false,
     };
     assert_eq!(
-        file_change(&change),
+        file_change(&change, &place().directory),
         api::FileChange {
             path: "src/new.rs".into(),
             change: api::ChangeKind::Renamed,
             from: Some("src/old.rs".into()),
             added_lines: 2,
             removed_lines: 1,
+            preview: vec!["-old".into(), "+new".into(), "+added".into()],
         }
     );
 }
@@ -554,6 +565,7 @@ fn projects_and_channels_follow_the_desktop_sidebar_order() {
         ordinal,
         checkout: checkout.map(PathBuf::from),
         internal: false,
+        agent_title: None,
     };
     let old = channel("/p/app", "old", 1, None);
     let arranged = channel("/p/app", "arranged", 2, Some("/p/app-wt/feature"));
@@ -698,7 +710,7 @@ fn tool_preview_flags_distinguish_clipped_input_and_output() {
     };
     let long_input = make_tool("args".repeat(INPUT_HEAD_BYTES), "ok".into());
     assert!(matches!(
-        item(&long_input).body,
+        item(&long_input, &place()).body,
         api::ItemBody::Tool {
             clipped: true,
             output_clipped: false,
@@ -707,7 +719,7 @@ fn tool_preview_flags_distinguish_clipped_input_and_output() {
     ));
     let long_output = make_tool("args".into(), "output".repeat(OUTPUT_TAIL_BYTES));
     assert!(matches!(
-        item(&long_output).body,
+        item(&long_output, &place()).body,
         api::ItemBody::Tool {
             clipped: true,
             output_clipped: true,
@@ -750,7 +762,7 @@ fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be
 
 #[test]
 fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let mut held = snapshot(vec![text("a", "Hello")]);
     held.capabilities.permission_modes = vec!["default".into()];
     let first = mirror.update("s", &held, true).unwrap();
@@ -819,4 +831,396 @@ fn the_state_says_what_the_composer_can_do() {
     assert!(!controls.queue && !controls.remove_queued);
     assert_eq!(state.send_now, Some(api::SendNow::Delivering));
     assert_eq!(state.permission_mode.as_deref(), Some("plan"));
+}
+
+fn step_of(content: chat::ItemContent) -> api::StepTitle {
+    let item = chat::Item {
+        id: "step".into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: None,
+        at: None,
+    };
+    super::item(&item, &place()).step.expect("a step is named")
+}
+
+fn shell(command: &str, status: chat::ToolStatus) -> chat::ItemContent {
+    chat::ItemContent::Command {
+        label: String::new(),
+        command: command.into(),
+        working_directory: String::new(),
+        action: chat::CommandAction::Run,
+        status,
+        exit_code: None,
+        duration_ms: None,
+        output: String::new(),
+    }
+}
+
+fn tool(name: &str, input: String) -> chat::ItemContent {
+    chat::ItemContent::Tool {
+        name: name.into(),
+        input,
+        output: String::new(),
+        status: chat::ToolStatus::Succeeded,
+    }
+}
+
+fn titled(
+    verb: &str,
+    label: &str,
+    path: bool,
+    tally: api::StepTally,
+    count: u64,
+) -> api::StepTitle {
+    api::StepTitle {
+        verb: verb.into(),
+        label: label.into(),
+        path,
+        tally,
+        count,
+    }
+}
+
+/// A shell command is named by what it did, as the desktop's row names it,
+/// with paths from the conversation's directory.
+#[test]
+fn a_shell_step_is_named_by_what_it_did() {
+    let done = chat::ToolStatus::Succeeded;
+    assert_eq!(
+        step_of(shell("cat src/report.rs", done)),
+        titled("Read", "src/report.rs", true, api::StepTally::Read, 1)
+    );
+    assert_eq!(
+        step_of(shell("sed -n 1,80p /home/person/project/src/lib.rs", done)),
+        titled("Read", "src/lib.rs", true, api::StepTally::Read, 1)
+    );
+    // Several files are named by their last components and counted each.
+    assert_eq!(
+        step_of(shell("cat src/a.rs src/b.rs", done)),
+        titled("Read", "a.rs, b.rs", false, api::StepTally::Read, 2)
+    );
+    // A label is bounded as the desktop bounds a summary.
+    let long = format!("echo {}", "x".repeat(1000));
+    let label = step_of(shell(&long, done)).label;
+    assert_eq!(
+        label.chars().count(),
+        cagents::chat::step_title::SUMMARY_LIMIT
+    );
+    assert!(long.starts_with(&label));
+    assert_eq!(
+        step_of(shell("grep -rn foo src", done)),
+        titled(
+            "Searched",
+            "for foo in src",
+            false,
+            api::StepTally::Search,
+            1
+        )
+    );
+    assert_eq!(
+        step_of(shell(
+            "cd crates/cli && cargo test",
+            chat::ToolStatus::Running
+        )),
+        titled(
+            "Running",
+            "cargo test in crates/cli",
+            false,
+            api::StepTally::Run,
+            1
+        )
+    );
+    assert_eq!(
+        step_of(shell("ls ~/notes", done)),
+        titled("Listed", "~/notes", false, api::StepTally::List, 1)
+    );
+    // A command naming paths in the conversation's directory in full names
+    // them from there.
+    assert_eq!(
+        step_of(shell("cargo fmt /home/person/project/src/a.rs", done)),
+        titled("Ran", "cargo fmt src/a.rs", false, api::StepTally::Run, 1)
+    );
+    assert_eq!(
+        step_of(shell("rm -rf target", chat::ToolStatus::Denied)),
+        titled(
+            "Tried to run",
+            "rm -rf target",
+            false,
+            api::StepTally::Run,
+            1
+        )
+    );
+}
+
+/// A tool call is titled from its whole input, though the phone is sent
+/// only its start.
+#[test]
+fn a_tool_is_titled_from_its_whole_input() {
+    let input = serde_json::json!({
+        "content": "x".repeat(INPUT_HEAD_BYTES * 2),
+        "file_path": "/home/person/project/src/big.rs",
+    })
+    .to_string();
+    let content = tool("Write", input);
+    let item = super::item(
+        &chat::Item {
+            id: "w".into(),
+            role: chat::Role::Assistant,
+            content,
+            started_at: None,
+            at: None,
+        },
+        &place(),
+    );
+    assert!(matches!(
+        item.body,
+        api::ItemBody::Tool { clipped: true, .. }
+    ));
+    let step = item.step.unwrap();
+    assert!(step.path, "{step:?}");
+    assert_eq!(step.label, "src/big.rs");
+    assert_eq!(step.tally, api::StepTally::Tool);
+
+    let plan = serde_json::json!({"todos": [
+        {"content": "a", "status": "completed"},
+        {"content": "b", "status": "in_progress"},
+        {"content": "c", "status": "pending"},
+    ]})
+    .to_string();
+    let step = step_of(tool("TodoWrite", plan));
+    assert_eq!(
+        format!("{} {}", step.verb, step.label),
+        "Updated the plan 1 of 3 done"
+    );
+    assert_eq!(step.tally, api::StepTally::Tool);
+    assert_eq!(
+        step_of(tool("Skill", r#"{"skill":"writing-copy"}"#.into())).tally,
+        api::StepTally::Skill
+    );
+    assert_eq!(
+        step_of(tool("Hook context", String::new())).tally,
+        api::StepTally::Context
+    );
+}
+
+/// An edit is named by its file and counted by the files it changed; one
+/// still describing itself is being prepared. Text is no step.
+#[test]
+fn edits_are_counted_by_their_files() {
+    let change = |path: &str| chat::FileChange {
+        path: path.into(),
+        kind: chat::ChangeKind::Updated,
+        diff: String::new(),
+        lines: chat::LineOrigin::File,
+        patch_too_large: false,
+    };
+    let edits = |changes, status| chat::ItemContent::Changes { changes, status };
+    let done = chat::ToolStatus::Succeeded;
+    assert_eq!(
+        step_of(edits(vec![change("/home/person/project/src/a.rs")], done)),
+        titled("Edited", "src/a.rs", true, api::StepTally::Edit, 1)
+    );
+    assert_eq!(
+        step_of(edits(vec![change("a.rs"), change("b.rs")], done)),
+        titled("Edited", "2 files", false, api::StepTally::Edit, 2)
+    );
+    // The phone counts files by path, so each is sent as the desktop keys
+    // it: one named in full within the folder and relatively is one file.
+    let both = edits(
+        vec![
+            change("/home/person/project/src/a.rs"),
+            change("./src/a.rs"),
+        ],
+        done,
+    );
+    let sent = super::item(
+        &chat::Item {
+            content: both,
+            ..text("e", "")
+        },
+        &place(),
+    );
+    let api::ItemBody::Changes { files, .. } = &sent.body else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["src/a.rs", "src/a.rs"]
+    );
+    let outside = file_change(&change("/etc/hosts"), &place().directory);
+    assert_eq!(outside.path, "/etc/hosts");
+    // A finished edit that named no files is still one edit.
+    assert_eq!(step_of(edits(Vec::new(), done)).count, 1);
+    assert_eq!(
+        step_of(edits(Vec::new(), chat::ToolStatus::Running)),
+        titled("", "Preparing an edit", false, api::StepTally::Preparing, 1)
+    );
+    assert_eq!(super::item(&text("t", "hi"), &place()).step, None);
+}
+
+/// A changed file's preview is its edit card's: its first changed lines,
+/// each hunk set apart and dedented by itself.
+#[test]
+fn a_file_change_previews_its_first_changed_lines() {
+    let change = chat::FileChange {
+        path: "src/lib.rs".into(),
+        kind: chat::ChangeKind::Updated,
+        diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,3 @@\n fn run() {\n-        let a = 1;\n+        let a = 2;\n }\n@@ -40 +40,2 @@\n-const RETRIES: u32 = 1;\n+const RETRIES: u32 = 3;\n+const MORE: u32 = 4;\n"
+            .into(),
+        lines: chat::LineOrigin::File,
+        patch_too_large: false,
+    };
+    assert_eq!(
+        file_change(&change, &place().directory).preview,
+        [
+            "-let a = 1;",
+            "+let a = 2;",
+            "",
+            "-const RETRIES: u32 = 1;",
+            "+const RETRIES: u32 = 3;",
+        ]
+    );
+    // A removed line that reads like a patch header is still counted, as
+    // the desktop counts the hunks.
+    assert_eq!(
+        (
+            file_change(&change, &place().directory).added_lines,
+            file_change(&change, &place().directory).removed_lines
+        ),
+        (3, 2)
+    );
+    let comment = chat::FileChange {
+        diff: "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- old note\n select 1;\n".into(),
+        ..change.clone()
+    };
+    assert_eq!(
+        (
+            file_change(&comment, &place().directory).added_lines,
+            file_change(&comment, &place().directory).removed_lines
+        ),
+        (0, 1)
+    );
+    let json = serde_json::to_value(file_change(&change, &place().directory)).unwrap();
+    assert_eq!(json["preview"][2], "");
+    // A patch with no lines to show sends none.
+    let empty = chat::FileChange {
+        diff: String::new(),
+        ..change
+    };
+    assert!(
+        serde_json::to_value(file_change(&empty, &place().directory))
+            .unwrap()
+            .get("preview")
+            .is_none()
+    );
+}
+
+/// A settled conversation says how its last turn ended, as the desktop's
+/// closing stamp does; one still at work says nothing of it.
+#[test]
+fn a_settled_conversation_says_how_its_last_turn_ended() {
+    let ended = |detail: &str, error: Option<&str>| {
+        let mut snapshot = snapshot(vec![text("a", "Done")]);
+        snapshot.finished_at = Some(1_700_000_000_000);
+        snapshot.detail = detail.into();
+        snapshot.error = error.map(Into::into);
+        snapshot
+    };
+    let outcome = |snapshot: &chat::Snapshot| {
+        conversation_state(snapshot)
+            .finished
+            .map(|finished| (finished.outcome, finished.at))
+    };
+    let at = 1_700_000_000_000;
+    assert_eq!(
+        outcome(&ended("", None)),
+        Some((api::TurnOutcome::Finished, at))
+    );
+    assert_eq!(
+        outcome(&ended(chat::TURN_INTERRUPTED, None)),
+        Some((api::TurnOutcome::Stopped, at))
+    );
+    assert_eq!(
+        outcome(&ended(chat::TURN_OUTCOME_UNKNOWN, None)),
+        Some((api::TurnOutcome::Unknown, at))
+    );
+    assert_eq!(
+        outcome(&ended("Turn failed", None)),
+        Some((api::TurnOutcome::Failed, at))
+    );
+    assert_eq!(
+        outcome(&ended("", Some("Usage limit reached"))),
+        Some((api::TurnOutcome::FinishedWithError, at))
+    );
+    let mut working = ended("", None);
+    working.busy = true;
+    assert_eq!(outcome(&working), None);
+    let mut unstamped = ended("", None);
+    unstamped.finished_at = None;
+    assert_eq!(outcome(&unstamped), None);
+    let json = serde_json::to_value(conversation_state(&ended("", None))).unwrap();
+    assert_eq!(
+        json["finished"],
+        serde_json::json!({"outcome": "finished", "at": at})
+    );
+
+    // The outcome is kept from when the turn ended: only the provider's own
+    // later account of it moves an ordinary finish.
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let first = mirror.update("s", &ended("", None), true).unwrap();
+    assert_eq!(
+        first.state.finished.map(|finished| finished.outcome),
+        Some(api::TurnOutcome::Finished)
+    );
+    let later = mirror
+        .update("s", &ended(chat::TURN_INTERRUPTED, None), false)
+        .unwrap();
+    assert_eq!(
+        later.state.finished.map(|finished| finished.outcome),
+        Some(api::TurnOutcome::Stopped)
+    );
+    // A reset always sends the state, so what it holds is asserted.
+    let notice = mirror
+        .update("s", &ended("Turn failed", None), true)
+        .unwrap();
+    assert_eq!(
+        notice.state.finished.map(|finished| finished.outcome),
+        Some(api::TurnOutcome::Stopped)
+    );
+}
+
+/// An item the daemon did not change between publications is not
+/// translated again, and a reset still sends it.
+#[test]
+fn an_unchanged_item_is_sent_again_only_on_a_reset() {
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let first = snapshot(vec![command("c", "out")]);
+    mirror.update("s", &first, true).unwrap();
+    let mut next = first.clone();
+    next.generation += 1;
+    next.items.push(Arc::new(text("t", "Done")));
+    let update = mirror.update("s", &next, false).unwrap();
+    assert_eq!(
+        update
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["t"]
+    );
+    // Mark the held translation: an unchanged item sends it as held, and
+    // one the daemon replaced, even with the same content, is translated
+    // again.
+    mirror.items.get_mut("c").unwrap().1.step = None;
+    let reset = mirror.update("s", &next, true).unwrap();
+    assert_eq!(reset.items.len(), 2);
+    assert_eq!(reset.items[0].step, None);
+    let mut replaced = next.clone();
+    replaced.items[0] = Arc::new((*next.items[0]).clone());
+    let reset = mirror.update("s", &replaced, true).unwrap();
+    assert!(reset.items[0].step.is_some());
 }

@@ -382,12 +382,14 @@ impl Fixture {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: cagents::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
                 precheck: None,
             },
         })?

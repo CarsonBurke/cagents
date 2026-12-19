@@ -148,9 +148,9 @@ cmd_theme() { # Between sessions: the fixture's and any saved seed's settings.
 cmd_open() {
     frames
     ne env sh -c 'mkdir -p "$CAGENTS_EVIDENCE_FIXTURE/home/.claude"; cat > "$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-frames.jsonl"' <"$work/frames.jsonl"
-    ne cli project open "$fixture/project" >/dev/null
+    ne cli project open "$fixture/home/project" >/dev/null
     ne cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --prompt 'Fixture: compare the proposed layouts.' >/dev/null
+        --repository "$fixture/home/project" --prompt 'Fixture: compare the proposed layouts.' >/dev/null
     local row
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 3

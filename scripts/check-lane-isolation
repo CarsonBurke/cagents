@@ -3,7 +3,7 @@
 
 Every lane in mise.toml's [vars] is one Cargo selection. Splitting a crate, or a
 dependency added to the wrong one, can quietly pull another lane's graph into
-it: Ghostty into the UI, libcosmic or Servo into the daemon. Cargo resolves the
+it: Ghostty into the UI, libcosmic or CEF into the daemon. Cargo resolves the
 whole graph for `cargo tree` without compiling, so this takes seconds. It
 first fetches what Cargo.lock names for this host and has not been downloaded
 here, which is nothing on a host that has built or analyzed the checkout; the
@@ -12,18 +12,21 @@ See docs/development.md#feature-boundaries.
 """
 
 import argparse
-import shlex
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lane_manifest
 
 # The packages each lane must never resolve, with what they stand for.
 GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
-SERVO = {"servo": "Servo"}
 UI = {"libcosmic": "libcosmic"}
+ACCESSIBILITY = {"iced_accessibility": "Iced accessibility", "accesskit_unix": "AccessKit"}
+PORTAL = {"ashpd": "desktop portals"}
+IMAGE = {"image": "image decoding"}
+DIESEL = {"diesel": "Diesel"}
 SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
 ACCOUNTS = {"cagents-ui-accounts": "the UI accounts owner"}
@@ -43,30 +46,38 @@ WINDOW_STORE = {"cagents-window-store": "the window database"}
 # talks to that host over a socket through the same crate without it.
 CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
-    "cli": {**ACCOUNTS, **UI, **TERMINAL_UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
-    "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **TERMINAL_UI, **SERVO, **CEF, **CLI},
-    "ui": {**GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
-    "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
+    "cli": {**ACCOUNTS, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **TERMINAL_UI, **GHOSTTY, **SQLITE, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
+    "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI},
+    "ui": {**GHOSTTY, **CEF, **DAEMON, **CLI, **DIESEL},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
-    "accounts": {**GHOSTTY, **SERVO, **CEF, **UI, **RENDERERS, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,
+    "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
+    "accounts": {**GHOSTTY, **CEF, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,
                  **DAEMON, **CLI, **GIT_WATCH, "cagents-ui-kit": "the UI kit",
                  "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings"},
-    "composer": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
-    "settings": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "composer": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
+    "settings": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
-    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "transcript": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    # The browser's profile import is a leaf the integrated browser links.
+    "browser_import": {**UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH,
+                       **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "dictate": {**UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "cef": {**UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+}
+# The shared root crate under `--features ui` must stay renderer-, portal-,
+# image-codec-, accessibility-, and Diesel-free (#6124, #8267, #8285, #8289, #8290).
+ROOT_UI_SELECTION = ("--locked", "--no-default-features", "--package", "cagents", "--features", "ui")
+ROOT_UI_FORBIDDEN = {
+    **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL,
+    **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI,
 }
 
 
 def lanes(root):
-    variables = tomllib.loads((root / "mise.toml").read_text())["vars"]
-    missing = set(FORBIDDEN) - set(variables)
-    if missing:
-        sys.exit(f"check-lane-isolation: mise.toml has no lane {', '.join(sorted(missing))}")
-    return {lane: shlex.split(variables[lane]) for lane in FORBIDDEN}
+    try:
+        return lane_manifest.lane_arguments(root, list(FORBIDDEN))
+    except KeyError as error:
+        sys.exit(f"check-lane-isolation: {error.args[0]}")
 
 
 def cargo_tree(cargo, root, selection, *extra, stderr=subprocess.PIPE):
@@ -76,8 +87,10 @@ def cargo_tree(cargo, root, selection, *extra, stderr=subprocess.PIPE):
                           cwd=root, stdout=subprocess.PIPE, stderr=stderr, text=True)
 
 
-def check(cargo, root, lane, selection):
+def check(cargo, root, lane, selection, forbidden=None):
     """Returns a description of each forbidden package the lane resolves."""
+    if forbidden is None:
+        forbidden = FORBIDDEN[lane]
     # Cargo's own messages pass through: an error, or that it is waiting for
     # the package cache another build holds.
     result = cargo_tree(cargo, root, selection, "--prefix", "none", "--format", "{p}", stderr=None)
@@ -90,7 +103,7 @@ def check(cargo, root, lane, selection):
             name, version = line.split()[:2]
             resolved.setdefault(name, set()).add(version.removeprefix("v"))
     problems = []
-    for package, name in sorted(FORBIDDEN[lane].items()):
+    for package, name in sorted(forbidden.items()):
         for version in sorted(resolved.get(package, ())):
             why = cargo_tree(cargo, root, selection, "--invert", f"{package}@{version}", "--depth", "6")
             problems.append(f"resolves {name} ({package}), through:\n{(why.stdout or why.stderr).rstrip()}")
@@ -116,6 +129,9 @@ def main():
         for problem in problems:
             print(f"check-lane-isolation: the {lane} lane {problem}", file=sys.stderr)
         failed |= bool(problems)
+    for problem in check(arguments.cargo, arguments.root, "cagents/ui", ROOT_UI_SELECTION, ROOT_UI_FORBIDDEN):
+        print(f"check-lane-isolation: the cagents/ui crate {problem}", file=sys.stderr)
+        failed = True
     if failed:
         return 1
     print(f"check-lane-isolation: {len(FORBIDDEN)} lanes resolve only their own graphs")

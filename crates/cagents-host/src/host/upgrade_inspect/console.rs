@@ -138,11 +138,8 @@ fn qualify_binding(
     let id = crate::agent_execution::console_agent(&terminal.launch).ok_or(UNQUALIFIED)?;
     if !proof.is_complete()
         || source.proof.as_ref() != Some(proof)
-        || source.launch.provider != Provider::Claude
-        || !matches!(
-            source.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        )
+        || !crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
+        || !source.native_continuity.is_supported_retained_actor()
         || !source.has_valid_native_continuity()
         || source.id != terminal.id
         || terminal.continuity.live_proof().as_ref() != Some(proof)
@@ -150,7 +147,7 @@ fn qualify_binding(
         || agent.id != id
         || agent.closed
         || agent.spec.surface != Surface::Terminal
-        || agent.spec.provider != Provider::Claude
+        || agent.spec.provider != source.launch.provider
         || agent.console.as_ref().is_none_or(|saved| {
             saved.id != terminal.id
                 || saved.launch != terminal.launch
@@ -190,7 +187,7 @@ fn qualify_binding(
     {
         return Err(UNQUALIFIED);
     }
-    let scope = ownership.scope().map_err(|_| UNQUALIFIED)?;
+    let provider = source.launch.provider;
     let recipe = &source.launch.recipe;
     let selected = |name: &str| {
         (!recipe
@@ -201,23 +198,21 @@ fn qualify_binding(
         .flatten()
         .filter(|value| !value.is_empty())
     };
-    let home = selected("CLAUDE_CONFIG_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| selected("HOME").map(|home| Path::new(home).join(".claude")))
-        .ok_or(UNQUALIFIED)?;
-    if scope.provider != Provider::Claude
-        || scope.revalidate().is_err()
-        || source
-            .launch
-            .recipe
-            .working_directory
-            .join(home)
-            .canonicalize()
-            .ok()
-            .as_ref()
-            != Some(&scope.canonical_home)
-    {
-        return Err(UNQUALIFIED);
+    if provider != Provider::Omp {
+        let scope = ownership.scope().map_err(|_| UNQUALIFIED)?;
+        let expected_scope = crate::account::scope::LaunchAccountScope::resolve(
+            provider,
+            &recipe.working_directory,
+            &recipe.arguments,
+            |name| selected(name).map(std::ffi::OsString::from),
+        )
+        .map_err(|_| UNQUALIFIED)?;
+        if scope.provider != provider
+            || scope.revalidate().is_err()
+            || expected_scope.canonical_home != scope.canonical_home
+        {
+            return Err(UNQUALIFIED);
+        }
     }
     let issued = Path::new(&terminal.launch.program);
     let executable = |path: &Path| {
@@ -496,5 +491,68 @@ mod tests {
             22
         );
         db.close().unwrap();
+    }
+
+    #[test]
+    fn qualifies_non_claude_retained_console_bindings() {
+        // Antigravity qualifies with a matching attested home scope and rejects a replaced home.
+        let mut agy = Fixture::new();
+        let agy_home = agy.root.path().join("agy-account");
+        std::fs::create_dir(&agy_home).unwrap();
+        let metadata = std::fs::metadata(&agy_home).unwrap();
+        let agy_scope = LaunchAccountScope {
+            provider: Provider::Antigravity,
+            canonical_home: agy_home.canonicalize().unwrap(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            registered_id: None,
+            purge_ids: Vec::new(),
+        };
+        agy.source.launch.provider = Provider::Antigravity;
+        agy.source.launch.recipe.program = Provider::Antigravity.executable().into();
+        agy.source.launch.recipe.environment.clear();
+        agy.source.launch.recipe.arguments = vec![
+            crate::agent::antigravity::HOME_OPTION.into(),
+            agy_home.display().to_string(),
+        ];
+        agy.source.native_continuity =
+            crate::chat::NativeContinuity::retained_actor_for(Provider::Antigravity);
+        let mut issued = agy.source.clone();
+        issued.terminal = None;
+        agy.agent.spec.provider = Provider::Antigravity;
+        agy.agent.session = Some(HostedSession::Chat(issued.clone()));
+        agy.ownership = serde_json::from_value(serde_json::json!({
+            "actor": uuid::Uuid::new_v4(),
+            "owner": agy.native,
+            "source": issued,
+            "scope": {"Ok": agy_scope}
+        }))
+        .unwrap();
+        assert_eq!(agy.qualify(), Ok(()));
+
+        // Replacing the Antigravity home directory revokes qualification.
+        std::fs::rename(&agy_home, agy.root.path().join("agy-old")).unwrap();
+        std::fs::create_dir(&agy_home).unwrap();
+        assert_eq!(agy.qualify(), Err(UNQUALIFIED));
+
+        // Omp manages its own account rotation and qualifies without a physical scope.
+        let mut omp = Fixture::new();
+        omp.source.launch.provider = Provider::Omp;
+        omp.source.launch.recipe.program = Provider::Omp.executable().into();
+        omp.source.launch.recipe.environment.clear();
+        omp.source.native_continuity =
+            crate::chat::NativeContinuity::retained_actor_for(Provider::Omp);
+        let mut omp_issued = omp.source.clone();
+        omp_issued.terminal = None;
+        omp.agent.spec.provider = Provider::Omp;
+        omp.agent.session = Some(HostedSession::Chat(omp_issued.clone()));
+        omp.ownership = serde_json::from_value(serde_json::json!({
+            "actor": uuid::Uuid::new_v4(),
+            "owner": omp.native,
+            "source": omp_issued,
+            "scope": {"Err": "This local actor has no retained account scope"}
+        }))
+        .unwrap();
+        assert_eq!(omp.qualify(), Ok(()));
     }
 }

@@ -136,11 +136,34 @@ impl Flow {
         (self.command.id, std::mem::discriminant(&self.stage))
     }
 
-    fn new(command: Chosen, context: Context) -> Self {
-        let subject = match (command.accepts, context.pull_request) {
+    /// What the subject starts as: the context's pull request, for a
+    /// command that takes one.
+    fn first_subject(command: &Chosen, context: &Context) -> String {
+        match (command.accepts, context.pull_request) {
             (Accepts::PullRequest, Some(number)) => number.to_string(),
             _ => String::new(),
-        };
+        }
+    }
+
+    /// Whether it asks for what it needs and something has been typed there,
+    /// which leaving the palette must not lose.
+    fn typed(&self) -> bool {
+        matches!(self.stage, Stage::Asking(_))
+            && (!self.input.is_empty()
+                || self.subject != Self::first_subject(&self.command, &self.context))
+    }
+
+    /// Whether it still asks what it did in `now`: from the same project
+    /// and, for a command on a pull request, with the same one at hand,
+    /// whatever else, such as the worktree's label, changed since.
+    fn still_applies(&self, now: &Context) -> bool {
+        self.context.project == now.project
+            && (self.command.accepts != Accepts::PullRequest
+                || self.context.pull_request == now.pull_request)
+    }
+
+    fn new(command: Chosen, context: Context) -> Self {
+        let subject = Self::first_subject(&command, &context);
         // Nothing is sent yet: one that needs nothing more is sent at once,
         // which takes it from here to Running.
         Self {
@@ -452,7 +475,7 @@ impl Cagents {
         if self.palette.query.is_none() {
             self.chrome_ui.close();
             self.palette.open_page("/".into());
-            self.palette.move_pane = None;
+            self.palette.reset_mode();
             self.refresh_palette();
         }
         self.remember_palette_recent(format!("saved-command:{}", command.id));
@@ -461,6 +484,7 @@ impl Cagents {
         } else {
             Task::none()
         };
+        self.palette.run_aside = None;
         let flow = Flow::new(command, self.command_context());
         let asking = flow.asks();
         let focus = flow.field();
@@ -473,9 +497,48 @@ impl Cagents {
         Task::batch([next, save])
     }
 
+    /// Leaves the run on screen, if any: one whose argument was being typed
+    /// is set aside for the commands' page to open on again, as Ctrl+P
+    /// closing the palette, or Ctrl+Shift+P going to its other page, would
+    /// otherwise drop what was typed.
+    pub(super) fn set_command_run_aside(&mut self) {
+        if let Some(flow) = self.palette.command_run.take()
+            && flow.typed()
+        {
+            self.palette.run_aside = Some(flow);
+        }
+    }
+
+    /// Opens the palette on the run set aside, as it was left, while it
+    /// still runs what it did: the same revision of the command, from the
+    /// same project, and on the same pull request for one that takes it.
+    pub(super) fn resume_command_run(&mut self) -> Option<Task<Message>> {
+        let mut flow = self.palette.run_aside.take()?;
+        let current = self
+            .commands
+            .find(flow.command.id)
+            .is_some_and(|command| command.revision == flow.command.revision);
+        let context = self.command_context();
+        if !current || !flow.still_applies(&context) {
+            return None;
+        }
+        flow.context = context;
+        self.chrome_ui.close();
+        self.palette.open_page("/".into());
+        self.palette.reset_mode();
+        self.refresh_palette();
+        let field = widget::Id::new(flow.field());
+        self.palette.command_run = Some(flow);
+        Some(
+            iced::widget::operation::focus(field.clone())
+                .chain(widget::text_input::move_cursor_to_end(field))
+                .map(cosmic::Action::App),
+        )
+    }
+
     /// The field a run asks in, or its primary button, focused again as the
     /// overlay that shows it opens.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn command_run_focus(&self) -> Option<Task<Message>> {
         let flow = self.palette.command_run.as_ref()?;
         let id = match flow.stage {
@@ -488,7 +551,7 @@ impl Cagents {
 
     /// Text typed before the overlay showing a run opened goes to the field
     /// it asks in, rather than to the hidden search.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(in crate::app) fn command_run_type_ahead(&mut self, text: &str) -> Option<Task<Message>> {
         let flow = self.palette.command_run.as_mut()?;
         if matches!(flow.stage, Stage::Asking(_)) {
@@ -543,10 +606,22 @@ impl Cagents {
 
     pub(super) fn update_command_run(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Choose(id) => match self.commands.find(id).cloned() {
-                Some(command) => self.start_command_run(Chosen::from_summary(&command)),
-                None => self.unavailable_palette_result(),
-            },
+            Action::Choose(id) => {
+                // Chosen again, a run set aside comes back as it was left.
+                if self
+                    .palette
+                    .run_aside
+                    .as_ref()
+                    .is_some_and(|flow| flow.command.id == id)
+                    && let Some(resumed) = self.resume_command_run()
+                {
+                    return resumed;
+                }
+                match self.commands.find(id).cloned() {
+                    Some(command) => self.start_command_run(Chosen::from_summary(&command)),
+                    None => self.unavailable_palette_result(),
+                }
+            }
             Action::New => {
                 self.close_command_palette();
                 self.new_command()
@@ -721,7 +796,7 @@ impl Cagents {
     fn close_command_palette(&mut self) {
         self.palette.command_run = None;
         self.palette.query = None;
-        self.palette.move_pane = None;
+        self.palette.reset_mode();
         self.palette.selected = None;
         self.refresh_palette();
     }
@@ -846,6 +921,7 @@ impl Cagents {
             // palette entry that started the run, takes no action here.
             let page = self.palette.page();
             if !self
+                .input_focus
                 .held_key
                 .admits(event, held_key::Surface::Palette(page))
             {

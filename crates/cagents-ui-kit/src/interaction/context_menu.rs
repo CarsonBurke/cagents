@@ -121,6 +121,7 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             state: self.native.state(),
             // The only content is Space, whose native tree is stateless and empty.
             children: vec![Tree::empty()],
+            isolated_named: false,
         }
     }
 }
@@ -186,6 +187,27 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         limits: &layout::Limits,
     ) -> layout::Node {
         self.native.layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        // A surface that took the keyboard over the open menu, such as the
+        // command palette, closes it, as the press it would take outside it
+        // would; the menu has no message of its own to close with.
+        if !tree.state.downcast_ref::<MenuItems>().open {
+            return;
+        }
+        let mut raised = Raised::default();
+        raised.offer(layout.bounds(), None, operation);
+        if raised.take() {
+            tree.state.downcast_mut::<MenuItems>().open = false;
+            tree.children = vec![self.native_tree()];
+        }
     }
 
     fn update(

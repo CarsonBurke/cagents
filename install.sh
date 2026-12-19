@@ -89,9 +89,9 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     if (set -o posix) 2>/dev/null; then set -o posix; fi
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
-    for installer_utility in awk cat chmod cp curl find flock getconf gh \
+    for installer_utility in awk cat chmod cp curl df find flock getconf gh \
         gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
-        sha256sum shasum sleep sync tar uname update-desktop-database; do
+        sha256sum shasum sleep sort sync tar uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
             alias "$installer_utility=installer_tool $installer_utility"
         fi
@@ -1385,6 +1385,13 @@ file_sha256() {
         shasum -a 256 "$1" | awk '{ print tolower($1) }'
     fi
 }
+stdin_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{ print tolower($1) }'
+    else
+        shasum -a 256 | awk '{ print tolower($1) }'
+    fi
+}
 ACTUAL_HASH=$(file_sha256 "$ARCHIVE_PATH")
 [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || fail 'archive SHA-256 verification failed'
 
@@ -1461,6 +1468,7 @@ write_archive_inventory() {
     ' "$3" > "$names_output" || fail 'archive contains links, special files, or invalid entry types'
 }
 PREPARED_MARKER=.cagents-prepared-candidate-v1.json
+PREPARED_MANIFEST=.cagents-prepared-manifest-v1
 LOCAL_CANDIDATE_MARKER=.cagents-local-candidate-v1
 LOCAL_SOURCE_MARKER=.cagents-local-source-v1
 RETAINED_MARKER=.cagents-retained-candidate-v1.json
@@ -1468,8 +1476,20 @@ validate_version_members() {
     awk -v top="$1" -v installed="$2" -v prepared="$PREPARED_MARKER" -v retained="$RETAINED_MARKER" \
         -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" \
         -v local_archive="$LOCAL_STAGE_ARCHIVE_MARKER" -v local_first="$LOCAL_FIRST_INSTALL_MARKER" '
+    # The CEF browser host and the Chromium runtime it loads: plain names in
+    # bin/browser/ and locale packs in bin/browser/locales/. Their names
+    # follow the pinned CEF distribution, so another CEF version can name
+    # other files; the archive inventory admits only regular files and
+    # directories.
+    function browser(path,   rest) {
+        if (substr(path, 1, length(top "/bin/browser/")) != top "/bin/browser/") return 0
+        rest = substr(path, length(top "/bin/browser/") + 1)
+        return rest == "" || rest == "locales/" ||
+            (rest != "locales" && rest ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) ||
+            rest ~ /^locales\/[A-Za-z0-9][A-Za-z0-9._-]*$/
+    }
     function allowed(path) {
-        return path == top "/" ||
+        return path == top "/" || browser(path) ||
             path == top "/bin/" ||
             path == top "/bin/cagents" ||
             path == top "/bin/cagents-ui" ||
@@ -1499,10 +1519,12 @@ validate_version_members() {
             path == top "/share/doc/cagents/" ||
             path == top "/share/doc/cagents/LICENSE" ||
             path == top "/share/doc/cagents/THIRD-PARTY-NOTICES" ||
+            path == top "/share/doc/cagents/CEF-CREDITS.html" ||
             (installed && (path == top "/.deferred-owner.json" ||
                 path == top "/" prepared || path == top "/" retained ||
                 path == top "/" staged || path == top "/" source ||
-                path == top "/" local_archive || path == top "/" local_first))
+                path == top "/" local_archive || path == top "/" local_first ||
+                path == top "/.cagents-prepared-manifest-v1"))
     }
     !allowed($0) || seen[$0]++ { exit 1 }
     $0 == top "/bin/cagents" { required[1] = 1 }
@@ -1524,30 +1546,225 @@ validate_version_members() {
     $0 == top "/bin/ceditor" { editor = 1 }
     $0 == top "/share/applications/io.github.cagents.ceditor.desktop" { editor_desktop = 1 }
     $0 == top "/share/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg" { editor_icon = 1 }
+    # Releases from before the CEF host, and the browserless archive, have no
+    # browser/ directory; one that has it carries the host, what Chromium
+    # cannot start without, and the licenses of what libcef contains. A kept
+    # tree is held only to what every CEF version names alike, so a newer
+    # installer still recognizes, and prunes, one from another CEF version.
+    browser($0) { browser_tree = 1 }
+    $0 == top "/share/doc/cagents/CEF-CREDITS.html" { browser_credits = 1 }
+    $0 == top "/bin/browser/" { browser_found[1] = 1 }
+    $0 == top "/bin/browser/cagents-browser" { browser_found[2] = 1 }
+    $0 == top "/bin/browser/libcef.so" { browser_found[3] = 1 }
+    $0 == top "/bin/browser/locales/" { browser_found[4] = 1 }
+    $0 == top "/bin/browser/icudtl.dat" { browser_found[5] = 1 }
+    $0 == top "/bin/browser/v8_context_snapshot.bin" { browser_found[6] = 1 }
+    $0 == top "/bin/browser/resources.pak" { browser_found[7] = 1 }
+    $0 == top "/bin/browser/chrome_100_percent.pak" { browser_found[8] = 1 }
+    $0 == top "/bin/browser/chrome_200_percent.pak" { browser_found[9] = 1 }
+    $0 == top "/bin/browser/locales/en-US.pak" { browser_found[10] = 1 }
     END {
         for (i = 1; i <= 11; i++) if (!required[i]) exit 1
         if (dictate != notices) exit 1
         if (editor != editor_desktop || editor != editor_icon) exit 1
+        if (browser_tree) for (i = 1; i <= (installed ? 4 : 10); i++) if (!browser_found[i]) exit 1
+        if (browser_tree != browser_credits) exit 1
     }
     '
 }
-write_archive_inventory "$ARCHIVE_PATH" "$ARCHIVE_LIST" "$ARCHIVE_VERBOSE"
-validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
-    || fail 'archive has an unexpected or incomplete entry structure'
-
-# The verified candidate owns the UI launch fence before any installation
-# mutation. Re-entry reuses these downloaded assets and is authorized only by
-# the actual inherited lock, never by this environment marker alone.
+prepared_marker_contents() {
+    printf '{"version":1,"job":"%s","archive_sha256":"%s"}\n' "${1:-$candidate_job}" "$ACTUAL_HASH"
+}
+prepared_manifest_config_hash() {
+    printf '%s\0%s\0%s' "$PREFIX" "$BIN_TARGET" "$EDITOR_LAUNCHER" | stdin_sha256
+}
+write_prepared_manifest() {
+    manifest_root=$1
+    manifest_out=$2
+    manifest_config=$(prepared_manifest_config_hash)
+    manifest_entries=$DOWNLOAD_DIR/manifest-entries
+    manifest_hashes=$DOWNLOAD_DIR/manifest-hashes
+    find "$manifest_root" -mindepth 0 -printf '%y %m %P\n' | LC_ALL=C sort > "$manifest_entries" \
+        || fail 'could not list prepared candidate entries'
+    (
+        cd "$manifest_root" || exit 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            find . -type f -exec sha256sum -- {} +
+        else
+            find . -type f -exec shasum -a 256 -- {} +
+        fi
+    ) > "$manifest_hashes" || fail 'could not hash prepared candidate entries'
+    {
+        printf '# cagents-prepared-manifest-v1\n'
+        printf 'archive_sha256=%s\n' "$ACTUAL_HASH"
+        printf 'config_sha256=%s\n' "$manifest_config"
+        LC_ALL=C awk '
+            NR == FNR {
+                hash = tolower($1)
+                sub(/^[0-9A-Fa-f]+[ \t]+[* ]?\.\//, "")
+                hashes[$0] = hash
+                next
+            }
+            {
+                kind = $1
+                mode = $2
+                path = substr($0, length(kind) + length(mode) + 3)
+                if (path == "") path = "."
+                if (kind == "d") {
+                    printf "d %s %s\n", mode, path
+                } else if (kind == "f") {
+                    if (!(path in hashes)) exit 1
+                    printf "f %s %s %s\n", mode, hashes[path], path
+                } else {
+                    exit 1
+                }
+            }
+        ' "$manifest_hashes" "$manifest_entries"
+    } > "$manifest_out" || fail 'could not build prepared candidate manifest'
+    chmod 0600 "$manifest_out"
+    rm -f "$manifest_entries" "$manifest_hashes"
+}
+# Fast single-pass verification of a prepared candidate against its private
+# manifest. Succeeds only when ownership, markers, member allowlist, file
+# types/modes, absence of extra entries, and every file's SHA-256 match.
+verify_prepared_manifest() (
+    candidate_dir=$1
+    owner_uid=$(id -u) || exit 1
+    for dir in "$PREFIX" "$PREFIX/versions" "$candidate_dir"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] \
+            && [ "$(find "$dir" -maxdepth 0 -type d -uid "$owner_uid" ! -perm /022 -print 2>/dev/null)" = "$dir" ] \
+            || exit 1
+    done
+    marker_file=$candidate_dir/$PREPARED_MARKER
+    manifest_file=$candidate_dir/$PREPARED_MANIFEST
+    for priv in "$marker_file" "$manifest_file"; do
+        [ -f "$priv" ] && [ ! -L "$priv" ] \
+            && [ "$(find "$priv" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print 2>/dev/null)" = "$priv" ] \
+            || exit 1
+    done
+    if [ -n "$PREPARED_CANDIDATE" ]; then
+        [ "$(cat "$marker_file")" = "$(prepared_marker_contents "$candidate_job")" ] || exit 1
+    else
+        prev_job=$(sed -n 's/^{"version":1,"job":"\([0-9a-f-]*\)","archive_sha256":"[0-9a-f]*"}$/\1/p' "$marker_file")
+        valid_candidate_job "$prev_job" || exit 1
+        [ "$(cat "$marker_file")" = "$(prepared_marker_contents "$prev_job")" ] || exit 1
+    fi
+    expected_config=$(prepared_manifest_config_hash) || exit 1
+    [ -n "$expected_config" ] || exit 1
+    manifest_expected_entries=$DOWNLOAD_DIR/fast-expected-entries
+    manifest_expected_members=$DOWNLOAD_DIR/fast-expected-members
+    manifest_expected_hashes=$DOWNLOAD_DIR/fast-expected-hashes
+    manifest_actual_entries=$DOWNLOAD_DIR/fast-actual-entries
+    LC_ALL=C awk -v archive="$ACTUAL_HASH" -v config="$expected_config" -v top="$TOP_LEVEL" \
+        -v out_entries="$manifest_expected_entries" -v out_members="$manifest_expected_members" \
+        -v out_hashes="$manifest_expected_hashes" '
+        NR == 1 { if ($0 != "# cagents-prepared-manifest-v1") exit 1; next }
+        NR == 2 { if ($0 != "archive_sha256=" archive) exit 1; next }
+        NR == 3 { if ($0 != "config_sha256=" config) exit 1; next }
+        {
+            if ($1 == "d" && NF == 3 && $2 ~ /^[0-7][0145][0145]$/) {
+                path = $3
+                print "d " $2 " " path > out_entries
+                if (path == ".") print top "/" > out_members
+                else print top "/" path "/" > out_members
+            } else if ($1 == "f" && NF == 4 && $2 ~ /^[0-7][0145][0145]$/ && length($3) == 64 && $3 ~ /^[0-9a-f]+$/) {
+                path = $4
+                print "f " $2 " " path > out_entries
+                print top "/" path > out_members
+                printf "%s  %s\n", $3, path > out_hashes
+            } else {
+                exit 1
+            }
+        }
+        END { if (NR < 4) exit 1 }
+    ' "$manifest_file" || exit 1
+    validate_version_members "$TOP_LEVEL" 0 < "$manifest_expected_members" || exit 1
+    unsafe_entry=$(find "$candidate_dir" -xdev -mindepth 0 \
+        \( ! -uid "$owner_uid" -o -perm /6022 -o \( -type f ! -links 1 \) -o -name '*
+*' \) -print -quit 2>/dev/null) || exit 1
+    [ -z "$unsafe_entry" ] || exit 1
+    find "$candidate_dir" -xdev -mindepth 0 -printf '%y %m %P\n' \
+        | LC_ALL=C awk -v marker="$PREPARED_MARKER" -v manifest="$PREPARED_MANIFEST" '
+            {
+                kind = $1; mode = $2
+                path = substr($0, length(kind) + length(mode) + 3)
+                if (path == "") path = "."
+                if (path == marker || path == manifest) next
+                print kind " " mode " " path
+            }
+        ' | LC_ALL=C sort > "$manifest_actual_entries" || exit 1
+    LC_ALL=C awk '
+        NR == FNR { expected[++n] = $0; next }
+        { actual[++m] = $0 }
+        END {
+            if (n != m) exit 1
+            for (i = 1; i <= n; i++) if (expected[i] != actual[i]) exit 1
+        }
+    ' "$manifest_expected_entries" "$manifest_actual_entries" || exit 1
+    (
+        cd "$candidate_dir" || exit 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c --status "$manifest_expected_hashes"
+        else
+            shasum -a 256 -c --status "$manifest_expected_hashes"
+        fi
+    ) || exit 1
+    rm -f "$manifest_expected_entries" "$manifest_expected_members" \
+        "$manifest_expected_hashes" "$manifest_actual_entries"
+)
+PREPARED_FAST_VERIFIED=0
 CANDIDATE_COORDINATOR=$DOWNLOAD_DIR/cagents-install-coordinator
-# Source-pane preflight runs the matched host beside the selected coordinator.
-# A fresh install (or an old CLI without the guard) uses this extracted pair.
 CANDIDATE_INSPECTOR=$DOWNLOAD_DIR/cagentsd
-tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_PATH" \
-    --strip-components=2 -C "$DOWNLOAD_DIR" -- "$TOP_LEVEL/bin/cagents" "$TOP_LEVEL/bin/cagentsd" \
-    || fail 'could not extract the verified update coordinator and source inspector'
-mv -T -- "$DOWNLOAD_DIR/cagents" "$CANDIDATE_COORDINATOR" \
-    || fail 'could not name the verified update coordinator'
-chmod 0700 "$CANDIDATE_COORDINATOR" "$CANDIDATE_INSPECTOR"
+if [ -n "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] && [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ] \
+    && [ -d "$PREFIX/versions/$VERSION" ] && [ ! -L "$PREFIX/versions/$VERSION" ] \
+    && verify_prepared_manifest "$PREFIX/versions/$VERSION"; then
+    cp "$PREFIX/versions/$VERSION/bin/cagents" "$CANDIDATE_COORDINATOR" \
+        && cp "$PREFIX/versions/$VERSION/bin/cagentsd" "$CANDIDATE_INSPECTOR" \
+        && chmod 0700 "$CANDIDATE_COORDINATOR" "$CANDIDATE_INSPECTOR" \
+        && PREPARED_FAST_VERIFIED=1
+fi
+if [ "$PREPARED_FAST_VERIFIED" -eq 0 ]; then
+    write_archive_inventory "$ARCHIVE_PATH" "$ARCHIVE_LIST" "$ARCHIVE_VERBOSE"
+    validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
+        || fail 'archive has an unexpected or incomplete entry structure'
+
+    # Unpacking into the prefix's staging directory needs room for the release.
+    # Refuse now, before anything changes, a prefix too full to take it rather
+    # than fail halfway. Each entry is counted in whole 4 KiB blocks. Only GNU
+    # tar's listing has a known layout; elsewhere the extraction's own error
+    # stands.
+    check_prefix_space() {
+        [ "$quoted_names" = 1 ] || return 0
+        needed_kib=$(LC_ALL=C awk '
+            { kib += (int(($3 + 4095) / 4096) + 1) * 4 }
+            END { printf "%d\n", kib }
+        ' "$ARCHIVE_VERBOSE") || return 0
+        space_directory=$PREFIX
+        while [ ! -d "$space_directory" ]; do
+            space_directory=${space_directory%/*}
+            [ -n "$space_directory" ] || space_directory=/
+        done
+        available_kib=$(LC_ALL=C df -Pk -- "$space_directory" 2>/dev/null | LC_ALL=C awk 'NR == 2 { print $4 }')
+        case $available_kib in
+            ''|*[!0-9]*) return 0 ;;
+        esac
+        [ "$available_kib" -ge "$needed_kib" ] \
+            || fail "cagents $VERSION needs $(((needed_kib + 1023) / 1024)) MiB free in $space_directory, which has $((available_kib / 1024)) MiB; free some space, then run the installer again"
+    }
+    check_prefix_space
+
+    # The verified candidate owns the UI launch fence before any installation
+    # mutation. Re-entry reuses these downloaded assets and is authorized only by
+    # the actual inherited lock, never by this environment marker alone.
+    # Source-pane preflight runs the matched host beside the selected coordinator.
+    # A fresh install (or an old CLI without the guard) uses this extracted pair.
+    tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_PATH" \
+        --strip-components=2 -C "$DOWNLOAD_DIR" -- "$TOP_LEVEL/bin/cagents" "$TOP_LEVEL/bin/cagentsd" \
+        || fail 'could not extract the verified update coordinator and source inspector'
+    mv -T -- "$DOWNLOAD_DIR/cagents" "$CANDIDATE_COORDINATOR" \
+        || fail 'could not name the verified update coordinator'
+    chmod 0700 "$CANDIDATE_COORDINATOR" "$CANDIDATE_INSPECTOR"
+fi
 supports_install_guard() {
     [ -x "$1" ] \
         && installer_tool "$1" coordinate-install --help >/dev/null 2>&1 \
@@ -1783,7 +2000,7 @@ prune_installed_versions() (
                 split(line, field, /[ \t]+/)
                 if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
                 if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-uninsta)?$/)
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
             }
             close(status)
             if (owned && live && candidate) hidden = 1
@@ -2057,14 +2274,117 @@ if [ -L "$PREFIX/versions" ] || { [ -e "$PREFIX/versions" ] && [ ! -d "$PREFIX/v
     fail "unsafe versions path at $PREFIX"
 fi
 mkdir -p "$PREFIX/versions"
-prepared_marker_contents() {
-    printf '{"version":1,"job":"%s","archive_sha256":"%s"}\n' "${1:-$candidate_job}" "$ACTUAL_HASH"
-}
 retained_marker_contents() {
     printf '{"version":1,"archive_sha256":"%s"}\n' "$ACTUAL_HASH"
 }
 appimage_first_install_receipt() {
     printf '{"version":1,"archive_sha256":"%s","appimage_first_install":true}\n' "$ACTUAL_HASH"
+}
+# Reclaim an unactivated, unused, privately owned candidate directory left
+# behind by an earlier aborted stage/update so retries never brick permanently.
+# Refuses active current targets, running executables, foreign/non-private
+# paths, bind mounts, pending recovery, and directories with unexpected entries.
+can_reclaim_stale_candidate() (
+    stale_dir=$1
+    [ "$PREPARED_FAST_VERIFIED" -eq 0 ] || exit 1
+    [ "$STAGE_ONLY" -eq 0 ] && [ -z "$PREPARED_CANDIDATE" ] || exit 1
+    [ -d "$stale_dir" ] && [ ! -L "$stale_dir" ] || exit 1
+    [ ! -L "$PREFIX/versions" ] && [ -e /proc/$$/exe ] || exit 1
+    owner_uid=$(id -u) || exit 1
+    versions_root=$(cd "$PREFIX/versions" && pwd -P) || exit 1
+    for dir in "$PREFIX" "$versions_root" "$stale_dir"; do
+        [ "$(find "$dir" -maxdepth 0 -type d -uid "$owner_uid" ! -perm /022 -print 2>/dev/null)" = "$dir" ] || exit 1
+    done
+    # Never reclaim the active selection.
+    if [ -L "$PREFIX/current" ]; then
+        [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" != "versions/$VERSION" ] || exit 1
+        ! [ "$PREFIX/current" -ef "$stale_dir" ] || exit 1
+    fi
+    # Must carry at least one stage or candidate marker (never an unmarked installed tree).
+    has_marker=0
+    for marker_name in "$LOCAL_CANDIDATE_MARKER" "$LOCAL_STAGE_ARCHIVE_MARKER" \
+        "$LOCAL_FIRST_INSTALL_MARKER" "$PREPARED_MARKER" "$RETAINED_MARKER"; do
+        if [ -e "$stale_dir/$marker_name" ] || [ -L "$stale_dir/$marker_name" ]; then
+            has_marker=1
+            break
+        fi
+    done
+    [ "$has_marker" -eq 1 ] || exit 1
+    # Refuse bind mounts beneath versions/.
+    CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root awk '
+        BEGIN {
+            root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"
+            escaped[" "] = "\\040"
+            escaped["\t"] = "\\011"
+            escaped["\n"] = "\\012"
+            escaped["\\"] = "\\134"
+            for (i = 1; i <= length(root); i++) {
+                ch = substr(root, i, 1)
+                prefix = prefix (ch in escaped ? escaped[ch] : ch)
+            }
+        }
+        index($5, prefix) == 1 { exit 1 }
+    ' /proc/self/mountinfo || exit 1
+    # Refuse if any running process executes from this version tree.
+    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
+        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
+            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
+        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
+        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
+        {
+            image = substr($0, length($1) + 2)
+            if (image != "") {
+                if (index(image, root) == 1) {
+                    rest = substr(image, length(root) + 1)
+                    slash = index(rest, "/")
+                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
+                }
+                next
+            }
+            status = $1 "/status"
+            owned = live = candidate = 0
+            while ((getline line < status) > 0) {
+                split(line, field, /[ \t]+/)
+                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
+                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
+            }
+            close(status)
+            if (owned && live && candidate) hidden = 1
+        }
+        END { if (hidden || !listed) exit 1; print versions }
+    ') || exit 1
+    case $in_use in *"|$VERSION|"*) exit 1 ;; esac
+    # Only reclaim trees whose contents strictly match the known release footprint.
+    find "$stale_dir" -xdev -mindepth 1 \
+        \( ! -uid "$owner_uid" -o -name '*
+*' \) -printf 'unknown\n' \
+        -o -type d -printf "$VERSION/%P/\n" -o -type f -printf "$VERSION/%P\n" \
+        -o -printf 'unknown\n' > "$DOWNLOAD_DIR/stale-candidate-members" || exit 1
+    validate_version_members "$VERSION" 1 < "$DOWNLOAD_DIR/stale-candidate-members" || exit 1
+)
+reclaim_stale_candidate() {
+    stale_dir=$1
+    can_reclaim_stale_candidate "$stale_dir" || return 1
+    if [ "$PENDING_RECOVERY_INSPECTED" -eq 0 ] && [ -z "${CAGENTS_DAEMON_LEASE_FD:-}" ]; then
+        if ! inspect_pending_update_recovery; then
+            RETAIN_RECOVERY=1
+            fail 'retained recovery requires the explicit command above; the candidate and original checkpoint were preserved'
+        fi
+        PENDING_RECOVERY_INSPECTED=1
+    fi
+    rm -rf --one-file-system -- "$stale_dir" \
+        || fail "could not clear stale candidate at $stale_dir"
+    NEW_VERSION_DIR=
+    NEW_VERSION_EXISTING=0
+    NEW_VERSION_PREPARED=0
+    NEW_VERSION_RETAINED=0
+    NEW_VERSION_LOCAL_STAGE=0
+    NEW_VERSION_LOCAL_RECEIPT=
+    CANDIDATE_MARKER_MISMATCH=0
+    EXISTING_INSTALLED=0
+    PREPARED_FAST_VERIFIED=0
+    return 0
 }
 if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
     prepared_root=$PREFIX/versions/$VERSION
@@ -2082,63 +2402,115 @@ if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$
         fi
         PENDING_RECOVERY_INSPECTED=1
     fi
-    prepared_marker=$prepared_root/$PREPARED_MARKER
-    if [ -e "$prepared_marker" ] || [ -L "$prepared_marker" ] || [ -n "$PREPARED_CANDIDATE" ]; then
-        [ -f "$prepared_marker" ] && [ ! -L "$prepared_marker" ] \
-            && [ "$(find "$prepared_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$prepared_marker" ] \
-            || fail 'the prepared candidate does not match this private job and verified archive'
-        if [ -z "$PREPARED_CANDIDATE" ]; then
-            # A new guarded job can adopt an unchanged, privately marked
-            # candidate. This grants no source or recovery authority.
-            previous_candidate_job=$(sed -n 's/^{"version":1,"job":"\([0-9a-f-]*\)","archive_sha256":"[0-9a-f]*"}$/\1/p' "$prepared_marker")
-            valid_candidate_job "$previous_candidate_job" \
-                || fail "the previous prepared candidate marker is invalid; inspect '$prepared_root/bin/cagents' --no-start daemon status"
-        else
-            previous_candidate_job=$candidate_job
+    STALE_CANDIDATE_NEEDS_RECLAIM=0
+    # Leftover local-stage markers on an unactivated version directory must not
+    # permanently brick ordinary release updates when current points elsewhere.
+    if [ "$STAGE_ONLY" -eq 0 ] && [ -z "$PREPARED_CANDIDATE" ]; then
+        for stale_local_marker in "$LOCAL_CANDIDATE_MARKER" "$LOCAL_STAGE_ARCHIVE_MARKER" "$LOCAL_FIRST_INSTALL_MARKER"; do
+            if [ -e "$prepared_root/$stale_local_marker" ] || [ -L "$prepared_root/$stale_local_marker" ]; then
+                STALE_CANDIDATE_NEEDS_RECLAIM=1
+                break
+            fi
+        done
+    fi
+    if [ "$STALE_CANDIDATE_NEEDS_RECLAIM" -eq 1 ] && reclaim_stale_candidate "$prepared_root"; then
+        :
+    else
+        prepared_marker=$prepared_root/$PREPARED_MARKER
+        if [ -e "$prepared_marker" ] || [ -L "$prepared_marker" ] || [ -n "$PREPARED_CANDIDATE" ]; then
+            if ! { [ -f "$prepared_marker" ] && [ ! -L "$prepared_marker" ] \
+                && [ "$(find "$prepared_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$prepared_marker" ]; }; then
+                if [ -z "$PREPARED_CANDIDATE" ] && reclaim_stale_candidate "$prepared_root"; then
+                    NEW_VERSION_EXISTING=0
+                else
+                    fail 'the prepared candidate does not match this private job and verified archive'
+                fi
+            fi
+            if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+                if [ -z "$PREPARED_CANDIDATE" ]; then
+                    # A new guarded job can adopt an unchanged, privately marked
+                    # candidate. This grants no source or recovery authority.
+                    previous_candidate_job=$(sed -n 's/^{"version":1,"job":"\([0-9a-f-]*\)","archive_sha256":"[0-9a-f]*"}$/\1/p' "$prepared_marker")
+                    if ! valid_candidate_job "$previous_candidate_job"; then
+                        if reclaim_stale_candidate "$prepared_root"; then
+                            NEW_VERSION_EXISTING=0
+                        else
+                            fail "the previous prepared candidate marker is invalid; inspect '$prepared_root/bin/cagents' --no-start daemon status"
+                        fi
+                    fi
+                else
+                    previous_candidate_job=$candidate_job
+                fi
+            fi
+            if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+                if [ "$(cat "$prepared_marker")" != "$(prepared_marker_contents "$previous_candidate_job")" ]; then
+                    if [ -z "$PREPARED_CANDIDATE" ] && reclaim_stale_candidate "$prepared_root"; then
+                        NEW_VERSION_EXISTING=0
+                    else
+                        [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
+                            || fail 'the prepared candidate does not match this private job and verified archive'
+                        CANDIDATE_MARKER_MISMATCH=1
+                    fi
+                fi
+                if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+                    NEW_VERSION_PREPARED=1
+                fi
+            fi
         fi
-        if [ "$(cat "$prepared_marker")" != "$(prepared_marker_contents "$previous_candidate_job")" ]; then
-            [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
-                || fail 'the prepared candidate does not match this private job and verified archive'
-            CANDIDATE_MARKER_MISMATCH=1
+        if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+            retained_marker=$prepared_root/$RETAINED_MARKER
+            if [ -e "$retained_marker" ] || [ -L "$retained_marker" ]; then
+                [ -f "$retained_marker" ] && [ ! -L "$retained_marker" ] \
+                    && [ "$(find "$retained_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$retained_marker" ] \
+                    || fail 'the retained candidate does not match this verified archive'
+                retained_receipt=$(cat "$retained_marker")
+                if [ "$retained_receipt" = "$(appimage_first_install_receipt)" ]; then
+                    case $APPIMAGE_CURRENT in
+                        -|"versions/$VERSION") APPIMAGE_FIRST_INSTALL=1 ;;
+                        *)
+                            if [ -z "$PREPARED_CANDIDATE" ] && reclaim_stale_candidate "$prepared_root"; then
+                                NEW_VERSION_EXISTING=0
+                            else
+                                fail 'the interrupted first AppImage install requires its original selection and verified archive'
+                            fi ;;
+                    esac
+                    if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+                        check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$prepared_root"
+                    fi
+                elif [ "$retained_receipt" != "$(retained_marker_contents)" ]; then
+                    if [ -z "$PREPARED_CANDIDATE" ] && reclaim_stale_candidate "$prepared_root"; then
+                        NEW_VERSION_EXISTING=0
+                    else
+                        [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
+                            || fail 'the retained candidate does not match this verified archive'
+                        CANDIDATE_MARKER_MISMATCH=1
+                    fi
+                fi
+                if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+                    NEW_VERSION_RETAINED=1
+                fi
+            fi
         fi
-        NEW_VERSION_PREPARED=1
-    fi
-    retained_marker=$prepared_root/$RETAINED_MARKER
-    if [ -e "$retained_marker" ] || [ -L "$retained_marker" ]; then
-        [ -f "$retained_marker" ] && [ ! -L "$retained_marker" ] \
-            && [ "$(find "$retained_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$retained_marker" ] \
-            || fail 'the retained candidate does not match this verified archive'
-        retained_receipt=$(cat "$retained_marker")
-        if [ "$retained_receipt" = "$(appimage_first_install_receipt)" ]; then
-            case $APPIMAGE_CURRENT in
-                -|"versions/$VERSION") APPIMAGE_FIRST_INSTALL=1 ;;
-                *) fail 'the interrupted first AppImage install requires its original selection and verified archive' ;;
-            esac
-            check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$prepared_root"
-        elif [ "$retained_receipt" != "$(retained_marker_contents)" ]; then
-            [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
-                || fail 'the retained candidate does not match this verified archive'
-            CANDIDATE_MARKER_MISMATCH=1
+        if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+            local_marker=$prepared_root/$LOCAL_CANDIDATE_MARKER
+            check_local_stage_archive
+            if [ -e "$local_marker" ] || [ -L "$local_marker" ]; then
+                [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+                    && { [ "$NEW_VERSION_RETAINED" -eq 0 ] || [ -n "$NEW_VERSION_LOCAL_RECEIPT" ]; } \
+                    && [ "$(find "$local_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$local_marker" ] \
+                    || fail 'the private stage requires the local installer and its verified archive'
+                NEW_VERSION_LOCAL_STAGE=1
+            fi
+            if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
+                && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] && [ -z "$NEW_VERSION_LOCAL_RECEIPT" ]; then
+                [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
+                    || fail 'the prepared candidate does not match this private job and verified archive'
+                EXISTING_INSTALLED=1
+            fi
+            NEW_VERSION_DIR=$prepared_root
+            NEW_VERSION_EXISTING=1
         fi
-        NEW_VERSION_RETAINED=1
     fi
-    local_marker=$prepared_root/$LOCAL_CANDIDATE_MARKER
-    check_local_stage_archive
-    if [ -e "$local_marker" ] || [ -L "$local_marker" ]; then
-        [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
-            && { [ "$NEW_VERSION_RETAINED" -eq 0 ] || [ -n "$NEW_VERSION_LOCAL_RECEIPT" ]; } \
-            && [ "$(find "$local_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$local_marker" ] \
-            || fail 'the private stage requires the local installer and its verified archive'
-        NEW_VERSION_LOCAL_STAGE=1
-    fi
-    if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
-        && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] && [ -z "$NEW_VERSION_LOCAL_RECEIPT" ]; then
-        [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
-            || fail 'the prepared candidate does not match this private job and verified archive'
-        EXISTING_INSTALLED=1
-    fi
-    NEW_VERSION_DIR=$prepared_root
-    NEW_VERSION_EXISTING=1
 fi
 if [ -z "$PREPARE_CANDIDATE" ]; then
     if [ -e "$PREFIX/current" ] && [ ! -L "$PREFIX/current" ]; then
@@ -2258,7 +2630,11 @@ rewrite_editor_desktop() {
         || fail 'could not replace the ceditor desktop entry'
 }
 
+local_source=
 INSTALL_STAGE=$PREFIX/.staging.$$
+if [ "$PREPARED_FAST_VERIFIED" -eq 1 ]; then
+    INSTALL_STAGE=
+else
 (umask 077 && mkdir "$INSTALL_STAGE") || fail 'could not create installation staging directory'
 tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_PATH" -C "$INSTALL_STAGE" \
     || fail 'archive extraction failed'
@@ -2307,10 +2683,15 @@ fi
 if [ -e "$INSTALL_STAGE/$TOP_LEVEL/bin/ceditor" ]; then
     chmod 0755 "$INSTALL_STAGE/$TOP_LEVEL/bin/ceditor"
 fi
+if [ -d "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" ]; then
+    # Chromium loads its libraries and data; only the host itself runs.
+    find "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" -type d -exec chmod 0755 {} +
+    find "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" -type f -exec chmod 0644 {} +
+    chmod 0755 "$INSTALL_STAGE/$TOP_LEVEL/bin/browser/cagents-browser"
+fi
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type d -exec chmod 0755 {} +
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type f -exec chmod 0644 {} +
 
-local_source=
 if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
     # A standby can exit after publishing its selector and retiring the
     # stage marker. If rollback restores another selection, the archive
@@ -2319,34 +2700,61 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
         && [ "$PRIVATE_LOCAL_STAGE" -eq 1 ] && ! [ "$PREFIX/current" -ef "$NEW_VERSION_DIR" ]; then
         local_source=$LOCAL_SOURCE_MARKER
     fi
-    # Re-extract the authenticated archive and repeat desktop normalization.
-    # A private marker alone is not evidence that its executable tree survived.
-    find "$INSTALL_STAGE/$TOP_LEVEL" -printf '%P\n' > "$DOWNLOAD_DIR/expected-tree"
-    while IFS= read -r prepared_member; do
-        expected_member=$INSTALL_STAGE/$TOP_LEVEL/$prepared_member
-        actual_member=$NEW_VERSION_DIR/$prepared_member
-        expected_kind=$(find "$expected_member" -maxdepth 0 -printf '%y:%m')
-        actual_kind=$(find "$actual_member" -maxdepth 0 -printf '%y:%m') \
-            || fail 'the prepared candidate is incomplete'
-        [ "$expected_kind" = "$actual_kind" ] \
-            || fail 'the prepared candidate file types or permissions changed'
-        case $expected_kind in
-            f:*) expected_member_hash=$(file_sha256 "$expected_member")
-                [ -n "$expected_member_hash" ] \
-                && [ "$expected_member_hash" = "$(file_sha256 "$actual_member")" ] \
-                || fail 'the prepared candidate contents changed' ;;
-        esac
-    done < "$DOWNLOAD_DIR/expected-tree"
+    # Compare types and permissions in a single find+awk pass, then verify
+    # every regular file's SHA-256 in a single batch sha256sum invocation.
+    find "$INSTALL_STAGE/$TOP_LEVEL" -mindepth 0 -printf '%y:%m %P\n' \
+        | LC_ALL=C sort > "$DOWNLOAD_DIR/expected-tree" \
+        || fail 'could not inspect staged release tree'
+    find "$NEW_VERSION_DIR" -mindepth 0 -printf '%y:%m %P\n' \
+        | LC_ALL=C sort > "$DOWNLOAD_DIR/actual-tree" \
+        || fail 'the prepared candidate is incomplete'
+    tree_diff=$(LC_ALL=C awk '
+        NR == FNR {
+            kind = $1
+            path = substr($0, length(kind) + 2)
+            actual[path] = kind
+            next
+        }
+        {
+            kind = $1
+            path = substr($0, length(kind) + 2)
+            if (!(path in actual)) { print "incomplete"; exit 0 }
+            if (actual[path] != kind) { print "changed"; exit 0 }
+        }
+    ' "$DOWNLOAD_DIR/actual-tree" "$DOWNLOAD_DIR/expected-tree")
+    case $tree_diff in
+        incomplete) fail 'the prepared candidate is incomplete' ;;
+        changed) fail 'the prepared candidate file types or permissions changed' ;;
+    esac
+    (
+        cd "$INSTALL_STAGE/$TOP_LEVEL" || exit 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            find . -type f -exec sha256sum -- {} +
+        else
+            find . -type f -exec shasum -a 256 -- {} +
+        fi
+    ) > "$DOWNLOAD_DIR/expected-hashes" || fail 'could not hash staged release files'
+    (
+        cd "$NEW_VERSION_DIR" || exit 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c --status "$DOWNLOAD_DIR/expected-hashes"
+        else
+            shasum -a 256 -c --status "$DOWNLOAD_DIR/expected-hashes"
+        fi
+    ) || fail 'the prepared candidate contents changed'
     # Pass untrusted existing names as argv, not lines: a newline in an extra
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
         prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5
-        local_archive=$6 local_source=$7 appimage_first_install=$8 owner_uid=$(id -u)
-        shift 8
+        local_archive=$6 local_source=$7 appimage_first_install=$8 manifest=$9 owner_uid=$(id -u)
+        shift 9
         for actual do
             member=${actual#"$prepared_root/"}
             case "$member" in
                 "$marker"|"$retained"|"$staged"|"$local_archive") continue ;;
+                "$manifest")
+                    [ "$(find "$actual" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print)" = "$actual" ] || exit 1
+                    continue ;;
                 "$local_source")
                     [ "$(find "$actual" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print)" = "$actual" ] || exit 1
                     continue ;;
@@ -2361,11 +2769,13 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
         "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
-        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$APPIMAGE_FIRST_INSTALL" {} + \
+        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$APPIMAGE_FIRST_INSTALL" "$PREPARED_MANIFEST" {} + \
         || fail 'the prepared candidate contains unexpected entries'
     rm -rf "$INSTALL_STAGE"
 else
     if [ -n "$PREPARE_CANDIDATE" ]; then
+        write_prepared_manifest "$INSTALL_STAGE/$TOP_LEVEL" "$DOWNLOAD_DIR/$PREPARED_MANIFEST"
+        mv -T "$DOWNLOAD_DIR/$PREPARED_MANIFEST" "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MANIFEST"
         prepared_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
         chmod 0600 "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
     elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
@@ -2401,6 +2811,7 @@ else
     NEW_VERSION_FRESH=1
 fi
 INSTALL_STAGE=
+fi
 if [ -n "$PREPARE_CANDIDATE" ]; then
     if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
         PREPARED_MARKER_TEMP=$NEW_VERSION_DIR/.prepared-marker.$$
@@ -2771,7 +3182,9 @@ fi
 # A published candidate is an ordinary installed tree. Markers left on a tree
 # that failed or rolled back keep it from being selected without revalidation.
 if [ "$NEW_VERSION_PREPARED" -eq 1 ]; then
-    rm -f "$NEW_VERSION_DIR/$PREPARED_MARKER"
+    rm -f "$NEW_VERSION_DIR/$PREPARED_MARKER" "$NEW_VERSION_DIR/$PREPARED_MANIFEST"
+elif [ -f "$NEW_VERSION_DIR/$PREPARED_MANIFEST" ] && [ ! -L "$NEW_VERSION_DIR/$PREPARED_MANIFEST" ]; then
+    rm -f "$NEW_VERSION_DIR/$PREPARED_MANIFEST"
 fi
 prune_installed_versions
 refresh_launcher_caches

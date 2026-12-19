@@ -249,7 +249,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
         ],
         "Fresh leads, Close follows, and no Retry is offered"
     );
-    app.completed_release = Some(card);
+    app.terminal_close_state.completed_release = Some(card);
     assert!(app.terminal_close_in_progress(card));
     let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
     assert_eq!(
@@ -304,7 +304,7 @@ fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
             .insert("CHANGED".into(), "1".into());
         app.card_state_mut(card).unwrap().kind = CardKind::Chat(changed);
         assert!(app.blocked_details_source(card).is_none());
-        let task = app.handle_chat_ui(Action::CopyBlockedDetails(card, source));
+        let task = app.handle_chat_ui(Action::CopyBlockedDetails(card, Box::new(source)));
         let effects = iced::runtime::task::into_stream(task)
             .map(|stream| iced::futures::executor::block_on(stream.collect::<Vec<_>>()))
             .unwrap_or_default();
@@ -710,7 +710,7 @@ fn missing_claude_transcript_details_keep_retry_and_follow_the_exact_chat() {
     assert!(!app.chat_retry_blocked(card));
     let (_, clicks) = frame(app.chat_start_diagnostics(card), 520.0, Some("Details"));
     assert!(
-        matches!(&clicks[..], [Message::ChatUi(Action::ToggleBlockedDetails(found, original))] if *found == card && *original == source)
+        matches!(&clicks[..], [Message::ChatUi(Action::ToggleBlockedDetails(found, original))] if *found == card && **original == source)
     );
     for click in clicks {
         drop(app.update(click));
@@ -1782,10 +1782,10 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
         drop(app.handle_chat_ui(Action::AccountRestored(
             card,
             request,
-            Ok(crate::account::remote::RestoredHome {
+            Ok(Box::new(crate::account::remote::RestoredHome {
                 registry,
                 restored: crate::account::registry::Restored::Listed,
-            }),
+            })),
         )));
         let restored = Account::managed(Provider::Codex, key, home).id();
         assert!(
@@ -2604,7 +2604,7 @@ fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
         // Keep the timer and reply path running even while the window is
         // preparing for an update. Reopen only once that preparation ends.
         for prepared in [true, false] {
-            app.update_prepared = prepared;
+            app.window_exit.update_prepared = prepared;
             let due = executor.block_on(recovery_message(&mut watch));
             assert!(matches!(&due, Message::ChatUi(Action::UpdateRecoveryDue)));
             assert!(into_stream(app.update(due)).is_some(), "ask the daemon");

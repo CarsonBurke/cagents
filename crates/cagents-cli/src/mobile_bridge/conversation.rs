@@ -27,7 +27,10 @@ use std::{
 
 use cagents_mobile_api as api;
 
-use super::{Failure, Outbox, WatchSocket, daemon_lost, details, translate::Mirror};
+use super::{
+    Failure, Outbox, WatchSocket, daemon_lost, details,
+    translate::{self, Mirror},
+};
 use cagents::{
     agent::Provider,
     chat,
@@ -54,8 +57,7 @@ pub enum Command {
     ImagePrompt {
         id: u64,
         text: String,
-        name: String,
-        png_base64: String,
+        images: Vec<api::ImageUpload>,
         mode: api::SendMode,
         slot: Arc<()>,
     },
@@ -84,6 +86,34 @@ pub struct Watch {
     stop: WatchSocket,
     commands: Sender<Input>,
     current: Current,
+}
+
+#[cfg(test)]
+impl Watch {
+    /// A watch whose commands are read directly by a bridge test without
+    /// spawning daemon threads.
+    pub(super) fn for_test() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(input) = rx.recv() {
+                if let Input::Command(command) = input {
+                    let stop = matches!(command, Command::Stop);
+                    if cmd_tx.send(command).is_err() || stop {
+                        break;
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                stop: WatchSocket::default(),
+                commands: tx,
+                current: Current(Arc::new(Mutex::new(true))),
+            },
+            cmd_rx,
+        )
+    }
 }
 
 /// Whether a watch still speaks for its conversation. Sending under its lock
@@ -363,6 +393,7 @@ impl Connection {
         feed: Sender<Input>,
     ) -> End {
         let provider = session.launch.provider;
+        let place = translate::Place::local(session.launch.recipe.working_directory.clone());
         let snapshot = match self.attach(session) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -379,8 +410,8 @@ impl Connection {
             session: self.chat_id.to_string(),
             provider,
             snapshot,
-            mirror: Mirror::new(provider),
-            detail: details::Scope::new(self.detail.clone()),
+            detail: details::Scope::new(self.detail.clone(), place.directory.clone()),
+            mirror: Mirror::new(provider, place),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
             changed: true,
@@ -481,11 +512,10 @@ impl Connection {
                 Ok(Input::Command(Command::ImagePrompt {
                     id,
                     text,
-                    name,
-                    png_base64,
+                    images,
                     mode,
                     slot,
-                })) => match details::upload(&followed.snapshot, text, name, &png_base64, mode) {
+                })) => match details::upload(&followed.snapshot, text, images, mode) {
                     Ok(command) => self.command(&mut followed, id, command, Some(slot)),
                     Err(error) => {
                         self.outbox.error(Some(id), error);
@@ -702,6 +732,10 @@ impl Connection {
                         page: Some(page),
                         commands: None,
                         session: None,
+                        start: None,
+                        worktree: None,
+                        channel: None,
+                        agent: None,
                     })
                 }) {
                     self.outbox.error(

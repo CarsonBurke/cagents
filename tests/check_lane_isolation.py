@@ -11,18 +11,18 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
-MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite", "cef-dll-sys", "iced_renderer")
+MARKERS = ("libcosmic", "ghostty-vt-sys", "rusqlite", "cef-dll-sys", "iced_renderer", "diesel", "ashpd", "image")
 VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
     "ui": "--no-default-features --package cagents --package cagents-ui --features cagents/ui",
-    "browser": "--no-default-features --package cagents-ui --features browser",
     "editor": "--package editor",
     "transcript": "--no-default-features --package cagents-ui-transcript",
     "settings": "--no-default-features --package settings",
     "accounts": "--no-default-features --package cagents-ui-accounts",
     "composer": "--no-default-features --package composer",
     "dictate": "--no-default-features --package dictate",
+    "browser_import": "--no-default-features --package browser-import",
     "cef": "--no-default-features --package browser-host --features engine",
 }
 
@@ -49,19 +49,18 @@ class LaneIsolationTests(unittest.TestCase):
             self.package(f"markers/{marker}", marker)
         self.package(".", "cagents", features={
             "host": ["dep:ghostty-vt-sys", "dep:rusqlite"],
-            "ui": ["dep:libcosmic", "dep:rusqlite"],
+            "ui": ["dep:rusqlite"],
         }, dependencies={
             "ghostty-vt-sys": '{ path = "markers/ghostty-vt-sys", optional = true }',
-            "libcosmic": '{ path = "markers/libcosmic", optional = true }',
             "rusqlite": '{ path = "markers/rusqlite", optional = true }',
         }, workspace=True)
         # The application talks to the CEF browser host through its crate
         # without the engine.
-        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:servo", "dep:browser-host"]},
+        self.package("crates/cagents-ui", "cagents-ui",
                      dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
-            "servo": '{ path = "../../markers/servo", optional = true }',
-            "browser-host": '{ path = "../browser-host", default-features = false, optional = true }',
+            "libcosmic": '{ path = "../../markers/libcosmic" }',
+            "browser-host": '{ path = "../browser-host", default-features = false }',
         })
         self.package("crates/cagents-cli", "cagents-cli", dependencies={
             "cagents": '{ path = "../..", default-features = false }',
@@ -73,6 +72,7 @@ class LaneIsolationTests(unittest.TestCase):
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
         self.package("crates/dictate", "dictate")
+        self.package("crates/browser-import", "browser-import")
         self.package("crates/browser-host", "browser-host", features={"engine": ["dep:cef-dll-sys"]}, dependencies={
             "cef-dll-sys": '{ path = "../../markers/cef-dll-sys", optional = true }',
         })
@@ -96,7 +96,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host", "crates/browser-import"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -136,10 +136,10 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertNotIn("the host lane", result.stderr)
 
     def test_an_application_lane_that_links_cef_fails(self):
-        self.write_vars(dict(VARS, browser=VARS["browser"] + ",browser-host/engine"))
+        self.write_vars(dict(VARS, ui=VARS["ui"] + ",browser-host/engine"))
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("the browser lane resolves CEF (cef-dll-sys), through:", result.stderr)
+        self.assertIn("the ui lane resolves CEF (cef-dll-sys), through:", result.stderr)
         self.assertNotIn("the cef lane", result.stderr)
 
     def test_a_lane_that_builds_the_daemon_fails(self):
@@ -167,16 +167,42 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertIn("cagents-host v0.1.0", result.stderr)
 
     def test_a_host_lane_that_resolves_the_ui_toolkit_fails(self):
-        self.write_vars(dict(VARS, host=VARS["host"] + ",cagents/ui"))
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() + 'libcosmic = { path = "../../markers/libcosmic" }\n')
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("the host lane resolves libcosmic (libcosmic)", result.stderr)
 
-    def test_the_browserless_editor_must_not_resolve_servo(self):
-        self.write_vars(dict(VARS, editor="--package editor --package cagents-ui --features cagents-ui/browser"))
+    def test_the_root_ui_crate_must_not_resolve_libcosmic_ashpd_or_image(self):
+        manifest = self.root / "Cargo.toml"
+        original = manifest.read_text()
+        for package, label in (("libcosmic", "libcosmic"), ("ashpd", "desktop portals"), ("image", "image decoding")):
+            with self.subTest(package=package):
+                try:
+                    manifest.write_text(
+                        original.replace(
+                            'ui = ["dep:rusqlite"]',
+                            f'ui = ["dep:rusqlite", "dep:{package}"]',
+                        ) + f'{package} = {{ path = "markers/{package}", optional = true }}\n'
+                    )
+                    result = self.run_check()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"the cagents/ui crate resolves {label} ({package})", result.stderr)
+                finally:
+                    manifest.write_text(original)
+
+    def test_no_lane_may_reintroduce_diesel(self):
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() + 'diesel = { path = "../../markers/diesel" }\n')
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("the editor lane resolves Servo (servo)", result.stderr)
+        self.assertIn("the host lane resolves Diesel (diesel)", result.stderr)
+
+    def test_the_browserless_editor_must_not_resolve_cef(self):
+        self.write_vars(dict(VARS, editor="--package editor --package browser-host --features browser-host/engine"))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the editor lane resolves CEF (cef-dll-sys)", result.stderr)
 
     def test_a_dev_dependency_counts_because_the_lane_compiles_tests(self):
         manifest = self.root / "crates/dictate/Cargo.toml"
@@ -184,6 +210,13 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("the dictate lane resolves libcosmic (libcosmic)", result.stderr)
+
+    def test_the_browser_import_must_not_resolve_the_ui_toolkit(self):
+        manifest = self.root / "crates/browser-import/Cargo.toml"
+        manifest.write_text(manifest.read_text() + '\n[dependencies]\nlibcosmic = { path = "../../markers/libcosmic" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the browser_import lane resolves libcosmic (libcosmic)", result.stderr)
 
     def test_the_editor_must_not_build_on_the_application(self):
         manifest = self.root / "crates/editor/Cargo.toml"

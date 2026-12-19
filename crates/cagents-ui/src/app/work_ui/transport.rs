@@ -112,7 +112,7 @@ impl Context {
         if scoped && matches!(purpose, Purpose::Mutation) {
             // A mutation binds its connection to the window's own session,
             // which the daemon then answers as that session. Work's reads
-            // (Board/Refresh/WatchWork) intentionally stay open even for an
+            // (Board/WatchWork) intentionally stay open even for an
             // invalid or empty inherited scope, matching the CLI's policy.
             client
                 .authenticate(self.authority.clone())
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn global_refresh_and_watch_never_authenticate_even_invalid_or_empty_scope_and_keep_user_pin() {
+    fn global_watch_never_authenticates_even_invalid_or_empty_scope_and_keeps_user_pin() {
         for authority in [
             Authority::default(),
             Authority::session("fixture-original-scope".into()),
@@ -382,19 +382,6 @@ mod tests {
                 handshake(&mut peer);
                 // Any Authenticate would be the first frame here and fail:
                 // read compatibility does not require a valid capability.
-                let refresh = read(&mut peer);
-                assert!(matches!(
-                    refresh.request,
-                    ClientRequest::Work(Request::Board {
-                        scope: Scope::All,
-                        fresh: true
-                    })
-                ));
-                response(
-                    &mut peer,
-                    &refresh,
-                    ServerResponse::Work(Response::Board(board())),
-                );
                 if !scoped {
                     let pin = read(&mut peer);
                     assert!(
@@ -445,7 +432,6 @@ mod tests {
                 no_start: false,
             };
             let mut client = captured_client(&context, Purpose::Read, stream).unwrap();
-            work_client::refresh_work_board(&mut client).unwrap();
             if !scoped {
                 work_client::request(
                     &mut client,

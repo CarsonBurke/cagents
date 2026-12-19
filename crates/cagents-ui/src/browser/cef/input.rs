@@ -5,7 +5,7 @@ use cosmic::iced::{keyboard::key::Physical, mouse::Interaction};
 
 use super::super::{
     BrowserInput, BrowserKeyLocation, BrowserModifiers, BrowserMouseButton, ButtonState, ImeInput,
-    input::wheel_pixels,
+    TouchState, input::wheel_pixels,
 };
 
 /// What the host is asked to do with one input event, if it takes it.
@@ -48,8 +48,18 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
                 dy: dy as f32,
             }
         }
-        // Touchscreens reach CEF panes in a later phase of #5557.
-        BrowserInput::Touch { .. } => return None,
+        BrowserInput::Touch { state, id, point } => Request::Touch {
+            pane,
+            id,
+            x: point.x as f32,
+            y: point.y as f32,
+            action: match state {
+                TouchState::Down => wire::Touch::Press,
+                TouchState::Move => wire::Touch::Move,
+                TouchState::Up => wire::Touch::Release,
+                TouchState::Cancel => wire::Touch::Cancel,
+            },
+        },
         BrowserInput::Key {
             state,
             key,
@@ -205,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wheel_line_scrolls_as_far_as_servo_s() {
+    fn a_wheel_line_scrolls_by_one_notch() {
         let Some(Request::Wheel { dx, dy, x, y, .. }) = request(
             PANE,
             BrowserInput::Wheel {
@@ -220,6 +230,36 @@ mod tests {
         assert_eq!((x, y, dx), (10.0, 20.0, 0.0));
         let (_, line) = wheel_pixels(0.0, -1.0, WheelUnit::Lines);
         assert_eq!(f64::from(dy), line);
+    }
+
+    #[test]
+    fn a_finger_keeps_its_id_through_each_phase_of_its_touch() {
+        let phases = [
+            (TouchState::Down, wire::Touch::Press),
+            (TouchState::Move, wire::Touch::Move),
+            (TouchState::Up, wire::Touch::Release),
+            (TouchState::Cancel, wire::Touch::Cancel),
+        ];
+        for (state, expected) in phases {
+            let request = request(
+                PANE,
+                BrowserInput::Touch {
+                    state,
+                    id: 7,
+                    point: DevicePoint { x: 15.5, y: 40.0 },
+                },
+            );
+            assert_eq!(
+                request,
+                Some(Request::Touch {
+                    pane: PANE,
+                    id: 7,
+                    x: 15.5,
+                    y: 40.0,
+                    action: expected,
+                })
+            );
+        }
     }
 
     #[test]

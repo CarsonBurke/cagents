@@ -112,3 +112,43 @@ as a wheel turn does. Wheel and drag handling are unchanged.
 while focused (`keyboard::Held`, see vendor/iced-core/README.cagents.md). A
 held Enter on a control that gave the composer focus used to send its draft
 or break its lines. Its own held keys still repeat.
+
+## Accessibility through stacks (cagents #7897)
+
+`Stack` reports every layer's accessibility nodes (`a11y_nodes`), bottom layer
+first, the way `Column` reports its children. Upstream it kept the trait's
+empty default, so every control in a stack was missing from the accessibility
+tree: screen readers couldn't find it, and focus or click requests addressed to
+it never arrived.
+
+Why: a control with a count pinned over it (`ui_controls::counted` in
+crates/cagents-ui-kit) is a stack, and Automations, Worktrees and a project's
+pull-request button vanished from assistive tools whenever they showed a
+count. The same applied to every other stacked view: the sidebar's member
+avatars and rail, the repository pane's code and its overlay, the terminal and
+document panes, and chat images. A stack that only repeats its control's name,
+such as that count, a channel's member avatars and their count, a rail tile's
+badges or the model rail's dot, is wrapped in `ui_controls::decorative`, which
+publishes no nodes, so it is announced no differently than before.
+Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_acts`
+and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
+in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.
+
+## Smooth mouse-wheel notch animation (cagents #3501)
+
+`Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)
+smoothly over 135 ms using a monotone cubic Hermite curve (pure cubic ease-out
+from rest, velocity-preserving retargeting on consecutive notches in the same
+direction, immediate reversal from the current offset when reversing, zero
+overshoot, exact landing at the clamped target, and zero redraw requests once
+settled). `ScrollDelta::Pixels`, scrollbar dragging, touch scrolling,
+auto-scrolling, and programmatic `scroll_to` / `snap_to` apply immediately and
+cancel any active wheel animation. Relative shifts (`scroll_by` and
+`anchor_to`) shift both current offset and active animation origin/target so
+transcript anchoring preserves smooth wheel scrolling across layout updates.
+Notches at a top or bottom boundary neither animate nor capture the event,
+preserving nested scrollable pass-through. When `iced_core::animation::reduced_motion()`
+is active, `ScrollDelta::Lines` applies immediately with zero animation frames.
+Coverage: `scrollable::tests` in this crate, `crates/cagents-ui-kit`, and
+`crates/cagents-ui/src/app/chat_ui/scroll/tests.rs`. Remove this when the
+pinned upstream `Scrollable` animates wheel notches natively.

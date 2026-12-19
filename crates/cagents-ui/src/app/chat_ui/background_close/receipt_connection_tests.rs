@@ -188,6 +188,10 @@ fn a_closed_pending_connection_is_replaced_at_the_same_endpoint() {
             id,
             ServerResponse::ChatCloseOutcome(ChatCloseOutcome::Pending),
         );
+        // Shut the connection rather than only dropping it: another test
+        // spawning a process can hold a forked copy of this descriptor until
+        // its exec, and the reader would find the connection still quiet.
+        first.shutdown(std::net::Shutdown::Both).unwrap();
         drop(first);
         closed.send(()).unwrap();
 

@@ -159,6 +159,7 @@ fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() 
             id: CardId::new(),
             title: provider.label().into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Chat(session),
@@ -205,7 +206,7 @@ fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() 
 fn save_claude_transcript(host: &SharedHost, session: TerminalId, root: &Path) {
     // The conversation cagents chose for the provider, which it confirmed.
     let conversation = host.lock().unwrap().chats[&session]
-        .handle
+        .handle()
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
     let project = root.join("project");
@@ -260,11 +261,9 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    {
-        let mut state = host.lock().unwrap();
-        state.enable_holder_recovery();
-        state.notifications = Some(notifications.handle());
-    }
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    host.lock().unwrap().enable_holder_recovery();
     let cli = root.join("console/cagents");
     std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -279,7 +278,7 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     let saved = registry(&host).unwrap().lock().unwrap().agent(id).unwrap();
     let console = saved.console.as_ref().unwrap().id;
     save_claude_transcript(&host, console, root);
-    let actor = host.lock().unwrap().chats[&console].handle.clone();
+    let actor = host.lock().unwrap().chats[&console].handle();
     let confirmed = actor.confirmed_session_id().unwrap();
     assert!(actor.actor_identity().is_some());
     crate::host::finish_chat_shutdown(&host).unwrap();
@@ -531,6 +530,7 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
                     id: CardId::from_uuid(accepted.agent.id.as_uuid()),
                     title: "Caller".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.0,
                     kind: CardKind::Chat(chat),
@@ -595,7 +595,7 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
 
     // A provider that exits, as at a usage limit, stays listed and readable
     // until its card is closed.
-    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let handle = host.lock().unwrap().chats[&session].handle();
     let mut exit = request;
     exit.destination = Destination::Existing(accepted.agent.id);
     exit.idempotency_key = "exit".into();
@@ -667,7 +667,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
             .unwrap();
         // The pane saved the conversation its provider confirmed.
         chat.launch.session_id = host.lock().unwrap().chats[&chat.id]
-            .handle
+            .handle()
             .confirmed_session_id();
         model
             .apply(&ModelEdit::SeedView {
@@ -677,6 +677,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
                     id: CardId::new(),
                     title: "Find the flaky login test".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.0,
                     kind: CardKind::Chat(chat.clone()),
@@ -689,7 +690,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     save_claude_transcript(&host, session.id, root);
     // The daemon restarted: nothing reopened the saved pane's chat.
     let hosted = host.lock().unwrap().chats.remove(&session.id).unwrap();
-    let _ = hosted.handle.close();
+    let _ = hosted.handle().close();
 
     let listed = members(&host, &Authority::default(), Some(channel)).unwrap();
     let member = listed
@@ -831,7 +832,8 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let db = rusqlite::Connection::open(&path).unwrap();
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     let store = registry(&host).unwrap();
@@ -855,12 +857,13 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         .session
         .unwrap();
     let id = session.id();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle
         .actor_identity()
         .expect("real retained Claude helper");
     assert!(
         host.lock().unwrap().chats[&id]
+            .stream()
             .subscribers
             .iter()
             .all(|(client, visible)| *client == EXECUTION_CLIENT && !visible),
@@ -888,6 +891,7 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
                 id: pane_id,
                 title: "Unshown managed conversation".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Chat(unconfirmed.clone()),
@@ -933,7 +937,7 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
             || !crate::host::chat::retained_actor::broker_running(&host),
             "background broker did not stop before confirmation",
         );
-        assert!(host.lock().unwrap().shutting_down);
+        assert!(host.lock().unwrap().shutting_down());
         if home != ProviderHome::Original {
             std::fs::rename(root.join("home/.claude"), root.join("home/original-claude")).unwrap();
             if home == ProviderHome::Replaced {

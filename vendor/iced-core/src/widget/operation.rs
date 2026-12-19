@@ -12,9 +12,29 @@ use crate::widget::Id;
 use crate::{Rectangle, Vector};
 
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
+
+thread_local! {
+    static LAYOUT_INVALIDATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Marks the active `operate()` traversal as having mutated widget state that
+/// invalidates any enclosing widget's cached layout.
+pub fn invalidate_layout() {
+    LAYOUT_INVALIDATIONS.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
+/// Runs `f` and returns its result alongside whether any descendant widget or
+/// operation called [`invalidate_layout`] during `f`.
+pub fn track_layout_invalidation<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = LAYOUT_INVALIDATIONS.with(Cell::get);
+    let result = f();
+    let after = LAYOUT_INVALIDATIONS.with(Cell::get);
+    (result, after != before)
+}
 
 /// A piece of logic that can traverse the widget tree of an application in
 /// order to query or update some widget state.

@@ -3,7 +3,7 @@
 //! contract.
 
 mod browser_capability_contract;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_engine_thread;
 mod dropdown_keyboard;
 mod native_accessibility_button_routing;

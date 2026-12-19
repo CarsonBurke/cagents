@@ -13,8 +13,9 @@ pub(in crate::app::chat_ui) const TILE_WIDTH: f32 = 224.0;
 pub(in crate::app::chat_ui) const TILE_HEIGHT: f32 = 168.0;
 /// The space between tiles, across and down.
 const TILE_GAP: f32 = step::GAP_S;
-/// The line under a tile that names its file.
-const CAPTION_HEIGHT: f32 = 16.0;
+/// The line under a tile that names its file: its caption's line box, so
+/// the name is neither clipped nor pushed off its line.
+const CAPTION_HEIGHT: f32 = design::LINE_CAPTION;
 /// The ring a picture's hover and focus highlight draws around it.
 pub(in crate::app::chat_ui) const INSET: u16 = 2;
 
@@ -22,8 +23,9 @@ pub(in crate::app::chat_ui) const INSET: u16 = 2;
 /// show. An image a provider refused, or one whose file was never named,
 /// keeps the line that says so.
 pub(in crate::app::chat_ui) fn joins(item: &chat::Item) -> bool {
-    matches!(&item.content, ItemContent::Image { path, reference, .. }
-        if reference.is_some() || !path.is_empty())
+    super::super::is_picture(&item.content)
+        && matches!(&item.content, ItemContent::Image { path, reference, .. }
+            if reference.is_some() || !path.is_empty())
 }
 
 /// How many of `members`, from the first, are pictures drawn together. One

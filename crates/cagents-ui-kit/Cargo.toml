@@ -13,11 +13,10 @@ workspace = true
 # The UI's widgets and views below the application: the sidebar, editor,
 # repository and review views, controls and the session runtime. A crate of its
 # own so that editing the application (`cagents-ui`) does not recompile them,
-# and so ceditor builds without the application. Never Ghostty or Servo.
+# and so ceditor builds without the application. Never Ghostty or CEF.
 [features]
 default = []
-# Reports the embedded browser as compiled in; Servo itself stays in cagents-ui.
-integrated-browser = ["cagents/integrated-browser"]
+development = ["cagents/development"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["cagents/latency-harness"]
 # Test helpers the application's tests also use.
@@ -38,6 +37,7 @@ unicode-width = "0.2.2"
 async-channel = "2.5"
 async-lsp = { version = "0.2.4", default-features = false, features = ["omni-trait", "tracing"] }
 blake3 = "1.8"
+crossbeam-channel = "0.5"
 directories = "6.0"
 # Fast fixed-seed hashing of what the views draw (see `src/fingerprint.rs`);
 # already in the resolved graph through hashbrown.
@@ -49,6 +49,9 @@ ignore = "0.4.25"
 # worktree opens in place instead of handing the reader to an external viewer.
 # Only the UI resolves it; the CLI and the daemon never parse a PDF.
 hayro = "0.7.1"
+# Streams a file pane's tiled image into PNG a row at a time for Copy image,
+# rather than first joining its tiles; already in the resolved graph through image.
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 # The shell libcosmic runs on; named only to tell a lost display connection
@@ -94,5 +97,10 @@ cagents-source-control = { path = "../cagents-source-control", features = ["ui"]
 cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
-crossbeam-channel = "0.5"
 tokio = { version = "1.47", features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The UI diagnostics regression exercises the same native accessibility adapter
+# used by iced, without requiring a display server or affecting CLI/host lanes.
+accesskit_unix = { version = "0.18.0", git = "https://github.com/wash2/accesskit", tag = "cosmic-0.14", default-features = false, features = ["tokio"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

@@ -9,26 +9,56 @@
 
 mod client;
 mod devtools;
+mod downloads;
 mod host;
+mod import;
+mod pdf_fetch;
 mod profiles;
 mod render;
+mod shm;
 mod snapshot;
 mod vk;
 
 use std::{
-    os::fd::{FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
 
 use cagents_browser::{
+    keyring::{self, PasswordStore},
+    profile_state::ProfileState,
     protocol::{self as wire, Request},
+    sandbox,
     transport::{self, Channel, Received},
 };
 use cef::{args::Args, *};
 
 fn main() -> ExitCode {
+    // Chromium starts its subprocesses with `--type`, so a lone `--version`
+    // or `--help` is a person's, or a release check's. Answering it shows
+    // that the loader found libcef, which this executable links.
+    let mut arguments = std::env::args_os().skip(1);
+    if let (Some(argument), None) = (arguments.next(), arguments.next()) {
+        match argument.to_str() {
+            Some("--version") => {
+                println!("cagents-browser {}", version());
+                return ExitCode::SUCCESS;
+            }
+            Some("--help") => {
+                println!(
+                    "cagents-browser {} ({})\n\n\
+                     The browser host cagents starts for its CEF browser panes and page\n\
+                     previews. It is started by cagents, not by hand.\n\n\
+                     Options:\n  --version  Print the version\n  --help     Print this help",
+                    version(),
+                    host::engine_version()
+                );
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
     let mut app = client::app();
@@ -74,16 +104,40 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
         .map(PathBuf::from)
         .ok_or("CAGENTS_BROWSER_PROFILE is unset")?;
-    std::fs::create_dir_all(&profile)
+    create_private_directory(&profile)
         .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
     // The snapshot host draws untrusted pages unasked, so it runs them in
     // Chromium's sandbox and keeps no profile on disk; without a sandbox
-    // it doesn't start.
+    // it doesn't start. Panes run theirs in it wherever it can run, and
+    // tell the person when it can't.
     let snapshots = snapshot::role();
+    let unsandboxed = if snapshots {
+        if let Some(why) = sandbox::refused() {
+            return Err(format!(
+                "page previews need Chromium's sandbox, which can't run here: {}",
+                why.describe()
+            ));
+        }
+        None
+    } else {
+        sandbox::unavailable()
+    };
+    // The snapshot host keeps nothing on disk, so the built-in key does.
+    if !snapshots {
+        let (store, offer, basic_notice) = password_store(&profile);
+        client::set_password_store(store);
+        import::set_profile(profile.clone(), store, offer, basic_notice);
+    }
+    if let Some(why) = unsandboxed {
+        eprintln!(
+            "cagents-browser: running pages outside Chromium's sandbox: {}",
+            why.describe()
+        );
+    }
     let settings = Settings {
-        no_sandbox: i32::from(!snapshots),
+        no_sandbox: i32::from(unsandboxed.is_some()),
         windowless_rendering_enabled: 1,
         browser_subprocess_path: path(&executable),
         resources_dir_path: path(&runtime),
@@ -94,6 +148,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
         } else {
             path(&profile.join("Default"))
         },
+        // The UI restores its panes across launches, as a browser restoring
+        // its last session does, so their session cookies, imported
+        // sign-ins among them, last as long.
+        persist_session_cookies: i32::from(!snapshots),
         log_file: path(&profile.join("cef.log")),
         log_severity: LogSeverity::WARNING,
         background_color: 0xffff_ffff,
@@ -110,6 +168,12 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     }
     if snapshots {
         snapshot::start()?;
+    } else {
+        let notify = remember_sandbox(&profile, unsandboxed);
+        host::set_sandbox(match unsandboxed {
+            None => wire::Sandbox::On,
+            Some(why) => wire::Sandbox::Off { why, notify },
+        });
     }
     let writer = host::start(channel.clone());
     let requests = channel.clone();
@@ -134,6 +198,46 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     Ok(())
 }
 
+/// The store the person's profile keeps its cookie key in this launch, as
+/// [`keyring::choose`] decides, whether the person should be offered an
+/// import of their sign-ins, and whether to tell them once that cookies are
+/// stored without the system keyring.
+fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>, bool) {
+    let mut state = ProfileState::load(profile);
+    let before = state.clone();
+    let kde = keyring::kde_desktop();
+    let probe = keyring::detect(kde, state.password_store, keyring::DEADLINE);
+    let choice = keyring::choose(state.password_store, probe, kde);
+    if choice.pin.is_some_and(|pin| pin != choice.store) {
+        eprintln!(
+            "cagents-browser: the profile's keyring, {}, can't be used now; cookies stored under it can't be read until it can",
+            state.password_store.map_or("none", PasswordStore::switch),
+        );
+    }
+    let offer = state.choose(choice);
+    let basic_notice = state.basic_keyring(choice.store);
+    if state != before
+        && let Err(error) = state.save(profile)
+    {
+        eprintln!("cagents-browser: could not save the profile's state: {error}");
+    }
+    (choice.store, offer, basic_notice)
+}
+
+/// Records in the profile whether its pages run sandboxed this launch,
+/// returning whether the person should be told that they don't.
+fn remember_sandbox(profile: &Path, unsandboxed: Option<wire::Unsandboxed>) -> bool {
+    let mut state = ProfileState::load(profile);
+    let before = state.clone();
+    let notify = state.unsandboxed(unsandboxed);
+    if state != before
+        && let Err(error) = state.save(profile)
+    {
+        eprintln!("cagents-browser: could not record the sandbox's state in the profile: {error}");
+    }
+    notify
+}
+
 /// The host's end of the socket pair, set to close on exec at once so no
 /// Chromium subprocess inherits it: the UI learns that the host is gone
 /// when this end closes.
@@ -142,31 +246,77 @@ fn take_channel() -> Result<Channel, String> {
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("{} does not name a socket", wire::SOCKET_ENV))?;
-    // SAFETY: the UI passes exactly this descriptor and nothing else owns it.
-    let socket = unsafe { OwnedFd::from_raw_fd(number) };
-    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)
+    // SAFETY: nothing in this process has opened a socket yet: in the
+    // browser process `execute_process` returns without starting CEF, and
+    // this is the only thread. So a seqpacket socket at this number was
+    // inherited and has no owner, and nothing can close it meanwhile.
+    let channel = unsafe { Channel::inherited(number) }
+        .map_err(|error| format!("{}: {error}", wire::SOCKET_ENV))?;
+    rustix::io::fcntl_setfd(&channel, rustix::io::FdFlags::CLOEXEC)
         .map_err(|error| format!("mark the socket close-on-exec: {error}"))?;
     // SAFETY: removing a variable before any thread but this one exists.
     unsafe { std::env::remove_var(wire::SOCKET_ENV) };
-    Ok(Channel::from_fd(socket))
+    Ok(channel)
 }
 
+/// Creates `directory`, and the directories above it, readable only by this
+/// user, and makes it so if it already exists: it holds cookies and
+/// history, whoever started the host.
+fn create_private_directory(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+/// The version of the release this host ships in, with the build metadata
+/// the other executables state, so the release checks can hold the matched
+/// set to one build.
+fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        resolve(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("CAGENTS_BUILD_METADATA"),
+            option_env!("CAGENTS_CHECKOUT_METADATA"),
+        )
+    })
+}
+
+include!("../../../../build/stated_version.rs");
+
 /// Where CEF's resources and locales are: beside the executable in a package,
-/// or the distribution directory the build linked.
+/// or, for a development build, the distribution directory it linked.
 fn runtime_directory() -> PathBuf {
     if let Some(directory) = std::env::var_os("CAGENTS_CEF_RUNTIME") {
         return PathBuf::from(directory);
     }
-    std::env::current_exe()
+    let beside = std::env::current_exe()
         .ok()
-        .and_then(|executable| executable.parent().map(Path::to_path_buf))
-        .filter(|directory| directory.join("libcef.so").is_file())
-        .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
+        .and_then(|executable| executable.parent().map(Path::to_path_buf));
+    match option_env!("CAGENTS_CEF_DIR") {
+        Some(linked) => beside
+            .filter(|directory| directory.join("libcef.so").is_file())
+            .unwrap_or_else(|| PathBuf::from(linked)),
+        // A release build records no build-host directory (see build.rs):
+        // its loader found libcef only beside it, so the rest is there too.
+        None => beside.unwrap_or_default(),
+    }
 }
 
-/// The request with the text it carries in a memfd, if it does.
+/// The request with the text it carries in a memfd, if it does, or with
+/// the cookies it carries set aside.
 fn with_attachment(received: Received<Request>) -> Option<Request> {
     let Received { mut message, fds } = received;
+    // An import's cookies are read here, off the message loop, and kept
+    // apart from the request, which never holds a value.
+    if let Request::ImportCookies { job } = message {
+        import::receive(job, fds.first());
+        return Some(message);
+    }
     let Some(fd) = fds.first() else {
         return Some(message);
     };

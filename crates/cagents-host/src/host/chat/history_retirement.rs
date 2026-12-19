@@ -36,16 +36,21 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
                 }
             }
         })?;
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state.history_retirement = Some(signal);
-    state.recheck_history_readers();
+    host.history_retirement().set(Some(signal));
+    host.recheck_history_readers();
     Ok(())
 }
 
 pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
+    if host.lifecycle().shutting_down()
+        || host.startup_state() != crate::terminal_ipc::StartupState::Ready
+    {
+        return Ok(());
+    }
     let (candidates, model_path, gate) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready
+        if state.shutting_down()
+            || state.startup_state() != crate::terminal_ipc::StartupState::Ready
         {
             return Ok(());
         }
@@ -57,7 +62,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
                     && !state.window_claims_session(**id)
                     && !capacity::history_resolution_pending(&state, record)
             })
-            .map(|(&id, record)| (id, record.execution_instance))
+            .map(|(&id, record)| (id, record.execution_instance()))
             .collect();
         if candidates.is_empty() {
             return Ok(());
@@ -92,9 +97,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
             // before another request can claim it.
             let _exclusive = gate.exclusive_when_free();
             if model.saved_session_inventory_sequence()? != sequence {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .recheck_history_readers();
+                host.recheck_history_readers();
                 return Ok(());
             }
             let still_eligible = {
@@ -102,7 +105,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
                 state.startup_state() == crate::terminal_ipc::StartupState::Ready
                     && !state.window_claims_session(id)
                     && state.chats.get(&id).is_some_and(|record| {
-                        record.unsubscribed_history() && record.execution_instance == execution
+                        record.unsubscribed_history() && record.execution_instance() == execution
                     })
             };
             if !still_eligible {

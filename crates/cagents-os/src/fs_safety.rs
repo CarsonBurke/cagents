@@ -270,7 +270,7 @@ impl Root {
     /// that child exits; `/proc/self` would name the child's different FD table.
     /// Darwin has no per-process descriptor namespace another process can
     /// address, so there is no equivalent there.
-    #[cfg(all(target_os = "linux", any(feature = "ui", feature = "host")))]
+    #[cfg(target_os = "linux")]
     pub fn process_path(&self) -> PathBuf {
         PathBuf::from(format!(
             "/proc/{}/fd/{}",

@@ -21,7 +21,7 @@ use cosmic::Theme;
 /// for the preview, so stepping quickly past rows, or tapping the shortcut
 /// to go back to the last workspace, brings none of them up.
 const PREVIEW_DWELL: Duration = Duration::from_millis(90);
-const SCROLL_ID: &str = "workspace-switcher.rows";
+pub(super) const SCROLL_ID: &str = "workspace-switcher.rows";
 /// The button of `destination`'s row, the same node in every snapshot: the
 /// list names the selected one to a screen reader. The rows name distinct
 /// workspaces, so no two share one.
@@ -167,12 +167,12 @@ pub(super) fn panel_color(theme: &Theme) -> iced::Color {
     theme.current_container().component.base.into()
 }
 
-/// A row's background: the panel's, under the sidebar's selected tint.
+/// A row's background: the panel's, under the selected row's accent tint
+/// (see [`sidebar::navigation_row_style`]).
 fn row_color(theme: &Theme, selected: bool) -> iced::Color {
     let base = panel_color(theme);
     if selected {
-        let tint: iced::Color = theme.current_container().on.into();
-        composite(base, tint.scale_alpha(sidebar::SELECTED_ROW_ALPHA))
+        composite(base, design::current_row_fill(theme, 0.0))
     } else {
         base
     }
@@ -287,7 +287,7 @@ impl Cagents {
             self.chrome_ui.workspace_preview_since = Some(since);
             // The window draws it in full on its next frame, whether or not
             // a surface follows: see `Cagents::switcher_in_window`.
-            crate::performance::ui_trace::latency_to_next_frame("workspace switcher shown", since);
+            crate::ui_trace::latency_to_next_frame("workspace switcher shown", since);
         }
         Task::batch([
             self.workspace_selection_moved(),
@@ -332,7 +332,7 @@ impl Cagents {
         self.workspace_cycle_modifiers = keyboard::Modifiers::empty();
         let state = &mut self.chrome_ui;
         state.workspace_preview_since = None;
-        state.workspace_switcher_scroll = 0.0;
+        state.workspace_switcher_scroll.reset();
         state.workspace_switcher_rows.clear();
         state.workspace_switcher_panes = Panes::default();
         state.workspace_switcher_rested = None;
@@ -366,7 +366,7 @@ impl Cagents {
                 Task::none()
             }
             keyboard::Key::Named(Named::Enter) => {
-                if self.held_key.admits(
+                if self.input_focus.held_key.admits(
                     event,
                     held_key::Surface::WorkspaceSwitcher(self.chrome_ui.workspace_preview_since),
                 ) {
@@ -500,20 +500,22 @@ impl Cagents {
         let list = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         let scroll = &mut self.chrome_ui.workspace_switcher_scroll;
-        *scroll = scroll
+        let to = scroll
+            .current()
             .max(bottom - list)
             .min(top - reveal)
             .min(content - list)
             .max(0.0);
+        scroll.scroll_to(to);
         iced::widget::operation::scroll_to(
             widget::Id::new(SCROLL_ID),
-            iced::widget::operation::AbsoluteOffset { x: 0.0, y: *scroll },
+            iced::widget::operation::AbsoluteOffset { x: 0.0, y: to },
         )
     }
 
     fn workspace_switcher_geometry(&self) -> Geometry {
         Geometry::new(
-            iced::Size::new(self.window_width, self.window_height),
+            self.window_geometry.size(),
             self.chrome_ui.workspace_switcher_rows.len(),
         )
     }
@@ -522,7 +524,7 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn workspace_switcher_shows_row(&self, index: usize) -> bool {
         let top = ROWS.top(index);
-        let scroll = self.chrome_ui.workspace_switcher_scroll;
+        let scroll = self.chrome_ui.workspace_switcher_scroll.current();
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         top >= scroll && top + ROW_HEIGHT <= scroll + view
     }
@@ -533,7 +535,7 @@ impl Cagents {
     pub(super) fn workspace_switcher_row_clear_of_fades(&self, index: usize) -> bool {
         let fade = |hidden: f32| hidden.clamp(0.0, crate::interaction::OVERFLOW_FADE);
         let top = ROWS.top(index);
-        let scroll = self.chrome_ui.workspace_switcher_scroll;
+        let scroll = self.chrome_ui.workspace_switcher_scroll.current();
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         top - scroll >= fade(scroll)
@@ -541,7 +543,7 @@ impl Cagents {
     }
 
     /// Whether the switcher is held open, and so drawn.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn workspace_switcher_open(&self) -> bool {
         self.chrome_ui.workspace_preview_since.is_some()
             && self.workspace_switcher_selection().is_some()
@@ -551,7 +553,7 @@ impl Cagents {
     /// opening shows it from its top. Its first frame may already have
     /// reported that top as the list's scroll, so this keeps the selected
     /// row in view rather than trusting the offset alone.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn restore_workspace_switcher_scroll(&mut self) -> Task<Message> {
         if !self.workspace_switcher_open() {
             return Task::none();
@@ -615,9 +617,9 @@ impl Cagents {
     /// surface. Drawn in the window, the switcher hears of the pointer only
     /// when it moves, so a first report there is movement already.
     fn workspace_switcher_pointer_unmoved(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let on_surface = self.modal_is_surface();
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let on_surface = false;
         on_surface && self.chrome_ui.workspace_switcher_pointer != Pointer::Moved
     }
@@ -923,37 +925,24 @@ impl Cagents {
                         Exposure::Offscreen
                     },
                 );
-                match self.cards.get_mut(&card) {
-                    Some(CardRuntime::Terminal(handle)) => {
-                        let _ = handle.hide();
-                    }
-                    Some(CardRuntime::Chat(runtime)) => {
-                        let _ = runtime.set_visible(false);
-                    }
-                    _ => {}
+                if let Some(runtime) = self.cards.get_mut(&card) {
+                    let _ = runtime.set_visible(false);
                 }
             }
         }
         if let Some(card) = wanted {
             let hot = matches!(self.residency(card), Residency::Hot);
             self.set_exposure(card, Exposure::Visible);
-            match self.cards.get_mut(&card) {
+            if let Some(runtime) = self.cards.get_mut(&card)
                 // A terminal that is not hot is restored, visible, by the
                 // sweep below, which counts this card as on screen.
-                Some(CardRuntime::Terminal(handle)) if hot => {
-                    let _ = handle.reveal();
-                }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(true);
-                }
-                _ => {}
+                && (hot || !matches!(runtime, CardRuntime::Terminal(_)))
+            {
+                let _ = runtime.set_visible(true);
             }
         }
         if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {
-            crate::performance::ui_trace::latency_to_next_frame(
-                "workspace switcher preview",
-                since,
-            );
+            crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
         self.trim_warm_chats();
@@ -966,8 +955,9 @@ impl Cagents {
         let geometry = self.workspace_switcher_geometry();
         let active = self.active_workspace_destination();
         let all = &self.chrome_ui.workspace_switcher_rows;
+        let scroll = &self.chrome_ui.workspace_switcher_scroll;
         let rows = ROWS.options(
-            self.chrome_ui.workspace_switcher_scroll,
+            scroll.offset(),
             geometry.list_height + 2.0 * LIST_PADDING,
             all.len(),
             |index| {
@@ -987,20 +977,27 @@ impl Cagents {
         // Rows passing an edge fade into the panel. The rail stays clear of
         // the rows, so the fade, which leaves the rail at full strength,
         // covers every row it reaches.
-        let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(rows)
-                .id(widget::Id::new(SCROLL_ID))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                // Where the wheel left it, so the next step scrolls from there.
-                .on_scroll(move |viewport| Message::WorkspaceSwitcherScrolled {
-                    since,
-                    offset: viewport.absolute_offset().y,
-                })
-                .height(Length::Fill),
-            panel_color,
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves; where the wheel left it is known all the
+        // same, so the next step scrolls from there.
+        let list = ROWS.report_scroll(
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(widget::Id::new(SCROLL_ID))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .height(Length::Fill),
+                panel_color,
+            ),
+            scroll,
+            all.len(),
+            move |offset, viewport| Message::WorkspaceSwitcherScrolled {
+                since,
+                offset,
+                viewport,
+            },
         );
         let list = widget::container(list)
             .width(if geometry.detail {
@@ -1040,19 +1037,19 @@ impl Cagents {
             .height(Length::Fixed(geometry.height)),
         )
         .class(design::elevated());
-        let scrim = crate::interaction::opaque(
-            widget::mouse_area(
-                widget::container(iced::widget::Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .class(cosmic::theme::Container::custom(|theme| {
-                        widget::container::Style {
-                            background: Some(iced::Background::Color(design::modal_scrim(theme))),
-                            ..Default::default()
-                        }
-                    })),
-            )
-            .on_press(Message::WorkspaceSwitcherDismissed(since)),
+        // Any button closes it, Back and Forward included, and nothing
+        // beneath answers the press or its release.
+        let scrim = crate::interaction::dismissing_backdrop(
+            widget::container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::theme::Container::custom(|theme| {
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(design::modal_scrim(theme))),
+                        ..Default::default()
+                    }
+                })),
+            Message::WorkspaceSwitcherDismissed(since),
         );
         let centered = widget::container(crate::interaction::opaque(panel))
             .center_x(Length::Fill)
@@ -1234,7 +1231,7 @@ impl Cagents {
                     .font_size(TERMINAL_PREVIEW_FONT)
                     .font_family(&self.settings.terminal_font_family)
                     .scale_factor(effective_surface_scale(
-                        self.window_scale_factor,
+                        self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ))
                     .padding(space::M),
@@ -1503,10 +1500,23 @@ mod tests {
         drop(app.update(report(window::Event::Resized(menu), popup)));
         drop(app.update(Message::WindowScaleFactorChanged(popup, 2.0)));
         assert_eq!(
-            (app.window_width, app.window_height),
+            (app.window_geometry.width, app.window_geometry.height),
             (size.width, size.height)
         );
-        assert_eq!(app.window_scale_factor, 1.0);
+        assert_eq!(app.window_geometry.scale_factor, 1.0);
+        assert!(!app.window_geometry.scale_factor_observed);
+
+        // Once the main window's display scale factor is reported (either from
+        // the startup/Opened query or a native Rescaled event), the effective
+        // surface scale combines display scale and interface scale (#7945).
+        app.settings.ui_scale = 1.25;
+        drop(app.update(Message::WindowScaleFactorChanged(main, 2.0)));
+        assert_eq!(app.window_geometry.scale_factor, 2.0);
+        assert!(app.window_geometry.scale_factor_observed);
+        assert_eq!(
+            effective_surface_scale(app.window_geometry.scale_factor, app.settings.ui_scale),
+            2.5
+        );
 
         drop(app.cycle_workspace(
             crate::workspace::FocusDirection::Right,

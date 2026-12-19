@@ -9,9 +9,6 @@ publish = false
 [lints]
 workspace = true
 
-[features]
-integrated-browser = []
-
 [lib]
 bench = false
 

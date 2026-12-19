@@ -32,7 +32,8 @@ fn unpaired_fresh_authority_survives_confirmation_and_publication_crash() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     retained_actor_tests::install_provider(&root.join("bin/claude"));
@@ -60,7 +61,7 @@ fn unpaired_fresh_authority_survives_confirmation_and_publication_crash() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = original.lock().unwrap().chats[&id].handle.clone();
+    let handle = original.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {
@@ -71,7 +72,7 @@ fn unpaired_fresh_authority_survives_confirmation_and_publication_crash() {
         }
     }
     let _cleanup = Cleanup(identity.record.clone());
-    let published = original.lock().unwrap().chats[&id].session.clone();
+    let published = original.lock().unwrap().chats[&id].session();
     assert!(published.terminal.is_none());
     assert!(published.launch.session_id.is_none());
     assert!(matches!(
@@ -189,9 +190,9 @@ fn unpaired_fresh_authority_survives_confirmation_and_publication_crash() {
     let (successor, _notifications) = host(&root, third.clone());
     // The real orphan discovery entry must now recover the same unpaired actor.
     restore_orphaned_native(&successor, &[]).unwrap();
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
-    let recovered = successor.lock().unwrap().chats[&id].session.clone();
+    let recovered = successor.lock().unwrap().chats[&id].session();
     assert!(recovered.terminal.is_none());
     assert_eq!(recovered.proof, Some(third));
     assert_eq!(

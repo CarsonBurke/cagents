@@ -544,10 +544,8 @@ impl iced_container::Catalog for Theme {
                 transparent,
             } => {
                 let (icon_color, text_color) = if *focused {
-                    (
-                        Color::from(cosmic.accent_text_color()),
-                        Color::from(cosmic.background(self.transparent).on),
-                    )
+                    let on = Color::from(cosmic.background(self.transparent).on);
+                    (on, on)
                 } else {
                     use crate::ext::ColorExt;
                     let unfocused_color =

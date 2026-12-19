@@ -9,6 +9,7 @@
 //! one point and one process whichever each number turns out to be.
 use super::branch_heads::{BRANCH_HEAD_FIELDS, decode_branch_pull_request};
 use super::*;
+use std::collections::HashSet;
 
 /// Numbers asked about per request, as many as a branch batch.
 pub const PULL_REQUEST_NUMBER_BATCH: usize = super::BRANCH_HEAD_BATCH;
@@ -30,8 +31,12 @@ pub enum Numbered {
     Unanswered,
 }
 
+const SHARED_NUMBERED_OPEN_TTL_SECS: u64 = 60;
+const SHARED_NUMBERED_SETTLED_TTL_SECS: u64 = 300;
+const SHARED_NUMBERED_MISSING_TTL_SECS: u64 = 60;
+
 /// An issue, as a reference to it shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
@@ -61,13 +66,77 @@ impl Issue {
     }
 }
 
+fn pull_request_ttl_secs(pr: &PullRequest) -> u64 {
+    match pr.work_state() {
+        crate::work::PullRequestState::Merged | crate::work::PullRequestState::Closed => {
+            SHARED_NUMBERED_SETTLED_TTL_SECS
+        }
+        crate::work::PullRequestState::Open => SHARED_NUMBERED_OPEN_TTL_SECS,
+    }
+}
+
+fn issue_ttl_secs(issue: &Issue) -> u64 {
+    match issue.state {
+        crate::work::IssueState::Open => SHARED_NUMBERED_OPEN_TTL_SECS,
+        crate::work::IssueState::Completed
+        | crate::work::IssueState::NotPlanned
+        | crate::work::IssueState::Duplicate => SHARED_NUMBERED_SETTLED_TTL_SECS,
+    }
+}
+
+/// Cross-populates the shared cross-process `numbered-items.json` cache from
+/// pull requests discovered by other listings (`authored_pull_requests`,
+/// `sidebar_listing`, `resolve_branch_heads`) so any process resolving `#N`
+/// hits the disk cache without an extra `gh` query.
+///
+/// Entries are ordered richest-first: repeated sightings of the same PR number
+/// keep the first copy.
+pub(super) fn record_discovered_pull_requests<'a>(
+    repository: &GitHubRepoKey,
+    pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    cancellation: &CancellationToken,
+) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let Some(root) = polling::shared_root() else {
+        return;
+    };
+    let Ok(credential) = crate::github_status::credential_fingerprint() else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let recorded_at = polling::now();
+    let mut updates = Vec::new();
+    for pr in pull_requests {
+        if !askable(pr.number) || !seen.insert(pr.number) {
+            continue;
+        }
+        let key = repo_cache::numbered_fingerprint(&credential, repository, pr.number);
+        let ttl = pull_request_ttl_secs(pr);
+        updates.push((
+            key,
+            repo_cache::CachedNumbered {
+                recorded_at,
+                expires_at: recorded_at.saturating_add(ttl),
+                value: repo_cache::CachedNumberedValue::PullRequest(Box::new(pr.clone())),
+            },
+        ));
+    }
+    if !updates.is_empty() {
+        let _ = repo_cache::record_numbered_batch(&root, updates, recorded_at);
+    }
+}
+
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Reads what each of `repository`'s `numbers` is, an issue or a pull
-    /// request, in the order given, with one request per [`PULL_REQUEST_NUMBER_BATCH`] numbers,
-    /// each allowed `timeout`. A number GraphQL can't ask about, past its
-    /// 32-bit `Int`, names nothing and asks nothing. Once a request
-    /// fails, such as for a spent quota, or the read is cancelled, the rest
-    /// go unasked; the error is the failure.
+    /// request, in the order given, with one request per [`PULL_REQUEST_NUMBER_BATCH`] uncached
+    /// numbers, each allowed `timeout`. Fresh cross-process answers from
+    /// `repo_cache` (`cagentsd`, another window, or `ceditor`) are served
+    /// without spawning `gh`. A number GraphQL can't ask about, past its
+    /// 32-bit `Int`, names nothing and asks nothing. Once a request fails,
+    /// such as for a spent quota, or the read is cancelled, the rest go
+    /// unasked; the error is the failure.
     pub fn view_numbered(
         &self,
         repository: &GitHubRepoKey,
@@ -85,10 +154,48 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
             })
             .collect::<Vec<_>>();
-        let asked = (0..numbers.len())
+        let askable_indices = (0..numbers.len())
             .filter(|&index| askable(numbers[index]))
             .collect::<Vec<_>>();
+        let shared_ctx = (!cancellation.is_cancelled() && !askable_indices.is_empty())
+            .then(|| {
+                Some((
+                    polling::shared_root()?,
+                    crate::github_status::credential_fingerprint().ok()?,
+                ))
+            })
+            .flatten();
+        let disk_keys = shared_ctx.as_ref().map(|(_, credential)| {
+            askable_indices
+                .iter()
+                .map(|&index| {
+                    repo_cache::numbered_fingerprint(credential, repository, numbers[index])
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut asked = Vec::with_capacity(askable_indices.len());
+        if let (Some((root, _)), Some(keys)) = (&shared_ctx, &disk_keys) {
+            let cached = repo_cache::lookup_numbered_batch(root, keys, polling::now());
+            for (&index, hit) in askable_indices.iter().zip(cached) {
+                match hit {
+                    Some(entry) => {
+                        answers[index] = match entry.value {
+                            repo_cache::CachedNumberedValue::PullRequest(pr) => {
+                                Numbered::PullRequest(pr)
+                            }
+                            repo_cache::CachedNumberedValue::Issue(issue) => Numbered::Issue(issue),
+                            repo_cache::CachedNumberedValue::Missing => Numbered::Missing,
+                        };
+                    }
+                    None => asked.push(index),
+                }
+            }
+        } else {
+            asked.extend(askable_indices.iter().copied());
+        }
         let mut failure = None;
+        let mut updates = Vec::new();
+        let mut discovered_prs = Vec::new();
         for batch in asked.chunks(PULL_REQUEST_NUMBER_BATCH) {
             if cancellation.is_cancelled() {
                 break;
@@ -99,7 +206,42 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .collect::<Vec<_>>();
             match self.numbered_batch(repository, &batch_numbers, timeout, cancellation) {
                 Ok(found) => {
+                    let recorded_at = polling::now();
                     for (&index, answer) in batch.iter().zip(found) {
+                        if let Some((_, credential)) = &shared_ctx {
+                            let cached_entry = match &answer {
+                                Numbered::PullRequest(pr) => Some((
+                                    repo_cache::CachedNumberedValue::PullRequest(pr.clone()),
+                                    pull_request_ttl_secs(pr),
+                                )),
+                                Numbered::Issue(issue) => Some((
+                                    repo_cache::CachedNumberedValue::Issue(issue.clone()),
+                                    issue_ttl_secs(issue),
+                                )),
+                                Numbered::Missing => Some((
+                                    repo_cache::CachedNumberedValue::Missing,
+                                    SHARED_NUMBERED_MISSING_TTL_SECS,
+                                )),
+                                Numbered::Unaskable | Numbered::Unanswered => None,
+                            };
+                            if let Some((value, ttl)) = cached_entry {
+                                updates.push((
+                                    repo_cache::numbered_fingerprint(
+                                        credential,
+                                        repository,
+                                        numbers[index],
+                                    ),
+                                    repo_cache::CachedNumbered {
+                                        recorded_at,
+                                        expires_at: recorded_at.saturating_add(ttl),
+                                        value,
+                                    },
+                                ));
+                            }
+                        }
+                        if let Numbered::PullRequest(pr) = &answer {
+                            discovered_prs.push(pr.as_ref().clone());
+                        }
                         answers[index] = answer;
                     }
                 }
@@ -108,6 +250,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     break;
                 }
             }
+        }
+        if let Some((root, _)) = shared_ctx
+            && !updates.is_empty()
+        {
+            let _ = repo_cache::record_numbered_batch(&root, updates, polling::now());
+        }
+        if !discovered_prs.is_empty() {
+            super::branch_heads::record_discovered_pull_requests(
+                repository,
+                discovered_prs.iter(),
+                cancellation,
+            );
         }
         (answers, failure)
     }
@@ -529,5 +683,64 @@ mod tests {
                 .iter()
                 .all(|answer| *answer == Numbered::Unanswered)
         );
+    }
+
+    #[test]
+    fn view_numbered_shares_cross_process_disk_cache_and_warms_from_discoveries() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let repo = repository();
+        let forge_a = forge(
+            vec![pull_request(11, "OPEN"), issue(12, "OPEN", None)],
+            false,
+        );
+        let service_a = GitHubService::new("gh", forge_a.clone());
+        let (first, failure) =
+            service_a.view_numbered(&repo, &[11, 12, 13], TIMEOUT, &CancellationToken::new());
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(number(&first[0]), Some(11));
+        assert!(matches!(
+            &first[1],
+            Numbered::Issue(issue) if issue.number == 12 && issue.state == IssueState::Open
+        ));
+        assert_eq!(first[2], Numbered::Missing);
+        assert_eq!(forge_a.queries.lock().unwrap().len(), 1);
+
+        // Cross-populate #14 from another listing (e.g. authored_pull_requests or sidebar_listing).
+        let discovered =
+            super::decode_branch_pull_request(pull_request(14, "MERGED"), &repo).unwrap();
+        record_discovered_pull_requests(&repo, [&discovered], &CancellationToken::new());
+
+        // A second process asking for #11, #12, #13, #14 (all cached) plus #15 (miss)
+        // must query GitHub ONLY for #15 ($p0, no $p1).
+        let forge_b = forge(vec![pull_request(15, "OPEN")], false);
+        let service_b = GitHubService::new("gh", forge_b.clone());
+        let (second, failure) = service_b.view_numbered(
+            &repo,
+            &[11, 12, 13, 14, 15],
+            TIMEOUT,
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(number(&second[0]), Some(11));
+        assert!(matches!(
+            &second[1],
+            Numbered::Issue(issue) if issue.number == 12 && issue.state == IssueState::Open
+        ));
+        assert_eq!(second[2], Numbered::Missing);
+        assert_eq!(number(&second[3]), Some(14));
+        assert_eq!(number(&second[4]), Some(15));
+        let queries = forge_b.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].matches(":issueOrPullRequest(").count(), 1);
     }
 }

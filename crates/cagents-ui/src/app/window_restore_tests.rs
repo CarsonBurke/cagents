@@ -122,7 +122,7 @@ fn restart_with(
     restored.workspace.resize_viewport(300.0);
     // These presentation values are applied by init before scope restoration.
     restored.chrome_ui = chrome_ui::State::default()
-        .with_user_titles(view.user_titles.clone())
+        .with_user_titles(view.user_titles.clone(), view.published_titles.clone())
         .with_projects_collapsed(view.projects_sidebar_collapsed);
     drop(restored.restore_window_view(Some(view), scope_project));
     drop(session);
@@ -383,15 +383,15 @@ fn home_preserves_utility_and_unowned_terminal_without_opening_retained_scope() 
             focused: Some(visible.id),
             ..WorkspaceState::default()
         });
-        app.settings_category = SettingsCategory::Terminal;
-        app.settings_search = "cursor".into();
+        app.settings_ui.category = SettingsCategory::Terminal;
+        app.settings_ui.search = "cursor".into();
         let database = directory
             .path()
             .join(format!("home-{unowned_terminal}.sqlite3"));
         let restored = restart(app, &database, false);
         assert_eq!(restored.active_workspace, None);
-        assert_eq!(restored.settings_category, SettingsCategory::Terminal);
-        assert_eq!(restored.settings_search, "cursor");
+        assert_eq!(restored.settings_ui.category, SettingsCategory::Terminal);
+        assert_eq!(restored.settings_ui.search, "cursor");
         assert_eq!(restored.workspace.order().collect::<Vec<_>>(), [visible.id]);
         assert_eq!(restored.workspace.focused(), Some(visible.id));
         assert!(restored.card_state(hidden.id).is_some());

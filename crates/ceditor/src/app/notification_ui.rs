@@ -1,11 +1,12 @@
 //! Standalone editor routing for the shared daemon notification broker.
 use super::*;
 use cagents::notifications::{self, Target, review::ReviewRequest};
+use cagents_ui_kit::notifications_ui;
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Observed(notifications::ui::Action),
-    Focus(notifications::ui::Action),
+    Observed(notifications_ui::Action),
+    Focus(notifications_ui::Action),
     Verified {
         request: ReviewRequest,
         result: Result<(), String>,
@@ -15,7 +16,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub observer: notifications::ui::Observer,
+    pub observer: notifications_ui::Observer,
     snapshot: notifications::Snapshot,
     pending: Option<ReviewRequest>,
     verifying: bool,
@@ -33,28 +34,26 @@ impl Editor {
             Task::none()
         };
         let task = match action {
-            Action::Observed(notifications::ui::Action::Snapshot(snapshot)) => {
+            Action::Observed(notifications_ui::Action::Snapshot(snapshot)) => {
                 self.notifications.snapshot = snapshot;
                 Task::none()
             }
-            Action::Observed(notifications::ui::Action::Activated(Target::PullRequest(
-                request,
-            ))) => {
+            Action::Observed(notifications_ui::Action::Activated(Target::PullRequest(request))) => {
                 self.notifications.pending = Some(request);
                 self.notifications.verifying = false;
                 self.open_requested_review()
             }
-            Action::Observed(notifications::ui::Action::Activated(
+            Action::Observed(notifications_ui::Action::Activated(
                 Target::Session(_)
                 | Target::SessionInbox(_)
                 | Target::AgentRun(_)
                 | Target::Automation { .. },
             )) => Task::none(),
-            Action::Observed(notifications::ui::Action::ActivateWindow(token)) => iced::Task::done(
+            Action::Observed(notifications_ui::Action::ActivateWindow(token)) => iced::Task::done(
                 cosmic::Action::Cosmic(cosmic::app::Action::Activate(token.unwrap_or_default())),
             ),
-            Action::Observed(notifications::ui::Action::Failed(error))
-            | Action::Focus(notifications::ui::Action::Failed(error))
+            Action::Observed(notifications_ui::Action::Failed(error))
+            | Action::Focus(notifications_ui::Action::Failed(error))
             | Action::Reported(Err(error)) => {
                 self.notice = Some(format!("Review alerts: {error}"));
                 Task::none()
@@ -132,27 +131,12 @@ impl Editor {
             .filter(|notice| notice.event.target == Target::PullRequest(request.clone()))
             .map(|notice| notice.id)
             .collect::<Vec<_>>();
-        let acknowledge = iced::Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let socket = cagents::terminal_ipc::daemon_socket_path()
-                        .map_err(|error| error.to_string())?;
-                    let mut client = cagents::control::ControlClient::connect(&socket)
-                        .map_err(|error| error.to_string())?;
-                    for id in ids {
-                        client
-                            .acknowledge_notification(id)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result)
-            },
-            |result| Message::Notification(Action::Reported(result)),
-        )
-        .map(cosmic::Action::App);
+        let acknowledge = self
+            .notifications
+            .observer
+            .acknowledge(ids)
+            .map(|action| Message::Notification(Action::Focus(action)))
+            .map(cosmic::Action::App);
         Task::batch([
             focus,
             review,

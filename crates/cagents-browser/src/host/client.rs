@@ -1,9 +1,13 @@
 //! CEF's handler objects: the application, and one client per pane.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use cagents_browser::{
     agent,
+    keyring::PasswordStore,
     protocol::{self as wire, Event, PaneId, Request},
 };
 use cef::*;
@@ -23,10 +27,17 @@ const SWITCHES: &[(&str, Option<&str>)] = &[
         "enable-features",
         Some("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"),
     ),
-    // Until the keyring probe arrives (issue #5557, phase 4): Chromium's own
-    // detection can open a keyring password dialog that blocks cookies.
-    ("password-store", Some("basic")),
 ];
+
+/// The store the person's profile keeps its cookie key in, which the pane
+/// host chooses before CEF starts. Chromium's own choice could open a
+/// keyring password dialog that holds every cookie until it is answered.
+static PASSWORD_STORE: OnceLock<PasswordStore> = OnceLock::new();
+
+/// Names the password store for the browser process's command line.
+pub fn set_password_store(store: PasswordStore) {
+    let _ = PASSWORD_STORE.set(store);
+}
 
 #[derive(Clone)]
 struct Application;
@@ -51,12 +62,29 @@ wrap_app! {
                 command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
             }
             let switches = if crate::snapshot::role() { crate::snapshot::SWITCHES } else { SWITCHES };
+            // Tests run the pane host with no compositor and no GPU: pages
+            // load and run, and nothing is painted.
+            let headless = std::env::var_os(wire::HEADLESS_ENV).is_some();
             for (name, value) in switches {
+                let value = match (*name, value) {
+                    ("ozone-platform", _) if headless => &Some("headless"),
+                    _ => value,
+                };
                 let name = CefString::from(*name);
                 match value {
                     Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(*value))),
                     None => command_line.append_switch(Some(&name)),
                 }
+            }
+            if headless {
+                command_line.append_switch(Some(&CefString::from("disable-gpu")));
+            }
+            if !crate::snapshot::role() {
+                let store = PASSWORD_STORE.get().copied().unwrap_or(PasswordStore::Basic);
+                command_line.append_switch_with_value(
+                    Some(&CefString::from("password-store")),
+                    Some(&CefString::from(store.switch())),
+                );
             }
         }
 
@@ -87,6 +115,12 @@ struct HostTask {
     release: Option<(PaneId, u64)>,
     /// Lets an agent profile's context go, at the release's generation.
     forget: Option<(agent::Profile, u64)>,
+    /// Checks that a pane's GPU frames arrived.
+    frames: Option<PaneId>,
+    /// Ends the check of GPU frames, if it is still waiting.
+    check: bool,
+    /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
+    reopen_blitter: bool,
 }
 
 wrap_task! {
@@ -102,6 +136,12 @@ wrap_task! {
                 host::release_held(pane, Some(generation));
             } else if let Some((profile, generation)) = &self.task.forget {
                 host::forget_profile(profile, *generation);
+            } else if let Some(pane) = self.task.frames {
+                host::check_frames(pane);
+            } else if self.task.check {
+                host::check_overdue();
+            } else if self.task.reopen_blitter {
+                host::try_reopen_blitter();
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -116,6 +156,9 @@ pub fn task(request: Option<Request>) -> Task {
         quit: false,
         release: None,
         forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -126,6 +169,9 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         quit: false,
         release: Some((pane, generation)),
         forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -137,6 +183,50 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         quit: false,
         release: None,
         forget: Some((profile, generation)),
+        frames: None,
+        check: false,
+        reopen_blitter: false,
+    })
+}
+
+/// Checks that pane `pane`'s GPU frames arrived: see [`host::check_frames`].
+pub fn frames_task(pane: PaneId) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: Some(pane),
+        check: false,
+        reopen_blitter: false,
+    })
+}
+
+/// Ends the check of GPU frames, if it is still waiting: see
+/// [`host::check_overdue`].
+pub fn check_task() -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: true,
+        reopen_blitter: false,
+    })
+}
+
+/// Retries opening a fresh Vulkan blitter after GPU loss: see
+/// [`host::try_reopen_blitter`].
+pub fn reopen_blitter_task() -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: true,
     })
 }
 
@@ -147,6 +237,9 @@ pub fn quit_task() -> Task {
         quit: true,
         release: None,
         forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -201,14 +294,28 @@ wrap_render_handler! {
         fn on_paint(
             &self,
             _browser: Option<&mut Browser>,
-            _type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
-            _buffer: *const u8,
-            _width: ::std::os::raw::c_int,
-            _height: ::std::os::raw::c_int,
+            type_: PaintElementType,
+            dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
         ) {
-            // Software frames mean the GPU path is off; phase 4 of #5557 adds a
-            // fallback for them. Until then the pane shows nothing.
+            let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+                return;
+            };
+            let len = (width as usize).checked_mul(height as usize).and_then(|pixels| pixels.checked_mul(4));
+            let Some(len) = len.filter(|len| *len > 0 && !buffer.is_null()) else {
+                return;
+            };
+            // SAFETY: CEF passes a BGRA frame of `width` by `height` pixels,
+            // rows packed, valid for the length of the callback.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let frame = cagents_browser::frames::Pixels {
+                bytes,
+                stride: width as usize * 4,
+                size: wire::Size::new(width, height),
+            };
+            host::painted_in_memory(self.pane.0, type_ == PaintElementType::POPUP, dirty_rects.unwrap_or(&[]), &frame);
         }
 
         fn on_accelerated_paint(
@@ -336,14 +443,18 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                return 1;
+            }
             let url = text(target_url).filter(|url| !url.is_empty());
             // An agent's page opens no window it couldn't navigate to. A
-            // popup opens a whole page, of the opener's origin if a blob.
+            // popup opens a whole page, of the opener's origin if a blob,
+            // and a file only from a file.
             let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
             let refused = self.pane.1
                 && !url
                     .as_deref()
-                    .is_none_or(|url| agent::navigation_allowed(url, true, opener.as_deref()));
+                    .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
             if refused {
                 eprintln!("cagents-browser: refused a popup from an agent's page");
                 if user_gesture != 0 {
@@ -364,6 +475,9 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            stop_saving(self.pane.0);
+            crate::downloads::pane_closing(self.pane.0);
+            crate::pdf_fetch::pane_closing(self.pane.0);
             host::closed(self.pane.0);
         }
     }
@@ -384,6 +498,9 @@ wrap_load_handler! {
         ) {
             let pane = self.pane.0;
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
+            if is_loading == 0 {
+                host::loaded(pane);
+            }
             if let Some(browser) = browser.and_then(|browser| browser.host()) {
                 send_history(pane, &browser);
             }
@@ -391,7 +508,7 @@ wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
@@ -403,9 +520,14 @@ wrap_load_handler! {
                 host::selection_changed(self.pane.0, None);
             }
             if main {
+                host::committed(self.pane.0);
                 host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
+                host::restore_scroll(self.pane.0, frame);
+                if let Some(browser) = browser.and_then(|browser| browser.host()) {
+                    send_history(self.pane.0, &browser);
+                }
             }
         }
     }
@@ -432,11 +554,21 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.is_some_and(|frame| frame.is_main() == 1)
                 && let Some(url) = text(url)
             {
                 host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
+                // A page's `history.pushState`, which changes no loading
+                // state, has a new entry to report. Cross-document loads
+                // report theirs in `on_load_start`, after `Event::Document`,
+                // and again when loading finishes.
+                if let Some(browser) = browser
+                    && browser.is_loading() == 0
+                    && let Some(host) = browser.host()
+                {
+                    send_history(self.pane.0, &host);
+                }
             }
         }
 
@@ -489,9 +621,19 @@ wrap_resource_request_handler! {
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
             let pdf = request.zip(response).and_then(|(request, response)| {
+                let header = CefString::from(
+                    &request.header_by_name(Some(&CefString::from("User-Agent"))),
+                )
+                .to_string();
+                let ua = if header.trim().is_empty() {
+                    user_agent()
+                } else {
+                    header
+                };
                 agent::PdfResponse::new(
                     &CefString::from(&request.url()).to_string(),
                     &CefString::from(&response.mime_type()).to_string(),
+                    ua,
                 )
             });
             *self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pdf;
@@ -509,11 +651,11 @@ wrap_request_handler! {
     impl RequestHandler {
         // Every navigation of every frame passes here before it starts: the
         // address bar's, a link's, a script's, and each redirect. An
-        // agent's page goes nowhere but the web. The person hears of a
-        // refusal only when a press or key of theirs led to it; the host
-        // says so for the address bar's, which CEF counts as no gesture. A
-        // page's own attempts, and redirects, are refused unannounced, so
-        // a page can't repeat them at the person.
+        // agent's page goes nowhere but web pages and local files. The
+        // person hears of a refusal only when a press or key of theirs led
+        // to it; the host says so for the address bar's, which CEF counts
+        // as no gesture. A page's own attempts, and redirects, are refused
+        // unannounced, so a page can't repeat them at the person.
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -522,6 +664,12 @@ wrap_request_handler! {
             user_gesture: ::std::os::raw::c_int,
             is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                let url = request
+                    .map(|request| CefString::from(&request.url()).to_string())
+                    .unwrap_or_default();
+                return i32::from(url != "about:blank");
+            }
             if !self.pane.1 {
                 return 0;
             }
@@ -539,16 +687,21 @@ wrap_request_handler! {
             // that names a page of the PDF.
             let pdf = parent.and_then(|(parent, parent_is_main)| {
                 let response = self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                agent::refused_pdf(&url, &parent, parent_is_main, response.as_ref())
-                    .map(|pdf| (parent.clone(), pdf.content_type.clone()))
+                agent::refused_pdf(&url, &parent, parent_is_main, response.as_ref()).map(|pdf| {
+                    (
+                        parent.clone(),
+                        pdf.content_type.clone(),
+                        pdf.user_agent.clone(),
+                    )
+                })
             });
-            if let Some((url, content_type)) = pdf {
+            if let Some((url, content_type, ua)) = pdf {
                 host::send(
                     Event::Pdf {
                         pane: self.pane.0,
                         url,
                         content_type,
-                        user_agent: user_agent(),
+                        user_agent: ua,
                     },
                     Vec::new(),
                 );
@@ -620,9 +773,12 @@ wrap_navigation_entry_visitor! {
     }
 }
 
-/// Sends the pane's session history. CEF visits the entries before
-/// `navigation_entries` returns.
+/// Sends the pane's session history, once its main frame has committed a
+/// document. CEF visits the entries before `navigation_entries` returns.
 fn send_history(pane: PaneId, browser: &BrowserHost) {
+    if !host::has_committed(pane) {
+        return;
+    }
     let entries = Entries::default();
     let mut visitor = EntriesBuilder::new(entries.clone());
     browser.navigation_entries(Some(&mut visitor), 0);
@@ -639,6 +795,7 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
                 pane,
                 entries,
                 current,
+                first: 0,
             },
             Vec::new(),
         );
@@ -676,6 +833,12 @@ wrap_dialog_handler! {
             _accept_descriptions: Option<&mut CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                if let Some(callback) = callback {
+                    callback.cancel();
+                }
+                return 1;
+            }
             // An agent opens no dialog on the person's desktop. One that
             // wants a page's file chooser intercepts it over DevTools, and
             // then this is never asked.
@@ -711,6 +874,9 @@ wrap_jsdialog_handler! {
             callback: Option<&mut JsdialogCallback>,
             _suppress_message: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                return 0;
+            }
             callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, false)).into()
         }
 
@@ -721,6 +887,12 @@ wrap_jsdialog_handler! {
             _is_reload: ::std::os::raw::c_int,
             callback: Option<&mut JsdialogCallback>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                if let Some(callback) = callback {
+                    callback.cont(1, None);
+                }
+                return 1;
+            }
             callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, true)).into()
         }
 
@@ -763,10 +935,16 @@ wrap_permission_handler! {
             _browser: Option<&mut Browser>,
             _prompt_id: u64,
             _requesting_origin: Option<&CefString>,
-            _requested_permissions: u32,
+            requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> ::std::os::raw::c_int {
-            if !host::driven(self.pane.0) {
+            // Chromium asks about its clipboard only when a page calls the
+            // clipboard's own methods around the frame's script, which
+            // would read Chromium's clipboard rather than the system's,
+            // and an allowance here would stay in the profile. The script's
+            // reads are asked about in the UI instead.
+            let clipboard = requested_permissions & PermissionRequestTypes::CLIPBOARD.get_raw() != 0;
+            if !host::driven(self.pane.0) && !clipboard {
                 return 0;
             }
             if let Some(callback) = callback {
@@ -804,6 +982,117 @@ wrap_context_menu_handler! {
     }
 }
 
+/// The downloads under way in agents' panes, by pane and the download's id
+/// there, with the paths they were given, which no other download may take
+/// before its file exists.
+static SAVING: Mutex<Vec<(PaneId, u32, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Downloads one agent's pane may have under way at once; a page starting
+/// more has them cancelled, and other panes' downloads go on.
+const SAVING_AT_ONCE: usize = 16;
+
+/// Forgets what `pane` was saving once it closes, when Chromium stops
+/// reporting on its downloads.
+fn stop_saving(pane: PaneId) {
+    SAVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(saving, ..)| *saving != pane);
+}
+
+/// The folder an agent's pages save downloads in: [`agent::DOWNLOADS_FOLDER`]
+/// in the person's Downloads folder.
+fn downloads_folder() -> Option<PathBuf> {
+    let user = directories::UserDirs::new()?;
+    let downloads = user
+        .download_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| user.home_dir().join("Downloads"));
+    Some(downloads.join(agent::DOWNLOADS_FOLDER))
+}
+
+wrap_download_handler! {
+    struct DownloadBuilder {
+        pane: Pane,
+    }
+
+    // A person's download waits for the UI to say where it goes: see
+    // `crate::downloads`. An agent's is saved where it and the person find
+    // it, unless it chose a folder through DevTools, whose setting Chromium
+    // applies instead of this handler.
+    impl DownloadHandler {
+        // The binding's default refuses every download.
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(callback), Some(item)) = (callback, download_item) else { return 0 };
+            let suggested = text(suggested_name).unwrap_or_default();
+            if !self.pane.1 {
+                return crate::downloads::before(self.pane.0, item, suggested, callback.clone()).into();
+            }
+            let Some(folder) = downloads_folder() else { return 0 };
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                eprintln!("cagents-browser: could not make {}: {error}", folder.display());
+                return 0;
+            }
+            let id = item.id();
+            let mut saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if saving.iter().filter(|(pane, ..)| *pane == self.pane.0).count() >= SAVING_AT_ONCE {
+                // Handled, and the callback dropped unrun: cancelled.
+                eprintln!("cagents-browser: cancelled a download beyond {SAVING_AT_ONCE} at once in an agent's pane");
+                return 1;
+            }
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let path = agent::download_path(&folder, &suggested, &format!("{id}-{since}"), |path| {
+                path.symlink_metadata().is_ok() || saving.iter().any(|(.., taken)| taken == path)
+            });
+            saving.push((self.pane.0, id, path.clone()));
+            drop(saving);
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            if !self.pane.1 {
+                crate::downloads::updated(self.pane.0, item, callback.map(|callback| callback.clone()));
+                return;
+            }
+            if item.is_in_progress() == 1 {
+                return;
+            }
+            // Done, cancelled or interrupted: its name is the file's now, or
+            // free again.
+            let id = item.id();
+            SAVING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&(pane, saving, _)| (pane, saving) != (self.pane.0, id));
+        }
+    }
+}
+
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -829,6 +1118,7 @@ wrap_client! {
         jsdialog: JsdialogHandler,
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
+        download: DownloadHandler,
     }
 
     impl Client {
@@ -842,10 +1132,11 @@ wrap_client! {
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> { Some(self.jsdialog.clone()) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.context_menu.clone()) }
+        fn download_handler(&self) -> Option<DownloadHandler> { Some(self.download.clone()) }
 
         fn on_process_message_received(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
@@ -865,6 +1156,20 @@ wrap_client! {
                     host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
                 }
                 render::PASTED_MESSAGE => host::pasted(pane),
+                // Only the main frame runs the scroll script, and a page
+                // being left, whose renderer may still speak, is no longer
+                // the browser's main frame.
+                render::SCROLL_MESSAGE
+                    if frame.is_main() == 1
+                        && browser
+                            .as_ref()
+                            .and_then(|browser| browser.main_frame())
+                            .is_some_and(|main| CefString::from(&main.identifier()).to_string() == CefString::from(&frame.identifier()).to_string())
+                        && arguments.get_type(0) == ValueType::DOUBLE
+                        && arguments.get_type(1) == ValueType::DOUBLE =>
+                {
+                    host::scrolled(pane, wire::Scroll { x: arguments.double(0), y: arguments.double(1) });
+                }
                 render::GUARDED_MESSAGE => {
                     host::guarded(pane, CefString::from(&frame.identifier()).to_string(), arguments.bool(0) == 1);
                 }
@@ -875,6 +1180,9 @@ wrap_client! {
                     let frame_id = CefString::from(&frame.identifier()).to_string();
                     host::paste_requested(pane, frame_id, arguments.int(0));
                 }
+                render::READ_MESSAGE if arguments.get_type(0) == ValueType::INT => {
+                    host::read_requested(pane, frame, arguments.int(0));
+                }
                 _ => return 0,
             }
             1
@@ -883,7 +1191,7 @@ wrap_client! {
 }
 
 /// The client for a pane; `agent` when it runs in an agent's profile, whose
-/// navigation is limited to the web.
+/// navigation is limited to web pages and local files.
 pub fn client(pane: PaneId, agent: bool) -> Client {
     let pane = Pane(pane, agent);
     ClientBuilder::new(
@@ -898,5 +1206,117 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         JsdialogBuilder::new(pane),
         PermissionBuilder::new(pane),
         ContextMenuBuilder::new(pane),
+        DownloadBuilder::new(pane),
+    )
+}
+
+/// The size of the page that checks GPU frames, in pixels.
+pub const CHECK_SIZE: i32 = 64;
+
+wrap_render_handler! {
+    struct CheckRenderBuilder {}
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                *rect = Rect { x: 0, y: 0, width: CHECK_SIZE, height: CHECK_SIZE };
+            }
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let Some(screen_info) = screen_info else { return 0 };
+            screen_info.device_scale_factor = 1.0;
+            screen_info.rect = Rect { x: 0, y: 0, width: CHECK_SIZE, height: CHECK_SIZE };
+            screen_info.available_rect = screen_info.rect.clone();
+            1
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            _buffer: *const u8,
+            _width: ::std::os::raw::c_int,
+            _height: ::std::os::raw::c_int,
+        ) {
+            if type_ == PaintElementType::VIEW {
+                host::check_drew_in_memory();
+            }
+        }
+
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            if let Some(info) = info.filter(|_| type_ == PaintElementType::VIEW) {
+                host::check_drew(info);
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct CheckLifeSpanBuilder {}
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                host::check_created(browser.clone());
+            }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            host::check_closed();
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct CheckLoadBuilder {}
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if is_loading == 0 {
+                host::check_loaded();
+            }
+        }
+    }
+}
+
+wrap_client! {
+    struct CheckClientBuilder {
+        render: RenderHandler,
+        life_span: LifeSpanHandler,
+        load: LoadHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> { Some(self.render.clone()) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(self.life_span.clone()) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
+    }
+}
+
+/// The client of the browser that checks, before any pane opens, whether
+/// Chromium draws GPU frames here: see [`host::check_frames_here`].
+pub fn check_client() -> Client {
+    CheckClientBuilder::new(
+        CheckRenderBuilder::new(),
+        CheckLifeSpanBuilder::new(),
+        CheckLoadBuilder::new(),
     )
 }

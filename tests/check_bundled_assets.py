@@ -1,17 +1,17 @@
 """Contracts for scripts/check-bundled-assets."""
 
 import hashlib
-import importlib.machinery
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check-bundled-assets"
-loader = importlib.machinery.SourceFileLoader("check_bundled_assets", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-checker = importlib.util.module_from_spec(spec)
-loader.exec_module(checker)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+SCRIPT = ROOT / "scripts" / "check-bundled-assets"
+checker = script_loader.load_script("check_bundled_assets", SCRIPT)
 
 SKILL = "assets/skills/cagents/SKILL.md"
 

@@ -11,7 +11,7 @@ use cagents_window_store as persistence;
 pub use cagents_window_store::session;
 
 pub mod app;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub mod browser;
 mod browser_cache;
 #[cfg(target_os = "linux")]
@@ -25,13 +25,14 @@ pub mod termination;
 #[cfg(feature = "latency-harness")]
 pub use cagents_ui_kit::latency_fixture;
 pub use cagents_ui_kit::{
-    automation_ui, candidates_ui, capability, code_fence, command_ui, context_tree, device_folders,
-    dialog_ui, dictation, diff_view, document_render, editor, editor_search, external_editor,
-    file_drop, file_icon, file_manager, inspector, interaction, lifecycle, lsp, operation_recovery,
-    pdf_viewer, permission_review_ui, pull_request_observations, pull_request_review, question,
-    reorder, repository_widget, settings_widgets, shortcut_hints, sidebar, startup_window,
-    tab_history, tab_strip, text_selection, ui_controls, ui_memory, window_system, work_ui,
-    workspace, workspace_widget, worktrees_ui,
+    agents_ui, automation_ui, candidates_ui, capability, code_fence, command_ui, context_tree,
+    design, device_folders, dialog_ui, dictation, diff_view, document_render, editor,
+    editor_search, external_editor, file_drop, file_icon, file_manager, input_trace, inspector,
+    interaction, lifecycle, lsp, operation_recovery, pdf_viewer, prompt_answering_ui,
+    pull_request_observations, pull_request_review, question, reorder, repository_widget,
+    section_reorder, separator, settings_widgets, shortcut_hints, sidebar, splitter,
+    startup_window, tab_history, tab_strip, text_selection, theme, ui_controls, ui_memory,
+    ui_trace, window_system, work_ui, workspace, workspace_widget, worktrees_ui,
 };
 pub(crate) use cagents_ui_kit::{
     desktop_cursor_blink, editor_assistance, editor_history, fingerprint, revision,

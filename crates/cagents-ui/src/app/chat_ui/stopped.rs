@@ -212,6 +212,16 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
+        if let Some(reason) = &snapshot.read_only_reason
+            && self.connected()
+        {
+            return Stopped {
+                guidance: reason.clone(),
+                primary: None,
+                secondary: None,
+                primary_labels: &[],
+            };
+        }
         if self.resumes_in_place() {
             // The provider's own report, if it left one, already stands above
             // this line; this says what is kept and what resuming does.
@@ -424,7 +434,17 @@ impl Runtime {
             ));
         }
         if self.can_send_after_idle_resume() {
-            return self.draft_images_refusal();
+            return None;
+        }
+        if self.snapshot.read_only_reason.is_some()
+            && self.connected()
+            && !self.has_connected_saved_history(&self.snapshot)
+        {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                "This conversation is read-only here, so it can't take messages. Your message is kept."
+                    .into(),
+            ));
         }
         let stopped = self.disconnected || self.provider_stopped();
         if stopped || self.capacity_refused() {
@@ -443,16 +463,14 @@ impl Runtime {
                     .into(),
             ));
         }
-        self.provider_coming_up()
-            .then(|| {
-                (
-                    SendRefusal::Starting,
-                    format!(
-                        "{provider} is still starting. Try sending in a moment; your message is kept."
-                    ),
-                )
-            })
-            .or_else(|| self.draft_images_refusal())
+        self.provider_coming_up().then(|| {
+            (
+                SendRefusal::Starting,
+                format!(
+                    "{provider} is still starting. Try sending in a moment; your message is kept."
+                ),
+            )
+        })
     }
 
     /// The step the pane above shows as the way back to a provider that
@@ -576,5 +594,94 @@ impl Runtime {
             );
         }
         widget::column::with_children(rows).spacing(space::S).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Provider;
+    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider};
+    use crate::chat::Snapshot;
+
+    fn attach_owned_codex_listener(runtime: &mut Runtime, root: &std::path::Path) {
+        runtime.session.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        let thread = runtime.session.launch.session_id.take();
+        let proof = runtime
+            .session
+            .proof
+            .clone()
+            .expect("fixture session proof");
+        assert!(runtime.session.claim_owned_codex_listener(root, &proof));
+        runtime.session.launch.session_id = thread;
+        assert!(runtime.session.owns_codex_listener());
+    }
+
+    #[test]
+    fn finished_codex_automation_run_shows_read_only_reason_without_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-auto-run"));
+        {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                unreachable!()
+            };
+            attach_owned_codex_listener(runtime, dir.path());
+            let snapshot = Snapshot {
+                session_id: runtime.session.launch.session_id.clone(),
+                exited: true,
+                read_only_reason: Some("This automation run has finished.".into()),
+                ..Default::default()
+            };
+            runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+                runtime.session.clone(),
+                snapshot.clone(),
+            )));
+            runtime.snapshot = Arc::new(snapshot);
+        }
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.session.owns_codex_listener());
+        assert!(!runtime.has_connected_saved_history(&runtime.snapshot));
+
+        let stopped = runtime.stopped(false, false);
+        assert_eq!(stopped.guidance, "This automation run has finished.");
+        assert!(!stopped.guidance.contains("lost its link"));
+        assert_eq!(stopped.primary, None);
+        assert_eq!(stopped.secondary, None);
+        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
+        let refusal = runtime.send_refusal(false).expect("read-only refusal");
+        assert!(refusal.1.contains("read-only"), "{}", refusal.1);
+    }
+
+    #[test]
+    fn exited_live_codex_listener_without_read_only_reason_still_offers_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-live"));
+        {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                unreachable!()
+            };
+            attach_owned_codex_listener(runtime, dir.path());
+            let snapshot = Snapshot {
+                session_id: runtime.session.launch.session_id.clone(),
+                exited: true,
+                read_only_reason: None,
+                ..Default::default()
+            };
+            runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+                runtime.session.clone(),
+                snapshot.clone(),
+            )));
+            runtime.snapshot = Arc::new(snapshot);
+        }
+        let runtime = chat_runtime(&app, card);
+        let stopped = runtime.stopped(false, false);
+        assert!(
+            stopped.guidance.contains("lost its link"),
+            "{}",
+            stopped.guidance
+        );
+        assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
     }
 }

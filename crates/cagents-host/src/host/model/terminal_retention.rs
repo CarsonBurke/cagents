@@ -226,6 +226,7 @@ mod tests {
             id: CardId::new(),
             title: "saved terminal".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             scope: Some("/saved".into()),
@@ -583,12 +584,14 @@ mod tests {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
                 precheck: None,
             },
             100,
@@ -732,11 +735,17 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            // History22 appends one nullable column; preserve every original
-            // firing payload in this published19 comparison.
+            // History22 appends the previous firing and schema 55 whether the
+            // run opened its pane; preserve every original firing payload in
+            // this published19 comparison.
             for row in after.get_mut("automation_firings").unwrap() {
-                assert_eq!(row.len(), 9);
+                assert_eq!(row.len(), 10);
+                assert_eq!(row.pop(), Some(rusqlite::types::Value::Null));
                 row.pop().unwrap();
+            }
+            // Schema 56 shows every agent of an older store in the workspace.
+            for agent in after.get_mut("agents").unwrap() {
+                assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
             }
             assert!(after.remove("terminal_retention_pins").unwrap().is_empty());
             let operations = after.remove("view_operations").unwrap();
@@ -800,7 +809,9 @@ mod tests {
             // schema 39 agent browser panes and schema 42 local draft
             // provenance. Schemas 44 and 46 add saved commands, and schema 47
             // prepared-resume receipts. Schema 49 adds project-close
-            // sequence stamps. These start empty for this fixture.
+            // sequence stamps, schema 55 automation run panes and schema 56
+            // conversations taken over from automations. These start empty
+            // for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -821,6 +832,14 @@ mod tests {
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",
+                "automation_auto_panes",
+                "automation_detached_agents",
+                "device_peer_lineages",
+                "device_lineages",
+                "automation_prompt_decisions",
+                "automation_prompt_settled",
+                "automation_prompt_opt_outs",
+                "automation_builtins_added",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
@@ -828,15 +847,34 @@ mod tests {
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }
+            // Schema 60 adds the built-in an automation is and the input an
+            // event gave a firing; none of these has either.
+            for (table, columns) in [("automations", 1), ("automation_firings", 1)] {
+                for row in after.get_mut(table).unwrap() {
+                    for _ in 0..columns {
+                        assert_eq!(row.pop(), Some(rusqlite::types::Value::Null));
+                    }
+                }
+            }
             // Schema 30 adds each channel's checkout, which a channel made
             // before it lacks: it works in the main checkout. Schema 51 marks
-            // a channel internal, which none of these is.
+            // a channel internal, which none of these is. Schema 59 adds the
+            // name an agent gave it, which none has.
             for channel in after.get_mut("channels").unwrap() {
+                assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
             }
-            // Schema 43 adds a nullable courier claim to each message.
+            // Schema 61 takes the folder's own name from the channel opening
+            // it made, which its conversation names instead.
+            for channel in before.get_mut("channels").unwrap() {
+                channel[2] = rusqlite::types::Value::Text(String::new());
+            }
+            // Schema 43 adds a nullable courier claim to each message, and
+            // schema 58 the computers a relayed or carried one came from.
             for message in after.get_mut("messages").unwrap() {
+                assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
+                assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
             }
             assert_eq!(

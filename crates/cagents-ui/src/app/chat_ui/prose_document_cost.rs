@@ -3,12 +3,10 @@
 //! allocator's accounting is process-wide.
 use super::*;
 use markdown::Content;
-#[cfg(not(feature = "integrated-browser"))]
 use markdown::{Item, Text, census};
 use prose_document::Data;
 use std::time::Instant;
 
-#[cfg(not(feature = "integrated-browser"))]
 #[test]
 #[ignore = "fw16 parser/publication live-heap census; run alone"]
 fn parsed_prose_heap_cost() {

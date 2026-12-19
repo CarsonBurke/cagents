@@ -11,13 +11,21 @@ about 1.2 GB of debug information) and lays it out in a versioned directory:
 so every checkout and build slot on a host shares one verified copy. The
 vendored cef-dll-sys build script runs `ensure` and links libcef there, and
 the development runner runs it before it starts a CEF browser, whose host
-executable loads libcef from that directory.
+executable loads libcef from that directory. The release packager copies the
+runtime from it into the browser/ directory of the packages it builds.
 
-Usage: scripts/cef-dist [ensure|path|pin]
+The distribution holds only regular files and directories: a symlink would
+become something else in a package, and the installer refuses links. Its
+marker, archive.json, records every file's size and SHA-256, so a copy that
+lost or changed a file is prepared again rather than linked or packaged.
+
+Usage: scripts/cef-dist [ensure|path|verify|pin]
 
   ensure  Prepare the distribution unless the pinned one is there, then
           print its directory (default)
   path    Print the distribution's directory, prepared or not
+  verify  Check every file of the prepared distribution against the SHA-256
+          its marker recorded, then print its directory
   pin     Download the pinned archive and print its SHA-256, for a bump
 
 Environment:
@@ -88,6 +96,33 @@ def download(name, into):
     return path, digest.hexdigest()
 
 
+def inventory(root):
+    """Every regular file under `root`, by its path relative to it, with its
+    size and SHA-256. Refuses anything that is not a regular file or a
+    directory."""
+    files = {}
+    for directory, directories, names in os.walk(root):
+        for name in sorted(directories + names):
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                fail(f"the CEF distribution has a symlink, {relative}; packages carry only files")
+            if name in directories:
+                continue
+            if not path.is_file():
+                fail(f"the CEF distribution has {relative}, which is not a regular file")
+            files[relative] = {"size": path.stat().st_size, "sha256": file_sha256(path)}
+    return files
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def strip(path):
     """Strips debug information from every shared library in place."""
     tool = shutil.which("strip")
@@ -121,9 +156,15 @@ def prepare(destination):
         for kept in KEPT:
             (extracted / kept).rename(flat / kept)
         strip(flat)
+        files = inventory(flat)
         # Written last: only a complete directory has this marker.
         (flat / "archive.json").write_text(
-            json.dumps({"type": "minimal", "name": name, "sha256": actual}) + "\n"
+            json.dumps(
+                {"type": "minimal", "name": name, "sha256": actual, "files": files},
+                indent=1,
+                sort_keys=True,
+            )
+            + "\n"
         )
         if destination.exists():
             # A partial or superseded copy; the scratch directory removes it.
@@ -131,14 +172,53 @@ def prepare(destination):
         flat.rename(destination)
 
 
-def prepared(destination):
-    """Whether the directory holds the pinned archive, completely prepared."""
+def marker(destination):
+    """The marker of a completely prepared copy of the pinned archive, or
+    None. A marker from before files were recorded doesn't count."""
     _, cef_platform = target()
     try:
         marker = json.loads((destination / "archive.json").read_text())
     except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or marker.get("sha256") != SHA256.get(cef_platform):
+        return None
+    if not isinstance(marker.get("files"), dict):
+        return None
+    return marker
+
+
+def prepared(destination):
+    """Whether the directory holds the pinned archive, completely prepared,
+    with every file it had then still there at the size it had. A cleaner
+    of old temporary files can take some of them and leave the rest."""
+    recorded = marker(destination)
+    if recorded is None:
         return False
-    return isinstance(marker, dict) and marker.get("sha256") == SHA256.get(cef_platform)
+    for relative, entry in recorded["files"].items():
+        path = destination / relative
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]:
+                return False
+        except (OSError, TypeError, KeyError):
+            return False
+    return True
+
+
+def verify(destination):
+    """Fails unless every file of the prepared distribution has the SHA-256
+    its marker recorded, and nothing else, but the marker, is there."""
+    recorded = marker(destination) if prepared(destination) else None
+    if recorded is None:
+        fail(f"{destination} is not a prepared CEF distribution; run `scripts/cef-dist ensure`")
+    actual = inventory(destination)
+    del actual["archive.json"]
+    if actual != recorded["files"]:
+        changed = sorted(
+            path
+            for path in {*actual, *recorded["files"]}
+            if actual.get(path) != recorded["files"].get(path)
+        )
+        fail(f"{destination} differs from what was prepared: {', '.join(changed[:5])}")
 
 
 def ensure(root):
@@ -164,6 +244,10 @@ def main(arguments):
         print(ensure(root))
     elif command == "path":
         print(directory(root))
+    elif command == "verify":
+        destination = directory(root)
+        verify(destination)
+        print(destination)
     elif command == "pin":
         _, cef_platform = target()
         with tempfile.TemporaryDirectory(prefix="cagents-cef-pin-", dir="/var/tmp") as scratch:

@@ -63,7 +63,8 @@ impl Device {
             ..Default::default()
         };
         self.app
-            .repository_generations
+            .repository_load
+            .generations
             .insert(self.project_id, generation);
         drop(self.app.device_project_loaded(
             self.project_id,
@@ -133,6 +134,7 @@ fn a_device_checkout_shows_its_pull_request_through_reloads() {
     assert_eq!(
         device
             .app
+            .repository_load
             .github_availability
             .get(&device.project_id)
             .and_then(GitHubAvailability::repository_key),
@@ -186,6 +188,7 @@ fn an_older_device_says_to_update_it() {
     assert!(
         !device
             .app
+            .repository_load
             .github_availability
             .contains_key(&device.project_id)
     );
@@ -257,7 +260,7 @@ fn a_checkout_without_a_pull_request_opens_the_create_dialog() {
                 worktree_id: Some(worktree_id),
             }),
     );
-    let dialog = device.app.pull_request_dialog.as_ref().expect("dialog");
+    let dialog = device.app.dialogs.pull_request.as_ref().expect("dialog");
     assert_eq!(dialog.repository, key());
     assert_eq!(dialog.worktree.as_deref(), Some(device.linked.as_path()));
     assert_eq!(dialog.head, "feat/reporting");
@@ -368,6 +371,7 @@ fn a_device_read_of_a_closed_project_is_dropped() {
     assert!(
         !device
             .app
+            .repository_load
             .github_availability
             .contains_key(&device.project_id)
     );
@@ -518,7 +522,7 @@ async fn a_device_checkout_with_a_pull_request_opens_it() {
         });
     run(task).await;
     assert_eq!(*opened.lock().unwrap(), vec![url]);
-    assert!(device.app.pull_request_dialog.is_none());
+    assert!(device.app.dialogs.pull_request.is_none());
 }
 
 /// A device project's repository opens on GitHub at the repository the
@@ -577,11 +581,11 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
             .app
             .update(Message::PullRequestBaseChanged("main".into())),
     );
-    let submitted = device.app.pull_request_dialog.clone().expect("dialog");
-    let generation = device.app.pull_request_dialog_generation;
+    let submitted = device.app.dialogs.pull_request.clone().expect("dialog");
+    let generation = device.app.dialogs.pull_request_generation;
 
     drop(device.app.submit_pull_request(true));
-    assert!(device.app.pull_request_dialog.is_none());
+    assert!(device.app.dialogs.pull_request.is_none());
     match device.app.device_github.created.take() {
         Some(RepositoryRequest::CreatePullRequest {
             worktree,
@@ -605,17 +609,17 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     }
 
     drop(device.app.update(Message::PullRequestCreated {
-        dialog: submitted,
+        dialog: Box::new(submitted),
         generation,
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));
-    let restored = device.app.pull_request_dialog.as_ref().expect("restored");
+    let restored = device.app.dialogs.pull_request.as_ref().expect("restored");
     assert_eq!(restored.retry_confirmation, Some(false));
     assert!(device.said(&["outcome is unknown", "lab didn't answer"]));
 
     drop(device.app.submit_pull_request(true));
     assert!(device.app.device_github.created.is_none(), "not confirmed");
-    assert!(device.app.pull_request_dialog.is_some());
+    assert!(device.app.dialogs.pull_request.is_some());
 
     drop(device.app.update(Message::PullRequestRetryConfirmed(true)));
     drop(device.app.submit_pull_request(true));
@@ -637,14 +641,14 @@ fn a_device_pull_request_of_a_closed_project_keeps_the_dialog() {
                 worktree_id: Some(device.worktree_id(&device.main.clone())),
             }),
     );
-    let dialog = device.app.pull_request_dialog.as_mut().expect("dialog");
+    let dialog = device.app.dialogs.pull_request.as_mut().expect("dialog");
     dialog.worktree = None;
     dialog.title = "Add reporting".into();
     dialog.base = "trunk".into();
     device.app.sidebar_model.projects.clear();
 
     drop(device.app.submit_pull_request(true));
-    assert!(device.app.pull_request_dialog.is_some());
+    assert!(device.app.dialogs.pull_request.is_some());
     assert!(device.app.device_github.created.is_none());
     assert!(device.said(&[PROJECT_CLOSED]));
 }

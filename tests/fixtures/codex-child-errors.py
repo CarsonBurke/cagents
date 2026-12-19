@@ -6,7 +6,8 @@ and a private XDG_RUNTIME_DIR. Launch through the ordinary native development
 runner with this script as the isolated Codex executable. Default prompts emit
 false/null/missing-retry child diagnostics before an authentic failed turn;
 `failed-turn`, `retry`, `retry-failed`, `disconnect` and `closed-after-finish`
-select the neighboring cases. `delete-with-pending-approval` removes a child
+select the neighboring cases. `pending-approval` leaves a child waiting on
+its command approval. `delete-with-pending-approval` removes a child
 while its approval is pending. `delete-with-late-approval` also delivers an
 approval for that child after deletion. `request-limit` leaves more parent
 approvals pending than the adapter's 128-request table holds. `large` adds a multi-page UTF-8 original; `unavailable`
@@ -84,7 +85,17 @@ class Scenario:
                 turnId=parent_turn, itemId=f"limit-approval-{index}",
                 command=f"echo pending {index}", availableDecisions=["accept", "decline"])}
                 for index in range(130)]
-        if "delete-with-pending-approval" in text or "delete-with-late-approval" in text:
+        if "pending-approval" in text and "delete-with" not in text:
+            # Quinn asks to run a command and waits on the person, as Codex
+            # marks a thread whose approval is pending; its turn stays open
+            # until the approval is answered, while the parent and Nora finish.
+            frames.append(notify("thread/status/changed", self.child, status={
+                "type": "active", "activeFlags": ["waitingOnApproval"]}))
+            frames.append({"id": 73, **notify(
+                "item/commandExecution/requestApproval", self.child,
+                turnId=self.turns[self.child], itemId="child-approval",
+                command="cargo test --workspace", availableDecisions=["accept", "decline"])})
+        elif "delete-with-pending-approval" in text or "delete-with-late-approval" in text:
             approval = notify("item/commandExecution/requestApproval", self.child,
                               turnId=self.turns[self.child], itemId="child-approval",
                               command="echo child work", availableDecisions=["accept", "decline"])
@@ -138,7 +149,7 @@ class Scenario:
             result = {"thread": self.metadata(params["threadId"])}
         elif method == "model/list":
             result = {"data": [{"id": "fixture-mini", "model": "fixture-mini",
-                       "displayName": "Offline fixture"}], "nextCursor": None}
+                       "displayName": "Fixture Codex"}], "nextCursor": None}
         elif method == "thread/list":
             result = {"data": [self.metadata(t) for t in (self.child, self.sibling)], "nextCursor": None}
         elif method == "thread/turns/list":

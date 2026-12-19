@@ -230,7 +230,8 @@ while True:
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(first_notifications.handle());
+    host.services()
+        .set_notifications(Some(first_notifications.handle()));
     let session = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -246,10 +247,10 @@ while True:
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let actor = host.lock().unwrap().chats[&id].handle.clone();
+    let actor = host.lock().unwrap().chats[&id].handle();
     let identity = actor.actor_identity().unwrap();
     let registry = super::super::agent_execution::registry(&host).unwrap();
-    let issued = host.lock().unwrap().chats[&id].session.clone();
+    let issued = host.lock().unwrap().chats[&id].session();
     registry
         .lock()
         .unwrap()
@@ -304,7 +305,7 @@ while True:
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.session = paired;
+        record.set_session_for_test(paired);
         record.paired_terminal = Some(console.clone());
     }
     let agent_source = registry
@@ -324,6 +325,7 @@ while True:
         id: CardId::from_uuid(accepted.agent.id.as_uuid()),
         title: "Working console".into(),
         user_title: Some("Keep this title".into()),
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.4,
         kind: CardKind::Terminal(descriptor.session.clone()),
@@ -424,7 +426,8 @@ while True:
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     };
     let (mut successor, mut notifications) = make_host(current.clone());
@@ -570,7 +573,7 @@ while True:
                     && source.continuity.live_proof().as_ref() == Some(&first)
             })
     );
-    let new_actor = state.chats[&id].handle.clone();
+    let new_actor = state.chats[&id].handle();
     assert_eq!(new_actor.actor_identity(), Some(identity.clone()));
     if rollback {
         let live = super::super::update_recovery::live_chat_descriptors(&state);

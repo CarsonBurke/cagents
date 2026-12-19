@@ -257,7 +257,7 @@ fn a_reopened_codex_thread_nothing_serves_starts_on_its_own_listener() {
         layout,
         crate::host::chat::CodexListenerRoots::at(std::env::temp_dir())
     );
-    host.lock().unwrap().codex_listeners = layout;
+    host.set_codex_listeners(layout);
     let requested = reopened(&root);
     let socket = runtime
         .path()
@@ -406,7 +406,7 @@ exec /bin/sleep 60
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::in_runtime_directory(runtime.path());
+    host.set_codex_listeners(CodexListenerRoots::in_runtime_directory(runtime.path()));
     let mut saved = reopened(root);
     let mut old_proof = host.lock().unwrap().proof().clone();
     if boot {
@@ -435,6 +435,7 @@ exec /bin/sleep 60
                 id: CardId::new(),
                 title: "Paired Codex".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: CardKind::Chat(saved.clone()),
@@ -537,7 +538,7 @@ exec /bin/sleep 60
                 message_previews: true,
                 ..Default::default()
             }));
-            host.lock().unwrap().notifications = Some(notices.clone());
+            host.services().set_notifications(Some(notices.clone()));
             {
                 let _budget =
                     chat::runtime::scope_provider_startup_budget_for_test(Duration::from_secs(4));
@@ -872,7 +873,7 @@ fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
     std::os::unix::fs::symlink(&stale, &published).unwrap();
     let entry = std::fs::symlink_metadata(&published).unwrap();
     let target = std::fs::metadata(&published).unwrap();
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::at(runtime.path().into());
+    host.set_codex_listeners(CodexListenerRoots::at(runtime.path().into()));
     host.lock().unwrap().register_client(1);
     let mut requested = reopened(&root);
     requested
@@ -1404,7 +1405,7 @@ fn a_reopened_codex_thread_served_on_another_private_listener_is_refused() {
     let requested = reopened(&root);
     // A stopped entry allocated for this pane must remain available to the
     // execution proof until every writer check has passed.
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::at(private.path().into());
+    host.set_codex_listeners(CodexListenerRoots::at(private.path().into()));
     let allocation = private
         .path()
         .join(format!("cagents-codex-{}", requested.id));
@@ -1569,7 +1570,7 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
     let _lease = daemon_lease(&host);
     let (proof, listeners) = {
         let state = host.lock().unwrap();
-        (state.proof().clone(), state.codex_listeners.clone())
+        (state.proof().clone(), state.codex_listeners.get())
     };
     let mut source = reopened(root);
     source.launch.session_id = None;

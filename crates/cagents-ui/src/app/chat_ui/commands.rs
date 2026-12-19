@@ -640,16 +640,16 @@ impl Commands {
         self.iter().any(|pending| !pending.followups.is_empty())
     }
 
-    /// Whether a command about this conversation's permissions is still on
-    /// its way, which the permissions panel says it is waiting on.
+    /// Whether a change the person made to this conversation's permissions
+    /// is still on its way, which the permissions panel says it is waiting
+    /// on. Reading the settings again is the app's own doing, not theirs.
     pub(super) fn awaiting_permissions(&self) -> bool {
         self.iter().any(|pending| {
             matches!(pending.choice, Some(Choice::PermissionMode(_)))
                 || matches!(
                     pending.repeat,
                     Some(
-                        Command::RefreshPermissions
-                            | Command::UpdatePermissionSettings { .. }
+                        Command::UpdatePermissionSettings { .. }
                             | Command::DismissPermissionDenial { .. }
                     )
                 )
@@ -963,6 +963,10 @@ impl Commands {
     /// order they were sent.
     pub(super) fn unconfirmed(&self) -> &[Unconfirmed] {
         &self.unconfirmed
+    }
+
+    pub(super) fn unconfirmed_mut(&mut self) -> &mut [Unconfirmed] {
+        &mut self.unconfirmed
     }
 
     /// The unconfirmed message sent under `key`.

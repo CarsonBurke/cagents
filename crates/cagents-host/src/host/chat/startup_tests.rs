@@ -193,7 +193,7 @@ fn managed_pane_retries_the_original_cleanup_before_replacing_its_provider() {
     assert_eq!(failure.attempts.load(Ordering::Relaxed), 3);
     let state = host.lock().unwrap();
     assert!(state.native_actor_startups.is_empty());
-    let replacement = state.chats[&source.id].handle.clone();
+    let replacement = state.chats[&source.id].handle();
     assert_ne!(original.provider_process(), replacement.provider_process());
     drop(state);
     replacement.close().unwrap();
@@ -254,7 +254,7 @@ fn daemon_upgrade_keeps_the_unpublished_startup_cleanup_owner() {
     let error = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
     assert_eq!(error.message, LOCAL_STARTUP_CLEANUP_MESSAGE);
     let state = host.lock().unwrap();
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
     assert!(state.native_actor_startups.contains_key(&source.id));
     drop(state);
     assert!(

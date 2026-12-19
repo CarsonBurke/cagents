@@ -35,7 +35,7 @@ fn execute_with(
     called: Option<&str>,
 ) -> Result<CommandOutput, AppError> {
     client
-        .authenticate(Authority::from_environment())
+        .authenticate(effective_authority())
         .map_err(protocol_error)?;
     let Reply::Accounts(snapshot) = client
         .device_operation(Operation::AccountsRead)

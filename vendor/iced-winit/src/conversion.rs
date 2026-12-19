@@ -336,24 +336,11 @@ pub fn window_event(
             Some(position),
             scale_factor,
         ))),
-        WindowEvent::MouseWheel { delta, .. } => match delta {
-            winit::event::MouseScrollDelta::LineDelta(delta_x, delta_y) => {
-                Some(Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Lines {
-                        x: delta_x,
-                        y: delta_y,
-                    },
-                }))
-            }
-            winit::event::MouseScrollDelta::PixelDelta(position) => {
-                Some(Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels {
-                        x: position.x as f32,
-                        y: position.y as f32,
-                    },
-                }))
-            }
-        },
+        WindowEvent::MouseWheel { delta, .. } => {
+            Some(Event::Mouse(mouse::Event::WheelScrolled {
+                delta: scroll_delta(delta, scale_factor),
+            }))
+        }
         // Ignore keyboard presses/releases during window focus/unfocus
         WindowEvent::KeyboardInput { is_synthetic, .. } if is_synthetic => None,
         WindowEvent::KeyboardInput { event, .. } => Some(Event::Keyboard({
@@ -1688,6 +1675,35 @@ pub(crate) fn a11y(
         u128::from(event.target_node.0) as u64
     );
     Event::A11y(id, event)
+}
+
+/// Converts a winit scroll delta to iced's.
+///
+/// winit's macOS, Wayland and web backends report a precise (trackpad) delta
+/// in physical pixels, scaled up from the platform's logical delta; its X11
+/// and Windows backends report only line deltas. iced's pixel deltas are
+/// logical, like every position it reports, so a pixel delta is divided by the
+/// same scale factor as the pointer position. Passing the physical value
+/// through scrolled content twice as far as the fingers moved on a 2x display,
+/// such as every Mac's built-in display. Line deltas are unitless and pass
+/// through unchanged.
+pub fn scroll_delta(
+    delta: winit::event::MouseScrollDelta,
+    scale_factor: f64,
+) -> mouse::ScrollDelta {
+    match delta {
+        winit::event::MouseScrollDelta::LineDelta(x, y) => {
+            mouse::ScrollDelta::Lines { x, y }
+        }
+        winit::event::MouseScrollDelta::PixelDelta(position) => {
+            let position = position.to_logical::<f32>(scale_factor);
+
+            mouse::ScrollDelta::Pixels {
+                x: position.x,
+                y: position.y,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -24,7 +24,9 @@
 # how long a stopped turn takes to end, and `acp/AGENT/long-steps` how many
 # rounds a `long` prompt's turn runs. `acp/AGENT/foreground-seconds` holds how
 # long a `foreground` prompt's command runs; `acp/AGENT/release-foreground`
-# ends it at once.
+# ends it at once. `acp/AGENT/status-hold-seconds` holds how long a `status`
+# prompt's reply waits mid-reply for a message, and
+# `acp/AGENT/status-chunk-seconds` how long it takes over each 12 characters.
 #
 # `acp/muse/initial-model` sets the model Muse reports when opening a session.
 # `acp/muse/spark-low-reasoning` adds Low as Spark's default, alongside XHigh.
@@ -60,6 +62,14 @@ fi
 if [ -z "${FAKE_ACP_FOREGROUND_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/foreground-seconds" ]; then
     FAKE_ACP_FOREGROUND_SECONDS=$(cat -- "$FAKE_ACP_STATE/foreground-seconds")
     export FAKE_ACP_FOREGROUND_SECONDS
+fi
+if [ -z "${FAKE_ACP_STATUS_HOLD_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/status-hold-seconds" ]; then
+    FAKE_ACP_STATUS_HOLD_SECONDS=$(cat -- "$FAKE_ACP_STATE/status-hold-seconds")
+    export FAKE_ACP_STATUS_HOLD_SECONDS
+fi
+if [ -z "${FAKE_ACP_STATUS_CHUNK_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/status-chunk-seconds" ]; then
+    FAKE_ACP_STATUS_CHUNK_SECONDS=$(cat -- "$FAKE_ACP_STATE/status-chunk-seconds")
+    export FAKE_ACP_STATUS_CHUNK_SECONDS
 fi
 if [ -z "${FAKE_ACP_LONG_STEPS:-}" ] && [ -s "$FAKE_ACP_STATE/long-steps" ]; then
     FAKE_ACP_LONG_STEPS=$(cat -- "$FAKE_ACP_STATE/long-steps")

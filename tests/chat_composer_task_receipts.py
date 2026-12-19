@@ -195,6 +195,7 @@ class TaskReceiptContracts(unittest.TestCase):
                 for saved, emitted in zip(history, live, strict=True):
                     self.assertEqual(saved.pop("sessionId"), SESSION)
                     self.assertEqual(saved.pop("parentUuid"), previous)
+                    self.assertEqual(saved.pop("cwd"), str(fixture.project.resolve()))
                     self.assertEqual(saved, emitted)
                     previous = saved["uuid"]
 

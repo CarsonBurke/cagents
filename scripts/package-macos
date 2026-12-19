@@ -21,6 +21,9 @@ SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 PROFILE=${CAGENTS_CARGO_PROFILE:-release}
 RELEASE_TARGET=aarch64-apple-darwin
 PREBUILT=
+STAGE_ONLY=
+SUBSET=
+OUTPUT_SET=0
 SMOKE=1
 DMG=0
 # Archive times are SOURCE_DATE_EPOCH in UTC, whatever this Mac's zone.
@@ -37,6 +40,7 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage: scripts/package-macos [--output DIR] [--prebuilt DIR] [--no-smoke] [--dmg]
+       scripts/package-macos --stage-only DIR --subset ui|core
 
 Builds cagents, cagentsd, cagents-ui and cagents-dictate for
 aarch64-apple-darwin with the release profile (CAGENTS_CARGO_PROFILE
@@ -54,6 +58,10 @@ checks the installed commands, LaunchAgent and bundle, and uninstalls it.
                   Each must report VERSION, and cagents-ui and
                   cagents-dictate must carry an embedded __info_plist.
   --no-smoke      Skip the private install check.
+  --stage-only DIR  Build only the subset selected by --subset into DIR and
+                    exit without signing, archiving or smoke-testing.
+  --subset ui|core  Select the binaries for --stage-only (`ui`: cagents-ui;
+                    `core`: cagents, cagentsd, cagents-dictate).
   --dmg           Also build the installable Apple Silicon disk image and
                   include both its versioned and stable names in the checksums.
 EOF
@@ -61,11 +69,13 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --output|--prebuilt)
-            [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a directory"
+        --output|--prebuilt|--stage-only|--subset)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value"
             case $1 in
-                --output) DIST_DIR=$2 ;;
+                --output) DIST_DIR=$2; OUTPUT_SET=1 ;;
                 --prebuilt) PREBUILT=$2 ;;
+                --stage-only) STAGE_ONLY=$2 ;;
+                --subset) SUBSET=$2 ;;
             esac
             shift 2
             ;;
@@ -75,6 +85,25 @@ while [ "$#" -gt 0 ]; do
         *) fail "unknown argument: $1 (see --help)" ;;
     esac
 done
+if [ -n "$STAGE_ONLY" ] || [ -n "$SUBSET" ]; then
+    [ -n "$STAGE_ONLY" ] && [ -n "$SUBSET" ] || fail '--stage-only and --subset must be used together'
+    [ -z "$PREBUILT" ] && [ "$DMG" -eq 0 ] && [ "$OUTPUT_SET" -eq 0 ] \
+        || fail '--stage-only cannot be combined with --prebuilt, --output or --dmg'
+    case $SUBSET in
+        ui|core) ;;
+        *) fail "unknown --subset: $SUBSET" ;;
+    esac
+    stage_arg=$STAGE_ONLY
+    while [ "$stage_arg" != / ]; do
+        case $stage_arg in
+            */) stage_arg=${stage_arg%/} ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$stage_arg" ] && [ ! -L "$stage_arg" ] && { [ ! -e "$stage_arg" ] || [ -d "$stage_arg" ]; } \
+        || fail "invalid --stage-only directory: $STAGE_ONLY"
+    STAGE_ONLY=$stage_arg
+fi
 
 [ "$(uname -s)" = Darwin ] || fail 'the macOS package is built on macOS'
 [ "$(uname -m)" = arm64 ] || fail 'the macOS package is built on Apple Silicon'
@@ -136,11 +165,19 @@ build_executable() {
     shift 2
     messages=$WORK_DIR/$name.cargo.json
     set -- rustc --manifest-path "$ROOT_DIR/Cargo.toml" --locked --profile "$PROFILE" \
-        --target "$RELEASE_TARGET" "$@" --bin "$name" --message-format=json-render-diagnostics
+        --target-dir "$TARGET_DIR" --target "$RELEASE_TARGET" "$@" --bin "$name" \
+        --message-format=json-render-diagnostics
+    if [ -n "$TIMINGS_DIR" ]; then
+        set -- "$@" --timings
+    fi
     if [ -n "$plist" ]; then
         set -- "$@" -- -C "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$plist"
     fi
     cargo "$@" > "$messages" || fail "could not build $name"
+    if [ -n "$TIMINGS_DIR" ]; then
+        cp -- "$TARGET_DIR/cargo-timings/cargo-timing.html" "$TIMINGS_DIR/macos-$name.html" \
+            || fail "could not save Cargo timings for $name"
+    fi
     /usr/bin/python3 -I -c '
 import re
 import subprocess
@@ -205,12 +242,45 @@ else
     unset CAGENTS_BUILD_METADATA_SUPPLIED
     MACOSX_DEPLOYMENT_TARGET=$MINIMUM_SYSTEM_VERSION
     export MACOSX_DEPLOYMENT_TARGET
-    if [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
-        TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
-        SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "$TARGET_DIR/sherpa-onnx") \
+    TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
+    TIMINGS_DIR=
+    if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
+        timings_arg=$CAGENTS_RELEASE_CARGO_TIMINGS_DIR
+        while [ "$timings_arg" != / ]; do
+            case $timings_arg in
+                */) timings_arg=${timings_arg%/} ;;
+                *) break ;;
+            esac
+        done
+        if [ -z "$timings_arg" ] || [ "$timings_arg" = / ] || [ -L "$timings_arg" ] \
+            || { [ -e "$timings_arg" ] && [ ! -d "$timings_arg" ]; }; then
+            fail "invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: $CAGENTS_RELEASE_CARGO_TIMINGS_DIR"
+        fi
+        forbidden_dir=$DIST_DIR
+        if [ -n "$STAGE_ONLY" ]; then
+            forbidden_dir=$STAGE_ONLY
+        fi
+        TIMINGS_DIR=$(/usr/bin/python3 -I -c '
+import os, sys
+timings = os.path.realpath(sys.argv[1])
+forbidden = os.path.realpath(sys.argv[2])
+if timings == os.sep:
+    sys.exit("invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: " + sys.argv[1])
+if (timings == forbidden
+        or timings.startswith(forbidden.rstrip(os.sep) + os.sep)
+        or forbidden.startswith(timings.rstrip(os.sep) + os.sep)):
+    sys.exit("CAGENTS_RELEASE_CARGO_TIMINGS_DIR must not overlap output directory")
+print(timings)
+' "$timings_arg" "$forbidden_dir") || fail "invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: $CAGENTS_RELEASE_CARGO_TIMINGS_DIR"
+        mkdir -p -- "$TIMINGS_DIR"
+    fi
+    if [ "$SUBSET" != ui ] && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
+        SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "${CAGENTS_SHERPA_ONNX_CACHE_DIR:-$TARGET_DIR/sherpa-onnx}") \
             || fail 'could not provide the verified sherpa-onnx libraries'
     fi
-    export SHERPA_ONNX_LIB_DIR
+    if [ -n "${SHERPA_ONNX_LIB_DIR:-}" ]; then
+        export SHERPA_ONNX_LIB_DIR
+    fi
     # Panic messages and debug paths name source files; without remapping they
     # would publish this Mac's account name and differ from Mac to Mac.
     CARGO_HOME_DIR=${CARGO_HOME:-"$HOME/.cargo"}
@@ -221,6 +291,28 @@ else
     # dev.cagents.Cagents and is the build self-update serves. Its UI has no
     # integrated browser and opens saved browser cards in the system browser.
     # Each executable builds alone, so the host and UI graphs never unify.
+    if [ "$SUBSET" = ui ]; then
+        UI_BINARY=$(build_executable cagents-ui "$(embedded_plist dev.cagents.Cagents)" \
+            -p cagents-ui --features cagents/full)
+        [ -f "$UI_BINARY" ] && [ -x "$UI_BINARY" ] || fail "missing release binary: $UI_BINARY"
+        install -d -m 0755 "$STAGE_ONLY"
+        install -m 0755 "$UI_BINARY" "$STAGE_ONLY/cagents-ui"
+        exit 0
+    fi
+    if [ "$SUBSET" = core ]; then
+        CLI_BINARY=$(build_executable cagents '' -p cagents-cli)
+        HOST_BINARY=$(build_executable cagentsd '' -p cagents-host)
+        DICTATE_BINARY=$(build_executable cagents-dictate "$(embedded_plist dev.cagents.Cagents.Dictate)" \
+            -p cagents-dictate --features engine)
+        for binary in "$CLI_BINARY" "$HOST_BINARY" "$DICTATE_BINARY"; do
+            [ -f "$binary" ] && [ -x "$binary" ] || fail "missing release binary: $binary"
+        done
+        install -d -m 0755 "$STAGE_ONLY"
+        install -m 0755 "$CLI_BINARY" "$STAGE_ONLY/cagents"
+        install -m 0755 "$HOST_BINARY" "$STAGE_ONLY/cagentsd"
+        install -m 0755 "$DICTATE_BINARY" "$STAGE_ONLY/cagents-dictate"
+        exit 0
+    fi
     CLI_BINARY=$(build_executable cagents '' -p cagents-cli)
     HOST_BINARY=$(build_executable cagentsd '' -p cagents-host)
     UI_BINARY=$(build_executable cagents-ui "$(embedded_plist dev.cagents.Cagents)" \

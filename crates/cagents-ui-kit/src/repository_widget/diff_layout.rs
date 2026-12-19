@@ -48,6 +48,10 @@ impl RowOffsets {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.rows
+    }
+
     pub fn annotations(&self) -> &std::collections::BTreeMap<usize, f32> {
         &self.annotations
     }

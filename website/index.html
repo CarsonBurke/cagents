@@ -12,11 +12,10 @@
     <main id="main">
       <section class="hero" id="top" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <h1 id="hero-title">Your coding agents and accounts in one window</h1>
+          <h1 id="hero-title">All your agents and accounts in one window</h1>
           <p class="lede">
-            Give each task its own agent and Git worktree, see which ones need
-            you from one sidebar, and read their changes before you open a pull
-            request.
+            Run Claude Code, Codex and the rest side by side on every account
+            you have, with your terminals and PRs.
           </p>
           <ul class="providers" aria-label="Supported agents">
             <li>
@@ -43,38 +42,21 @@
           <!-- Each [data-for] element shows only for the platforms it names; see
                the head script. Without JavaScript the page is for "other". -->
           <div class="actions">
-            <p class="actions-note" data-for="mobile">cagents runs on your computer; open this page on Linux or a Mac.</p>
-            <a class="button primary" data-for="other" href="/download/">Download cagents</a>
-            <a class="button primary" data-for="linux" href="%%linux.href%%">%%linux.button%%</a>
-            <a class="button primary" data-for="mac" href="%%mac.href%%">%%mac.button%%</a>
+            <!--install-buttons-->
             <a class="arrow-link down" href="#features">See how it works</a>
           </div>
           <div class="download-notes">
             <p data-for="mac">%%mac.note%%</p>
             <a class="arrow-link muted" href="/download/">Other downloads and install options</a>
           </div>
-          <div class="platforms">
-            <span class="platforms-label" id="platforms-label">Runs on</span>
-            <ul aria-labelledby="platforms-label">
-              <li>
-                <a class="platform-link" href="/download/#linux">
-                  <!--logo:linux-->
-                  Linux
-                </a>
-              </li>
-              <li>
-                <a class="platform-link" href="/download/#macos">
-                  <!--logo:mac-->
-                  macOS
-                </a>
-              </li>
-            </ul>
-          </div>
         </div>
         <div class="hero-stage">
-          <figure class="shot shot-hero pane">
-            <!--screenshot:workspace:eager-->
-          </figure>
+          <div class="hero-devices">
+            <div class="hero-app">
+              <!--hero-window-->
+            </div>
+            <!--hero-phone-->
+          </div>
         </div>
       </section>
 
@@ -88,8 +70,9 @@
             <div class="feature-copy">
               <h3>Use work and personal accounts together</h3>
               <p>
-                See the remaining allowance for each Claude Code and Codex
-                account and pick one when you start a conversation.
+                See what's left of each Claude Code and Codex account's session
+                and week, and when one will run out, then pick an account when
+                you start a conversation.
               </p>
               <p>
                 Choose Automatic to let cagents pick an account and switch to
@@ -124,15 +107,17 @@
         </div>
       </section>
 
-      <section class="section" id="worktrees" aria-labelledby="worktrees-title">
+      <section class="section workflow" id="worktrees" aria-labelledby="worktrees-title">
         <header class="section-head">
           <h2 id="worktrees-title">From worktree to pull request</h2>
         </header>
-        <ul class="cards">
-          <li>
-            <figure class="shot pane">
-              <!--screenshot:worktrees-->
-            </figure>
+        <div class="workflow-switch" role="group" aria-label="Workspace view" hidden>
+          <button type="button" data-view="worktrees" aria-controls="workflow-worktrees" aria-pressed="true">Work board</button>
+          <button type="button" data-view="editor" aria-controls="workflow-editor" aria-pressed="false">Editor</button>
+          <button type="button" data-view="review" aria-controls="workflow-review" aria-pressed="false">Code review</button>
+        </div>
+        <article class="workflow-view" id="workflow-worktrees" data-view="worktrees">
+          <div class="workflow-copy">
             <h3>A worktree per task</h3>
             <p>
               Start from a branch name or Linear issue. The Work board lists
@@ -140,30 +125,76 @@
               checks.
             </p>
             <a class="arrow-link" href="/worktrees/">More about worktrees</a>
-          </li>
-          <li>
-            <figure class="shot pane">
-              <!--screenshot:review-->
-            </figure>
-            <h3>Review changes beside the conversation</h3>
-            <p>
-              Read diffs, stage files and commit. When you review a pull
-              request, files you mark as viewed stay in sync with GitHub.
-            </p>
-            <a class="arrow-link" href="/review/">More about code review</a>
-          </li>
-          <li>
-            <figure class="shot pane">
-              <!--screenshot:editor-->
-            </figure>
+          </div>
+          <figure class="shot pane">
+            <!--screenshot:worktrees-->
+          </figure>
+        </article>
+        <article class="workflow-view" id="workflow-editor" data-view="editor">
+          <div class="workflow-copy">
             <h3>An editor beside the chat</h3>
             <p>
               Open and edit the files your agent is working on. The editor
               has syntax highlighting, autosave and optional language servers.
             </p>
             <a class="arrow-link" href="/ceditor/">More about Ceditor</a>
-          </li>
-        </ul>
+          </div>
+          <figure class="shot pane">
+            <!--screenshot:editor-->
+          </figure>
+        </article>
+        <article class="workflow-view" id="workflow-review" data-view="review">
+          <div class="workflow-copy">
+            <h3>Review changes beside the conversation</h3>
+            <p>
+              Read diffs, stage files and commit. When you review a pull
+              request, files you mark as viewed stay in sync with GitHub.
+            </p>
+            <a class="arrow-link" href="/review/">More about code review</a>
+          </div>
+          <figure class="shot pane">
+            <!--screenshot:review-->
+          </figure>
+        </article>
+      </section>
+
+      <section class="section themes-section" id="themes" aria-labelledby="themes-title">
+        <!--theme-showcase-->
+        <header class="section-head">
+          <h2 id="themes-title">Nine themes, all the way through</h2>
+          <p class="lede">
+            The sidebar, chats, terminals, editor and diffs change together.
+            Follow your system between light and dark, or pick a palette you
+            already know.
+          </p>
+        </header>
+        <!--/theme-showcase-->
+      </section>
+
+      <section class="section" id="performance" aria-labelledby="performance-title">
+        <header class="section-head">
+          <h2 id="performance-title">Native Rust, not a web page</h2>
+          <p class="lede">
+            cagents is written in Rust, with an iced interface drawn on your
+            GPU. There's no Electron, and a window where nothing changes
+            doesn't redraw.
+          </p>
+        </header>
+        <dl class="stats">
+          <div>
+            <dt>From a keypress to its character on screen in a terminal, at the 95th percentile, with three busy terminals beside it.</dt>
+            <dd>39<span>&nbsp;ms</span></dd>
+          </div>
+          <div>
+            <dt>Wakeups a second, in total, from 45 idle Claude agents.</dt>
+            <dd>6</dd>
+          </div>
+          <div>
+            <dt><code>git status</code> runs a second while a project with 800 worktrees sits idle.</dt>
+            <dd>0</dd>
+          </div>
+        </dl>
+        <p class="stats-note">Keypress latency is from a release build, timed at the compositor, so it's an upper bound. <a class="arrow-link" href="/performance/">How it's built and measured</a></p>
       </section>
 
       <section class="section" id="long-running" aria-labelledby="long-running-title">
@@ -216,7 +247,7 @@
         <header class="section-head">
           <h2 id="faq-title">Frequently asked questions</h2>
           <p class="section-lede">Platforms, accounts, updates and running agents on other computers.</p>
-          <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/user-guide.md">Read the user guide</a>
+          <a class="arrow-link" href="/docs/">Read the docs</a>
         </header>
         <div class="faq-answers">
           <!--faq-answers-->

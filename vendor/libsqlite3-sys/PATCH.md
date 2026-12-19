@@ -1,7 +1,7 @@
 # cagents bundled SQLite backport
 
 This fork retains the `libsqlite3-sys` 0.35.0 Rust API and `sqlite3` links
-identity required by rusqlite 0.37, Servo storage and the browser importer.
+identity required by rusqlite 0.37 and the browser importer.
 The native SQLite implementation is the complete upstream **3.50.7**
 amalgamation, including the upstream WAL-reset fix. It is not a renamed
 3.50.2 source with an isolated hand-written hunk.

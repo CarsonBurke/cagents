@@ -1,50 +1,94 @@
 {
-  "workspace": {
-    "alt": "The project sidebar beside a channel where Claude Code fixes a token refresh race.",
-    "mobile": "workspace-mobile"
-  },
   "accounts": {
-    "alt": "Three Claude Code accounts and one Codex account, with remaining session and weekly allowances and reset times."
-  },
-  "agents": {
-    "alt": "A Claude Code chat about a token refresh fix, with its cargo test command expanded to show that 14 tests passed."
-  },
-  "worktrees": {
-    "alt": "The Work board, with branches from several projects in Active, In progress, In review and Stale lanes, and pull request numbers and checks on the cards in review."
-  },
-  "review": {
-    "alt": "Source control for the feat-webhook-retries worktree, with one modified and one untracked file, beside the working-tree diff of src/api.rs: an empty-cart early return, a new retry backoff and a raised attempt count."
-  },
-  "editor": {
-    "alt": "src/api.rs open in the editor with syntax highlighting, its uncommitted lines marked, beside source control for the feat-webhook-retries worktree."
-  },
-  "compare-claude-chat": {
-    "alt": "A Claude Code chat that fixed a token refresh race, with its search, read, edit and cargo test steps grouped, the test output expanded, and the fix explained with a code block.",
-    "mobile": "compare-claude-chat-mobile"
-  },
-  "compare-claude-terminal": {
-    "alt": "The same Claude Code conversation resumed in a terminal, with the prompt and the explanation of the fix.",
-    "mobile": "compare-claude-terminal-mobile"
-  },
-  "terminals": {
-    "alt": "Claude Code and Codex running side by side in terminal panes of one channel: Claude Code profiling an invoice export and streaming its rows, Codex adding a 10k-invoice export test. The sidebar marks the channel as working and a Claude Code terminal in acme-api as waiting."
-  },
-  "cli": {
-    "alt": "A terminal running cagents ls, which lists the project's agent sessions and account allowances, then cagents agent spawn --wait, which prints the agent's finished reply."
-  },
-  "devices": {
-    "alt": "The Devices menu from the status bar, with this computer selected, a second device, and Connect to a device."
+    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, and Work's week is forecast to run out Friday night.",
+    "themes": ["dark"],
+    "full": "full/accounts.webp",
+    "origin": [1548, 90]
   },
   "account-picker": {
-    "alt": "A chat's account picker open above the composer, offering three Claude Code accounts with their plans and remaining allowance."
+    "alt": "A new conversation’s account picker with Personal, Work and Side project, each with its plan and the weekly allowance left.",
+    "themes": ["dark"],
+    "full": "full/account-picker.webp",
+    "origin": [1530, 1420]
   },
-  "sidebar-attention": {
-    "alt": "The project sidebar filtered to what needs attention: each project's conversations with unread counts, and an In progress group with a working agent."
+  "agents": {
+    "alt": "A token refresh fix in native chat.",
+    "themes": ["dark"],
+    "full": "full/chat.webp",
+    "origin": [521, 90]
   },
-  "pr-review": {
-    "alt": "Reviewing pull request #57, Key the response cache by locale: a file tree with two of four files marked viewed, the diff of src/cache.rs, and a review comment being written on line 23."
+  "compare-claude-chat": {
+    "alt": "Claude Code reviewing a token refresh race in chat.",
+    "themes": ["dark"],
+    "full": "full/chat.webp",
+    "origin": [521, 90]
+  },
+  "compare-claude-terminal": {
+    "alt": "The same Claude Code conversation resumed in a terminal with 14 tests passing.",
+    "themes": ["dark"],
+    "full": "full/terminal.webp",
+    "origin": [521, 90]
+  },
+  "worktrees": {
+    "alt": "Work board and the Projects sidebar.",
+    "themes": ["dark"],
+    "mobile": "worktrees-mobile",
+    "origin": [517, 90]
   },
   "worktrees-pane": {
-    "alt": "The Worktrees pane listing acme-api's checkouts by folder, each with its branch, any pull request and its checks, and the chats and terminals working in it."
+    "alt": "Checkouts and their pull requests.",
+    "themes": ["dark"],
+    "full": "full/worktrees-pane.webp",
+    "origin": [1750, 90]
+  },
+  "editor": {
+    "alt": "Editing src/api.rs beside the conversation.",
+    "themes": ["dark"],
+    "mobile": "editor-mobile",
+    "origin": [1750, 90]
+  },
+  "review": {
+    "alt": "Reviewing the working tree diff beside the conversation.",
+    "themes": ["dark"],
+    "mobile": "review-detail",
+    "origin": [1750, 90]
+  },
+  "pr-review": {
+    "alt": "Reviewing src/cache.rs with an inline comment on PR #57.",
+    "themes": ["dark"],
+    "full": "full/pr-review.webp",
+    "mobile": "pr-review-mobile",
+    "origin": [1040, 650]
+  },
+  "devices": {
+    "alt": "The Devices menu with This computer selected and the saved build-server connection.",
+    "themes": ["dark"],
+    "full": "full/devices.webp",
+    "origin": [2300, 1480]
+  },
+  "sidebar-attention": {
+    "alt": "The Projects sidebar filtered to conversations with unread messages.",
+    "themes": ["dark"],
+    "full": "full/sidebar-attention.webp",
+    "origin": [0, 90]
+  },
+  "terminals": {
+    "alt": "Claude Code and Codex in adjacent terminals.",
+    "themes": ["dark"],
+    "mobile": "terminals-mobile",
+    "origin": [521, 90]
+  },
+  "cli": {
+    "alt": "Terminal output listing active agent sessions and the accounts’ remaining allowance.",
+    "themes": ["dark"],
+    "full": "full/cli.webp",
+    "mobile": "cli-mobile",
+    "origin": [519, 91]
+  },
+  "review-detail": {
+    "alt": "The working-tree diff in src/api.rs adds an early return for an empty cart.",
+    "themes": ["dark"],
+    "full": "review-dark.webp",
+    "origin": [1750, 90]
   }
 }

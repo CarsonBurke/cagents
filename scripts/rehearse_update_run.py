@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 from fixture_home import atomic_fixture_write, require_fixture_home
 import rehearse_update_carried as carried
 import rehearse_update_queued as queued
+import rehearse_update_reviewer as reviewer
 
 
 def wait_native_lock(root, descriptors, parent_pid, queue=None):
@@ -467,6 +468,40 @@ def candidate_namespace_contract(evidence, old_version, new_version):
                 or actual.get('instance')!='production' or actual.get('daemon_version')!=old_version
                 or actual.get('socket')!=expected['socket'] or actual.get('cli_version')!=new_version):
             raise RuntimeError('candidate status disagrees with the serving production baseline')
+
+
+def in_app_serving_error(root, serving_code, serving, old_version, new_version, *, same_protocol):
+    """Return why the daemon/CLI state after an in-app update is unacceptable, or None.
+
+    An incompatible-protocol update replaces the daemon immediately, so NEW must
+    be serving. When the pre-update candidate handshake proved protocol
+    compatibility, the updater intentionally keeps the compatible OLD daemon
+    running so live terminals are not interrupted, while switching `current` and
+    the CLI to NEW (and `--restart-after-update` then verifies a fresh NEW
+    daemon starts).
+    """
+    raw_data = serving.get('data') if isinstance(serving, dict) else None
+    data = raw_data if isinstance(raw_data, dict) else {}
+    if serving_code or data.get('running') is not True:
+        return f'NEW {new_version} is not serving after the in-app update'
+    daemon_version = data.get('daemon_version')
+    if not same_protocol:
+        if daemon_version != new_version:
+            return f'NEW {new_version} is not serving after the in-app update'
+        return None
+    current = Path(root) / 'home/.local/share/cagents-install/current'
+    try:
+        selected = current.resolve(strict=True).name
+    except OSError:
+        selected = None
+    if selected != new_version:
+        return f'current points to {selected or "missing"}, not {new_version}, after the same-protocol in-app update'
+    if data.get('cli_version') != new_version:
+        return (f'NEW CLI {new_version} is not active after the same-protocol in-app update '
+                f'(got {data.get("cli_version")})')
+    if daemon_version not in (old_version, new_version):
+        return f'unexpected daemon {daemon_version} serving after the same-protocol in-app update'
+    return None
 
 
 def provider_activity(root):
@@ -2717,6 +2752,11 @@ class Rehearsal:
                 if entry['state'] == 'codex-chat' and matching:
                     _, status = self.cli('agent','status',matching[0]['id'],check=False)
                     entry['verified_status'] = status
+        if args.permission_reviewer:
+            legacy = reviewer.seed(self, seed, alpha)
+            (self.root/reviewer.EVIDENCE).write_text(json.dumps(legacy,indent=2,sort_keys=True)+'\n')
+            self.errors += legacy['errors']
+            evidence.append({'state':'permission-reviewer','exit':int(bool(legacy['errors'])),'response':legacy})
         # After the Codex startup check: seeding takes minutes, longer than its turn.
         if args.scale_chats:
             self.seed_scale(args, seed)
@@ -2928,6 +2968,7 @@ class Rehearsal:
                             census_digest=hashlib.sha256(census.read_bytes()).hexdigest())
             probe.write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
             candidate_namespace_contract(evidence,args.old_version,args.new_version)
+            same_protocol = evidence['candidate_status']['exit'] == 0
             if current.resolve()!=original_current:
                 raise RuntimeError('read-only candidate namespace probe changed current')
             # The in-app update downloads and installs NEW itself.
@@ -3077,9 +3118,17 @@ class Rehearsal:
                 elif code:
                     self.notes.append(f'OLD\'s `daemon upgrade` exited {code}')
                 serving_code, serving = self.cli('--no-start','daemon','status',check=False)
-                if (serving_code or serving.get('data',{}).get('running') is not True
-                        or serving.get('data',{}).get('daemon_version') != args.new_version):
-                    self.errors.append(f'NEW {args.new_version} is not serving after the in-app update')
+                serving_error = in_app_serving_error(
+                    self.root, serving_code, serving, args.old_version, args.new_version,
+                    same_protocol=same_protocol,
+                )
+                if serving_error:
+                    self.errors.append(serving_error)
+                elif same_protocol and serving.get('data',{}).get('daemon_version') == args.old_version:
+                    self.notes.append(
+                        f'same-protocol in-app update kept compatible {args.old_version} daemon serving; '
+                        f'current and CLI switched to {args.new_version}'
+                    )
                 code = 0 if code != 124 else code
             reopened = ['main','second']+(['empty'] if args.empty_window else [])
             try:
@@ -3109,6 +3158,18 @@ class Rehearsal:
                                        update_logs=sorted((self.root/'logs').glob('update-*.log')))
                 self.queued_summary = queued.summary(result)
             self.verify_carried(args)
+            if args.permission_reviewer:
+                evidence, errors = reviewer.verify(self)
+                (self.root/'records/after/permission-reviewer.json').write_text(
+                    json.dumps(evidence,indent=2,sort_keys=True)+'\n')
+                self.errors += errors
+                retried = json.loads((self.root/reviewer.EVIDENCE).read_text()).get('retried')
+                if retried:
+                    self.notes.append(retried)
+                if not errors:
+                    self.notes.append('The built-in Permission reviewer carried over the reviewer, on, with its reuse '
+                                      'time, decision and opt-out, and closed its agents: '
+                                      +', '.join(sorted(evidence['reviewers_closed'])))
             _, transcript_errors = queued.verify_transcripts(self.root,transcripts,self.root/'records/after/transcripts.json')
             self.errors += transcript_errors
             self.notes.append(f'{len(transcripts)} Claude transcripts saved before the update; '
@@ -3259,6 +3320,10 @@ def seed_options(parser):
         parser.add_argument('--'+flag,action='store_true')
     parser.add_argument('--ended-provider',action='store_true',
                         help="also open a Codex chat and kill its provider after its first turn, as a crash would, so the update reviews a conversation whose provider already stopped")
+    parser.add_argument('--permission-reviewer',action='store_true',
+                        help="for a source with its own Permission reviewer (0.2.9 to 0.2.12): turn it on through OLD's "
+                             "`cagents permission-reviewer`, have it approve a Codex chat's request and turn it off for "
+                             "that chat; after the update the built-in automation must carry it over and close its agents")
     parser.add_argument('--scale-chats',type=int,default=0,metavar='N',
                         help='also open N idle chats with long transcripts, every third Codex, as a long-running daemon holds')
     parser.add_argument('--scale-entries',type=int,default=400,metavar='COUNT',
@@ -3283,7 +3348,7 @@ def seed_flags(args):
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
     for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider',
-                 'background_agents'):
+                 'background_agents','permission_reviewer'):
         if getattr(args,flag):
             flags.append('--'+flag.replace('_','-'))
     return flags
@@ -3406,6 +3471,10 @@ def main():
         parser.error('--expect-terminal-restart-failure requires --new-terminal-after-restore')
     if args.command in ('run','seed') and args.ended_provider and args.no_codex:
         parser.error('--ended-provider opens a Codex chat; it cannot be combined with --no-codex')
+    if args.command in ('run','seed') and args.permission_reviewer and args.no_codex:
+        parser.error('--permission-reviewer runs the reviewer on Codex; it cannot be combined with --no-codex')
+    if args.command == 'run' and args.permission_reviewer and (args.fail_new_daemon or args.expect_refusal):
+        parser.error('--permission-reviewer checks NEW after a completed update')
     if args.command == 'run' and args.feed and args.fail_new_daemon:
         parser.error('--feed installs the published archive; it cannot inject a startup failure with --fail-new-daemon')
     if args.command == 'run' and args.successor_fault and (

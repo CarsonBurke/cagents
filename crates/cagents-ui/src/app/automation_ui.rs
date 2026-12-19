@@ -1,5 +1,6 @@
 use super::*;
 use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
+use cosmic::iced::futures::SinkExt;
 
 pub(super) mod transport;
 
@@ -50,21 +51,61 @@ fn automation_reply(
     }
 }
 
+/// How long a visible Automations pane waits to read again after `failures`
+/// reads in a row failed: two seconds, doubling, at most a minute.
+fn automation_retry(failures: u32) -> Duration {
+    Duration::from_secs(2)
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(Duration::from_secs(60))
+}
+
 impl Cagents {
+    /// A visible Automations pane reads its list, automation, runs and
+    /// receipts again when the daemon says they changed, once nothing holds
+    /// the read back, rather than every few seconds. A pane out of sight
+    /// reads what changed when it comes back into view.
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.focused
-            && !self.modal_is_open()
-            && self
-                .workspace
-                .focused()
-                .and_then(|id| self.card_state(id))
-                .is_some_and(|card| matches!(card.kind, CardKind::Automations))
+        if self.refresh_ui.is_occluded()
+            || self.modal_is_open()
+            || !self.automations_visible()
+            || !self.automation_ui.read_owed()
         {
-            cosmic::iced::time::every(Duration::from_secs(5))
-                .map(|_| Message::AutomationUi(Action::Tick))
-        } else {
-            Subscription::none()
+            return Subscription::none();
         }
+        match self.automation_ui.read_failures() {
+            // Starts, and so reads, each time a change is owed and can be read.
+            0 => Subscription::run_with("automations-changed", |_| {
+                iced::stream::channel(1, async |mut output| {
+                    let _ = output.send(Action::Tick).await;
+                    std::future::pending::<()>().await;
+                })
+            })
+            .map(Message::AutomationUi),
+            failures => cosmic::iced::time::every(automation_retry(failures))
+                .map(|_| Message::AutomationUi(Action::Tick)),
+        }
+    }
+
+    /// Automations, their runs or their receipts changed: `told` by the
+    /// daemon, which is answering again, or possibly while the window could
+    /// not watch it, when reads that failed keep waiting before they retry.
+    pub(super) fn automations_changed(&mut self, told: bool) {
+        if told {
+            self.automation_ui.told_changed();
+        } else {
+            self.automation_ui.changed();
+        }
+    }
+
+    /// Whether the automations themselves are in view: an Automations card
+    /// showing its Commands tab shows the commands instead.
+    fn automations_visible(&self) -> bool {
+        !self.automation_ui.shows_commands()
+            && self.durable.cards.iter().any(|card| {
+                card.kind == CardKind::Automations
+                    && card.existence.is_open()
+                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+            })
     }
 
     fn refresh_automation_choices(&mut self) {
@@ -118,11 +159,11 @@ impl Cagents {
 
     /// Opens the Automations pane on automation `id`, from elsewhere in the
     /// window. Its detail is read ahead of the list, which would hold the
-    /// selection back until it arrived; the pane's next poll reads the list.
+    /// selection back until it arrived; the list is read after it.
     /// Unsaved changes to an automation being written there
     /// wait on the pane's own dialog.
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
-        self.commands_hidden();
+        self.automation_ui.leave_commands();
         self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
         self.automation_ui.read_list_later();
@@ -130,7 +171,7 @@ impl Cagents {
     }
 
     pub(super) fn open_automations(&mut self) -> Task<Message> {
-        self.commands_hidden();
+        self.automation_ui.leave_commands();
         self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
         // A retained editor owns its choices and does not need a list read.
@@ -148,13 +189,34 @@ impl Cagents {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
         }
-        // The pane's reviewer card reads along with the automations.
-        let reviewer = if matches!(action, Action::Refresh | Action::Tick) {
-            self.update_permission_reviewer(crate::permission_review_ui::Action::Refresh)
+        if let Action::OpenPromptSession(session) = action {
+            return self.open_session_link(session.to_string());
+        }
+        // Turning on an automation that answers permission prompts changes
+        // what the sessions' prompts say, so that is read along with them.
+        let answering = if matches!(action, Action::Refresh | Action::Tick) {
+            self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh)
         } else {
             Task::none()
         };
-        Task::batch([self.apply_automation_ui(action, None, None), reviewer])
+        let task = self.apply_automation_ui(action, None, None);
+        // Decisions name the sessions open here that they answered.
+        if self.automation_ui.shows_decisions() {
+            let titles = self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open())
+                .filter_map(|card| {
+                    Some((
+                        super::notification_ui::card_session(card)?,
+                        self.card_display_title(card).to_owned(),
+                    ))
+                })
+                .collect();
+            self.automation_ui.set_session_titles(titles);
+        }
+        Task::batch([task, answering])
     }
 
     pub(super) fn apply_automation_ui(
@@ -195,7 +257,11 @@ impl Cagents {
         } else {
             None
         };
-        match self.automation_ui.update(action) {
+        let effect = self.automation_ui.update(action);
+        if let Some(automation) = self.automation_ui.take_opened() {
+            self.acknowledge_automation_pauses(automation);
+        }
+        match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
             {
@@ -310,16 +376,16 @@ impl Cagents {
                     let received =
                         automation_reply(sequence, result, receipt_card.zip(host), history_open);
                     let model = opened_model.map_or_else(Task::none, |model| {
-                        cosmic::task::message(Message::WorkspaceModelObserved(
+                        cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
                             super::workspace_model_sync::ModelUpdate::Read(model),
-                        ))
+                        )))
                     });
                     let labels = if labels.is_empty() {
                         Task::none()
                     } else {
-                        cosmic::task::message(Message::WorkspaceModelObserved(
+                        cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
                             super::workspace_model_sync::ModelUpdate::AgentLabels(labels),
-                        ))
+                        )))
                     };
                     labels.chain(model).chain(received)
                 });
@@ -346,6 +412,12 @@ impl Cagents {
                 };
                 self.open_agent_pane(agent, " Its result remains available in run history.")
                     .unwrap_or_else(Task::none)
+            }
+            Some(Effect::ReviewProposal { id, revision }) => {
+                self.update_automation_approval(super::automation_approval::Action::Open {
+                    id,
+                    revision,
+                })
             }
         }
     }

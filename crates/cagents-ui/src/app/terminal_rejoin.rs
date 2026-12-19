@@ -26,6 +26,41 @@ use super::device_keys::PaneEndpoint;
 use super::*;
 use crate::device::DeviceEndpoint;
 
+/// Terminal rejoin, background release, retained-output, and chat-to-terminal
+/// handoff recovery state owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct RecoveryState {
+    /// Terminals waiting to rejoin what the daemon still hosts, and those
+    /// rejoining now (see `terminal_rejoin`).
+    pub(super) rejoins: Rejoins,
+    /// Closed panes' terminals the window is releasing in the background
+    /// (see `terminal_release`).
+    pub(super) releases: terminal_release::Releases,
+    pub(super) recovery_attempts: HashSet<TerminalId>,
+    /// Restored ended terminals whose final screen the daemon was asked for.
+    pub(super) retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
+    pub(super) pending_handoffs: HashMap<TerminalId, TerminalSession>,
+    /// The handoffs above that a user's return to terminal started, with their
+    /// cards, until a flush has saved them. Others are ordinary terminal starts.
+    pub(super) unsaved_chat_returns: HashMap<TerminalId, CardId>,
+    pub(super) handoff_commit_inflight: bool,
+}
+
+#[cfg(test)]
+mod recovery_state_tests {
+    use super::*;
+
+    #[test]
+    fn default_recovery_state_starts_empty() {
+        let state = RecoveryState::default();
+        assert!(state.recovery_attempts.is_empty());
+        assert!(state.retained_outputs.is_empty());
+        assert!(state.pending_handoffs.is_empty());
+        assert!(state.unsaved_chat_returns.is_empty());
+        assert!(!state.handoff_commit_inflight);
+    }
+}
+
 /// When the window looks again after a round in which a terminal reached
 /// no daemon: soon after the first, as the network may just be coming back,
 /// then once a minute, as chats do.
@@ -129,7 +164,7 @@ impl Cagents {
                 Some(CardRuntime::Failed(terminal_failure::Failure::Terminal(_)))
             )
             // The pane's connection, not its terminal, is what failed.
-            && self.uncertain_terminal_proofs.contains_key(&card)
+            && self.terminal_close_state.uncertain_proofs.contains_key(&card)
             && self.ended_terminal(card).is_none()
             && !self.terminal_start_in_flight(card)
             && !self.terminal_retry_pending(card)
@@ -153,7 +188,7 @@ impl Cagents {
         {
             return None;
         }
-        let rejoins = &self.rejoining_terminals;
+        let rejoins = &self.terminal_recovery.rejoins;
         let attempting = rejoins.in_flight.contains(&card) || rejoins.queued.contains(&card);
         let lost = || {
             self.terminal_rejoins(card).is_some_and(|session| {
@@ -184,14 +219,14 @@ impl Cagents {
     /// rejoined now, as the window would, attaching only to what the device
     /// still hosts.
     pub(super) fn rejoin_terminal_now(&mut self, card: CardId) -> Task<Message> {
-        let rejoins = &self.rejoining_terminals;
+        let rejoins = &self.terminal_recovery.rejoins;
         if rejoins.queued.contains(&card)
             || rejoins.in_flight.contains(&card)
             || self.terminal_rejoins(card).is_none()
         {
             return Task::none();
         }
-        self.rejoining_terminals.queued.push_front(card);
+        self.terminal_recovery.rejoins.queued.push_front(card);
         self.pump_terminal_rejoins()
     }
 
@@ -203,7 +238,7 @@ impl Cagents {
             return None;
         }
         let session = self.terminal_rejoins(card)?;
-        (self.rejoining_terminals.answered.get(&card) == Some(&(session.id, true))).then(|| {
+        (self.terminal_recovery.rejoins.answered.get(&card) == Some(&(session.id, true))).then(|| {
             format!(
                 "{} is back, but cagents isn't running there, so this terminal couldn't reconnect by itself.",
                 device_name(&endpoint)
@@ -216,7 +251,7 @@ impl Cagents {
     /// never starts by itself, or on a device that isn't connected.
     fn pane_rejoins_by_itself(&self, endpoint: &PaneEndpoint) -> bool {
         #[cfg(test)]
-        if self.rejoining_terminals.device_window {
+        if self.terminal_recovery.rejoins.device_window {
             return true;
         }
         endpoint
@@ -248,7 +283,7 @@ impl Cagents {
     /// other than the primary was just lost. The window's health follows
     /// only the primary, so nothing else would start the looks it waits on.
     pub(super) fn look_for_terminal_lost_off_the_primary(&mut self, card: CardId) -> Task<Message> {
-        if self.rejoining_terminals.due.is_some()
+        if self.terminal_recovery.rejoins.due.is_some()
             || self.card_endpoint(card).ok() == Some(crate::device::registry().primary())
         {
             return Task::none();
@@ -261,28 +296,32 @@ impl Cagents {
     /// looking on its own schedule, whatever the primary's health says.
     fn terminals_lost_off_the_primary(&self) -> bool {
         let primary = crate::device::registry().primary();
-        self.uncertain_terminal_proofs.keys().any(|&card| {
-            if self.card_endpoint(card).ok() == Some(primary) {
-                return false;
-            }
-            // As the sweep would ask for it, or once the pane's own recovery,
-            // still out, gives up.
-            match self.terminal_rejoins(card) {
-                Some(session) => !self
-                    .rejoining_terminals
-                    .answered
-                    .get(&card)
-                    .is_some_and(|(terminal, _)| *terminal == session.id),
-                None => {
-                    self.terminal_start_in_flight(card)
-                        && !self.rejoining_terminals.in_flight.contains(&card)
-                        && self.ended_terminal(card).is_none()
-                        && self
-                            .card_state(card)
-                            .is_some_and(|state| state.existence.is_open())
+        self.terminal_close_state
+            .uncertain_proofs
+            .keys()
+            .any(|&card| {
+                if self.card_endpoint(card).ok() == Some(primary) {
+                    return false;
                 }
-            }
-        })
+                // As the sweep would ask for it, or once the pane's own recovery,
+                // still out, gives up.
+                match self.terminal_rejoins(card) {
+                    Some(session) => !self
+                        .terminal_recovery
+                        .rejoins
+                        .answered
+                        .get(&card)
+                        .is_some_and(|(terminal, _)| *terminal == session.id),
+                    None => {
+                        self.terminal_start_in_flight(card)
+                            && !self.terminal_recovery.rejoins.in_flight.contains(&card)
+                            && self.ended_terminal(card).is_none()
+                            && self
+                                .card_state(card)
+                                .is_some_and(|state| state.existence.is_open())
+                    }
+                }
+            })
     }
 
     /// What a pane that rejoins by itself says, in place of its failure.
@@ -397,8 +436,8 @@ impl Cagents {
         let registry = crate::device::registry();
         let on_device =
             |app: &Self, card: CardId| registry.canonical(app.card_device(card)) == device;
-        let answered = std::mem::take(&mut self.rejoining_terminals.answered);
-        self.rejoining_terminals.answered = answered
+        let answered = std::mem::take(&mut self.terminal_recovery.rejoins.answered);
+        self.terminal_recovery.rejoins.answered = answered
             .into_iter()
             .filter(|(card, _)| !on_device(self, *card))
             .collect();
@@ -418,7 +457,7 @@ impl Cagents {
                 if !include(self, card) {
                     return None;
                 }
-                let rejoins = &self.rejoining_terminals;
+                let rejoins = &self.terminal_recovery.rejoins;
                 if rejoins.queued.contains(&card) || rejoins.in_flight.contains(&card) {
                     return None;
                 }
@@ -431,7 +470,7 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         lost.sort_by_key(|card| self.exposure(*card) != Exposure::Visible);
-        self.rejoining_terminals.queued.extend(lost);
+        self.terminal_recovery.rejoins.queued.extend(lost);
         self.pump_terminal_rejoins()
     }
 
@@ -439,7 +478,7 @@ impl Cagents {
     /// including those a daemon answered for before, as a daemon that came
     /// back may host them again.
     fn rejoin_lost_terminals_again(&mut self) -> Task<Message> {
-        let rejoins = &mut self.rejoining_terminals;
+        let rejoins = &mut self.terminal_recovery.rejoins;
         rejoins.answered.clear();
         rejoins.misses = 0;
         rejoins.due = None;
@@ -452,7 +491,7 @@ impl Cagents {
     /// the daemon's health says.
     pub(super) fn rejoin_lost_terminals_after_wake(&mut self) -> Task<Message> {
         let task = self.rejoin_lost_terminals_again();
-        self.rejoining_terminals.woke = true;
+        self.terminal_recovery.rejoins.woke = true;
         // Armed even while this round is under way: it may bring back the
         // panes it asked for while others the sleep cut haven't given up yet.
         Task::batch([task, self.arm_terminal_rejoin(AGAIN[0])])
@@ -461,7 +500,7 @@ impl Cagents {
     /// A terminal's connection was lost again: whatever an earlier outage
     /// left on record for its pane no longer says anything about it.
     pub(super) fn forget_terminal_rejoin(&mut self, card: CardId) {
-        let rejoins = &mut self.rejoining_terminals;
+        let rejoins = &mut self.terminal_recovery.rejoins;
         rejoins.unreached.remove(&card);
         rejoins.answered.remove(&card);
     }
@@ -472,7 +511,7 @@ impl Cagents {
     pub(super) fn terminal_daemon_health_changed(&mut self, answered_again: bool) -> Task<Message> {
         if answered_again {
             self.rejoin_lost_terminals_again()
-        } else if self.daemon_out_of_reach() && self.rejoining_terminals.due.is_none() {
+        } else if self.daemon_out_of_reach() && self.terminal_recovery.rejoins.due.is_none() {
             self.arm_terminal_rejoin(AGAIN[0])
         } else {
             Task::none()
@@ -482,19 +521,19 @@ impl Cagents {
     /// The timer armed for `due` fired. One that a later arming replaced
     /// still fires, and has nothing left to do.
     pub(super) fn terminal_rejoin_due(&mut self, due: Instant) -> Task<Message> {
-        if self.rejoining_terminals.due != Some(due) {
+        if self.terminal_recovery.rejoins.due != Some(due) {
             return Task::none();
         }
-        self.rejoining_terminals.due = None;
+        self.terminal_recovery.rejoins.due = None;
         let task = self.rejoin_lost_terminals();
-        if !self.rejoining_terminals.in_flight.is_empty() {
+        if !self.terminal_recovery.rejoins.in_flight.is_empty() {
             // The round arms the next look once it ends.
             return task;
         }
         // Nothing to ask, as when the connections it waited for haven't
         // given up yet: while the daemon stays away, or just after a wake,
         // look again, as long as the window shows a terminal at all.
-        let woke = std::mem::take(&mut self.rejoining_terminals.woke);
+        let woke = std::mem::take(&mut self.terminal_recovery.rejoins.woke);
         let terminals =
             self.durable.cards.iter().any(|state| {
                 state.existence.is_open() && matches!(state.kind, CardKind::Terminal(_))
@@ -509,7 +548,7 @@ impl Cagents {
 
     fn arm_terminal_rejoin(&mut self, after: Duration) -> Task<Message> {
         let due = Instant::now() + after;
-        self.rejoining_terminals.due = Some(due);
+        self.terminal_recovery.rejoins.due = Some(due);
         cosmic::task::future(async move {
             tokio::time::sleep_until(due.into()).await;
             Message::TerminalRejoinDue(due)
@@ -520,17 +559,17 @@ impl Cagents {
     /// A pane that something else took up meanwhile is passed over.
     fn pump_terminal_rejoins(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
-        while self.rejoining_terminals.in_flight.len() < CONCURRENT {
-            let Some(card) = self.rejoining_terminals.queued.pop_front() else {
+        while self.terminal_recovery.rejoins.in_flight.len() < CONCURRENT {
+            let Some(card) = self.terminal_recovery.rejoins.queued.pop_front() else {
                 break;
             };
             let Some(session) = self.terminal_rejoins(card) else {
                 continue;
             };
             tracing::debug!(%card, terminal = %session.id, "rejoining a terminal that lost its connection");
-            self.rejoining_terminals.in_flight.insert(card);
+            self.terminal_recovery.rejoins.in_flight.insert(card);
             self.begin_terminal_start(card);
-            let sender = self.terminal_wake_tx.clone();
+            let sender = self.terminal_adoption.wake_tx.clone();
             let terminal = session.id;
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
@@ -560,7 +599,7 @@ impl Cagents {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, Refused>,
     ) -> Task<Message> {
-        let rejoins = &mut self.rejoining_terminals;
+        let rejoins = &mut self.terminal_recovery.rejoins;
         rejoins.in_flight.remove(&card);
         match &result {
             Ok(_) => {
@@ -587,7 +626,7 @@ impl Cagents {
     /// Once nothing is left under way, arms the next look if a terminal
     /// still waits on a daemon it could not reach.
     fn terminal_rejoin_round_ended(&mut self) -> Task<Message> {
-        let rejoins = &self.rejoining_terminals;
+        let rejoins = &self.terminal_recovery.rejoins;
         if !rejoins.in_flight.is_empty() || !rejoins.queued.is_empty() {
             return Task::none();
         }
@@ -599,15 +638,16 @@ impl Cagents {
             .filter(|state| state.existence.is_open())
             .map(|state| state.id)
             .collect::<HashSet<_>>();
-        let rejoins = &mut self.rejoining_terminals;
+        let rejoins = &mut self.terminal_recovery.rejoins;
         rejoins.unreached.retain(|card| open.contains(card));
         rejoins.answered.retain(|card, _| open.contains(card));
         let waiting = self
-            .rejoining_terminals
+            .terminal_recovery
+            .rejoins
             .unreached
             .iter()
             .any(|card| self.terminal_rejoins(*card).is_some());
-        let rejoins = &mut self.rejoining_terminals;
+        let rejoins = &mut self.terminal_recovery.rejoins;
         if !waiting {
             rejoins.misses = 0;
             return Task::none();
@@ -631,7 +671,7 @@ impl Cagents {
         )
             // Still the lost connection this set out to repair, not a failure
             // of its own the pane came to meanwhile.
-            && self.uncertain_terminal_proofs.contains_key(&card)
+            && self.terminal_close_state.uncertain_proofs.contains_key(&card)
             && !self.terminal_retry_pending(card)
             && !self.terminal_close_pending(card)
             && !self.pane_close_owned(card);
@@ -656,12 +696,7 @@ impl Cagents {
                 );
                 self.cards.insert(card, CardRuntime::Loading);
                 self.resolve_notice(NoticeKey::TerminalStart(card));
-                self.terminal_started(
-                    card,
-                    TerminalStartIntent::Background,
-                    terminal,
-                    Ok(*started),
-                )
+                self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started))
             }
             Ok(started) => {
                 // The reader acted on the pane meanwhile; theirs stands.
@@ -717,7 +752,9 @@ mod tests {
     /// reports once it gives up, and the pane's own recovery failed too.
     fn lose(app: &mut Cagents, card: CardId, peer: &Peer) -> (TerminalSession, HostSessionProof) {
         let proof = peer.handle.proof().expect("an attached terminal");
-        app.uncertain_terminal_proofs.insert(card, proof.clone());
+        app.terminal_close_state
+            .uncertain_proofs
+            .insert(card, proof.clone());
         app.fail_runtime(
             card,
             "terminal connect to cagents daemon: daemon connection was lost".into(),
@@ -746,7 +783,7 @@ mod tests {
     /// The rejoin `card` has under way is answered with `refused`.
     fn refuse(app: &mut Cagents, card: CardId, session: &TerminalSession, refused: Refused) {
         assert!(
-            app.rejoining_terminals.in_flight.contains(&card),
+            app.terminal_recovery.rejoins.in_flight.contains(&card),
             "a rejoin is out"
         );
         drop(app.update(Message::TerminalRejoined {
@@ -805,7 +842,7 @@ mod tests {
     #[test]
     fn a_terminal_out_of_reach_waits_and_is_asked_again_each_minute() {
         let (mut app, card, peer) = fixture();
-        app.rejoining_terminals.device_window = true;
+        app.terminal_recovery.rejoins.device_window = true;
         let (session, _) = lose(&mut app, card, &peer);
         assert!(
             !app.terminal_waits_to_rejoin(card),
@@ -833,7 +870,7 @@ mod tests {
         assert!(!app.terminal_waits_to_rejoin(card));
         assert_eq!(mark(&app), Some(super::super::chrome_ui::TabMark::Warning));
         app.shared_views.quarantined.remove(&card);
-        let first = app.rejoining_terminals.due.expect("a look is armed");
+        let first = app.terminal_recovery.rejoins.due.expect("a look is armed");
         assert!(first >= armed + AGAIN[0] && first <= Instant::now() + AGAIN[0]);
 
         let mut gaps = Vec::new();
@@ -850,7 +887,11 @@ mod tests {
                 app.terminal_waits_to_rejoin(card),
                 "it waits while it looks"
             );
-            let next = app.rejoining_terminals.due.expect("asked again later");
+            let next = app
+                .terminal_recovery
+                .rejoins
+                .due
+                .expect("asked again later");
             gaps.push(next.saturating_duration_since(Instant::now()));
             due = next;
         }
@@ -863,14 +904,14 @@ mod tests {
 
         // A timer a later arming replaced does nothing.
         drop(app.update(Message::TerminalRejoinDue(first)));
-        assert!(app.rejoining_terminals.in_flight.is_empty());
+        assert!(app.terminal_recovery.rejoins.in_flight.is_empty());
 
         // The daemon answers again: asked at once, and the wait ends with it.
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Responsive,
         )));
-        assert!(app.rejoining_terminals.in_flight.contains(&card));
-        assert_eq!(app.rejoining_terminals.due, None);
+        assert!(app.terminal_recovery.rejoins.in_flight.contains(&card));
+        assert_eq!(app.terminal_recovery.rejoins.due, None);
 
         // It is back: nothing is left armed, nor on record.
         let hosted = Peer::new(session.clone(), peer.handle.proof().unwrap());
@@ -889,8 +930,8 @@ mod tests {
             app.cards.get(&card),
             Some(CardRuntime::Terminal(_))
         ));
-        assert_eq!(app.rejoining_terminals.due, None);
-        assert!(app.rejoining_terminals.unreached.is_empty());
+        assert_eq!(app.terminal_recovery.rejoins.due, None);
+        assert!(app.terminal_recovery.rejoins.unreached.is_empty());
     }
 
     /// A local window keeps Retry while its daemon is away, since Retry can
@@ -901,7 +942,7 @@ mod tests {
         let (session, _) = lose(&mut app, card, &peer);
         unreachable(&mut app);
         assert!(!app.terminal_waits_to_rejoin(card));
-        let due = app.rejoining_terminals.due.expect("a look is armed");
+        let due = app.terminal_recovery.rejoins.due.expect("a look is armed");
         drop(app.update(Message::TerminalRejoinDue(due)));
         refuse(
             &mut app,
@@ -910,7 +951,10 @@ mod tests {
             Refused::Unreached("fixture: nothing answered".into()),
         );
         assert!(!app.terminal_waits_to_rejoin(card));
-        assert!(app.rejoining_terminals.due.is_some(), "asked again later");
+        assert!(
+            app.terminal_recovery.rejoins.due.is_some(),
+            "asked again later"
+        );
     }
 
     /// In a window that shows several devices, a lost pane rejoins by
@@ -928,7 +972,7 @@ mod tests {
         );
         drop(app.look_for_terminal_lost_off_the_primary(card));
         assert_eq!(
-            app.rejoining_terminals.due, None,
+            app.terminal_recovery.rejoins.due, None,
             "the primary's health leads"
         );
         assert!(!app.terminals_lost_off_the_primary());
@@ -945,7 +989,7 @@ mod tests {
 
         // Losing it arms a look, and the window keeps looking while it waits.
         drop(app.look_for_terminal_lost_off_the_primary(card));
-        let due = app.rejoining_terminals.due.expect("a look is armed");
+        let due = app.terminal_recovery.rejoins.due.expect("a look is armed");
         assert!(app.terminals_lost_off_the_primary());
         drop(app.update(Message::TerminalRejoinDue(due)));
         refuse(
@@ -958,22 +1002,29 @@ mod tests {
             app.terminal_rejoin_state(card),
             Some(TerminalRejoin::Waiting)
         );
-        assert!(app.rejoining_terminals.due.is_some(), "asked again later");
+        assert!(
+            app.terminal_recovery.rejoins.due.is_some(),
+            "asked again later"
+        );
 
         // A device that answered without it leaves Retry to the reader, and
         // no look is kept up for it.
-        let due = app.rejoining_terminals.due.unwrap();
+        let due = app.terminal_recovery.rejoins.due.unwrap();
         drop(app.update(Message::TerminalRejoinDue(due)));
         refuse(&mut app, card, &session, Refused::Answered("gone".into()));
         assert!(!app.terminals_lost_off_the_primary());
-        assert_eq!(app.rejoining_terminals.due, None);
+        assert_eq!(app.terminal_recovery.rejoins.due, None);
 
         // A pane whose terminal ended keeps no look up either, though its
         // connection's proof is still uncertain.
         app.forget_terminal_rejoin(card);
         assert!(app.terminals_lost_off_the_primary());
         app.retire_ended_terminal(card, 0, None, false);
-        assert!(app.uncertain_terminal_proofs.contains_key(&card));
+        assert!(
+            app.terminal_close_state
+                .uncertain_proofs
+                .contains_key(&card)
+        );
         assert!(!app.terminals_lost_off_the_primary());
     }
 
@@ -1033,7 +1084,7 @@ mod tests {
         // The primary's banner says nothing of this device.
         assert_eq!(app.terminal_rejoin_state(card), None, "nothing asked yet");
         drop(app.look_for_terminal_lost_off_the_primary(card));
-        let due = app.rejoining_terminals.due.expect("a look is armed");
+        let due = app.terminal_recovery.rejoins.due.expect("a look is armed");
         drop(app.update(Message::TerminalRejoinDue(due)));
         assert_eq!(
             app.terminal_rejoin_state(card),
@@ -1071,10 +1122,10 @@ mod tests {
             Message::DeviceHealth(std::sync::Arc::new([(device, state)].into_iter().collect()))
         };
         // Its first answer is news: nothing said it could be reached.
-        app.rejoining_terminals.due = None;
+        app.terminal_recovery.rejoins.due = None;
         drop(app.update(health(crate::daemon_health::State::Responsive)));
         assert!(
-            app.rejoining_terminals.in_flight.contains(&card),
+            app.terminal_recovery.rejoins.in_flight.contains(&card),
             "asked at once"
         );
         refuse(
@@ -1090,10 +1141,10 @@ mod tests {
             app.terminal_rejoin_state(card),
             Some(TerminalRejoin::Waiting)
         );
-        app.rejoining_terminals.due = None;
+        app.terminal_recovery.rejoins.due = None;
         drop(app.update(health(crate::daemon_health::State::Responsive)));
         assert!(
-            app.rejoining_terminals.in_flight.contains(&card),
+            app.terminal_recovery.rejoins.in_flight.contains(&card),
             "asked at once"
         );
         assert_eq!(
@@ -1167,10 +1218,10 @@ mod tests {
     #[test]
     fn a_device_back_without_its_daemon_says_so() {
         let (mut app, card, peer) = fixture();
-        app.rejoining_terminals.device_window = true;
+        app.terminal_recovery.rejoins.device_window = true;
         let (session, _) = lose(&mut app, card, &peer);
         unreachable(&mut app);
-        let due = app.rejoining_terminals.due.expect("a look is armed");
+        let due = app.terminal_recovery.rejoins.due.expect("a look is armed");
         drop(app.update(Message::TerminalRejoinDue(due)));
         refuse(
             &mut app,
@@ -1204,12 +1255,12 @@ mod tests {
     #[test]
     fn a_pane_waits_on_the_device_only_once_the_banner_says_it_is_away() {
         let (mut app, card, peer) = fixture();
-        app.rejoining_terminals.device_window = true;
+        app.terminal_recovery.rejoins.device_window = true;
         let (session, _) = lose(&mut app, card, &peer);
         drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
-        let due = app.rejoining_terminals.due.expect("a look shortly");
+        let due = app.terminal_recovery.rejoins.due.expect("a look shortly");
         drop(app.update(Message::TerminalRejoinDue(due)));
-        assert!(app.rejoining_terminals.in_flight.contains(&card));
+        assert!(app.terminal_recovery.rejoins.in_flight.contains(&card));
         // No banner yet: it says it is reconnecting, as a chat does, with
         // nothing to press while its look is out.
         assert_eq!(
@@ -1229,10 +1280,13 @@ mod tests {
             app.terminal_rejoin_state(card),
             Some(TerminalRejoin::Reconnecting { attempting: false })
         );
-        assert!(app.rejoining_terminals.due.is_some(), "asked again later");
+        assert!(
+            app.terminal_recovery.rejoins.due.is_some(),
+            "asked again later"
+        );
         // The reader need not wait for that look.
         drop(app.update(Message::TerminalRejoinNow(card)));
-        assert!(app.rejoining_terminals.in_flight.contains(&card));
+        assert!(app.terminal_recovery.rejoins.in_flight.contains(&card));
         refuse(
             &mut app,
             card,
@@ -1254,13 +1308,17 @@ mod tests {
     fn a_wake_looks_again_twice_and_then_stops() {
         let (mut app, _card, _peer) = fixture();
         drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
-        let first = app.rejoining_terminals.due.expect("a look shortly");
+        let first = app.terminal_recovery.rejoins.due.expect("a look shortly");
         assert!(first <= Instant::now() + AGAIN[0]);
         drop(app.update(Message::TerminalRejoinDue(first)));
-        let second = app.rejoining_terminals.due.expect("and a minute later");
+        let second = app
+            .terminal_recovery
+            .rejoins
+            .due
+            .expect("and a minute later");
         assert!(second > Instant::now() + AGAIN[0]);
         drop(app.update(Message::TerminalRejoinDue(second)));
-        assert_eq!(app.rejoining_terminals.due, None, "then it stops");
+        assert_eq!(app.terminal_recovery.rejoins.due, None, "then it stops");
     }
 
     /// Only the daemon coming back asks again for what it answered without:
@@ -1284,7 +1342,7 @@ mod tests {
                 crate::daemon_health::State::Responsive,
             )));
             assert!(
-                app.rejoining_terminals.in_flight.is_empty(),
+                app.terminal_recovery.rejoins.in_flight.is_empty(),
                 "a daemon that kept answering is not asked again"
             );
         }
@@ -1298,14 +1356,14 @@ mod tests {
         unreachable(&mut app);
         drop(app.update(slow()));
         assert!(
-            app.rejoining_terminals.in_flight.is_empty(),
+            app.terminal_recovery.rejoins.in_flight.is_empty(),
             "nothing answered meanwhile"
         );
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Responsive,
         )));
         assert!(
-            app.rejoining_terminals.in_flight.contains(&card),
+            app.terminal_recovery.rejoins.in_flight.contains(&card),
             "a daemon that came back may host it again"
         );
     }
@@ -1356,7 +1414,7 @@ mod tests {
     #[test]
     fn a_daemon_that_answers_without_the_terminal_gives_retry_back() {
         let (mut app, card, peer) = fixture();
-        app.rejoining_terminals.device_window = true;
+        app.terminal_recovery.rejoins.device_window = true;
         let (session, _) = lose(&mut app, card, &peer);
         drop(app.rejoin_lost_terminals_again());
         assert!(
@@ -1371,17 +1429,17 @@ mod tests {
         );
         assert!(!app.terminal_waits_to_rejoin(card));
         assert_eq!(
-            app.rejoining_terminals.due, None,
+            app.terminal_recovery.rejoins.due, None,
             "nothing waits on an outage"
         );
         drop(app.rejoin_lost_terminals());
         assert!(
-            app.rejoining_terminals.in_flight.is_empty(),
+            app.terminal_recovery.rejoins.in_flight.is_empty(),
             "not asked again unprompted"
         );
         drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
         assert!(
-            app.rejoining_terminals.in_flight.contains(&card),
+            app.terminal_recovery.rejoins.in_flight.contains(&card),
             "a wake asks again"
         );
     }
@@ -1415,18 +1473,24 @@ mod tests {
         );
 
         drop(app.rejoin_lost_terminals());
-        let rejoining = &app.rejoining_terminals;
+        let rejoining = &app.terminal_recovery.rejoins;
         assert_eq!(rejoining.in_flight.len(), CONCURRENT);
         assert_eq!(rejoining.queued.len(), cards.len() - CONCURRENT);
         // Looking again meanwhile adds nothing already on its way.
         drop(app.rejoin_lost_terminals());
         assert_eq!(
-            app.rejoining_terminals.queued.len(),
+            app.terminal_recovery.rejoins.queued.len(),
             cards.len() - CONCURRENT
         );
 
         // Each answer starts the next.
-        let answered = *app.rejoining_terminals.in_flight.iter().next().unwrap();
+        let answered = *app
+            .terminal_recovery
+            .rejoins
+            .in_flight
+            .iter()
+            .next()
+            .unwrap();
         let CardKind::Terminal(session) = app.card_state(answered).unwrap().kind.clone() else {
             panic!("a terminal card")
         };
@@ -1435,12 +1499,12 @@ mod tests {
             terminal: session.id,
             result: Err(Refused::Answered("fixture: not hosted".into())),
         }));
-        assert_eq!(app.rejoining_terminals.in_flight.len(), CONCURRENT);
+        assert_eq!(app.terminal_recovery.rejoins.in_flight.len(), CONCURRENT);
         assert_eq!(
-            app.rejoining_terminals.queued.len(),
+            app.terminal_recovery.rejoins.queued.len(),
             cards.len() - CONCURRENT - 1
         );
-        assert!(!app.rejoining_terminals.in_flight.contains(&answered));
+        assert!(!app.terminal_recovery.rejoins.in_flight.contains(&answered));
     }
 
     #[test]
@@ -1495,13 +1559,15 @@ mod tests {
     fn only_a_lost_connection_that_nothing_else_is_answering_rejoins() {
         let (mut app, card, peer) = fixture();
         let (session, proof) = lose(&mut app, card, &peer);
-        app.uncertain_terminal_proofs.remove(&card);
+        app.terminal_close_state.uncertain_proofs.remove(&card);
         assert!(
             app.terminal_rejoins(card).is_none(),
             "it failed for its own reason"
         );
 
-        app.uncertain_terminal_proofs.insert(card, proof.clone());
+        app.terminal_close_state
+            .uncertain_proofs
+            .insert(card, proof.clone());
         app.begin_terminal_start(card);
         assert!(
             app.terminal_rejoins(card).is_none(),
@@ -1528,7 +1594,7 @@ mod tests {
     fn a_rejoin_answered_after_a_failure_of_its_own_is_set_aside() {
         let (mut app, card, peer) = fixture();
         let (session, proof) = lose(&mut app, card, &peer);
-        app.uncertain_terminal_proofs.remove(&card);
+        app.terminal_close_state.uncertain_proofs.remove(&card);
         let hosted = Peer::new(session.clone(), proof);
         let started = StartedTerminal {
             handle: hosted.handle.clone().into(),

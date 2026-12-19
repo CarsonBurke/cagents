@@ -27,7 +27,7 @@ use std::{
 
 use iced::futures::{Stream, StreamExt, stream};
 
-use crate::{design, diff_view::SnippetHighlighter, settings::EditorSyntaxTheme, text_selection};
+use crate::{design, diff_view::SnippetHighlighter, settings::SyntaxTheme, text_selection};
 
 mod cache;
 
@@ -50,7 +50,7 @@ const HIDDEN_PREVIEW_BYTES: usize = 512 * 1024;
 pub struct Fences {
     pending: Option<Arc<Job>>,
     cache: Option<cache::Owner>,
-    theme: Option<EditorSyntaxTheme>,
+    theme: Option<SyntaxTheme>,
     /// The ground each palette needs instead of the sunken surface, if any.
     papers: [Option<Paper>; 2],
     blocks: HashMap<BlockId, blake3::Hash>,
@@ -79,7 +79,7 @@ struct Source {
 #[derive(Debug)]
 struct Job {
     cache: cache::Id,
-    theme: EditorSyntaxTheme,
+    theme: SyntaxTheme,
     sources: Mutex<Vec<Source>>,
 }
 
@@ -219,8 +219,8 @@ impl Paper {
     /// The paper `theme`'s palette for the `dark` appearance is drawn on, if
     /// that palette is not of the appearance: Mocha in the light appearance,
     /// say. Choosing to match the app, the default, never needs one.
-    fn of(theme: EditorSyntaxTheme, dark: bool) -> Option<Self> {
-        let settings = &crate::diff_view::syntect_theme(theme, dark).settings;
+    fn of(theme: SyntaxTheme, dark: bool) -> Option<Self> {
+        let settings = &crate::syntax_theme::syntect_theme(theme, dark).settings;
         let color = |color: two_face::re_exports::syntect::highlighting::Color| {
             iced::Color::from_rgba8(color.r, color.g, color.b, f32::from(color.a) / 255.0)
         };
@@ -244,7 +244,7 @@ impl Fences {
     /// work can finish inline, and the worker handles the rest.
     pub fn sync<'a>(
         &mut self,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
     ) {
         self.sync_with(theme, documents, &JOBS);
@@ -252,7 +252,7 @@ impl Fences {
 
     fn sync_with<'a>(
         &mut self,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
         scheduler: &Scheduler,
     ) {
@@ -382,7 +382,7 @@ impl Fences {
     }
 
     /// The theme these fences were highlighted in, if any.
-    pub fn theme(&self) -> Option<EditorSyntaxTheme> {
+    pub fn theme(&self) -> Option<SyntaxTheme> {
         self.theme
     }
 
@@ -392,17 +392,24 @@ impl Fences {
 
     /// Draws a fence from the given parsed Markdown item. For a highlighting
     /// lookup, pass the original info string borrowed from the item.
+    ///
+    /// `marks` are find matches in [`plain`]'s text of `code`. While one of
+    /// them is current, the fence's sideways scroll takes `scroll`, so the
+    /// match can be scrolled into view along a line too long for the width.
     pub fn view<'a, Message: 'a>(
         &'a self,
         settings: markdown::Settings,
         language: Option<&str>,
         code: &'a str,
+        marks: Option<text_selection::Marks<'a>>,
+        scroll: Option<&iced::widget::Id>,
     ) -> Element<'a, Message> {
         let palette = usize::from(cosmic::theme::is_dark());
         let spans = self
             .highlight(language)
             .map(|fence| VisibleSpans { fence, palette });
-        code_block(settings, spans, code, self.papers[palette])
+        let scroll = scroll.filter(|_| marks.is_some_and(|marks| marks.current.is_some()));
+        code_block(settings, spans, code, self.papers[palette], marks, scroll)
     }
 
     fn highlight(&self, info: Option<&str>) -> Option<Arc<Fence>> {
@@ -490,6 +497,40 @@ pub fn parse(source: &str) -> Arc<[markdown::Item]> {
     markdown::parse_with_raw_code(source).collect()
 }
 
+/// Parses Markdown for custom code-fence rendering and records each top-level
+/// item's inclusive 1-based source line range (`start..=end`), for aligning
+/// Markdown Edit and Preview scroll positions (#7819).
+pub fn parse_with_lines(
+    source: &str,
+) -> (Arc<[markdown::Item]>, Arc<[std::ops::RangeInclusive<u32>]>) {
+    let mut line_starts = vec![0usize];
+    for (index, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            line_starts.push(index + 1);
+        }
+    }
+    let line_of = |offset: usize| -> u32 {
+        let one_based = line_starts.partition_point(|&start| start <= offset);
+        u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
+    };
+    let mut items = Vec::new();
+    let mut lines = Vec::new();
+    for (item, range) in markdown::parse_with_raw_code_and_ranges(source) {
+        let start = line_of(range.start);
+        // Trim trailing newlines so a block ending with `\n` ends on its last
+        // content line rather than the blank line beneath it.
+        let mut end_offset = range.end;
+        let bytes = source.as_bytes();
+        while end_offset > range.start && matches!(bytes.get(end_offset - 1), Some(b'\n' | b'\r')) {
+            end_offset -= 1;
+        }
+        let end = line_of(end_offset.saturating_sub(1).max(range.start)).max(start);
+        items.push(item);
+        lines.push(start..=end);
+    }
+    (Arc::from(items), Arc::from(lines))
+}
+
 /// Draws Markdown whose fences are `fences`, its text selectable and
 /// copyable as one document (see [`text_selection::scope`]).
 pub fn view<'a>(
@@ -516,7 +557,14 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         text: &'a markdown::Text,
         index: usize,
     ) -> Element<'a, markdown::Uri> {
-        text_selection::markdown_blocks::heading(settings, level, text, index, Self::on_link_click)
+        text_selection::markdown_blocks::heading(
+            settings,
+            level,
+            text,
+            index,
+            None,
+            Self::on_link_click,
+        )
     }
 
     fn paragraph(
@@ -524,7 +572,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, markdown::Uri> {
-        text_selection::markdown_blocks::paragraph(settings, text, Self::on_link_click)
+        text_selection::markdown_blocks::paragraph(settings, text, None, Self::on_link_click)
     }
 
     fn code_block(
@@ -534,7 +582,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         code: &'a str,
         _lines: &'a [markdown::Text],
     ) -> Element<'a, markdown::Uri> {
-        self.0.view(settings, language, code)
+        self.0.view(settings, language, code, None, None)
     }
 }
 
@@ -546,40 +594,49 @@ fn code_block<'a, Message: 'a>(
     spans: Option<VisibleSpans>,
     code: &'a str,
     paper: Option<Paper>,
+    marks: Option<text_selection::Marks<'a>>,
+    scroll: Option<&iced::widget::Id>,
 ) -> Element<'a, Message> {
     let text: Element<'a, Message> = match spans {
         Some(spans) => text_selection::rich::<(), Message>(spans)
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
+            .marks(marks)
             .into(),
-        None => text_selection::rich::<(), Message>([Span::new(body(code))])
+        None => text_selection::rich::<(), Message>([Span::new(plain(code))])
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
+            .marks(marks)
             .into(),
     };
-    widget::container(
+    let mut lines =
         widget::scrollable(widget::container(text).padding([design::space::S, design::space::M]))
             .direction(iced::widget::scrollable::Direction::Horizontal(
                 design::scrollbar(),
-            )),
-    )
-    .width(Length::Fill)
-    .class(match paper {
-        None => design::surface(Some(design::sunken), [design::RADIUS_S; 4], true),
-        Some(paper) => cosmic::theme::Container::custom(move |theme| widget::container::Style {
-            background: Some(paper.background.into()),
-            text_color: Some(paper.ink),
-            border: iced::Border {
-                radius: design::RADIUS_S.into(),
-                width: design::BORDER_WIDTH,
-                color: design::hairline(theme),
-            },
-            ..Default::default()
-        }),
-    })
-    .into()
+            ));
+    if let Some(scroll) = scroll {
+        lines = lines.id(scroll.clone());
+    }
+    widget::container(lines)
+        .width(Length::Fill)
+        .class(match paper {
+            None => design::surface(Some(design::sunken), [design::RADIUS_S; 4], true),
+            Some(paper) => {
+                cosmic::theme::Container::custom(move |theme| widget::container::Style {
+                    background: Some(paper.background.into()),
+                    text_color: Some(paper.ink),
+                    border: iced::Border {
+                        radius: design::RADIUS_S.into(),
+                        width: design::BORDER_WIDTH,
+                        color: design::hairline(theme),
+                    },
+                    ..Default::default()
+                })
+            }
+        })
+        .into()
 }
 
 /// Calls `visit` with the info string and code of every fence in `items`,
@@ -621,6 +678,17 @@ pub fn code_blocks<'a>(
 pub fn fence_language(info: &str) -> Option<&str> {
     info.split(|character: char| character == ',' || character.is_whitespace())
         .find(|word| !word.is_empty())
+}
+
+/// The text a fence of `code` shows, highlighted or not, which find
+/// matches in a fence address.
+pub fn plain(code: &str) -> std::borrow::Cow<'_, str> {
+    let body = body(code);
+    if body.contains("\r\n") {
+        body.replace("\r\n", "\n").into()
+    } else {
+        body.into()
+    }
 }
 
 /// A fence's code without the line ending its last line, which would otherwise
@@ -667,7 +735,10 @@ mod tests {
         let items = parse(
             "```sh\ncargo clean && cargo build --locked\n```\n\n```rust\nfn main() { let answer = \"42\"; }\n```\n",
         );
-        for &syntax in EditorSyntaxTheme::ALL {
+        for syntax in crate::settings::EditorSyntaxTheme::ALL
+            .iter()
+            .map(|&choice| SyntaxTheme::from(choice))
+        {
             let mut fences = Fences::default();
             fences.sync(syntax, [&items]);
             fences.finish();
@@ -697,7 +768,7 @@ mod tests {
             }
         }
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert_eq!(
             fences.papers,
             [None, None],
@@ -712,7 +783,7 @@ mod tests {
         let before = parse(&format!(
             "```rust\n{kept}```\n\n- item\n\n  ```sh\n  echo listed\n  ```\n\n> ```py\n> quoted = 1\n> ```\n\n```\nno language\n```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&before]);
+        fences.sync(SyntaxTheme::Auto, [&before]);
         fences.finish();
         assert_eq!(
             fences.blocks.len(),
@@ -728,7 +799,7 @@ mod tests {
         let after = parse(&format!(
             "# Edited\n\n```sh\n{new_code}```\n\n```rust,ignore\n{kept}```\n\n```rust\n{kept}```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&after]);
+        fences.sync(SyntaxTheme::Auto, [&after]);
         assert_eq!(
             fences.blocks.values().collect::<HashSet<_>>().len(),
             2,
@@ -751,8 +822,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let auto = colors(&fences);
-        fences.sync(EditorSyntaxTheme::Mocha, [&after]);
-        assert_eq!(fences.theme(), Some(EditorSyntaxTheme::Mocha));
+        fences.sync(SyntaxTheme::Mocha, [&after]);
+        assert_eq!(fences.theme(), Some(SyntaxTheme::Mocha));
         assert!(!Job::run(superseded), "a replaced job cannot publish");
         assert!(fence_at(&fences, &after, 1).is_none());
         fences.finish();
@@ -778,7 +849,7 @@ mod tests {
         assert!(lines.is_empty());
         assert!(!standard_lines.is_empty());
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         fences.finish();
         let fence = fence_at(&fences, &items, 0).expect("the fence is highlighted");
         for palette in &fence.0 {
@@ -792,7 +863,7 @@ mod tests {
         let code = "x\n".repeat(HIGHLIGHT_LIMIT);
         let items = parse(&format!("```rust\n{code}```\n\n```\nliteral output\n```\n"));
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert!(fences.blocks.is_empty());
         assert!(fences.cache.is_none());
         assert!(fences.pending.is_none());
@@ -803,7 +874,7 @@ mod tests {
         let source = "```rust\npub fn find_symbol(&self, name: &str) -> Option<Symbol>\n```\n";
         let items = parse(source);
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         fences.finish();
         let warmed = fence_at(&fences, &items, 0).unwrap();
         let retired = Arc::downgrade(&items);
@@ -815,7 +886,7 @@ mod tests {
         assert!(fences.pending.is_none());
 
         let items = parse(source);
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert!(Arc::ptr_eq(&fence_at(&fences, &items, 0).unwrap(), &warmed));
         assert!(fences.pending.is_none());
     }
@@ -835,7 +906,7 @@ mod tests {
         let mut updates = std::pin::pin!(updates());
         let sync = |fences: &mut Fences, text: &str| {
             let clock = Instant::now();
-            fences.sync(EditorSyntaxTheme::Auto, [&parse(text)]);
+            fences.sync(SyntaxTheme::Auto, [&parse(text)]);
             clock.elapsed()
         };
         let mut wait_for_colour = |fences: &Fences| {
@@ -910,7 +981,7 @@ mod tests {
             "let number = 42;\n".repeat(lines)
         ));
         let mut fences = Fences::default();
-        fences.sync_with(EditorSyntaxTheme::Auto, [&items], scheduler);
+        fences.sync_with(SyntaxTheme::Auto, [&items], scheduler);
         assert!(fences.pending.is_some());
         assert_eq!(fences.highlighted_blocks(), 0);
         fences
@@ -996,5 +1067,13 @@ mod tests {
         assert_eq!(second_bulk.highlighted_blocks(), 1);
         assert!(publications.try_recv().is_err());
         drive.abort();
+    }
+
+    #[test]
+    fn parse_with_lines_maps_top_level_markdown_blocks_to_source_lines() {
+        let source = "# Section 1\n\nIntro line one\nintro line two.\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n\n## Section 2\r\n\r\n- item a\r\n- item b\r\n";
+        let (items, lines) = parse_with_lines(source);
+        assert_eq!(items.len(), lines.len());
+        assert_eq!(lines.as_ref(), &[1..=1, 3..=4, 6..=9, 11..=11, 13..=14]);
     }
 }

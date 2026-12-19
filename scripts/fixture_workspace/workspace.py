@@ -442,6 +442,29 @@ class Planner:
                 details["session_id"] = spec["thread_id"]
             if details["session_id"] and card["id"] not in self.kept_titles:
                 card["title"] = (spec["prompts"][0])[:60]
+        # The app names the main checkout's channel after its first
+        # conversation, so the chat leading that checkout's panes has one even
+        # past the profile's transcript count; otherwise the sidebar shows
+        # "New channel · main". Its own stream leaves the other conversations
+        # as they were.
+        leading = self.streams("history-leading")
+        by_id = {card["id"]: card for card in chats}
+        for view in self.views:
+            worktree = view.get("worktree")
+            if not worktree or worktree is not view["project"]["worktrees"][0]:
+                continue
+            card = next((by_id[pane] for pane in view["panes"] if pane in by_id), None)
+            if card is None or card["kind"]["session_id"]:
+                continue
+            details = card["kind"]
+            if details["provider"] == "claude":
+                spec = self.claude_spec(leading, details["cwd"], 120, recent=True)
+                details["session_id"] = spec["session_id"]
+            else:
+                spec = self.codex_spec(leading, details["cwd"], 120, recent=True)
+                details["session_id"] = spec["thread_id"]
+            if card["id"] not in self.kept_titles:
+                card["title"] = spec["prompts"][0][:60]
         if "long-project-path" in self.edge:
             # The long path is only an edge case once history is filed under it.
             (long,) = [p for p in self.projects if p["name"] == self.edge_cases["long-project-path"]["project"]]

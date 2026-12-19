@@ -53,12 +53,16 @@ fn a_failed_read_keeps_the_commands_last_read() {
 }
 
 #[test]
-fn proposals_waiting_are_counted_on_the_automations_tab() {
+fn proposals_waiting_are_counted_through_the_shared_approval_reader() {
     let mut app = app();
-    let _ = app.update_commands(Action::ProposalsChanged);
-    assert!(app.commands.reading_proposals);
-    let _ = app.update_commands(Action::ProposalsRead(Arc::new(Ok(Vec::new()))));
-    assert!(!app.commands.reading_proposals);
+    app.refresh_ui.focused = true;
+    let _ = app.command_requests_changed();
+    assert!(app.automation_approval.reading());
+    let _ = app.update_automation_approval(super::super::automation_approval::Action::Read {
+        generation: 1,
+        result: Arc::new(Ok(super::super::automation_approval::Pending::default())),
+    });
+    assert!(!app.automation_approval.reading());
     assert_eq!(app.commands.pane.pending_proposals(), 0);
 }
 
@@ -67,17 +71,45 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     let mut app = app();
     app.commands.catalog = Catalog::Read;
     let _ = app.show_commands();
-    assert!(app.commands.shown());
+    assert!(app.automation_ui.shows_commands());
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::Commands
+    );
     let pane = app
         .workspace
         .focused()
         .expect("the Commands view is focused");
     let card = app.card_state(pane).unwrap();
     assert_eq!(app.card_display_title(card), "Commands");
-    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Leave(
-        Leave::Automations,
+    assert_eq!(
+        app.card_labels(Some(&CardKind::Automations)).type_label,
+        "Commands"
+    );
+    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
+        crate::automation_ui::Section::Automations,
     )));
-    assert!(!app.commands.shown());
+    assert!(!app.automation_ui.shows_commands());
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::Automations
+    );
     let card = app.card_state(pane).unwrap();
     assert_eq!(app.card_display_title(card), "Automations");
+    assert_eq!(
+        app.card_labels(Some(&CardKind::Automations)).type_label,
+        "Automations"
+    );
+
+    // Switching from Commands to Run history updates the single section state.
+    let _ = app.show_commands();
+    assert!(app.automation_ui.shows_commands());
+    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
+        crate::automation_ui::Section::RunHistory,
+    )));
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::RunHistory
+    );
+    assert!(!app.automation_ui.shows_commands());
 }

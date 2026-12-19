@@ -71,7 +71,11 @@ export function pictureHtml(screen, { eager = false } = {}) {
   const img = `<img src="/${screen.files[primary]}.webp" width="${screen.width}" height="${screen.height}" alt="${escapeHtml(screen.alt)}" decoding="async" ${loading} />`;
   const caption = screen.caption ? `<figcaption>${escapeHtml(screen.caption)}</figcaption>` : "";
   const icon = `<svg class="shot-expand-icon" viewBox="-4 -4 24 24" aria-hidden="true"><path d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>`;
-  return `<a class="shot-expand" href="/${screen.files[primary]}.webp"><span class="visually-hidden">Expand screenshot. </span><picture data-themes="${screen.themes.join(" ")}">${sources.join("")}${img}</picture>${icon}</a>${caption}`;
+  // A preview can show just a pane. Keep the entire window available to
+  // the viewer, to visitors without JavaScript and to open-in-new-tab.
+  const origin = screen.origin ? ` data-origin="${screen.origin.join(" ")}"` : "";
+  const full = screen.full ? `src/screens/${screen.full}` : `${screen.files[primary]}.webp`;
+  return `<a class="shot-expand" href="/${full}"><span class="visually-hidden">Expand screenshot. </span><picture data-themes="${screen.themes.join(" ")}"${origin}>${sources.join("")}${img}</picture>${icon}</a>${caption}`;
 }
 
 // The themes every screenshot on the page was captured in. A reader sees the

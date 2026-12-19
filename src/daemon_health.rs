@@ -200,21 +200,10 @@ fn devices() -> &'static Devices {
         sender: watch::channel(Arc::default()).0,
     })
 }
-/// The health of each device other than the primary that has been asked
-/// anything, those that have answered and those that never could: now,
-/// then each time a device's health changes.
-pub fn devices_stream() -> impl cosmic::iced::futures::Stream<Item = Arc<HashMap<DeviceKey, State>>>
-{
-    cosmic::iced::futures::stream::unfold(
-        (devices().sender.subscribe(), true),
-        |(mut receiver, first)| async move {
-            if !first {
-                receiver.changed().await.ok()?;
-            }
-            let states = receiver.borrow_and_update().clone();
-            Some((states, (receiver, false)))
-        },
-    )
+/// Subscribes to the health of each device other than the primary that has been
+/// asked anything, those that have answered and those that never could.
+pub fn subscribe_devices() -> watch::Receiver<Arc<HashMap<DeviceKey, State>>> {
+    devices().sender.subscribe()
 }
 /// Whose daemon a socket reaches: the primary's, or another device's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,17 +222,8 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
 pub fn current() -> State {
     monitor().sender.borrow().clone()
 }
-pub fn stream() -> impl cosmic::iced::futures::Stream<Item = State> {
-    cosmic::iced::futures::stream::unfold(
-        (monitor().sender.subscribe(), true),
-        |(mut receiver, first)| async move {
-            if !first {
-                receiver.changed().await.ok()?;
-            }
-            let state = receiver.borrow_and_update().clone();
-            Some((state, (receiver, false)))
-        },
-    )
+pub fn subscribe() -> watch::Receiver<State> {
+    monitor().sender.subscribe()
 }
 fn selected_socket(path: &Path) -> bool {
     crate::terminal::ipc::daemon_socket_path().is_ok_and(|selected| selected == path)

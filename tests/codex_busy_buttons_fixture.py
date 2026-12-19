@@ -35,6 +35,21 @@ class BusyButtonsFixture(unittest.TestCase):
             "code": -32602, "message": "This Codex subagent is no longer available",
         }}, "/fixture/home/.codex"), [])
 
+    def test_pending_approval_leaves_the_child_waiting_while_the_parent_finishes(self):
+        scenario = PEER["Scenario"]()
+        replies = scenario.request({"id": 17, "method": "turn/start", "params": {
+            "threadId": scenario.parent,
+            "input": [{"type": "text", "text": "pending-approval"}],
+        }}, "/fixture/home/.codex")
+        status, approval = (frame for frame in replies
+                            if frame.get("method") in ("thread/status/changed",
+                                                       "item/commandExecution/requestApproval"))
+        self.assertEqual(status["params"]["status"]["activeFlags"], ["waitingOnApproval"])
+        self.assertEqual((approval["id"], approval["params"]["threadId"]), (73, scenario.child))
+        completed = {frame["params"]["threadId"] for frame in replies
+                     if frame.get("method") == "turn/completed"}
+        self.assertEqual(completed, {scenario.parent, scenario.sibling})
+
     def test_request_limit_leaves_more_parent_approvals_pending_than_cagents_holds(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 17, "method": "turn/start", "params": {

@@ -44,7 +44,8 @@ fn every_older_client_is_proven_against_its_recorded_format() {
                 client.server_responses,
                 client.work_responses,
                 client.agent_replies,
-                client.device_replies
+                client.device_replies,
+                client.automation_responses
             ),
             (
                 variant_count(&older, "ClientRequest"),
@@ -53,6 +54,7 @@ fn every_older_client_is_proven_against_its_recorded_format() {
                 variant_count(&older, WORK_RESPONSE),
                 variant_count(&older, AGENT_REPLY),
                 variant_count(&older, DEVICE_REPLY),
+                variant_count(&older, AUTOMATION_RESPONSE),
             ),
             "protocol {}'s variant counts",
             client.protocol
@@ -67,6 +69,7 @@ fn every_older_client_is_proven_against_its_recorded_format() {
                 (WORK_RESPONSE, client.work_responses as usize),
                 (AGENT_REPLY, client.agent_replies as usize),
                 (DEVICE_REPLY, client.device_replies as usize),
+                (AUTOMATION_RESPONSE, client.automation_responses as usize),
             ],
             RETIRED_CHANNEL_WORK
                 .into_iter()
@@ -74,6 +77,8 @@ fn every_older_client_is_proven_against_its_recorded_format() {
                 .chain([
                     (client.protocol < FIRING_WITH_SKIPPED_OCCURRENCES)
                         .then_some((AUTOMATION_RESPONSE, FIRING_REPLIES)),
+                    (client.protocol < AUDIT_WITH_MOVED_CAUSE)
+                        .then_some((AUTOMATION_RESPONSE, AUDIT_REPLIES)),
                     (client.protocol < MODEL_EDGES_WITH_EFFECTS)
                         .then_some((SERVER_MESSAGE, MODEL_EDGES)),
                     (client.protocol < WORK_CHECK_COUNTS)
@@ -119,6 +124,7 @@ fn older_clis_cannot_read_newer_unsolicited_messages() {
             },
             182,
         ),
+        (ServerMessage::AutomationsChanged, 306),
     ] {
         let index = variant_index(&message).unwrap();
         for client in OLDER_CLIENTS

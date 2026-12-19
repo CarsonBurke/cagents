@@ -23,7 +23,7 @@
 
 use super::{Glyph, Id, Labels, PullRequestKey, Repository};
 use crate::model::{CardId, ChannelId, ProjectId, WorktreeId};
-use crate::sidebar::{AttentionSummary, Revisioned, SidebarProject, SidebarPullRequest};
+use crate::sidebar::{AttentionSummary, SharedRevisioned, SidebarProject, SidebarPullRequest};
 use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
 use crate::work::{CheckOutcome, Relation, Review};
 use std::collections::HashMap;
@@ -292,8 +292,12 @@ pub(crate) struct WorkIndex {
 
 impl WorkIndex {
     /// Indexes `projects` into `shared` when they changed since last time.
-    pub(crate) fn observe(&mut self, projects: &Revisioned<Vec<SidebarProject>>, shared: &Shared) {
-        let revision = Revisioned::revision(projects);
+    pub(crate) fn observe(
+        &mut self,
+        projects: &SharedRevisioned<Vec<SidebarProject>>,
+        shared: &Shared,
+    ) {
+        let revision = SharedRevisioned::revision(projects);
         if self.revision == Some(revision) {
             return;
         }
@@ -972,7 +976,7 @@ mod tests {
         )];
         let worktree_id = worktree.id;
         project.worktrees = vec![worktree];
-        let projects = Revisioned::new(vec![project]);
+        let projects = SharedRevisioned::new(vec![project]);
 
         let mut board = Board::default();
         board.observe_work(&projects);

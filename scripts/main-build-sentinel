@@ -6,6 +6,7 @@ Keep native evidence executables and bisect lanes that fail after passing.
 With --require-tests SHA it records that commit's verdict, testing it first
 if it has none, and exits 0 only when its tests pass."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import json
@@ -23,6 +24,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import lane_manifest
 
 TITLE = "Main Rust build sentinel: compilation failure"
 WATCHER_TITLE = "Main Rust build sentinel: watcher error"
@@ -31,33 +33,20 @@ WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 # its terminal worker and the daemon's package, which a commit from before
 # each was split out lacks; there the library
 # alone with `host` is that lane, as it was then. `app` is the application
-# package with the widgets and views and the chat pane's rendering leaves it
-# composes, absent from commits before each was split out; `browser` is that
-# graph with
-# the integrated browser. Its protocol-fixture feature adds only the Wayland
-# registry test server, so one check covers every integrated-browser target.
+# package with the widgets, views, chat rendering leaves and Linux browser
+# profile import it composes, absent from commits before each was split out.
+# Its protocol-fixture opt-in adds only the Wayland registry test server, so
+# one check covers every UI target.
 # `editor` lints the kit as it ships: the application's tests enable the kit's
-# test-support feature, which `app` and `browser` therefore lint it with.
+# test-support feature, which `app` therefore lints it with.
 # `daemon` does the same for the shared library under `host`, whose
 # production paths `host` lints only with the daemon tests' test-support: it
 # checks the shared library with `host`, the daemon's library and cagentsd,
 # without test targets, as they ship. `transcript` likewise lints the chat
 # pane's rendering leaves as the application links them, without the
 # test-support feature its tests enable.
-LANES = {
-    "cli": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
-    "host": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
-    "daemon": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
-    "ui": ["-p", "cagents", "--features", "ui"],
-    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace"],
-    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace",
-                "--features", "cagents-ui/browser-protocol-fixture"],
-    "dictate": ["-p", "cagents-dictate", "--features", "engine"],
-    "cef": ["-p", "cagents-browser", "--features", "engine"],
-    "editor": ["-p", "ceditor"],
-    "transcript": ["-p", "cagents-ui-transcript"],
-}
-APPLICATION_LANES = {"app", "browser"}
+LANES = lane_manifest.sentinel_check_lanes(Path(__file__).resolve().parents[1])
+APPLICATION_LANES = {"app"}
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
 # Opt-in test code that `--all-targets` leaves out of every ordinary build,
@@ -67,7 +56,9 @@ LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
 OPT_INS = {
     "host": [("crates/cagents-host/Cargo.toml", "qualification",
               ["--features", "cagents-host/qualification"])],
-    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"])],
+    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"]),
+            ("crates/cagents-ui/Cargo.toml", "browser-protocol-fixture",
+             ["--features", "cagents-ui/browser-protocol-fixture"])],
 }
 # Use the same cross-compilation tasks as development. On the sentinel's
 # persistent checkout Cargo keeps Darwin artifacts under the target triple.
@@ -99,30 +90,22 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # the editor and the dictation helper. A missing standalone package skips its
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
-TEST_LANES = {
-    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt",
-             "--features", "cagents/host"],
-    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
-           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "--features", "cagents/ui"],
-    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
-                "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "--features", "cagents-ui/browser-protocol-fixture"],
-    "editor": ["-p", "ceditor"],
-    "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
-    "cef": ["--no-default-features", "-p", "cagents-browser", "--features", "engine"],
-}
-# These test targets run in the browserless UI lane. Keep the older browser
-# selection until the checkout contains the relocated engine-thread contract.
-BROWSER_ENGINE_CONTRACT = "crates/cagents-ui/tests/ui_contracts/browser_engine_thread.rs"
-BROWSER_REPEAT_PACKAGES = {"cagents", "cagents-terminal-client", "cagents-ui-terminal", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history"}
-TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml", "browser": "crates/cagents-ui/Cargo.toml",
+TEST_LANES = lane_manifest.sentinel_test_lanes(Path(__file__).resolve().parents[1])
+TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
                        "cef": "crates/cagents-browser/Cargo.toml"}
+CORE_WORKTREE = "main-build-sentinel-core"
+UI_TEST_TRACK = frozenset({"ui"})
+# Paths verified not read by any Rust source, test, or build script.
+# When the tree diff between a verified passing commit and HEAD touches only
+# these paths, Rust check and test verdicts are identical and can be inherited.
+NON_RUST_PREFIXES = ("docs/", "website/", ".github/")
+NON_RUST_FILES = frozenset({"README.md", "CHANGELOG.md", "AGENTS.md", "LICENSE"})
 TEST_TITLE = "Main test sentinel: test failure"
-# Lanes whose UI fixtures still interfere with each other at higher
-# parallelism (#2058); the others take a test thread per CPU.
-TEST_THREADS = {"ui": "2", "browser": "2"}
+# UI/browser tests were isolated per thread in #2058; 8 threads keeps memory
+# bounded under app-cagents-test.slice while cutting test execution ~3x on fw16.
+TEST_THREADS = {"ui": "8"}
 # Leave time for check-only ticks and other builds between automatic full
 # passes. A release can still demand the tests for its exact commit.
 TEST_PASS_COOLDOWN = 60 * 60
@@ -152,6 +135,8 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+# How far back main's history an interrupted checkout's target is looked for.
+INTERRUPTED_CHECKOUT_DEPTH = 1000
 # While a test pass runs a lane a tick, each tick may check a newer tip. Keep
 # at most one of those built per interval, so the kept builds still reach back
 # a few hours and the builds cost a fraction of a slot.
@@ -173,6 +158,11 @@ LOG_NAME = re.compile(SHA_NAME + rf"-(?:(?:{'|'.join(CHECKS)})(?:-warnings)?"
 TEMP_VERDICT_NAME = re.compile(SHA_NAME + r"\.(?:new|retry)")
 # Bundles releases of what compiled; see scripts/prebuild-release.
 PREBUILD_SERVICE = "cagents-prebuild.service"
+# Workflow dispatched on main once a tip passes every check and test lane so
+# release cuts reuse qualified Linux and Apple Silicon bundles (#8056).
+QUALIFY_WORKFLOW = "release.yml"
+QUALIFY_INHERITED_COOLDOWN = 45 * 60
+QUALIFY_RETRY_COOLDOWN = 10 * 60
 # native-evidence's task for these builds: its path must be short, for sockets.
 EVIDENCE_TASK = Path.home() / ".local/state/cev-main-sentinel"
 
@@ -271,10 +261,15 @@ def trim_build(repository, directory):
     if shutil.which("ionice"):
         command = ["ionice", "-c", "3", *command]
     mirror = Path("/var/tmp/cargo-build") / checkout.resolve().relative_to("/")
+    roots = [str(checkout), str(mirror)]
+    core_checkout = repository / ".worktrees" / CORE_WORKTREE
+    if core_checkout.is_dir() and not core_checkout.is_symlink():
+        core_mirror = Path("/var/tmp/cargo-build") / core_checkout.resolve().relative_to("/")
+        roots += [str(core_checkout), str(core_mirror)]
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(command, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=2 * BUILD_TRIM_BUDGET,
-                       env=dict(os.environ, CAGENTS_BUILD_PRUNE_ROOTS=f"{checkout}:{mirror}"))
+                       env=dict(os.environ, CAGENTS_BUILD_PRUNE_ROOTS=":".join(roots)))
 
 
 def git(repository, *args):
@@ -377,9 +372,88 @@ def checkout_changes(checkout):
     return [line for line in status.splitlines() if not line.startswith(("?? target/", '?? "target/'))]
 
 
-def checkout_commit(repository, sha):
-    """Checks out `sha` in the sentinel's worktree and returns its path."""
-    checkout = repository / ".worktrees" / "main-build-sentinel"
+def interrupted_checkout(checkout, sha, dirty):
+    """Whether the checkout is a checkout of a main commit, one in the history
+    of `sha` or HEAD, that wrote every file and the index but stopped before
+    moving HEAD. Nobody edits that state by hand, so resetting it loses
+    nothing. A checkout stopped while writing files, or any other change,
+    still stops the watcher."""
+    # Nothing untracked, and the files match the index.
+    if any(line.startswith("??") for line in dirty) or git(checkout, "diff", "--name-only"):
+        return False
+    # An index Git cannot write as a tree, such as one with conflicts, is not one.
+    staged = subprocess.run(["git", "-C", str(checkout), "write-tree"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if staged.returncode:
+        return False
+    history = git(checkout, "log", "--format=%T", f"-{INTERRUPTED_CHECKOUT_DEPTH}", sha, "HEAD")
+    return staged.stdout.strip() in history.split()
+
+
+def is_non_rust_path(path):
+    if not path or path.startswith("/") or ".." in Path(path).parts:
+        return False
+    return path in NON_RUST_FILES or path.startswith(NON_RUST_PREFIXES)
+
+
+def tree_diff_only_non_rust(repository, base_sha, target_sha):
+    """Whether every path differing between `base_sha` and `target_sha` is
+    strictly outside Rust sources, manifests, scripts, and test fixtures."""
+    if not base_sha or not target_sha:
+        return False
+    # Plumbing `diff-tree --no-renames` emits both source and destination on
+    # renames (preventing `git mv src/lib.rs docs/lib.rs` from hiding src/)
+    # and ignores porcelain diff.* / diff.ignoreSubmodules config.
+    result = subprocess.run(
+        ["git", "-C", str(repository), "diff-tree", "-r", "--no-renames", "--name-only", "-z",
+         f"{base_sha}^{{tree}}", f"{target_sha}^{{tree}}", "--"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return False
+    paths = [os.fsdecode(item) for item in result.stdout.split(b"\0") if item]
+    return bool(paths) and all(is_non_rust_path(path) for path in paths)
+
+
+def inherit_non_rust_verdict(repository, directory, state, sha):
+    """Inherit a recorded passing test verdict when `sha` differs from
+    `tests_last_good` only in non-Rust paths."""
+    previous = state.get("tests_last_good")
+    if not previous or previous == sha:
+        return None
+    try:
+        previous_verdict = read_verdict(directory, previous)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(previous_verdict, dict)
+            or previous_verdict.get("sha") != previous
+            or not previous_verdict.get("passed")
+            or previous_verdict.get("outside_code")
+            or not isinstance(previous_verdict.get("lanes"), dict)
+            or not previous_verdict["lanes"]):
+        return None
+    if not tree_diff_only_non_rust(repository, previous, sha):
+        return None
+    previous_finished = previous_verdict.get("finished")
+    finished = previous_finished if type(previous_finished) in (int, float) else time.time()
+    verdict = {
+        "sha": sha,
+        "passed": True,
+        "lanes": previous_verdict["lanes"],
+        "inherited_from": previous_verdict.get("inherited_from", previous),
+        "finished": finished,
+    }
+    path = verdict_path(directory, sha)
+    path.parent.mkdir(exist_ok=True)
+    save(path, verdict)
+    print(f"main-build-sentinel: {sha} inherited passing test verdict from {previous} (non-Rust diff)",
+          flush=True)
+    return verdict
+
+
+def checkout_commit(repository, sha, name="main-build-sentinel"):
+    """Checks out `sha` in the named sentinel worktree and returns its path."""
+    checkout = repository / ".worktrees" / name
     if checkout.exists() or checkout.is_symlink():
         # Without its own Git marker, Git would act on the enclosing checkout.
         if checkout.is_symlink() or not (checkout / ".git").is_file():
@@ -393,6 +467,11 @@ def checkout_commit(repository, sha):
         if dirty and all(line.startswith("?? ") for line in dirty):
             print("main-build-sentinel: cleaning untracked checkout files:\n" + "\n".join(dirty), flush=True)
             git(checkout, "clean", "--quiet", "-fd", "-e", "/target/")
+            dirty = checkout_changes(checkout)
+        if dirty and interrupted_checkout(checkout, sha, dirty):
+            print("main-build-sentinel: finishing a checkout that stopped before moving HEAD:\n"
+                  + "\n".join(dirty), flush=True)
+            git(checkout, "reset", "--quiet", "--hard")
             dirty = checkout_changes(checkout)
         if dirty:
             raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
@@ -523,7 +602,7 @@ def report(repository, directory, state):
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
             "Checks use `scripts/cargo-gate clippy --locked --no-default-features --all-targets` "
             "in separate CLI, host, shared UI (`--features ui`), application "
-            "(`-p cagents-ui`), integrated browser and dictation helper "
+            "(`-p cagents-ui`), dictation helper "
             "(`-p cagents-dictate --features engine`) and CEF browser host "
             "(`-p cagents-browser --features engine`) lanes, as well as `-p ceditor` and "
             "the daemon as it ships (the host lane with `--lib --bins`). "
@@ -642,11 +721,8 @@ def read_verdict(directory, sha):
 
 
 def test_command(lane, packages=None, checkout=None):
-    exclude = ()
-    if lane == "browser" and checkout is not None and (checkout / BROWSER_ENGINE_CONTRACT).is_file():
-        exclude = BROWSER_REPEAT_PACKAGES
     return ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
-            *present(TEST_LANES[lane], packages, exclude=exclude)]
+            *present(TEST_LANES[lane], packages)]
 
 
 def background_environment(*, yielding):
@@ -780,37 +856,70 @@ def test_commit(repository, directory, state, sha, background=False):
                       else {marker: tuple(identity) for marker, identity in saved_markers.items()})
     remaining = [lane for lane in TEST_LANES if lane not in lanes
                  and (lane not in TEST_LANE_MANIFESTS or (checkout / TEST_LANE_MANIFESTS[lane]).exists())]
-    for index, lane in enumerate(remaining):
+
+    def run_lane(track_checkout, lane):
         print(f"main-build-sentinel: {sha} test {lane}", flush=True)
         started = time.monotonic()
-        command = test_command(lane, packages, checkout)
+        command = test_command(lane, packages, track_checkout)
         path = directory / "logs" / f"{sha}-test-{lane}.log"
         with path.open("w") as log:
-            status = subprocess.run([str(checkout / command[0]), *command[1:]], cwd=checkout,
+            status = subprocess.run([str(track_checkout / command[0]), *command[1:]], cwd=track_checkout,
                                     env=test_environment(lane, background, yielding), stdout=log,
                                     stderr=subprocess.STDOUT).returncode
-        lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
-        if background and status == DEFERRED:
-            break
+        entry = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
         if status == CODE_FAILURE:
             markers_after = enclosing_git_markers(os.environ, repository)
             markers = stray_git_markers(path, {
                 marker for marker, identity in markers_after.items() if markers_before.get(marker) == identity
             }, repository)
             if markers:
-                lanes[lane]["stray_git_markers"] = markers
+                entry["stray_git_markers"] = markers
                 print(f"main-build-sentinel: {sha} {lane}: test fixtures refused preexisting Git "
                       f"markers: {', '.join(markers)}", flush=True)
-        # Give the next tick a chance to check main once another fetch is due.
-        if background and index + 1 < len(remaining) and main_fetch_due(state):
-            yielded_for_fetch = True
-            break
-    # A test that leaves files in the checkout must not stop later checks.
-    changed = checkout_changes(checkout)
-    if changed:
-        print(f"main-build-sentinel: {sha} tests changed the checkout; restoring it:\n" + "\n".join(changed), flush=True)
-        git(checkout, "reset", "--quiet", "--hard")
-        git(checkout, "clean", "--quiet", "-fd", "-e", "/target/")
+        return entry
+
+    def restore_if_dirty(track_checkout):
+        # A test that leaves files in the checkout must not stop later checks.
+        changed = checkout_changes(track_checkout)
+        if changed:
+            print(f"main-build-sentinel: {sha} tests changed the checkout; restoring it:\n"
+                  + "\n".join(changed), flush=True)
+            git(track_checkout, "reset", "--quiet", "--hard")
+            git(track_checkout, "clean", "--quiet", "-fd", "-e", "/target/")
+
+    ui_remaining = [lane for lane in remaining if lane in UI_TEST_TRACK]
+    core_remaining = [lane for lane in remaining if lane not in UI_TEST_TRACK]
+    if not background and ui_remaining and core_remaining:
+        core_checkout = checkout_commit(repository, sha, name=CORE_WORKTREE)
+
+        def run_track(track_checkout, track_lanes):
+            results = {}
+            try:
+                for lane in track_lanes:
+                    results[lane] = run_lane(track_checkout, lane)
+            finally:
+                restore_if_dirty(track_checkout)
+            return results
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ui_future = pool.submit(run_track, checkout, ui_remaining)
+            core_future = pool.submit(run_track, core_checkout, core_remaining)
+            lanes.update(ui_future.result())
+            lanes.update(core_future.result())
+    else:
+        try:
+            for index, lane in enumerate(remaining):
+                entry = run_lane(checkout, lane)
+                lanes[lane] = entry
+                if background and entry["status"] == DEFERRED:
+                    break
+                # Give the next tick a chance to check main once another fetch is due.
+                if background and index + 1 < len(remaining) and main_fetch_due(state):
+                    yielded_for_fetch = True
+                    break
+        finally:
+            restore_if_dirty(checkout)
+    lanes = {lane: lanes[lane] for lane in TEST_LANES if lane in lanes}
     verdict = {"sha": sha, "passed": all(entry["status"] == 0 for entry in lanes.values()),
                "lanes": lanes, "finished": time.time()}
     outside = [lane for lane, entry in lanes.items() if entry["status"] not in (0, CODE_FAILURE)]
@@ -897,9 +1006,21 @@ def report_tests(directory, state, verdict):
     sha = verdict["sha"]
     if verdict["passed"]:
         if state.get("tests_failing"):
-            gh("issue", "comment", str(state["test_issue"]), "--body",
-               f"Recovered at `{sha}`: every test lane passed on fw16.")
+            # scripts/land-pr refuses PRs into the lanes the body lists, so it
+            # lists none once they pass. Each step is kept, so a retry after a
+            # failed call repeats no comment.
+            issue = str(state["test_issue"])
+            if state.get("test_recovery") != sha:
+                body_file = directory / "test-issue.md"
+                body_file.write_text(f"Main's tests pass at `{sha}` on fw16 in every lane.\n")
+                gh("issue", "edit", issue, "--body-file", str(body_file))
+                gh("issue", "comment", issue, "--body",
+                   f"Recovered at `{sha}`: every test lane passed on fw16.")
+                state["test_recovery"] = sha
+                save(directory / "state.json", state)
+            gh("issue", "close", issue)
         state["tests_failing"] = False
+        state.pop("test_recovery", None)
         return
     if not state.get("test_issue"):
         matches = json.loads(gh("issue", "list", "--state", "all", "--search",
@@ -958,11 +1079,16 @@ def test_main(repository, directory, state):
         sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
-    if tested == sha and verdict is not None:
+    # Never regress from a newer passing exact-commit verdict back to an older
+    # checked commit while main's check queue catches up.
+    if tested and ((tested == sha and verdict is not None) or on_main_after(repository, sha, tested)):
         if progress.get("sha") == sha:
             del state["background_tests"]
             save(path, state)
         return
+    if verdict is None:
+        if not progress.get("lanes", progress.get("passed")):
+            verdict = inherit_non_rust_verdict(repository, directory, state, sha)
     if verdict is None:
         now = time.time()
         if now < state.get("tests_retry_after", 0):
@@ -1011,18 +1137,96 @@ def report_pending_tests(directory, state):
     save(path, state)
 
 
+def on_main_after(repository, ancestor, sha):
+    """Whether `sha` is on origin/main's first-parent history strictly after `ancestor`."""
+    if not ancestor or ancestor == sha:
+        return False
+    listed = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--first-parent", f"{ancestor}..origin/main"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    return listed.returncode == 0 and sha in listed.stdout.splitlines()
+
+
+def is_ancestor(repository, earlier, later):
+    if not earlier or not later:
+        return False
+    return subprocess.run(
+        ["git", "-C", str(repository), "merge-base", "--is-ancestor", earlier, later],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def verdict_may_clear_failure(path, directory, sha, verdict):
+    """Whether a cached passing verdict may need the lock to queue failure recovery."""
+    if not verdict.get("passed") or verdict.get("outside_code"):
+        return False
+    with contextlib.suppress(OSError, ValueError):
+        snapshot = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(snapshot, dict):
+            return False
+        pending = snapshot.get("tests_pending")
+        if pending == sha:
+            return False
+        if snapshot.get("tests_failing"):
+            return True
+        if pending:
+            pending_verdict = read_verdict(directory, pending)
+            if (pending_verdict and not pending_verdict.get("passed")
+                    and not pending_verdict.get("outside_code")):
+                return True
+    return False
+
+
+def maybe_clear_test_failure(repository, directory, state, sha, verdict):
+    """Hand a passing exact-commit verdict on main that descends from a
+    failing commit to the scheduled reporting path (#8030)."""
+    if not verdict.get("passed") or verdict.get("outside_code"):
+        return
+    pending = state.get("tests_pending")
+    if pending == sha:
+        return
+    pending_verdict = read_verdict(directory, pending) if pending else None
+    if state.get("tests_failing"):
+        baseline = state.get("tested")
+    elif (pending_verdict and not pending_verdict.get("passed")
+          and not pending_verdict.get("outside_code")):
+        baseline = pending
+    else:
+        return
+    if not on_main_after(repository, baseline, sha):
+        # `require_tests` only fetches `origin/main` when `sha` is missing from
+        # local objects; refresh `origin/main` if `sha` is not an ancestor of
+        # `baseline` so a locally-known main commit is not missed by a stale ref.
+        if baseline and sha != baseline and not is_ancestor(repository, sha, baseline):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(repository), "fetch", "--no-tags", "origin", "main"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+        if not on_main_after(repository, baseline, sha):
+            return
+    if (pending_verdict and not pending_verdict.get("outside_code")
+            and on_main_after(repository, sha, pending)):
+        return
+    state["tests_pending"] = sha
+    save(directory / "state.json", state)
+
+
 def require_tests(repository, directory, revision):
     """Returns as soon as the commit has a verdict. If it needs testing,
     wait for the sentinel's checkout and fetch main if the commit is unknown."""
     commit = f"{revision}^{{commit}}"
-    # A verdict, once written, never changes: one already kept needs no lock,
-    # and so does not wait for a tick testing another commit.
+    path = directory / "state.json"
+    # A verdict, once written, never changes: one already kept needs no lock
+    # when there is no test failure recovery to queue, and so does not wait for
+    # a tick testing another commit.
     known = subprocess.run(["git", "-C", str(repository), "rev-parse", "--quiet", "--verify", commit],
                            text=True, stdout=subprocess.PIPE)
     known_sha = known.stdout.strip() if known.returncode == 0 else None
     if known_sha is not None:
         verdict = read_verdict(directory, known_sha)
-        if verdict is not None:
+        if verdict is not None and not verdict_may_clear_failure(path, directory, known_sha, verdict):
             return verdict
     worktrees = repository / ".worktrees"
     worktrees.mkdir(exist_ok=True)
@@ -1041,7 +1245,7 @@ def require_tests(repository, directory, revision):
                 # return while that work still holds the checkout and state locks.
                 if known_sha is not None and revision == known_sha:
                     verdict = read_verdict(directory, known_sha)
-                    if verdict is not None:
+                    if verdict is not None and not verdict_may_clear_failure(path, directory, known_sha, verdict):
                         return verdict
                 time.sleep(1)
         if subprocess.run(["git", "-C", str(repository), "rev-parse", "--quiet", "--verify", commit],
@@ -1049,15 +1253,17 @@ def require_tests(repository, directory, revision):
             git(repository, "fetch", "--no-tags", "origin", "main")
         sha = git(repository, "rev-parse", "--verify", commit)
         verdict = read_verdict(directory, sha)
+        state = json.loads(path.read_text()) if path.exists() else {}
         if verdict is None:
-            path = directory / "state.json"
-            state = json.loads(path.read_text()) if path.exists() else {}
+            verdict = inherit_non_rust_verdict(repository, directory, state, sha)
+        if verdict is None:
             verdict = test_commit(repository, directory, state, sha)
             # Back where the watcher left its checkout, which it builds from.
             checked = state.get("checked")
             if checked:
                 checkout_commit(repository, checked)
             prune_evidence(directory, state)
+        maybe_clear_test_failure(repository, directory, state, sha, verdict)
         return verdict
 
 
@@ -1068,6 +1274,81 @@ def start_prebuild():
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(["systemctl", "--user", "start", "--no-block", PREBUILD_SERVICE], timeout=30,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dispatch_release_qualification(repository, directory, state):
+    """Best-effort dispatch of the Actions release qualification workflow for a
+    passing main tip so tagging reuses already-verified Linux and macOS bundles
+    (#8056). Never fails or blocks sentinel reporting."""
+    if os.environ.get("CAGENTS_SENTINEL_NO_QUALIFY") == "1":
+        return
+    sha = state.get("tests_last_good")
+    if not sha or state.get("qualified_dispatched") == sha:
+        return
+    if (state.get("checked") != sha or state.get("compiled") != sha
+            or state.get("last_good") != sha or state.get("tested") != sha
+            or state.get("tests_failing") or state.get("queue") or state.get("bisect")):
+        return
+    now = time.time()
+    if now < state.get("qualify_retry_after", 0):
+        return
+    try:
+        verdict = read_verdict(directory, sha)
+    except (OSError, ValueError) as error:
+        print(f"main-build-sentinel: release qualification skipped for {sha[:12]} (unreadable verdict): {error!r}",
+              flush=True)
+        return
+    if (not isinstance(verdict, dict) or verdict.get("sha") != sha
+            or verdict.get("passed") is not True or verdict.get("outside_code")):
+        return
+    # Avoid cancelling an in-progress qualification run for rapid non-Rust
+    # commits that inherit a passing verdict (#8111).
+    last_dispatched = state.get("qualified_dispatched_at")
+    if (verdict.get("inherited_from") and type(last_dispatched) in (int, float)
+            and 0 <= now - last_dispatched < QUALIFY_INHERITED_COOLDOWN):
+        return
+    try:
+        has_workflow = subprocess.run(
+            ["git", "-C", str(repository), "cat-file", "-e", f"{sha}:.github/workflows/{QUALIFY_WORKFLOW}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        ).returncode == 0
+        if not has_workflow:
+            return
+        local_main = git(repository, "rev-parse", "origin/main")
+        if local_main != sha:
+            return
+        remote = run(
+            "git", "-C", str(repository), "ls-remote", "origin", "refs/heads/main",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        ).stdout.splitlines()
+        remote_main = next(
+            (line.split()[0] for line in remote if len(line.split()) >= 2 and line.split()[1] == "refs/heads/main"),
+            None,
+        )
+        if remote_main != sha:
+            return
+        run(
+            "gh", "workflow", "run", QUALIFY_WORKFLOW,
+            "-R", state["github_repository"], "--ref", "main", "-f", "verify_macos=true",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else repr(error)
+        print(f"main-build-sentinel: release qualification dispatch failed for {sha[:12]}: {detail}", flush=True)
+        state["qualify_retry_after"] = now + QUALIFY_RETRY_COOLDOWN
+        with contextlib.suppress(OSError):
+            save(directory / "state.json", state)
+        return
+    state["qualified_dispatched"] = sha
+    state["qualified_dispatched_at"] = now
+    state.pop("qualify_retry_after", None)
+    try:
+        save(directory / "state.json", state)
+    except OSError as error:
+        print(f"main-build-sentinel: dispatched release qualification for {sha[:12]} (state save failed: {error!r})",
+              flush=True)
+        return
+    print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
 
 
 def report_watcher_status(directory, github_repository, error=None):
@@ -1221,7 +1502,15 @@ def tick_locked(repository, directory, github_repository):
                 options = {"completed": completed} if completed else {}
                 if deferrals >= MAX_BUILD_DEFERRALS:
                     options["yielding"] = False
-                statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
+                if not completed and state.get("last_good") \
+                        and tree_diff_only_non_rust(repository, state["last_good"], sha):
+                    print(f"main-build-sentinel: {sha} skipped Rust checks (non-Rust diff from "
+                          f"{state['last_good']})", flush=True)
+                    statuses = {lane: 0 for lane in CHECKS
+                                if lane not in MACOS_CHECKS or state.get("last_good_macos")}
+                    warnings = {}
+                else:
+                    statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
                 if DEFERRED in statuses.values():
                     deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
                     for lane in deferred:
@@ -1278,6 +1567,7 @@ def tick_locked(repository, directory, github_repository):
                 print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
         test_main(repository, directory, state)
         report_pending_tests(directory, state)
+        dispatch_release_qualification(repository, directory, state)
         return True
 
 

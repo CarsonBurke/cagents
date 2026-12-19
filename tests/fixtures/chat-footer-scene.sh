@@ -113,7 +113,7 @@ open_new_channel() {
 }
 
 dismiss_inspector
-"$ne" cli project open "$fixture/project" >/dev/null
+"$ne" cli project open "$fixture/home/project" >/dev/null
 "$ne" drive wait main --timeout 30
 "$ne" drive click main
 for provider in claude codex; do

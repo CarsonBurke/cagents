@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """No Cargo/provider calls: exercise orchestration, identity and Linux lock mount."""
 from contextlib import ExitStack, contextmanager
-import importlib.machinery
-import importlib.util
 import errno
 import json
 import os
@@ -16,11 +14,12 @@ import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
-source = Path(__file__).resolve().parents[1] / "scripts/hot-development"
-loader = importlib.machinery.SourceFileLoader("hot_development", str(source))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-hot = importlib.util.module_from_spec(spec)
-loader.exec_module(hot)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+source = ROOT / "scripts/hot-development"
+hot = script_loader.load_script("hot_development", source)
 
 # Bounds only a hang: a passing sandboxed run returns long before it.
 HANG_GUARD = 60
@@ -96,41 +95,39 @@ class HotRunner(unittest.TestCase):
         return command[command.index("--") + 1:]
 
     def test_prepares_only_cli_and_daemon_then_resolves_selected_ui_before_offline_hot(self):
-        for browserless in (True, False):
-            with self.subTest(browserless=browserless), self.orchestration(["--browserless"] if browserless else []) as state:
-                self.assertIsNone(hot.main())
-                state.prerequisites.assert_called_once_with()
-                self.assertEqual([call[0] for call in state.calls], ["build", "build", "metadata", "stage", "stage"])
-                for call, name in zip(state.calls, ("cagents", "cagentsd")):
-                    command = self.assert_locked_sandbox(call[1], state.root)
-                    self.assertEqual(command, [
-                        "cargo", "build", "--locked", "--profile", "dev-runtime",
-                        "--target", "x86_64-unknown-linux-gnu", "--no-default-features",
-                        *DAEMON_PACKAGE.get(name, []), "--features", "development",
-                        "--bin", name, "--message-format", "json-render-diagnostics",
-                    ])
-                    self.assertNotIn("CARGO_NET_OFFLINE", call[1])
-                ui_features = "hot-reload" if browserless else "hot-reload,integrated-browser"
-                metadata = state.calls[2][1]
-                self.assertEqual(self.assert_locked_sandbox(metadata, state.root), [
-                    "cargo", "metadata", "--locked", "--manifest-path", str(state.root / "crates/cagents-ui/Cargo.toml"),
-                    "--no-default-features", "--features", ui_features,
-                    "--filter-platform", "x86_64-unknown-linux-gnu", "--format-version", "1",
+        with self.orchestration([]) as state:
+            self.assertIsNone(hot.main())
+            state.prerequisites.assert_called_once_with()
+            self.assertEqual([call[0] for call in state.calls], ["build", "build", "metadata", "stage", "stage"])
+            for call, name in zip(state.calls, ("cagents", "cagentsd")):
+                command = self.assert_locked_sandbox(call[1], state.root)
+                self.assertEqual(command, [
+                    "cargo", "build", "--locked", "--profile", "dev-runtime",
+                    "--target", "x86_64-unknown-linux-gnu", "--no-default-features",
+                    *DAEMON_PACKAGE.get(name, []), "--features", "development",
+                    "--bin", name, "--message-format", "json-render-diagnostics",
                 ])
-                self.assertNotIn("CARGO_NET_OFFLINE", metadata)
-                bundle = state.target / "cargo-hot" / "cagents-ui-hot" / "dev-runtime"
-                self.assertEqual([call[2] for call in state.calls[3:]], [bundle / "cagents", bundle / "cagentsd"])
-                self.assertEqual(os.readlink(bundle / "cagents-ui"), "cagents-ui-hot")
-                state.execute.assert_called_once()
-                executable, launch = state.execute.call_args.args
-                self.assertEqual(executable, "/tools/bin/bwrap")
-                self.assertEqual(self.assert_locked_sandbox(launch, state.root), [
-                    "/tools/bin/cargo-hot", "hot", "--profile", "dev-runtime", "-p", "cagents-ui", "--no-default-features",
-                    "--features", ui_features, "--bin", "cagents-ui-hot", "--",
-                ])
-                self.assertIn(["--setenv", "CARGO_NET_OFFLINE", "true"], [launch[i:i + 3] for i in range(len(launch))])
-                self.assertIn(["--unsetenv", "CAGENTS_HOT_FRESH_DAEMON"], [launch[i:i + 2] for i in range(len(launch))])
-                state.run.assert_not_called()
+                self.assertNotIn("CARGO_NET_OFFLINE", call[1])
+            metadata = state.calls[2][1]
+            self.assertEqual(self.assert_locked_sandbox(metadata, state.root), [
+                "cargo", "metadata", "--locked", "--manifest-path", str(state.root / "crates/cagents-ui/Cargo.toml"),
+                "--no-default-features", "--features", "hot-reload",
+                "--filter-platform", "x86_64-unknown-linux-gnu", "--format-version", "1",
+            ])
+            self.assertNotIn("CARGO_NET_OFFLINE", metadata)
+            bundle = state.target / "cargo-hot" / "cagents-ui-hot" / "dev-runtime"
+            self.assertEqual([call[2] for call in state.calls[3:]], [bundle / "cagents", bundle / "cagentsd"])
+            self.assertEqual(os.readlink(bundle / "cagents-ui"), "cagents-ui-hot")
+            state.execute.assert_called_once()
+            executable, launch = state.execute.call_args.args
+            self.assertEqual(executable, "/tools/bin/bwrap")
+            self.assertEqual(self.assert_locked_sandbox(launch, state.root), [
+                "/tools/bin/cargo-hot", "hot", "--profile", "dev-runtime", "-p", "cagents-ui", "--no-default-features",
+                "--features", "hot-reload", "--bin", "cagents-ui-hot", "--",
+            ])
+            self.assertIn(["--setenv", "CARGO_NET_OFFLINE", "true"], [launch[i:i + 3] for i in range(len(launch))])
+            self.assertIn(["--unsetenv", "CAGENTS_HOT_FRESH_DAEMON"], [launch[i:i + 2] for i in range(len(launch))])
+            state.run.assert_not_called()
 
     def test_preparation_failure_never_stages_or_launches(self):
         for failure in ("cagents", "cagentsd", "metadata"):
@@ -190,7 +187,7 @@ class HotRunner(unittest.TestCase):
 
     def test_fresh_daemon_and_ui_arguments_are_forwarded_only_to_hot_launch(self):
         arguments = ["--device", "device with spaces", "--new-window", "--log-file", "ui.log"]
-        with self.orchestration(["--browserless", "--fresh-daemon", "--", *arguments]) as state:
+        with self.orchestration(["--fresh-daemon", "--", *arguments]) as state:
             hot.main()
             launch = state.execute.call_args.args[1]
             self.assertEqual(launch[-len(arguments):], arguments)

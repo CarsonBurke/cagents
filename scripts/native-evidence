@@ -60,13 +60,15 @@ both use the same fixture data and selected providers.
                   task and kept there. --executables copies an exact
                   browserless build from another side's dev-runtime directory,
                   or moves the executables from an external staging directory.
-                  --integrated builds the UI with the embedded browser instead,
-                  always in a slot, and the side's sessions run the runner
-                  without --browserless. --cef also builds the CEF browser
-                  host, and the side's sessions run the runner with --cef.
+                  --integrated builds the UI with the embedded browser and the
+                  CEF browser host (where the checkout has one), always in a
+                  slot, and the side's sessions run the runner without
+                  --browserless. --cef requires the CEF browser host and runs
+                  the runner with --cef.
                   scripts/prune-build-dirs reclaims a task's targets once no
                   build or session has used them for 12 hours, or 1 hour
-                  while the disk is low.
+                  while the disk is low, and all of a task but its shots
+                  once nothing has used it for 7 days, or 3 while low.
   start SIDE [--width PX] [--height PX] [--keep-state] [--wait-lock SECONDS] [--limit SECONDS]
         [--startup-timeout SECONDS]
         [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets|permission-review]
@@ -256,6 +258,12 @@ select_task() {
         [ -z "$(ls -A -- "$task")" ] || die "not a native-evidence task directory, and not empty: $task" 2
         touch -- "$task/.native-evidence"
     fi
+    # scripts/prune-build-dirs reclaimed this task, all but its shots, after
+    # it went unused; say so once, as its builds and seed are gone.
+    if [ -f "$task/reclaimed" ] && [ ! -L "$task/reclaimed" ]; then
+        printf 'native-evidence: %s\n' "$(cat -- "$task/reclaimed")" >&2
+        rm -f -- "$task/reclaimed"
+    fi
     mark_fixture_root "$task"
     require_task_path 'session logs' "$logs"
     require_task_path 'session state' "$state"
@@ -325,8 +333,8 @@ build_manifest() {
 }
 
 # What `build` compiles, and all a session's cargo accepts, for the lane in $1:
-# browserless, integrated for the UI with the embedded browser, or cef for
-# that UI with the CEF browser host beside it, in the
+# browserless, integrated for the UI with the embedded browser and its CEF host
+# (when present), or cef for that UI with an explicit CEF host, in the
 # checkout in $2, by default the current directory. Keep these in step with
 # scripts/run-development's builds, which cannot be asked to only build: the
 # before side may predate any option. A real-runner test fails if they drift.
@@ -345,8 +353,12 @@ build_arguments() {
         printf '%s\n' "$common development,host --bin cagentsd"
     fi
     if manifest=$(build_manifest "$checkout" "$revision" cagents-ui); then
-        ui='--locked --profile dev-runtime -p cagents-ui --features development'
-        [ "$lane" = browserless ] || ui+=',integrated-browser'
+        if grep -q '^integrated-browser *=' <<<"$manifest"; then
+            ui='--locked --profile dev-runtime -p cagents-ui --features development'
+            [ "$lane" = browserless ] || ui+=',integrated-browser'
+        else
+            ui='--locked --profile dev-runtime --no-default-features -p cagents-ui --features development'
+        fi
     elif [ "$lane" != browserless ]; then
         ui='--locked --profile dev-runtime --features development,integrated-browser'
     else
@@ -357,7 +369,7 @@ build_arguments() {
     if grep -q '^cagents-dictate *=' <<<"$manifest"; then
         printf '%s\n' '--locked --profile dev-runtime -p cagents-dictate --features engine --bin cagents-dictate'
     fi
-    if [ "$lane" = cef ]; then
+    if [ "$lane" = cef ] || { [ "$lane" = integrated ] && build_manifest "$checkout" "$revision" cagents-browser >/dev/null; }; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-browser --features engine --bin cagents-browser'
     fi
 }
@@ -480,6 +492,7 @@ take_built() {
     mkdir -p -- "$target/dev-runtime" || die "could not create $target"
     exec 8<"$target"
     rm -f -- "$target/evidence-source"
+    rm -f -- "$target/dev-runtime/cagents-browser"
     for executable in "${executables[@]}"; do
         if [ "$how" = move ]; then
             mv -f -- "$from/$executable" "$target/dev-runtime/$executable" ||
@@ -775,6 +788,7 @@ run_build() {
     # From here until the build finishes, the target matches no recorded source:
     # a failed rebuild keeps stale output.
     rm -f -- "$target/evidence-source"
+    [ "$lane" != browserless ] || rm -f -- "$target/dev-runtime/cagents-browser"
     revision=$(source_state "$checkout")
     (
         cd -- "$checkout"
@@ -877,8 +891,12 @@ fixture_env() {
     require_fixture_environment
     # WGPU_BACKEND picks the app's graphics backend, such as `gl` for the
     # OpenGL fallback a machine without a working Vulkan driver renders with.
-    # CEF_PATH is where the CEF browser host's runtime was prepared.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH $session_variables; do
+    # CEF_PATH is where the CEF browser host's runtime was prepared,
+    # CAGENTS_BROWSER_FRAMES=software has its panes drawn in software, and
+    # CAGENTS_BROWSER_FRAME_STATS has it report how fast it copies frames, and
+    # CAGENTS_BROWSER_SANDBOX=off runs its pages outside Chromium's sandbox,
+    # as where the sandbox can't run.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi
@@ -956,13 +974,25 @@ prepare_fixture() {
     # writes into both without creating them.
     require_fixture_environment
     local path
-    for path in bin bin/lib bin/lib/fixture-link.py bin/curl bin/muse bin/ssh devices home/.config home/.gemini avatars project \
+    for path in bin bin/lib bin/lib/fixture-link.py bin/curl bin/muse bin/ssh devices home/.config home/.gemini home/project avatars project \
                 libexec libexec/claude-terminal libexec/omp scripts acp/agy acp/muse; do
         require_task_path 'fixture state' "$fixture/$path"
     done
     require_task_path 'fixture sign-in record' "$fixture/config/muse/auth.json"
     require_task_path 'fixture device home' "$fixture/devices/fixture-device/home"
-    mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state,project}
+    mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state}
+    # The default project is home/project: the app writes the fixture's home
+    # as ~, so a view that shows the project's path shows ~/project rather than
+    # the task's place under the operator's home, login name and all. project
+    # links to it for steps that still name {fixture}/project. A fixture made
+    # before keeps its project where its seed's state names it, and home/project
+    # links there instead.
+    if [ ! -e "$fixture/project" ] && [ ! -L "$fixture/project" ]; then
+        mkdir -p "$fixture/home/project"
+        ln -s home/project "$fixture/project"
+    elif [ ! -e "$fixture/home/project" ] && [ ! -L "$fixture/home/project" ]; then
+        ln -s ../project "$fixture/home/project"
+    fi
     mkdir -p "$fixture/bin/lib" "$fixture/scripts"
     install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$fixture/bin/lib/fixture-home.sh"
     install -m 644 "$tool_root/scripts/fixture_home.py" "$fixture/scripts/fixture_home.py"
@@ -993,11 +1023,11 @@ prepare_fixture() {
     install_codex
     install_acp
     install_omp
-    if [ ! -e "$fixture/project/.git" ]; then
+    if [ ! -e "$fixture/home/project/.git" ]; then
         (
             export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            git init --quiet --initial-branch=main "$fixture/project"
-            git -C "$fixture/project" -c user.name=Fixture -c user.email=fixture@example.invalid \
+            git init --quiet --initial-branch=main "$fixture/home/project"
+            git -C "$fixture/home/project" -c user.name=Fixture -c user.email=fixture@example.invalid \
                 commit --quiet --allow-empty --message 'Fixture project'
         )
     fi
@@ -1869,11 +1899,19 @@ run_app() {
     # pruner, under this private HOME, beside the app being captured, and
     # sync the file system for each one while the disk is low. Builds run
     # inside the session once it is ready are not disk-guarded either.
-    local status=0 stage_environment=() runner_instance=() runner_lifecycle=() window_arguments=() runner_lane=(--browserless)
-    case $lane in
-        integrated) runner_lane=() ;;
-        cef) runner_lane=(--cef) ;;
-    esac
+    local status=0 stage_environment=() runner_instance=() runner_lifecycle=() window_arguments=() runner_lane=()
+    if grep -q -- '--browserless)' "$checkout/scripts/run-development" 2>/dev/null; then
+        case $lane in
+            integrated) runner_lane=() ;;
+            cef) runner_lane=(--cef) ;;
+            *) runner_lane=(--browserless) ;;
+        esac
+    else
+        case $lane in
+            integrated) runner_lane=(--browser) ;;
+            cef) runner_lane=(--cef) ;;
+        esac
+    fi
     [ -z "$instance_name" ] || runner_instance=(--instance "$instance_name" --in-session)
     [ -z "$slot" ] || window_arguments=(--window "$slot")
     # From relaunch: open the window as the update's recovery window does.

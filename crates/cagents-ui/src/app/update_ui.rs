@@ -3,6 +3,22 @@ use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
 use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
+use std::collections::BTreeMap;
+
+mod notice;
+
+/// What started an update check.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CheckOrigin {
+    /// The startup or six-hourly check, whose failures space out the next.
+    #[default]
+    Background,
+    /// About coming into view. Its failure shows there, and leaves the
+    /// background check's backoff to the background check.
+    About,
+    /// The person pressed a button.
+    Person,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -42,14 +58,19 @@ pub(super) struct State {
     set_aside: Option<String>,
     /// When a check last reached the release server.
     last_checked: Option<std::time::SystemTime>,
+    /// When the last check started, whether or not it reached the server.
+    last_attempt: Option<std::time::Instant>,
     /// Background checks that failed in a row, which spaces out the next.
     check_failures: u32,
-    /// Why the last check the user asked for failed. A background check's
-    /// failure is only logged: a laptop that starts offline has not failed
-    /// to update anything.
+    /// Why the last check the user asked for, or About ran, failed. A
+    /// background check's failure is only logged: a laptop that starts
+    /// offline has not failed to update anything.
     check_error: Option<String>,
-    /// Whether the check in flight was asked for, so its failure is shown.
-    manual_check: bool,
+    /// What started the check in flight, which decides where its failure
+    /// goes.
+    check_origin: CheckOrigin,
+    /// On-demand diagnostic records for update notices, keyed by update job ID.
+    notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
 }
 
 /// How often a focused installed window looks for an install that left it
@@ -61,9 +82,93 @@ const INSTALLATION_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long background checks wait between attempts.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How old the last check may be when someone opens About before it looks
+/// again, so the page answers "is there an update?" without a button.
+const ABOUT_STALE: Duration = Duration::from_secs(15 * 60);
 /// The first retry after a failed background check; each further failure
 /// doubles it, up to [`CHECK_INTERVAL`].
 const FIRST_CHECK_RETRY: Duration = Duration::from_secs(2 * 60);
+/// Bounded wait for refreshing the release feed when the user clicks Update.
+/// Keeps offline/slow networks responsive by falling back to the cached release.
+const APPLY_FEED_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Cap retained diagnostic records so long-lived windows stay bounded.
+const MAX_NOTICE_RECORDS: usize = 8;
+
+fn parse_release_version(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['+', '-'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+enum ApplyFeedResolution {
+    Apply(Box<crate::update::Release>),
+    AlreadyCurrent {
+        version: String,
+    },
+    UseInstaller {
+        release: Box<crate::update::Release>,
+        command: String,
+    },
+}
+
+/// Chooses which release to apply after a quick bounded feed check on Update
+/// click. Prefers any newer compatible release, recognizes when the running
+/// build is already current, and falls back to `cached` on offline/slow checks.
+fn resolve_apply_release(
+    cached: crate::update::Release,
+    refreshed: Result<UpdateState, String>,
+) -> ApplyFeedResolution {
+    match refreshed {
+        Ok(UpdateState::Available { release: fresh }) => {
+            let prefer_cached = match (
+                parse_release_version(&fresh.version),
+                parse_release_version(&cached.version),
+            ) {
+                (Some(fresh_v), Some(cached_v)) => fresh_v < cached_v,
+                _ => false,
+            };
+            if prefer_cached {
+                ApplyFeedResolution::Apply(Box::new(cached))
+            } else {
+                ApplyFeedResolution::Apply(fresh)
+            }
+        }
+        Ok(UpdateState::Current { version }) => ApplyFeedResolution::AlreadyCurrent { version },
+        Ok(UpdateState::InstallerAvailable { release, command }) => {
+            ApplyFeedResolution::UseInstaller { release, command }
+        }
+        Ok(UpdateState::Unsupported { .. }) | Err(_) => {
+            ApplyFeedResolution::Apply(Box::new(cached))
+        }
+    }
+}
+
+async fn refresh_feed_bounded(
+    timeout: Duration,
+    check: impl FnOnce(crate::update::CancellationToken) -> Result<UpdateState, String> + Send + 'static,
+) -> Result<UpdateState, String> {
+    let cancel = crate::update::CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let task = tokio::task::spawn_blocking(move || check(worker_cancel));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            cancel.cancel();
+            Err("release feed refresh timed out".into())
+        }
+    }
+}
 
 /// When the next background check is due after `failures` in a row.
 fn background_check_interval(failures: u32) -> Duration {
@@ -115,6 +220,9 @@ pub enum Action {
     Check,
     /// A check the user asked for, whose outcome is always shown.
     CheckNow,
+    /// The About page came into view: a background check, if the last
+    /// attempt is older than [`ABOUT_STALE`].
+    AboutShown,
     Checked(Result<UpdateState, String>),
     OpenReleaseNotes(String),
     /// Copies the command that installs the release the last check found.
@@ -128,10 +236,19 @@ pub enum Action {
     },
     ConfirmApply(String),
     ConfirmInterrupt(String),
+    ConfirmParkIdle {
+        nonce: String,
+        items_digest: String,
+    },
     ReviewJob,
     /// Leave the review to look at a session it names, keeping the update.
     ShowSession(crate::model::TerminalId),
     CopyDetails,
+    ToggleNoticeDetails(String),
+    CopyNoticeDetails(String),
+    OpenNoticeLog(String),
+    /// From About: the log of the update that failed.
+    OpenUpdateLog,
     CancelApply,
     /// Apply the waiting update with the interruption impact shown in its popover.
     InterruptWaiting(String),
@@ -141,11 +258,15 @@ pub enum Action {
         nonce: String,
     },
     StartApply,
-    Applied(Result<UpdateJob, String>),
+    ApplyRefreshed {
+        cached: Box<crate::update::Release>,
+        refreshed: Result<UpdateState, String>,
+    },
+    Applied(Result<Box<UpdateJob>, String>),
     ProgressWatch(String, bool),
     DiscoveryWatchFailed(usize),
     Poll,
-    Polled(Option<String>, Result<Option<UpdateJob>, String>),
+    Polled(Option<String>, Result<Option<Box<UpdateJob>>, String>),
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
@@ -243,25 +364,54 @@ fn confirmation_details(
     }
 }
 
+/// When every blocker in `confirmation` is an idle, non-live conversation that
+/// can be parked explicitly from this window, returns `(action_label, items_digest)`.
+fn park_idle_offer(confirmation: &crate::update::UpdateConfirmation) -> Option<(String, String)> {
+    if confirmation.stop.is_some() {
+        return None;
+    }
+    let daemon = confirmation.preview.daemon.as_ref()?;
+    let label = daemon.park_idle_action_label()?;
+    let digest = daemon.parkable_idle_digest()?;
+    Some((label, digest))
+}
+
 /// Why the update cannot be confirmed yet, counted so the reader knows how
 /// much stands in the way before reading any of it.
 fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<String> {
     use crate::update::impact::Disposition;
+    if daemon.parkable_idle_only() {
+        let count = daemon.parkable_idle_sessions().len();
+        let waits_for_active = daemon
+            .sessions
+            .iter()
+            .any(|session| session.waits_for_work());
+        let (subject, pronoun) = if count == 1 {
+            ("1 idle conversation".to_owned(), "it")
+        } else {
+            (format!("{count} idle conversations"), "them")
+        };
+        let timing = if waits_for_active {
+            "once active work finishes"
+        } else {
+            "now"
+        };
+        return Some(format!(
+            "{subject} cannot be carried through this update. Active work and terminals aren't affected; park {pronoun} to update {timing}, or close {pronoun} first."
+        ));
+    }
     let sessions = daemon
         .sessions
         .iter()
         .filter(|session| session.disposition == Disposition::Blocked)
         .count();
-    let sessions = match sessions {
-        0 => None,
-        1 => Some("1 session".to_owned()),
-        count => Some(format!("{count} sessions")),
-    };
     let subject = match (sessions, daemon.blockers.is_empty()) {
-        (None, true) => return None,
-        (None, false) => "The terminal service is".to_owned(),
-        (Some(sessions), true) => format!("{sessions} is"),
-        (Some(sessions), false) => format!("{sessions} and the terminal service are"),
+        (0, true) => return None,
+        (0, false) => "The terminal service is".to_owned(),
+        (1, true) => "1 session is".to_owned(),
+        (count, true) => format!("{count} sessions are"),
+        (1, false) => "1 session and the terminal service are".to_owned(),
+        (count, false) => format!("{count} sessions and the terminal service are"),
     };
     // Waiting never clears what only a service stop resolves, which a
     // terminal reviews: say so rather than promise the update comes by itself.
@@ -284,7 +434,11 @@ fn terminal_handoff(confirmation: &crate::update::UpdateConfirmation) -> Option<
     confirmation
         .terminal_command
         .as_ref()
-        .filter(|_| confirmation.stop.is_none() && !confirmable(confirmation))
+        .filter(|_| {
+            confirmation.stop.is_none()
+                && !confirmable(confirmation)
+                && park_idle_offer(confirmation).is_none()
+        })
         .map(|command| {
             format!(
                 "If this can't be resolved, cancel this review and run `{command}` from a system terminal outside cagents to review stopping that work."
@@ -728,6 +882,45 @@ impl State {
 }
 
 impl Cagents {
+    fn spawn_apply_release(release: crate::update::Release) -> Task<Message> {
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::update::apply(&release).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::UpdateUi(Action::Applied(result.map(Box::new)))
+        })
+    }
+
+    fn remember_update_notice_record(
+        &mut self,
+        job_id: &str,
+        mut record: notice::UpdateNoticeRecord,
+    ) {
+        if let Some(existing) = self.update_ui.notice_records.get(job_id)
+            && existing.technical_details == record.technical_details
+        {
+            record.details_expanded = existing.details_expanded;
+        }
+        self.update_ui
+            .notice_records
+            .insert(job_id.to_owned(), record);
+        while self.update_ui.notice_records.len() > MAX_NOTICE_RECORDS {
+            let Some(oldest) = self
+                .update_ui
+                .notice_records
+                .keys()
+                .find(|key| key.as_str() != job_id)
+                .cloned()
+            else {
+                break;
+            };
+            self.update_ui.notice_records.remove(&oldest);
+        }
+    }
+
     fn decide_update(&mut self, choice: crate::update::UpdateChoice) -> Task<Message> {
         let Some(confirmation) = self.update_ui.confirmation.take() else {
             return Task::none();
@@ -853,11 +1046,12 @@ impl Cagents {
                         .into(),
                 );
             }
-            // Keep blockers and risks visible before the ordinary outcomes.
+            // Keep genuine active blockers before parkable idle sessions and ordinary outcomes.
             let mut sessions: Vec<_> = daemon.sessions.iter().collect();
             sessions.sort_by_key(|session| {
                 (
                     session.disposition != Disposition::Blocked,
+                    session.is_parkable_idle(),
                     !session.reason.unconfirmed_agent_run(),
                 )
             });
@@ -916,6 +1110,16 @@ impl Cagents {
                     .on_press(confirm(Action::ConfirmInterrupt))
                     .into(),
             );
+        } else if let Some((park_label, items_digest)) = park_idle_offer(confirmation) {
+            actions.push(
+                crate::ui_controls::button::primary(park_label)
+                    .id(confirm_id())
+                    .on_press(Message::UpdateUi(Action::ConfirmParkIdle {
+                        nonce: confirmation.nonce.clone(),
+                        items_digest,
+                    }))
+                    .into(),
+            );
         } else {
             actions.push(
                 crate::ui_controls::button::primary("Update and reopen")
@@ -967,7 +1171,13 @@ impl Cagents {
             && session.disposition == Disposition::WaitsForIdle
             && session.wait_reason() != Some(WaitReason::TerminalInput);
         let review = preview.session_review(session);
-        let label = if working { "Working" } else { review.label() };
+        let label = if working {
+            "Working"
+        } else if session.is_parkable_idle() {
+            "Can park"
+        } else {
+            review.label()
+        };
         let mut header = vec![
             widget::selectable_text(review.title)
                 .size(design::TEXT_HEADING)
@@ -1040,7 +1250,7 @@ impl Cagents {
     }
 
     pub(super) fn window_update_blocker(&self) -> Option<&'static str> {
-        if self.window_close_save.is_some() {
+        if self.window_exit.window_close_save.is_some() {
             return Some("Wait for the window to finish saving before updating.");
         }
 
@@ -1057,7 +1267,7 @@ impl Cagents {
                 .source_control
                 .as_ref()
                 .is_some_and(|source| source.busy())
-            || !self.settings_pending.is_empty()
+            || !self.settings_ui.pending.is_empty()
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
         {
@@ -1067,21 +1277,11 @@ impl Cagents {
             return Some(reason);
         }
         for runtime in self.cards.values() {
-            match runtime {
-                CardRuntime::Repository(repository) if repository.blocks_navigation() => {
-                    return Some("Save or discard open editor changes before updating.");
-                }
-                CardRuntime::Chat(chat) => {
-                    if let Some(reason) = chat.restart_blocker() {
-                        return Some(reason);
-                    }
-                }
-                CardRuntime::PullRequests(pane) => {
-                    if let Some(reason) = pane.review.restart_blocker() {
-                        return Some(reason);
-                    }
-                }
-                _ => {}
+            if runtime.blocks_navigation() {
+                return Some("Save or discard open editor changes before updating.");
+            }
+            if let Some(reason) = runtime.restart_blocker() {
+                return Some(reason);
             }
         }
         None
@@ -1100,7 +1300,7 @@ impl Cagents {
         // own timescale rather than on the release check's. This needs no
         // instance gate: only an executable inside an installation tree, which
         // a source build never is, watches at all.
-        let installation = if self.update_ui.watch_installation && self.refresh_ui.focused {
+        let installation = if self.update_ui.watch_installation && self.refresh_ui.watching() {
             iced::time::every(INSTALLATION_INTERVAL)
                 .map(|_| Message::UpdateUi(Action::InspectInstallation))
         } else {
@@ -1155,9 +1355,46 @@ impl Cagents {
             } else {
                 Subscription::none()
             };
-            Subscription::batch([release, worker])
+            let about = if installed
+                && self.settings.check_for_updates
+                && self.refresh_ui.watching()
+                && self.about_visible()
+            {
+                // Restarts, and so asks again, each time About comes into
+                // view or the window is focused with it showing.
+                Subscription::run_with("about-shown", |_| {
+                    iced::stream::channel(1, async |mut output| {
+                        let _ = output.send(Action::AboutShown).await;
+                        std::future::pending::<()>().await;
+                    })
+                })
+                .map(Message::UpdateUi)
+            } else {
+                Subscription::none()
+            };
+            Subscription::batch([release, worker, about])
         };
         Subscription::batch([progress, installation])
+    }
+
+    /// Whether About coming into view should look for a release: automatic
+    /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
+    fn about_check_due(&self) -> bool {
+        self.settings.check_for_updates
+            && self
+                .update_ui
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed() >= ABOUT_STALE)
+    }
+
+    /// Whether a Settings pane the user can see shows the About page.
+    fn about_visible(&self) -> bool {
+        self.settings_ui.category == SettingsCategory::About
+            && self.durable.cards.iter().any(|card| {
+                card.kind == CardKind::Settings
+                    && card.existence.is_open()
+                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+            })
     }
 
     /// Focus returning is when a stale window is about to be used again.
@@ -1445,7 +1682,13 @@ impl Cagents {
                 Icon::Update,
                 state.job.as_ref().map_or_else(
                     || "Preparing application update".to_owned(),
-                    |job| format!("Updating to {}: {}", job.version, job.message),
+                    |job| {
+                        format!(
+                            "Updating to {}: {}",
+                            job.version,
+                            notice::compact_progress_message(&job.message)
+                        )
+                    },
                 ),
                 state
                     .job
@@ -1517,15 +1760,30 @@ impl Cagents {
         )
     }
 
+    fn open_update_log(&mut self, path: &std::path::Path) -> Task<Message> {
+        match Url::from_file_path(path) {
+            Ok(url) => self.open_external_url(url),
+            Err(()) => {
+                self.status = Some(TransientNotice::error(format!(
+                    "Could not open the update log at {}",
+                    path.display()
+                )));
+                Task::none()
+            }
+        }
+    }
+
     /// Asks the release server whether a newer build exists. A check the
-    /// user asked for joins one already in flight rather than racing it, and
-    /// is the only kind whose failure is reported.
-    fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+    /// user asked for joins one already in flight rather than racing it;
+    /// one it or About started reports its failure on About.
+    fn start_update_check(&mut self, origin: CheckOrigin) -> Task<Message> {
         if !crate::update::discovers_releases() || self.update_ui.updating() {
             return Task::none();
         }
-        if manual {
-            self.update_ui.manual_check = true;
+        // A check already running reports to the person who asked for one;
+        // otherwise it keeps the origin it started with.
+        if origin == CheckOrigin::Person {
+            self.update_ui.check_origin = origin;
             self.update_ui.check_error = None;
             // The header's "Check again" after a failed update lands here.
             self.update_ui.error = None;
@@ -1533,6 +1791,8 @@ impl Cagents {
         if std::mem::replace(&mut self.update_ui.checking, true) {
             return Task::none();
         }
+        self.update_ui.check_origin = origin;
+        self.update_ui.last_attempt = Some(std::time::Instant::now());
         cosmic::task::future(async {
             let result = tokio::task::spawn_blocking(|| {
                 crate::update::check(&crate::update::CancellationToken::default())
@@ -1570,6 +1830,17 @@ impl Cagents {
             }
             _ => None,
         };
+        let failed_job = match &state.result {
+            Some(UpdateState::Current { version }) => state
+                .job
+                .as_ref()
+                .filter(|job| job.is_failed_newer_release(version)),
+            _ => None,
+        };
+        // The last check failed. Background checks that never got through
+        // (a laptop starting offline) stay quiet until one has succeeded.
+        let check_failed = state.check_error.is_some()
+            || (state.check_failures > 0 && state.last_checked.is_some());
         let (status, failed) = if state.checking {
             ("Checking for updates…".to_owned(), false)
         } else if let Some(error) = &state.check_error {
@@ -1579,6 +1850,8 @@ impl Cagents {
                 "Update checks are off in development builds".to_owned(),
                 false,
             )
+        } else if let Some(job) = failed_job {
+            (notice::present_update_failure(job).summary, true)
         } else {
             match &state.result {
                 Some(UpdateState::Available { release }) => {
@@ -1592,14 +1865,8 @@ impl Cagents {
                     ),
                     false,
                 ),
-                Some(UpdateState::Current { version }) => state
-                    .job
-                    .as_ref()
-                    .filter(|job| job.is_failed_newer_release(version))
-                    .map_or_else(
-                        || ("cagents is up to date".to_owned(), false),
-                        |job| (startup_gate::update_failure(&job.message).summary, true),
-                    ),
+                _ if check_failed => ("Could not check for updates".to_owned(), true),
+                Some(UpdateState::Current { .. }) => ("cagents is up to date".to_owned(), false),
                 Some(UpdateState::Unsupported { reason }) => (reason.clone(), false),
                 None => ("Not checked yet".to_owned(), false),
             }
@@ -1608,21 +1875,46 @@ impl Cagents {
             _ if quiet => {
                 "A source build does not download releases; install cagents to update it.".into()
             }
-            (Some(checked), true) => format!(
-                "Last checked {}. {}",
-                elapsed_label(checked, now),
-                next_check_label(state.check_failures)
-            ),
-            (Some(checked), false) => format!("Last checked {}.", elapsed_label(checked, now)),
+            (Some(checked), automatic) => {
+                let last = if check_failed {
+                    "Last successful check"
+                } else {
+                    "Last checked"
+                };
+                let last = format!("{last} {}.", elapsed_label(checked, now));
+                if automatic {
+                    format!("{last} {}", next_check_label(state.check_failures))
+                } else {
+                    last
+                }
+            }
             (None, true) if state.check_failures == 0 => {
                 "Checks at startup and every six hours.".into()
             }
             (None, true) => next_check_label(state.check_failures),
             (None, false) => "Automatic checks are off.".into(),
         };
+        // Automatic checks keep the page current; a button is offered only
+        // to recover from a failure, or to check when they are off.
+        // A failed update is recovered from its log, not by checking again.
+        let open_log = failed_job.is_some_and(|job| !job.log_path.as_os_str().is_empty());
+        let check_label = if quiet || state.checking {
+            None
+        } else if !self.settings.check_for_updates {
+            Some("Check for updates")
+        } else if check_failed {
+            Some("Try again")
+        } else if failed_job.is_some() || state.check_failures == 0 {
+            None
+        } else {
+            // Still retrying quietly, but the person may ask now.
+            Some("Try again")
+        };
         UpdateSummary {
             status,
             failed,
+            check_label,
+            open_log,
             can_check: !development && !state.checking && !state.updating(),
             apply_blocker: available
                 .as_ref()
@@ -1682,9 +1974,15 @@ impl Cagents {
                 if !self.settings.check_for_updates {
                     return Task::none();
                 }
-                self.start_update_check(false)
+                self.start_update_check(CheckOrigin::Background)
             }
-            Action::CheckNow => self.start_update_check(true),
+            Action::CheckNow => self.start_update_check(CheckOrigin::Person),
+            Action::AboutShown => {
+                if !self.about_check_due() {
+                    return Task::none();
+                }
+                self.start_update_check(CheckOrigin::About)
+            }
             Action::CopyInstallerCommand => match &self.update_ui.result {
                 Some(UpdateState::InstallerAvailable { command, .. }) => {
                     chat_ui::invalidate_copy_intent();
@@ -1705,7 +2003,7 @@ impl Cagents {
             },
             Action::Checked(result) => {
                 self.update_ui.checking = false;
-                let manual = std::mem::take(&mut self.update_ui.manual_check);
+                let origin = std::mem::take(&mut self.update_ui.check_origin);
                 match result {
                     Ok(result) => {
                         self.update_ui.last_checked = Some(std::time::SystemTime::now());
@@ -1717,18 +2015,25 @@ impl Cagents {
                             UpdateState::Unsupported { .. }
                                 | UpdateState::InstallerAvailable { .. }
                         );
-                        self.update_ui.result = Some(result);
+                        if !self.update_ui.updating() {
+                            self.update_ui.result = Some(result);
+                        }
                         if supported {
                             return self.apply_update_action(Action::Poll);
                         }
                     }
-                    Err(error) if manual => {
+                    Err(error) if origin == CheckOrigin::Person => {
                         // The header's "Check again" has already cleared the
                         // failure it showed, and `check_error` is only shown
                         // on the About page, so say so where the user is.
                         self.status = Some(TransientNotice::error(format!(
                             "Could not check for updates: {error}"
                         )));
+                        self.update_ui.check_error = Some(error);
+                    }
+                    // About shows its own failure; the background check's
+                    // schedule and backoff stay its own.
+                    Err(error) if origin == CheckOrigin::About => {
                         self.update_ui.check_error = Some(error);
                     }
                     Err(error) => {
@@ -1777,6 +2082,48 @@ impl Cagents {
                         ))
                     })
             }
+            Action::ToggleNoticeDetails(job_id) => {
+                if let Some(record) = self.update_ui.notice_records.get_mut(&job_id) {
+                    record.details_expanded = !record.details_expanded;
+                }
+                Task::none()
+            }
+            Action::CopyNoticeDetails(job_id) => {
+                let Some(report) = self
+                    .update_ui
+                    .notice_records
+                    .get(&job_id)
+                    .map(notice::UpdateNoticeRecord::clipboard_report)
+                else {
+                    return Task::none();
+                };
+                chat_ui::invalidate_copy_intent();
+                self.status = Some(TransientNotice::success("Copied update details"));
+                iced::clipboard::write(report)
+            }
+            Action::OpenNoticeLog(job_id) => {
+                let Some(path) = self
+                    .update_ui
+                    .notice_records
+                    .get(&job_id)
+                    .and_then(|record| record.log_path.clone())
+                else {
+                    return Task::none();
+                };
+                self.open_update_log(&path)
+            }
+            Action::OpenUpdateLog => {
+                let Some(path) = self
+                    .update_ui
+                    .job
+                    .as_ref()
+                    .map(|job| job.log_path.clone())
+                    .filter(|path| !path.as_os_str().is_empty())
+                else {
+                    return Task::none();
+                };
+                self.open_update_log(&path)
+            }
             Action::ReviewJob => {
                 self.update_ui.set_aside = None;
                 if !self.other_modal_is_open() {
@@ -1793,6 +2140,21 @@ impl Cagents {
             }
             Action::ConfirmInterrupt(nonce) => {
                 self.confirm_update(nonce, crate::update::UpdateChoice::InterruptNow)
+            }
+            Action::ConfirmParkIdle {
+                nonce,
+                items_digest,
+            } => {
+                let Some(confirmation) = &self.update_ui.confirmation else {
+                    return Task::none();
+                };
+                let matches_current = confirmation.nonce == nonce
+                    && park_idle_offer(confirmation)
+                        .is_some_and(|(_, expected)| expected == items_digest);
+                if !matches_current {
+                    return Task::none();
+                }
+                self.decide_update(crate::update::UpdateChoice::StopListed { items_digest })
             }
             Action::CancelApply => self.decide_update(crate::update::UpdateChoice::Cancel),
             Action::InterruptWaiting(nonce) => {
@@ -1854,24 +2216,75 @@ impl Cagents {
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
                     return Task::none();
                 };
-                let release = release.clone();
+                let cached = release.clone();
                 self.update_ui.applying = true;
                 self.update_ui.error = None;
+                if !crate::update::discovers_releases() {
+                    return Self::spawn_apply_release(*cached);
+                }
                 cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::update::apply(&release).map_err(|error| error.to_string())
+                    let refreshed = refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, |cancel| {
+                        crate::update::check(&cancel).map_err(|error| error.to_string())
                     })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
-                    Message::UpdateUi(Action::Applied(result))
+                    .await;
+                    Message::UpdateUi(Action::ApplyRefreshed { cached, refreshed })
                 })
+            }
+            Action::ApplyRefreshed { cached, refreshed } => {
+                if !self.update_ui.applying || self.update_ui.active_job().is_some() {
+                    self.update_ui.applying = false;
+                    return Task::none();
+                }
+                if let Some(reason) = self.window_update_blocker() {
+                    self.update_ui.applying = false;
+                    self.status = Some(TransientNotice::warning(reason.to_owned()));
+                    return Task::none();
+                }
+                if let Err(error) = &refreshed {
+                    tracing::info!(
+                        %error,
+                        cached = %cached.version,
+                        "release feed refresh before apply failed; proceeding with cached release"
+                    );
+                } else {
+                    self.update_ui.last_checked = Some(std::time::SystemTime::now());
+                    self.update_ui.check_failures = 0;
+                    self.update_ui.check_error = None;
+                }
+                match resolve_apply_release(*cached, refreshed) {
+                    ApplyFeedResolution::Apply(selected) => {
+                        self.update_ui.result = Some(UpdateState::Available {
+                            release: selected.clone(),
+                        });
+                        Self::spawn_apply_release(*selected)
+                    }
+                    ApplyFeedResolution::AlreadyCurrent { version } => {
+                        self.update_ui.applying = false;
+                        self.update_ui.result = Some(UpdateState::Current {
+                            version: version.clone(),
+                        });
+                        self.status = Some(TransientNotice::success(format!(
+                            "cagents {version} is already up to date"
+                        )));
+                        Task::none()
+                    }
+                    ApplyFeedResolution::UseInstaller { release, command } => {
+                        self.update_ui.applying = false;
+                        let version = release.version.clone();
+                        self.update_ui.result =
+                            Some(UpdateState::InstallerAvailable { release, command });
+                        self.status = Some(TransientNotice::warning(format!(
+                            "cagents {version} is available via the installer command in About settings"
+                        )));
+                        Task::none()
+                    }
+                }
             }
             Action::Applied(result) => {
                 self.update_ui.applying = false;
                 self.update_ui.restarting = false;
                 match result {
-                    Ok(job) => self.update_ui.job = Some(job),
+                    Ok(job) => self.update_ui.job = Some(*job),
                     Err(error) => {
                         self.status = Some(TransientNotice::error(error.clone()));
                         self.update_ui.error = Some(error);
@@ -1906,10 +2319,14 @@ impl Cagents {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result);
-                    Message::UpdateUi(Action::Polled(expected_job, result))
+                    Message::UpdateUi(Action::Polled(
+                        expected_job,
+                        result.map(|job| job.map(Box::new)),
+                    ))
                 })
             }
             Action::Polled(expected_job, result) => {
+                let result = result.map(|job| job.map(|job| *job));
                 self.update_ui.polling = false;
                 let poll_again = std::mem::take(&mut self.update_ui.poll_again);
                 if self.update_ui.job.as_ref().map(|job| &job.id) != expected_job.as_ref() {
@@ -1949,33 +2366,47 @@ impl Cagents {
                             }
                             self.update_ui.error = Some(summary);
                         } else if matches!(job.phase, UpdatePhase::Failed) {
-                            let failure = startup_gate::update_failure(&job.message);
+                            let failure = notice::present_update_failure(&job);
                             self.update_ui.error = Some(failure.summary);
+                            self.remember_update_notice_record(&job.id, failure.record);
+                            let key = NoticeKey::UpdateVerification(job.id.clone());
+                            let already_logged = self.notices.recent().any(|entry| {
+                                entry.notice.key.as_ref() == Some(&key)
+                                    && entry.notice.message == failure.notice.message
+                            });
+                            let reported = self.startup_gate.reported_notice();
+                            let already_reported = reported
+                                == Some(failure.notice.message.as_str())
+                                || failure
+                                    .raw_startup_notice
+                                    .as_deref()
+                                    .is_some_and(|raw| reported == Some(raw));
                             // This window has already said the same thing.
-                            if self.startup_gate.reported_notice()
-                                != Some(failure.notice.message.as_str())
-                            {
-                                self.status = Some(
-                                    failure
-                                        .notice
-                                        .with_key(NoticeKey::UpdateVerification(job.id.clone())),
-                                );
+                            if !already_logged && !already_reported {
+                                self.status = Some(failure.notice.with_key(key));
                             }
                         } else if job.phase == UpdatePhase::Complete {
-                            self.resolve_notice(NoticeKey::UpdateVerification(job.id.clone()));
+                            let key = NoticeKey::UpdateVerification(job.id.clone());
                             let rechecked = self.resolve_startup_recheck(&job.id);
-                            if rechecked
+                            let transitioned = rechecked
                                 || self.update_ui.job.as_ref().is_some_and(|shown| {
                                     shown.id == job.id && shown.phase != UpdatePhase::Complete
-                                })
-                            {
-                                self.notices.record(
-                                    TransientNotice::success(format!(
-                                        "Updated to cagents {}",
-                                        job.version
-                                    ))
-                                    .with_details(job.message.clone()),
-                                );
+                                });
+                            if transitioned {
+                                self.resolve_notice(key);
+                                let (complete_notice, record) =
+                                    notice::present_update_complete(&job);
+                                if let Some(record) = record {
+                                    self.remember_update_notice_record(&job.id, record);
+                                } else {
+                                    self.update_ui.notice_records.remove(&job.id);
+                                }
+                                self.notices.record(complete_notice);
+                            } else if self.notices.recent().any(|entry| {
+                                entry.notice.key.as_ref() == Some(&key)
+                                    && entry.notice.severity != NoticeSeverity::Success
+                            }) {
+                                self.resolve_notice(key);
                             }
                         }
                         // A review set aside returns by itself once nothing
@@ -2086,7 +2517,7 @@ impl Cagents {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result);
-                    Message::UpdateUi(Action::Applied(result))
+                    Message::UpdateUi(Action::Applied(result.map(Box::new)))
                 })
             }
         }
@@ -2094,1491 +2525,4 @@ impl Cagents {
 }
 
 #[cfg(test)]
-pub(in crate::app) mod tests {
-    use super::*;
-
-    #[test]
-    fn a_source_build_never_schedules_installation_inspection() {
-        // The test binary runs from target/, like any source build.
-        assert!(!crate::update::runs_from_installation());
-        assert!(
-            !crate::instance::update_in_progress(),
-            "an update in progress would also keep inspection off"
-        );
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.update_ui = State::new();
-        app.settings.check_for_updates = false;
-        let main = window::Id::RESERVED;
-        app.core.set_main_window_id(Some(main));
-        for focused in [true, false, true] {
-            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
-                main, focused,
-            ))));
-            assert_eq!(app.update_subscription().units(), 0);
-            assert!(!app.update_ui.watch_installation);
-            assert!(!app.update_ui.inspecting);
-        }
-        drop(app.update_update_ui(Action::InspectInstallation));
-        assert!(
-            !app.update_ui.inspecting,
-            "a source build has no installation to inspect"
-        );
-        // Only the installation gate held it back.
-        app.update_ui.watch_installation = true;
-        drop(app.update_update_ui(Action::InspectInstallation));
-        assert!(app.update_ui.inspecting);
-    }
-
-    #[test]
-    fn an_installed_window_inspects_while_focused_and_when_focus_or_the_daemon_changes() {
-        assert!(
-            !crate::instance::update_in_progress(),
-            "an update in progress would keep inspection off"
-        );
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.check_for_updates = false;
-        app.update_ui.watch_installation = true;
-        let main = window::Id::RESERVED;
-        app.core.set_main_window_id(Some(main));
-        app.refresh_ui.focused = true;
-        let worker = usize::from(crate::instance::NAME != "development");
-        assert_eq!(app.update_subscription().units(), worker + 1);
-        let inspected = |app: &mut Cagents| {
-            let started = app.update_ui.inspecting;
-            drop(app.update_update_ui(Action::InstallationInspected(None)));
-            started
-        };
-        for (window, focused) in [(window::Id::unique(), true), (main, true), (main, false)] {
-            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
-                window, focused,
-            ))));
-            assert!(!inspected(&mut app));
-        }
-        assert_eq!(
-            app.update_subscription().units(),
-            worker,
-            "an unfocused window keeps noticing newly started jobs without polling its installation"
-        );
-        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
-        assert!(inspected(&mut app), "regaining focus inspects at once");
-
-        drop(app.update(Message::DaemonHealth(
-            crate::daemon_health::State::Responsive,
-        )));
-        assert!(!inspected(&mut app), "an unchanged daemon is no news");
-        drop(app.update(Message::DaemonHealth(
-            crate::daemon_health::State::Unreachable {
-                since: std::time::SystemTime::now(),
-            },
-        )));
-        assert!(
-            inspected(&mut app),
-            "a daemon an install restarted is inspected without waiting for a tick"
-        );
-    }
-
-    /// A stopped update's message is usually the windows' own reports, which
-    /// each window has already shown; only something it has not said is new.
-    #[test]
-    fn a_failed_update_does_not_repeat_what_this_window_reported() {
-        let report = "2 saved panes are waiting for the shared workspace: \u{201c}A\u{201d}, \u{201c}B\u{201d}.";
-        for (message, shown) in [
-            (
-                format!(
-                    "primary: recovery-incomplete: {report}; window-2: recovery-incomplete: {report}"
-                ),
-                false,
-            ),
-            ("installed daemon startup failed".to_owned(), true),
-        ] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            app.startup_gate = crate::app::startup_gate::State::fixture_reported_saying(report);
-            let job = UpdateJob {
-                id: "stopped".into(),
-                version: "0.1.3+local.new".into(),
-                phase: UpdatePhase::Failed,
-                message,
-                log_path: "/nonexistent/update.log".into(),
-                confirmation: None,
-                refusal: None,
-                in_flight: Vec::new(),
-                recorded_by: None,
-            };
-            app.update_ui.job = Some(job.clone());
-            app.status = None;
-            drop(app.update_update_ui(Action::Polled(Some("stopped".into()), Ok(Some(job)))));
-            assert_eq!(app.status.is_some(), shown, "{:?}", app.status);
-            assert!(app.update_ui.error.is_some());
-        }
-    }
-
-    #[test]
-    fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let pane = TransientNotice::warning("Gemini could not reconnect.");
-        app.status = Some(pane.clone());
-        let mut job = UpdateJob {
-            id: "updated".into(),
-            version: "0.2.3".into(),
-            phase: UpdatePhase::Installing,
-            message: "Installing".into(),
-            log_path: "/nonexistent/update.log".into(),
-            confirmation: None,
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        };
-        app.update_ui.job = Some(job.clone());
-        job.phase = UpdatePhase::Complete;
-        job.message =
-            "Update installed; saved windows reopened\n\nGemini could not reconnect.".into();
-        for _ in 0..2 {
-            drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
-        }
-        assert_eq!(app.status, Some(pane));
-        let [entry] = app.notices.entries.make_contiguous() else {
-            panic!("expected one completion notice");
-        };
-        assert_eq!(entry.notice.message, "Updated to cagents 0.2.3");
-        assert_eq!(entry.notice.details.as_deref(), Some(job.message.as_str()));
-        assert_eq!(entry.repeats, 1);
-        assert!(app.update_ui.error.is_none());
-    }
-
-    #[test]
-    fn about_keeps_the_rollback_failure_until_a_later_release_is_available() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let rollback = "cagents 9.1.1 could not start, so cagents 9.1.0 was put back and your windows reopened with it.";
-        let job = UpdateJob {
-            id: "rolled-back".into(),
-            version: "9.1.1".into(),
-            phase: UpdatePhase::Failed,
-            message: rollback.into(),
-            log_path: "/nonexistent/update.log".into(),
-            confirmation: None,
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        };
-        drop(app.update_update_ui(Action::Polled(None, Ok(Some(job)))));
-        // A manual check clears the transient header error before it runs.
-        app.update_ui.error = None;
-        drop(
-            app.update_update_ui(Action::Checked(Ok(UpdateState::Current {
-                version: "9.1.0".into(),
-            }))),
-        );
-        let summary = app.summarize_updates(false);
-        assert_eq!(summary.status, rollback.trim_end_matches('.'));
-        assert!(summary.failed);
-        assert!(summary.available.is_none());
-        assert!(summary.can_check);
-
-        let digest = [0u8; 32];
-        let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
-        let release = serde_json::from_value(serde_json::json!({
-            "version": "9.1.2",
-            "url": "https://example.invalid/release",
-            "metadata": digest,
-            "archive": asset("cagents.tar.gz"),
-            "checksums": asset("SHA256SUMS"),
-            "installer": asset("install.sh"),
-        }))
-        .unwrap();
-        drop(app.update_update_ui(Action::Checked(Ok(UpdateState::Available { release }))));
-        let summary = app.summarize_updates(false);
-        assert_eq!(summary.status, "cagents 9.1.2 is available");
-        assert!(!summary.failed);
-        assert_eq!(summary.available.unwrap().0, "9.1.2");
-
-        // An external installation can leave the failed job on disk.
-        for installed in ["9.1.1+local.abc", "9.1.10"] {
-            drop(
-                app.update_update_ui(Action::Checked(Ok(UpdateState::Current {
-                    version: installed.into(),
-                }))),
-            );
-            let summary = app.summarize_updates(false);
-            assert_eq!(summary.status, "cagents is up to date", "{installed}");
-            assert!(!summary.failed, "{installed}");
-            assert!(summary.available.is_none(), "{installed}");
-        }
-    }
-
-    /// A window reopened by an older worker can first read that worker's
-    /// failure while it still verifies this build. The update reports it as
-    /// finishing, so the window keeps asking until the verdict is in.
-    #[test]
-    fn a_reopened_window_waits_out_an_older_workers_verification() {
-        let finishing = UpdateJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            version: "0.2.4".into(),
-            phase: UpdatePhase::Installing,
-            message: "Finishing the update".into(),
-            log_path: "/nonexistent/update.log".into(),
-            confirmation: None,
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        };
-        let open = || {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            drop(app.update_update_ui(Action::Polled(None, Ok(Some(finishing.clone())))));
-            assert!(app.update_ui.updating(), "the window keeps polling");
-            assert!(app.update_ui.error.is_none());
-            assert!(app.status.is_none(), "no failure is said while it finishes");
-            for _ in 0..3 {
-                drop(app.update_update_ui(Action::Polled(
-                    Some(finishing.id.clone()),
-                    Ok(Some(finishing.clone())),
-                )));
-            }
-            assert!(app.update_ui.updating());
-            app
-        };
-
-        // The target's verifier proved the service: the window says so.
-        let mut app = open();
-        let mut completed = finishing.clone();
-        completed.phase = UpdatePhase::Complete;
-        completed.message = "Update installed; saved windows reopened".into();
-        drop(app.update_update_ui(Action::Polled(
-            Some(finishing.id.clone()),
-            Ok(Some(completed)),
-        )));
-        assert!(!app.update_ui.updating());
-        assert!(app.update_ui.error.is_none());
-        let [entry] = app.notices.entries.make_contiguous() else {
-            panic!("expected one completion notice");
-        };
-        assert_eq!(entry.notice.message, "Updated to cagents 0.2.4");
-
-        // The verification never settled: the recorded failure is shown.
-        let mut app = open();
-        let mut failed = finishing.clone();
-        failed.phase = UpdatePhase::Failed;
-        failed.message = "Fresh readiness verification is pending".into();
-        drop(app.update_update_ui(Action::Polled(Some(finishing.id.clone()), Ok(Some(failed)))));
-        assert!(!app.update_ui.updating());
-        assert!(app.update_ui.error.is_some());
-        assert!(app.status.is_some());
-        assert!(app.notices.entries.is_empty());
-    }
-
-    /// A refusal names what held the update back, once, and the header keeps
-    /// reading as a refusal rather than a failure or a cancelled download.
-    #[test]
-    fn a_refused_update_shows_its_reasons_not_a_cancellation() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let refusal = crate::update::impact::Refusal {
-            sessions: vec![crate::update::impact::RefusedSession {
-                title: "Claude".into(),
-                reason: crate::update::impact::STOPPED_WITH_UNSETTLED_WORK.into(),
-            }],
-            blockers: Vec::new(),
-            expired: false,
-        };
-        let job = UpdateJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            version: "9.8.7".into(),
-            phase: UpdatePhase::Failed,
-            message: refusal.message(),
-            log_path: "/nonexistent/update.log".into(),
-            confirmation: None,
-            refusal: Some(refusal.clone()),
-            in_flight: Vec::new(),
-            recorded_by: None,
-        };
-        let reason = "Claude: Its provider stopped but may still hold unfinished work. \
-                      Close this conversation to release it.";
-        // A window opened after the refusal finds it in the header, without
-        // the reasons raised again at every launch.
-        drop(app.update_update_ui(Action::Polled(None, Ok(Some(job.clone())))));
-        assert!(app.status.is_none());
-        assert_eq!(
-            app.update_ui.problem().unwrap().0,
-            "Update not installed: 1 session needs attention. Check again"
-        );
-        // Hovering the header names each conversation and why.
-        assert_eq!(
-            app.update_ui.held_back(),
-            Some(format!("Held back at that attempt by:\n{reason}"))
-        );
-        // Where a newer installed build outranks that warning, the header
-        // still says which update was stopped and why.
-        assert_eq!(
-            app.update_ui.superseded_refusal(),
-            Some(format!(
-                "Switching to 9.8.7 was stopped: 1 session needs attention. \
-                 Reopening windows asks again.\n\
-                 Held back at that attempt by:\n{reason}"
-            ))
-        );
-        // With a release on offer, the way on is to retry it.
-        let digest = [0u8; 32];
-        let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
-        let release = serde_json::from_value(serde_json::json!({
-            "version": "9.8.7",
-            "url": "https://example.invalid/release",
-            "metadata": digest,
-            "archive": asset("cagents.tar.zst"),
-            "checksums": asset("SHA256SUMS"),
-            "installer": asset("install.sh"),
-        }))
-        .unwrap();
-        app.update_ui.result = Some(UpdateState::Available { release });
-        let (label, action) = app.update_ui.problem().unwrap();
-        assert_eq!(
-            label,
-            "Update not installed: 1 session needs attention. Retry update to 9.8.7"
-        );
-        assert!(matches!(action, Action::Apply));
-        app.update_ui.result = None;
-        // A window watching the review end says why, once.
-        let mut reviewing = job.clone();
-        reviewing.phase = UpdatePhase::AwaitingConfirmation;
-        reviewing.refusal = None;
-        app.update_ui.job = Some(reviewing);
-        app.update_ui.error = None;
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
-        let notice = app.status.take().expect("the refusal is reported");
-        assert_eq!(notice.severity, NoticeSeverity::Warning);
-        assert_eq!(
-            notice.message,
-            "Update not installed: 1 session needs attention."
-        );
-        assert_eq!(notice.details.as_deref(), Some(reason));
-        // The next check finds the same record: the header keeps it, but the
-        // reasons are not raised again.
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
-        assert!(app.status.is_none());
-        assert!(app.has_update_control());
-        // A window that predates the refusal field reads the same record as
-        // a failure, still with every reason.
-        let earlier = startup_gate::update_failure(&job.message);
-        assert_eq!(
-            earlier.summary,
-            "Update not installed: 1 session needs attention"
-        );
-        assert_eq!(
-            earlier.notice.details.as_deref(),
-            Some(reason.trim_end_matches('.'))
-        );
-        // A failure that follows is still worded as one.
-        app.update_ui.error = Some("Could not start update".into());
-        assert_eq!(
-            app.update_ui.problem().unwrap().0,
-            "Update failed: Could not start update. Check again"
-        );
-    }
-
-    #[test]
-    fn a_reconciled_historical_failure_clears_the_live_warning() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.update_ui.job = Some(UpdateJob {
-            id: "historical-failure".into(),
-            version: "0.1.3+local.old".into(),
-            phase: UpdatePhase::Failed,
-            message: "installed daemon startup failed".into(),
-            log_path: "/nonexistent/update.log".into(),
-            confirmation: None,
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        });
-        app.update_ui.error = Some("installed daemon startup failed".into());
-        drop(app.update_update_ui(Action::Polled(Some("historical-failure".into()), Ok(None))));
-        assert!(app.update_ui.job.is_none());
-        assert!(app.update_ui.error.is_none());
-        assert!(!app.update_ui.poll_retry);
-        assert!(!app.has_update_control());
-    }
-
-    #[test]
-    fn an_update_that_failed_before_creating_a_job_keeps_its_warning() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        drop(app.update_update_ui(Action::Applied(Err("Could not start update".into()))));
-        drop(app.update_update_ui(Action::Polled(None, Ok(None))));
-        assert_eq!(
-            app.update_ui.error.as_deref(),
-            Some("Could not start update")
-        );
-    }
-
-    #[test]
-    fn a_background_check_that_cannot_connect_stays_quiet_and_backs_off() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.update_ui.checking = true;
-        drop(app.update_update_ui(Action::Checked(Err("network is unreachable".into()))));
-        // Nothing was being updated, so nothing "failed" in the header.
-        assert!(app.update_ui.error.is_none());
-        assert!(app.update_ui.check_error.is_none());
-        assert!(!app.has_update_control());
-        assert_eq!(app.update_ui.check_failures, 1);
-        // The About page says when the backed-off retry runs, not the
-        // six-hour cadence it will return to.
-        app.settings.check_for_updates = true;
-        assert_eq!(
-            app.summarize_updates(false).detail,
-            "Could not reach the release server; retrying in about 2 minutes."
-        );
-        assert_eq!(next_check_label(0), "Checks again every six hours.");
-        assert_eq!(
-            next_check_label(7),
-            "Could not reach the release server; retrying in about 2 hours."
-        );
-        assert_eq!(next_check_label(40), "Checks again every six hours.");
-        assert_eq!(background_check_interval(1), FIRST_CHECK_RETRY);
-        assert_eq!(background_check_interval(2), FIRST_CHECK_RETRY * 2);
-        assert_eq!(background_check_interval(40), CHECK_INTERVAL);
-        assert_eq!(background_check_interval(0), CHECK_INTERVAL);
-
-        // A check the user asked for says why it failed, where they asked.
-        app.update_ui.checking = true;
-        app.status = None;
-        app.update_ui.manual_check = true;
-        drop(app.update_update_ui(Action::Checked(Err("network is unreachable".into()))));
-        assert!(app.update_ui.check_error.is_some());
-        // The header control that sent it is gone, so a notice says why.
-        assert!(app.status.is_some());
-        assert!(app.summarize_updates(false).failed);
-        assert!(!app.update_ui.manual_check);
-
-        // Success clears both the failure and the backoff.
-        app.update_ui.checking = true;
-        drop(
-            app.update_update_ui(Action::Checked(Ok(UpdateState::Unsupported {
-                reason: "fixture".into(),
-            }))),
-        );
-        assert_eq!(app.update_ui.check_failures, 0);
-        assert!(app.update_ui.check_error.is_none());
-        assert!(app.update_ui.last_checked.is_some());
-    }
-
-    #[test]
-    fn a_release_installed_by_its_installer_offers_its_command() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let digest = [0u8; 32];
-        let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
-        let release = serde_json::from_value(serde_json::json!({
-            "version": "9.8.7",
-            "url": "https://example.invalid/release",
-            "metadata": digest,
-            "archive": asset("cagents.tar.gz"),
-            "checksums": asset("SHA256SUMS-macos"),
-            "installer": asset("install-macos.sh"),
-        }))
-        .unwrap();
-        let command =
-            "curl -fsSL https://example.invalid/install-macos.sh | sh -s -- --version 9.8.7";
-        app.update_ui.checking = true;
-        drop(
-            app.update_update_ui(Action::Checked(Ok(UpdateState::InstallerAvailable {
-                release,
-                command: command.into(),
-            }))),
-        );
-        let summary = app.summarize_updates(false);
-        assert_eq!(
-            summary.status,
-            "cagents 9.8.7 is available. Copy the installer command and run it in \
-             Terminal; it explains how to stop cagents first."
-        );
-        // Nothing in this window applies it, so nothing waits on a job.
-        assert!(summary.available.is_none());
-        assert!(summary.apply_blocker.is_none());
-        assert_eq!(
-            summary.installer,
-            Some(("https://example.invalid/release".into(), command.into()))
-        );
-        app.status = None;
-        drop(app.update_update_ui(Action::CopyInstallerCommand));
-        assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Copied the installer command")
-        );
-        // Without such a release there is nothing to copy.
-        app.status = None;
-        app.update_ui.result = None;
-        drop(app.update_update_ui(Action::CopyInstallerCommand));
-        assert!(app.status.is_none());
-    }
-
-    #[test]
-    fn automatic_checks_can_be_turned_off() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.check_for_updates = false;
-        drop(app.update_update_ui(Action::Check));
-        assert!(!app.update_ui.checking);
-        assert_eq!(
-            app.summarize_updates(false).detail,
-            "Automatic checks are off."
-        );
-    }
-
-    #[test]
-    fn check_times_read_as_elapsed_time() {
-        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let ago = |seconds| elapsed_label(now - Duration::from_secs(seconds), now);
-        assert_eq!(ago(5), "just now");
-        assert_eq!(ago(60), "1 min ago");
-        assert_eq!(ago(3 * 3_600 + 5), "3 hours ago");
-    }
-
-    /// A verified update waiting for the person to confirm it, as a poll
-    /// reports it once its review is ready.
-    pub(in crate::app) fn awaiting_confirmation() -> UpdateJob {
-        UpdateJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            version: "new".into(),
-            phase: UpdatePhase::AwaitingConfirmation,
-            message: "Ready".into(),
-            log_path: "/fixture/update.log".into(),
-            confirmation: Some(crate::update::UpdateConfirmation {
-                terminal_command: None,
-                stop: None,
-                nonce: uuid::Uuid::new_v4().to_string(),
-                preview: crate::update::impact::Preview {
-                    from_version: String::new(),
-                    windows: 0,
-                    stopped: Vec::new(),
-                    stopped_windows: Vec::new(),
-                    labels: Default::default(),
-                    editors: Vec::new(),
-                    candidate: crate::update::impact::Candidate {
-                        version: "new".into(),
-                        protocol: 32,
-                        digest: "verified".into(),
-                    },
-                    replaces_daemon: false,
-                    daemon: None,
-                },
-                expires_at_unix_ms: u64::MAX,
-            }),
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        }
-    }
-
-    /// Starts the update `job` describes, as Update does, and returns the
-    /// poll that brings its review up.
-    pub(in crate::app) fn review_ready(app: &mut Cagents, job: UpdateJob) -> Message {
-        let mut started = job.clone();
-        started.phase = UpdatePhase::Starting;
-        started.confirmation = None;
-        drop(app.update_update_ui(Action::Applied(Ok(started))));
-        Message::UpdateUi(Action::Polled(Some(job.id.clone()), Ok(Some(job))))
-    }
-
-    /// The review takes the keyboard when it comes up, from a poll or from
-    /// the header control that reopens it, and keeps the focus the person
-    /// gave it while later polls refresh it.
-    #[test]
-    fn the_update_review_takes_the_keyboard_once_as_it_comes_up() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let job = awaiting_confirmation();
-        let poll = review_ready(&mut app, job.clone());
-        let opening = app.update(poll);
-        fn dialog(app: &Cagents) -> Element<'_, Message> {
-            cosmic::Application::dialog(app).expect("the review is up")
-        }
-        assert_eq!(
-            crate::app::tests::focused_element(dialog(&app), opening),
-            Some(cancel_id()),
-            "it opens on Cancel"
-        );
-        let refresh = app.update(Message::UpdateUi(Action::Polled(
-            Some(job.id.clone()),
-            Ok(Some(job.clone())),
-        )));
-        assert_eq!(
-            crate::app::tests::focused_element(dialog(&app), refresh),
-            None,
-            "a poll refreshing the open review moves nothing"
-        );
-        // Looking at a session the review names sets it aside, as
-        // `Action::ShowSession` does; the header control brings it back.
-        app.update_ui.set_aside = Some(job.id.clone());
-        app.update_ui.confirmation = None;
-        let reopening = app.update(Message::UpdateUi(Action::ReviewJob));
-        assert_eq!(
-            crate::app::tests::focused_element(dialog(&app), reopening),
-            Some(cancel_id()),
-            "reopening it from the header opens on Cancel again"
-        );
-    }
-
-    #[test]
-    fn closing_the_dialog_that_deferred_an_update_review_reads_the_latest_job() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let job = awaiting_confirmation();
-        let poll = review_ready(&mut app, job.clone());
-        app.device_ui.open = true;
-        drop(app.update(poll));
-        assert!(app.update_ui.review_deferred);
-        assert!(app.update_ui.confirmation.is_none());
-        assert!(!app.update_ui.polling);
-
-        drop(app.update(Message::Device(device_ui::Action::Close)));
-        assert!(!app.update_ui.review_deferred);
-        assert!(app.update_ui.polling);
-        assert!(app.update_ui.confirmation.is_none());
-
-        drop(app.update(Message::UpdateUi(Action::Polled(
-            Some(job.id.clone()),
-            Ok(Some(job)),
-        ))));
-        assert!(app.update_ui.confirmation.is_some());
-    }
-
-    #[test]
-    fn transient_status_failure_keeps_observing_and_revokes_stale_confirmation() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let job = awaiting_confirmation();
-        let confirmation = job.confirmation.clone().unwrap();
-        app.update_ui.job = Some(job.clone());
-        app.update_ui.confirmation = Some(confirmation);
-        drop(app.update_update_ui(Action::Polled(
-            Some(job.id.clone()),
-            Err("temporary read failure".into()),
-        )));
-        assert!(app.update_ui.poll_retry && app.update_ui.updating());
-        assert_eq!(app.update_ui.job.as_ref().unwrap().id, job.id);
-        assert!(app.update_ui.confirmation.is_none());
-        assert!(app.update_ui.job.as_ref().unwrap().confirmation.is_none());
-        drop(app.update_update_ui(Action::ReviewJob));
-        assert!(app.update_ui.confirmation.is_none());
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job)))));
-        assert!(!app.update_ui.poll_retry);
-        assert!(app.update_ui.error.is_none());
-        assert!(app.update_ui.confirmation.is_some());
-    }
-
-    fn custom_widget_ids(element: &mut Element<'_, Message>) -> Vec<String> {
-        use cosmic::iced::advanced::widget::Tree;
-        use iced_accessibility::id::Internal;
-
-        fn walk(tree: &Tree, out: &mut Vec<String>) {
-            if let Some(widget::Id(Internal::Custom(_, name))) = &tree.id {
-                out.push(name.to_string());
-            }
-            for child in &tree.children {
-                walk(child, out);
-            }
-        }
-
-        let mut ids = Vec::new();
-        walk(&Tree::new(element.as_widget_mut()), &mut ids);
-        ids
-    }
-
-    fn position(ids: &[String], name: &str) -> Option<usize> {
-        ids.iter().position(|id| id == name)
-    }
-
-    #[test]
-    fn the_update_icon_sits_immediately_right_of_the_alerts() {
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        app.update_ui.superseded = Some(PathBuf::from("/nonexistent/current/bin/cagents-ui"));
-        let update_only = custom_widget_ids(&mut app.view());
-        assert!(
-            !update_only.iter().any(|id| id == "chrome.notices"),
-            "available updates must not duplicate their toolbar icon in application notices"
-        );
-        app.notices
-            .record(TransientNotice::warning("A saved notice"));
-        app.window_width = 1600.0;
-        let card = app.workspace.focused().expect("a focused pane");
-
-        // The header keeps the update control beside the alerts whether the
-        // pane's inspector is open or closed: the inspector no longer takes
-        // the header's controls.
-        for open in [true, false] {
-            if open {
-                app.open_pane_inspector_now(card);
-            } else {
-                drop(app.set_pane_inspector_open(card, false));
-                app.settle_pane_inspectors();
-            }
-            let ids = custom_widget_ids(&mut app.view());
-            assert!(
-                !ids.iter().any(|id| id == "update.review"),
-                "available updates stay in the toolbar instead of mounting a banner"
-            );
-            assert_eq!(
-                ids.iter()
-                    .filter(|id| id.as_str() == "application-update")
-                    .count(),
-                1,
-                "exactly one update icon, inspector open {open}: {ids:?}"
-            );
-            assert!(
-                !ids.iter()
-                    .any(|id| id == "command.toggle-context-inspector"),
-                "the window-level inspector toggle is gone: {ids:?}"
-            );
-            let alerts = position(&ids, "chrome.notices").expect("alerts are shown");
-            let update = position(&ids, "application-update").expect("update is shown");
-            assert!(
-                alerts < update,
-                "the update icon is right of the alerts, inspector open {open}: {ids:?}"
-            );
-            let toggle = card_control_id(card, "inspector.toggle").to_string();
-            assert_eq!(
-                ids.iter().filter(|id| **id == toggle).count(),
-                1,
-                "the pane mounts its own toggle once, inspector open {open}: {ids:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn live_session_confirmation_is_modal_and_cancel_never_starts_an_update() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.update_ui.confirmation = Some(crate::update::UpdateConfirmation {
-            terminal_command: None,
-            stop: None,
-            nonce: uuid::Uuid::new_v4().to_string(),
-            preview: crate::update::impact::Preview {
-                from_version: String::new(),
-                windows: 0,
-                stopped: Vec::new(),
-                stopped_windows: Vec::new(),
-                labels: Default::default(),
-                editors: Vec::new(),
-                candidate: crate::update::impact::Candidate {
-                    version: "9.8.7".into(),
-                    protocol: 32,
-                    digest: "verified".into(),
-                },
-                replaces_daemon: false,
-                daemon: None,
-            },
-            expires_at_unix_ms: u64::MAX,
-        });
-        assert!(app.modal_is_open());
-        assert!(!app.update_ui.applying);
-        let confirmation = app.update_ui.confirmation.clone();
-        drop(app.update_update_ui(Action::ConfirmApply("stale-preview".into())));
-        assert!(app.update_ui.confirmation.is_some());
-        drop(app.update_update_ui(Action::CancelApply));
-        assert!(app.update_ui.confirmation.is_none());
-        assert!(!app.modal_is_open());
-        assert!(!app.update_ui.applying);
-        // Old status files may retain a preview after helper death. A terminal
-        // phase is never an actionable confirmation, even for that old shape.
-        drop(app.update_update_ui(Action::Polled(
-            None,
-            Ok(Some(UpdateJob {
-                id: uuid::Uuid::new_v4().to_string(),
-                version: "9.8.7".into(),
-                phase: UpdatePhase::Failed,
-                message: "Helper exited".into(),
-                log_path: "/nonexistent/update.log".into(),
-                confirmation,
-                refusal: None,
-                in_flight: Vec::new(),
-                recorded_by: None,
-            })),
-        )));
-        assert!(app.update_ui.confirmation.is_none());
-        assert!(!app.modal_is_open());
-        assert_eq!(app.update_ui.error.as_deref(), Some("Helper exited"));
-    }
-
-    #[test]
-    fn terminal_confirmation_failure_keeps_the_command_in_the_notice_summary() {
-        let command = "Stopping live work needs confirmation in a terminal. Run `cagents daemon upgrade --version 9.8.7` from a system terminal outside cagents.";
-        let details = "The running terminal service (old) cannot hand these over.\nUpdating stops them:\n\n  build · Release Details: rollout · alpha\n      shell running `cargo test`\n";
-        let failure = startup_gate::update_failure(&format!("{command} Details: {details}"));
-        assert_eq!(failure.summary, command.trim_end_matches('.'));
-        assert_eq!(failure.notice.message, command);
-        assert_eq!(failure.notice.details.as_deref(), Some(details));
-    }
-
-    #[test]
-    fn a_stop_preview_keeps_its_terminal_instructions_and_cannot_submit_confirm() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let mut confirmation = daemon_preview(Vec::new());
-        confirmation.stop = Some(
-            serde_json::from_value(serde_json::json!({
-                "from_version": "old",
-                "items": [],
-            }))
-            .unwrap(),
-        );
-        let mut job = awaiting(&confirmation);
-        job.message =
-            "To update to 9.8.7, run `cagents daemon upgrade --version 9.8.7` in a terminal."
-                .into();
-        assert_eq!(confirmation_message(&confirmation, Some(&job)), job.message);
-        assert_eq!(confirmation_details(&confirmation, Some(&job)), job.message);
-        assert_eq!(
-            confirmation_message(&confirmation, None),
-            "Stopping live work needs confirmation in a terminal."
-        );
-        app.update_ui.job = Some(job.clone());
-        app.update_ui.confirmation = Some(confirmation.clone());
-        let ids = custom_widget_ids(&mut app.update_dialog().expect("instructions are shown"));
-        assert!(ids.iter().any(|id| id == "update.cancel"));
-        drop(app.update_update_ui(Action::ConfirmApply(confirmation.nonce)));
-        assert!(app.update_ui.confirmation.is_some());
-        assert!(app.update_ui.submitted_confirmation.is_none());
-        assert_eq!(app.update_ui.job.as_ref().unwrap().message, job.message);
-    }
-
-    pub(in crate::app) fn daemon_preview(
-        sessions: Vec<crate::update::impact::SessionImpact>,
-    ) -> crate::update::UpdateConfirmation {
-        use crate::model::{BootId, HostIncarnation, HostSessionId, HostSessionProof};
-        crate::update::UpdateConfirmation {
-            terminal_command: None,
-            stop: None,
-            nonce: uuid::Uuid::new_v4().to_string(),
-            preview: crate::update::impact::Preview {
-                from_version: String::new(),
-                windows: 0,
-                stopped: Vec::new(),
-                stopped_windows: Vec::new(),
-                labels: Default::default(),
-                editors: Vec::new(),
-                candidate: crate::update::impact::Candidate {
-                    version: "9.8.7".into(),
-                    protocol: 32,
-                    digest: "verified".into(),
-                },
-                replaces_daemon: true,
-                daemon: Some(crate::update::impact::DaemonImpact {
-                    capability: crate::terminal_ipc::ShutdownCapability {
-                        proof: HostSessionProof {
-                            host_session_id: HostSessionId::new("host"),
-                            boot_id: BootId::new("boot"),
-                            host_incarnation: HostIncarnation::new("daemon"),
-                        },
-                        token: "token".into(),
-                        inventory_generation: 1,
-                        live_terminals: sessions.len() as u64,
-                        background_subagents: 0,
-                        background_identity: String::new(),
-                        expires_at_unix_ms: i64::MAX,
-                    },
-                    policy: crate::update::impact::Policy::WhenIdle,
-                    sessions,
-                    blockers: Vec::new(),
-                }),
-            },
-            expires_at_unix_ms: u64::MAX,
-        }
-    }
-
-    pub(in crate::app) fn session(
-        title: &str,
-        disposition: crate::update::impact::Disposition,
-    ) -> crate::update::impact::SessionImpact {
-        crate::update::impact::SessionImpact {
-            id: crate::model::TerminalId::new(),
-            kind: crate::update::impact::SessionKind::NativeChat,
-            title: title.into(),
-            identity: title.into(),
-            disposition,
-            reason: format!("Why {title} is {}", disposition.label()).into(),
-            paired_input_pending: false,
-            input_only_consent: None,
-            interrupted_subagents: Vec::new(),
-        }
-    }
-
-    pub(in crate::app) fn awaiting(confirmation: &crate::update::UpdateConfirmation) -> UpdateJob {
-        UpdateJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            version: "9.8.7".into(),
-            phase: UpdatePhase::AwaitingConfirmation,
-            message: "Ready".into(),
-            log_path: "/fixture/update.log".into(),
-            confirmation: Some(confirmation.clone()),
-            refusal: None,
-            in_flight: Vec::new(),
-            recorded_by: None,
-        }
-    }
-
-    #[test]
-    fn the_first_review_offers_either_update_decision() {
-        use crate::update::impact::{Disposition, SessionCause};
-
-        let mut awaiting_delivery = session("Delivery", Disposition::WaitsForIdle);
-        awaiting_delivery.reason = SessionCause::PendingDelivery;
-        let mut working = session("Lead", Disposition::WaitsForIdle);
-        working.interrupted_subagents.push("child".into());
-        let mixed = daemon_preview(vec![working.clone(), awaiting_delivery.clone()]);
-        assert_eq!(initial_interruptions(&mixed), None);
-        assert_eq!(
-            interruption_choice_summary(interruptions_available(&mixed).unwrap()),
-            "Updating now interrupts one running conversation and then reopens it. One background agent will stop. Messages already being delivered finish before the update starts."
-        );
-        assert!(interruptions_available(&daemon_preview(vec![awaiting_delivery])).is_none());
-        let confirmation = daemon_preview(vec![working]);
-        assert_eq!(
-            interruption_choice_summary(initial_interruptions(&confirmation).unwrap()),
-            "Updating now interrupts one running conversation and then reopens it. One background agent will stop."
-        );
-
-        for (id, now) in [
-            (confirm_id(), true),
-            (widget::Id::new("update.when-idle"), false),
-        ] {
-            let mut app = crate::app::tests::context_inspector_test_app(true);
-            let poll = review_ready(&mut app, awaiting(&confirmation));
-            drop(app.update(poll));
-            let (mut messages, _) = crate::app::dialog_ui::tests::key_control(
-                app.update_dialog().unwrap(),
-                id,
-                crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Enter),
-            );
-            assert_eq!(messages.len(), 1);
-            assert!(match (&messages[0], now) {
-                (Message::UpdateUi(Action::ConfirmInterrupt(nonce)), true)
-                | (Message::UpdateUi(Action::ConfirmApply(nonce)), false) => {
-                    nonce == &confirmation.nonce
-                }
-                _ => false,
-            });
-            drop(app.update(messages.pop().unwrap()));
-            assert!(app.update_ui.confirmation.is_none());
-            assert_eq!(
-                app.update_ui.submitted_confirmation,
-                Some(confirmation.nonce.clone())
-            );
-        }
-    }
-
-    #[test]
-    fn paired_terminal_input_offers_no_interruption_choice() {
-        use crate::update::impact::Disposition;
-
-        let mut chat = session("Code review", Disposition::Resumes);
-        chat.paired_input_pending = true;
-        let confirmation = daemon_preview(vec![chat]);
-        assert!(initial_interruptions(&confirmation).is_none());
-        assert!(interruptions_available(&confirmation).is_none());
-        assert!(policy_choice(confirmation.preview.daemon.as_ref().unwrap()).is_none());
-        let details = preview_details(&confirmation.preview);
-        assert!(
-            details.contains("Code review — Waits for input"),
-            "{details}"
-        );
-        assert!(
-            details.contains("Input sent to this conversation's terminal"),
-            "{details}"
-        );
-    }
-
-    #[test]
-    fn paired_terminal_input_keeps_the_active_turn_visible() {
-        use crate::update::impact::{Disposition, Policy};
-
-        let mut chat = session("Code review", Disposition::Interrupted);
-        chat.paired_input_pending = true;
-        let mut confirmation = daemon_preview(vec![chat]);
-        let daemon = confirmation.preview.daemon.as_mut().unwrap();
-        daemon.policy = Policy::Interrupt;
-        assert!(daemon.settling_terminal_input());
-        assert!(policy_choice(daemon).is_some());
-        let details = preview_details(&confirmation.preview);
-        assert!(
-            details.contains("Its current turn is interrupted."),
-            "{details}"
-        );
-        assert!(
-            details.contains("Input sent to this conversation's terminal"),
-            "{details}"
-        );
-    }
-
-    #[test]
-    fn the_waiting_review_shows_recovery_before_offering_interruption() {
-        use crate::update::{
-            impact::Disposition,
-            source_inspection::{StoppedKind, StoppedPane},
-        };
-        let ordinary = session("lead", Disposition::WaitsForIdle);
-        let paused = session("review", Disposition::WaitsForIdle);
-        let mut confirmation = daemon_preview(vec![ordinary, paused.clone()]);
-        confirmation.preview.stopped.push(StoppedPane {
-            pane: paused.id,
-            kind: StoppedKind::Chat,
-            label: paused.title,
-            reason: "its conversation could not be confirmed".into(),
-            recovery: "Reopen its tab after the update.".into(),
-        });
-        assert!(initial_interruptions(&confirmation).is_none());
-        let job = awaiting(&confirmation);
-        let wait = IdleWait {
-            job: &job,
-            confirmation: &confirmation,
-        };
-        let rows = wait.remaining();
-        assert_eq!(rows[0].0, paused.id);
-        assert!(rows[0].2.ends_with(
-            "Its conversation could not be confirmed. Reopen its tab after the update."
-        ));
-        assert_eq!(
-            interruption_choice_summary(interruptions_available(wait.confirmation).unwrap()),
-            "Updating now interrupts 2 running conversations. See the list for any steps to reopen conversations."
-        );
-    }
-
-    /// A terminal the update waits for is named as one, with what it waits
-    /// for and how to end the wait; updating now interrupts no terminal, so
-    /// a wait for terminals alone offers no such choice.
-    #[test]
-    fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
-        use crate::update::impact::{Disposition, SessionCause, SessionKind};
-        let mut shell = session("zsh", Disposition::WaitsForIdle);
-        shell.kind = SessionKind::Terminal;
-        shell.reason = SessionCause::TerminalInputSettling;
-        let confirmation = daemon_preview(vec![shell.clone()]);
-        let mut job = awaiting(&confirmation);
-        job.phase = UpdatePhase::WaitingForIdle;
-        let wait = IdleWait {
-            job: &job,
-            confirmation: &confirmation,
-        };
-        assert_eq!(wait.label(), "1 terminal still delivering input");
-        let rows = wait.remaining();
-        assert_eq!(rows.len(), 1);
-        assert!(
-            rows[0].2.contains("hasn't reached its program yet"),
-            "{}",
-            rows[0].2
-        );
-        assert!(interruptions_available(wait.confirmation).is_none());
-        assert_eq!(
-            waiting_summary(1, 1),
-            "It starts as soon as the input sent to this terminal reaches its program."
-        );
-        let mixed = daemon_preview(vec![session("lead", Disposition::WaitsForIdle), shell]);
-        let job = awaiting(&mixed);
-        let wait = IdleWait {
-            job: &job,
-            confirmation: &mixed,
-        };
-        assert_eq!(
-            wait.label(),
-            "1 conversation still finishing and 1 terminal still delivering input"
-        );
-        assert_eq!(
-            waiting_summary(2, 1),
-            "It starts as soon as 1 conversation finishes its current work and the input sent to 1 terminal reaches its program. Nothing has been interrupted; new messages to the conversations wait and are sent after the update."
-        );
-        assert_eq!(
-            waiting_summary(2, 0),
-            "It starts as soon as these 2 conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
-        );
-    }
-
-    /// After "Update when idle" the review goes away, and the header says the
-    /// update is waiting and for how many. Its popover lists who remains,
-    /// shrinking as each goes idle, and explains what updating now would
-    /// interrupt. Dismissing it leaves the approval in place.
-    #[test]
-    fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
-        use crate::update::impact::{Disposition, Policy};
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let confirmation = daemon_preview(vec![
-            session("lead", Disposition::WaitsForIdle),
-            session("ci", Disposition::WaitsForIdle),
-            session("notes", Disposition::Resumes),
-        ]);
-        assert!(waits_for_idle(&confirmation.preview));
-        let mut job = awaiting(&confirmation);
-        let poll = review_ready(&mut app, job.clone());
-        drop(app.update(poll));
-        assert!(app.idle_wait().is_none(), "the review speaks for itself");
-        drop(app.update_update_ui(Action::ConfirmApply(confirmation.nonce.clone())));
-        job.phase = UpdatePhase::WaitingForIdle;
-        let poll = |app: &mut Cagents, job: &UpdateJob| {
-            drop(app.update(Message::UpdateUi(Action::Polled(
-                Some(job.id.clone()),
-                Ok(Some(job.clone())),
-            ))));
-        };
-        poll(&mut app, &job);
-        assert!(
-            app.update_ui.confirmation.is_none(),
-            "the confirmed review stays away"
-        );
-        // Another window, or this one reopened, finds the wait confirmed
-        // already: it shows the same chip, not the review over its work.
-        let mut other = crate::app::tests::context_inspector_test_app(true);
-        let poll_other = review_ready(&mut other, job.clone());
-        drop(other.update(poll_other));
-        assert!(other.update_ui.confirmation.is_none());
-        assert!(!other.modal_is_open());
-        assert_eq!(
-            other.idle_wait().unwrap().label(),
-            "2 conversations still finishing"
-        );
-        assert_eq!(
-            app.idle_wait().unwrap().label(),
-            "2 conversations still finishing"
-        );
-        let ids = custom_widget_ids(&mut app.view());
-        assert_eq!(
-            ids.iter()
-                .filter(|id| id.as_str() == WAITING_CONTROL_ID)
-                .count(),
-            1,
-            "{ids:?}"
-        );
-
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        assert!(app.update_popup_is_open());
-        assert!(!app.modal_is_open(), "waiting blocks no work");
-        assert_eq!(
-            app.waiting_focus_ring(),
-            [WAITING_CLOSE_ID, WAITING_CANCEL_ID, WAITING_NOW_ID]
-        );
-
-        // One finishes its turn: the list shrinks where the person is looking.
-        job.confirmation
-            .as_mut()
-            .unwrap()
-            .preview
-            .daemon
-            .as_mut()
-            .unwrap()
-            .sessions[0]
-            .disposition = Disposition::Resumes;
-        poll(&mut app, &job);
-        assert!(app.update_popup_is_open());
-        let wait = app.idle_wait().unwrap();
-        assert_eq!(wait.label(), "1 conversation still finishing");
-        assert_eq!(
-            wait.remaining()
-                .into_iter()
-                .map(|(_, title, _)| title)
-                .collect::<Vec<_>>(),
-            ["ci"]
-        );
-
-        drop(other.update(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        drop(other.update(Message::ChromeUi(chrome_ui::Action::Close)));
-        assert!(!other.update_popup_is_open());
-        assert!(other.update_ui.submitted_confirmation.is_none());
-        assert!(other.idle_wait().is_some());
-
-        // The button submits the scope shown in the popover directly.
-        let (mut messages, _) = crate::app::dialog_ui::tests::key_control(
-            app.waiting_popover(&wait),
-            widget::Id::new(WAITING_NOW_ID),
-            crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Enter),
-        );
-        assert!(matches!(messages.as_slice(),
-            [Message::UpdateUi(Action::InterruptWaiting(nonce))] if nonce == &confirmation.nonce
-        ));
-        drop(app.update(messages.pop().unwrap()));
-        assert!(!app.update_popup_is_open());
-        assert_eq!(
-            app.update_ui.submitted_confirmation.as_ref(),
-            Some(&confirmation.nonce)
-        );
-        assert!(app.update_ui.confirmation.is_none());
-        // A stale choice has a notice while the live job stays visible.
-        let notice = crate::update::UpdateError::DecisionExpired.to_string();
-        drop(app.update_update_ui(Action::Decided {
-            job: job.id.clone(),
-            nonce: confirmation.nonce.clone(),
-            result: Err(notice.clone()),
-        }));
-        assert_eq!(app.status.as_ref().unwrap().message, notice);
-        assert!(app.update_ui.error.is_none());
-
-        // The interruption review that follows updates now: its button
-        // doesn't promise a wait, even for a delivery still on its way.
-        let mut interrupt = job.confirmation.clone().unwrap();
-        interrupt.preview.daemon.as_mut().unwrap().policy = Policy::Interrupt;
-        assert!(!waits_for_idle(&interrupt.preview));
-
-        // A wait that moves on takes its popover with it.
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        assert!(app.update_popup_is_open());
-        job.phase = UpdatePhase::ClosingWindows;
-        poll(&mut app, &job);
-        assert!(app.idle_wait().is_none());
-        assert!(!app.update_popup_is_open());
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        assert!(
-            !app.update_popup_is_open(),
-            "nothing to open once it moved on"
-        );
-    }
-
-    /// A blocked review offers no update: confirming it from a window would
-    /// save and freeze every window only for the worker to refuse it. The
-    /// update becomes available by itself once a poll finds nothing holding
-    /// it back.
-    #[test]
-    fn a_blocked_review_offers_the_update_once_nothing_holds_it_back() {
-        use crate::update::impact::Disposition;
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let mut blocked = daemon_preview(vec![
-            session("Shell · project", Disposition::Continues),
-            session("Codex · project", Disposition::Blocked),
-        ]);
-        blocked.terminal_command = Some("cagents daemon upgrade --version 9.8.7".into());
-        let handoff = "If this can't be resolved, cancel this review and run `cagents daemon upgrade --version 9.8.7` from a system terminal outside cagents to review stopping that work.";
-        let mut job = awaiting(&blocked);
-        let poll = review_ready(&mut app, job.clone());
-        drop(app.update(poll));
-        fn enter(app: &Cagents) -> Vec<Message> {
-            crate::app::dialog_ui::tests::key_control(
-                app.update_dialog().expect("the review is up"),
-                confirm_id(),
-                crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Enter),
-            )
-            .0
-        }
-        assert!(
-            enter(&app).is_empty(),
-            "the held-back update can't be pressed"
-        );
-        drop(app.update_update_ui(Action::ConfirmApply(blocked.nonce.clone())));
-        assert!(
-            app.update_ui.submitted_confirmation.is_none(),
-            "nor confirmed by a stale press"
-        );
-        assert!(app.update_ui.confirmation.is_some(), "the review stays up");
-        assert_eq!(
-            terminal_handoff(&blocked).as_deref(),
-            Some(handoff),
-            "waiting is not the only way on"
-        );
-        assert!(confirmation_details(&blocked, Some(&job)).ends_with(&format!("\n{handoff}\n")));
-
-        let mut resolved = blocked.clone();
-        resolved.preview.daemon.as_mut().unwrap().sessions[1].disposition = Disposition::Continues;
-        job.confirmation = Some(resolved.clone());
-        drop(app.update(Message::UpdateUi(Action::Polled(
-            Some(job.id.clone()),
-            Ok(Some(job)),
-        ))));
-        assert!(
-            matches!(
-                enter(&app).as_slice(),
-                [Message::UpdateUi(Action::ConfirmApply(nonce))] if *nonce == resolved.nonce
-            ),
-            "the update is available once nothing holds it back"
-        );
-        assert!(
-            terminal_handoff(&resolved).is_none(),
-            "nor sends the person to a terminal"
-        );
-    }
-
-    /// Looking at the session that blocks an update must not cost the
-    /// verified download, and the review must come back unprompted.
-    #[test]
-    fn a_review_set_aside_for_a_blocking_session_returns_once_nothing_blocks() {
-        use crate::update::impact::Disposition;
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let card = app.durable.cards[0].clone();
-        let CardKind::Terminal(terminal) = &card.kind else {
-            panic!("the fixture opens on a terminal");
-        };
-        let mut blocking = session("Codex · project", Disposition::Blocked);
-        blocking.id = terminal.id;
-        let blocked = daemon_preview(vec![
-            session("Claude Code · project", Disposition::Resumes),
-            blocking.clone(),
-        ]);
-        let job = awaiting(&blocked);
-        app.update_ui.job = Some(job.clone());
-        app.update_ui.confirmation = Some(blocked.clone());
-        assert!(app.session_card(blocking.id).is_some());
-        assert!(
-            app.session_card(crate::model::TerminalId::new()).is_none(),
-            "a session held by another window offers no way to it here"
-        );
-        let ids = custom_widget_ids(&mut app.update_dialog().expect("the review is open"));
-        assert!(
-            ids.iter().any(|id| id == "update.copy"),
-            "the whole preview can be copied: {ids:?}"
-        );
-
-        drop(app.update_update_ui(Action::ShowSession(blocking.id)));
-        assert!(!app.modal_is_open());
-        assert!(app.update_ui.updating(), "the update is still pending");
-        // The worker republishes the same blocked preview twice a second.
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
-        assert!(!app.modal_is_open());
-
-        // The update control asks for the review back.
-        drop(app.update_update_ui(Action::ReviewJob));
-        assert!(app.modal_is_open());
-        drop(app.update_update_ui(Action::ShowSession(blocking.id)));
-
-        // Closing the session changes the preview, and with it the nonce.
-        let mut resolved = job.clone();
-        resolved.confirmation = Some(daemon_preview(vec![session(
-            "Claude Code · project",
-            Disposition::Resumes,
-        )]));
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(resolved)))));
-        assert!(app.modal_is_open());
-        assert!(app.update_ui.set_aside.is_none());
-    }
-
-    /// At the minimum 900x600 window with 150% interface scale, a long
-    /// review scrolls, and Cancel and the update stay whole and inside the
-    /// window.
-    #[test]
-    fn update_actions_stay_in_reach_at_the_scaled_minimum_window() {
-        use crate::update::impact::Disposition;
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let review = daemon_preview(
-            (0..12)
-                .map(|index| session(&format!("Codex · project {index}"), Disposition::Resumes))
-                .collect(),
-        );
-        app.update_ui.job = Some(awaiting(&review));
-        app.update_ui.confirmation = Some(review);
-        for id in ["update.cancel", "update.confirm"] {
-            let geometry = |window| {
-                super::super::dialog_ui::tests::action_geometry(
-                    app.update_dialog().unwrap(),
-                    window,
-                    &widget::Id::new(id),
-                )
-            };
-            let (_, _, _, natural) = geometry(iced::Size::new(1200.0, 900.0));
-            let (window, _, _, control) = geometry(iced::Size::new(600.0, 400.0));
-            assert!(
-                control.height == natural.height
-                    && control.y >= 0.0
-                    && control.y + control.height <= window.height,
-                "{id} must stay whole and inside the window: {control:?}, not {natural:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
-        use crate::update::impact::Disposition;
-        let mut confirmation = daemon_preview(vec![
-            session("Shell · project", Disposition::Continues),
-            session("Codex · project", Disposition::Blocked),
-        ]);
-        let daemon = confirmation.preview.daemon.as_mut().unwrap();
-        assert_eq!(
-            attention_summary(daemon).unwrap(),
-            "1 session is holding this update back. The update becomes available as soon as this is resolved."
-        );
-        assert!(policy_choice(daemon).is_none());
-        daemon.sessions[1].disposition = Disposition::WaitsForIdle;
-        assert!(attention_summary(daemon).is_none());
-        assert!(policy_choice(daemon).is_some());
-        daemon
-            .blockers
-            .push("Wait for starting sessions to finish opening.".into());
-        assert!(
-            attention_summary(daemon)
-                .unwrap()
-                .starts_with("The terminal service is")
-        );
-        daemon.sessions[1].disposition = Disposition::Blocked;
-        assert!(
-            attention_summary(daemon)
-                .unwrap()
-                .starts_with("1 session and the terminal service are holding this update back.")
-        );
-        daemon
-            .blockers
-            .push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
-        assert_eq!(
-            attention_summary(daemon).unwrap(),
-            "1 session and the terminal service are holding this update back, and waiting will not clear it."
-        );
-        daemon.blockers.pop();
-        daemon.sessions[1].disposition = Disposition::WaitsForIdle;
-        let details = preview_details(&confirmation.preview);
-        assert!(details.starts_with("Update to 9.8.7\n"));
-        assert!(details.contains(
-            "Shell · project — Continues\nThe conversation and its running work stay alive.\n"
-        ));
-        assert!(details.ends_with("Wait for starting sessions to finish opening.\n"));
-    }
-
-    #[test]
-    fn copied_review_keeps_diagnostics_out_and_preserves_recovery_actions() {
-        use crate::update::impact::{Disposition, STOPPED_WITH_UNSETTLED_WORK};
-        let raw =
-            "Cannot join existing Codex daemon at /run/private.socket: Source transport failed";
-        let mut blocked = session("Conversation", Disposition::Blocked);
-        blocked.reason = raw.into();
-        let mut confirmation = daemon_preview(vec![blocked]);
-        let daemon = confirmation.preview.daemon.as_mut().unwrap();
-        daemon.blockers.push(raw.into());
-        daemon
-            .blockers
-            .push("Wait for starting sessions to finish opening.".into());
-
-        let details = preview_details(&confirmation.preview);
-        for internal in [raw, "/run/", "socket", "daemon", "Source", "transport"] {
-            assert!(!details.contains(internal), "{details}");
-        }
-        assert!(
-            details.contains("Let its work finish, then try again"),
-            "{details}"
-        );
-        assert!(details.contains("try the update again"), "{details}");
-        assert!(
-            details.contains("Wait for starting sessions to finish opening."),
-            "{details}"
-        );
-
-        confirmation.preview.daemon.as_mut().unwrap().sessions[0].reason =
-            STOPPED_WITH_UNSETTLED_WORK.into();
-        let details = preview_details(&confirmation.preview);
-        assert!(
-            details.contains("Close this conversation before updating."),
-            "{details}"
-        );
-    }
-
-    /// The restart saves and closes every window, so it must lose to anything
-    /// that would refuse to be saved, and it must run exactly once.
-    #[test]
-    fn a_superseded_window_reopens_only_when_nothing_holds_it_open() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.update_ui.watch_installation = true;
-        let installed = PathBuf::from("/nonexistent/current/bin/cagents-ui");
-        app.update_ui.superseded = Some(installed.clone());
-        app.settings_reset_confirm = true;
-
-        drop(app.update_update_ui(Action::Restart));
-        assert!(
-            !app.update_ui.restarting,
-            "a window showing a confirmation dialog must not be closed under it"
-        );
-        assert!(app.has_update_control());
-
-        app.settings_reset_confirm = false;
-        drop(app.update_update_ui(Action::Restart));
-        assert!(app.update_ui.restarting);
-
-        // A second tick must neither re-spawn the helper nor forget which
-        // executable this window is being replaced by.
-        drop(app.update_update_ui(Action::InspectInstallation));
-        drop(app.update_update_ui(Action::Restart));
-        assert_eq!(app.update_ui.superseded, Some(installed));
-
-        drop(app.update_update_ui(Action::Applied(Err("helper unavailable".into()))));
-        assert!(
-            !app.update_ui.restarting,
-            "a helper that never closed this window must not block later attempts"
-        );
-    }
-}
+pub(in crate::app) mod tests;

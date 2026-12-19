@@ -39,6 +39,14 @@ impl TerminalSurface {
         self
     }
 
+    /// Returns whether `self` and `other` point to the exact same terminal
+    /// surface handle and input queue without locking.
+    pub fn same_surface(&self, other: &Self) -> bool {
+        self.handle.same_handle(&other.handle)
+            && Arc::ptr_eq(&self.inputs, &other.inputs)
+            && Arc::ptr_eq(&self.unsized_spawn, &other.unsized_spawn)
+    }
+
     pub fn is_unsized_spawn(&self) -> bool {
         self.unsized_spawn.load(Ordering::Relaxed)
     }
@@ -88,6 +96,10 @@ impl TerminalSurface {
     /// See [`HostedTerminalHandle::current_attachment`].
     pub fn current_attachment(&self) -> Result<Option<HostSessionProof>, String> {
         self.handle.current_attachment()
+    }
+
+    pub fn has_current_attachment(&self) -> bool {
+        self.handle.has_current_attachment()
     }
 
     /// See [`HostedTerminalHandle::attachment_failure`].
@@ -195,8 +207,9 @@ impl TerminalSurface {
     pub fn set_theme(
         &self,
         theme: cagents::terminal::TerminalTheme,
+        minimum_contrast: cagents::terminal::TerminalMinimumContrast,
     ) -> Result<(), TerminalSendError> {
-        self.handle.set_theme(theme)
+        self.handle.set_theme(theme, minimum_contrast)
     }
 
     pub fn search(

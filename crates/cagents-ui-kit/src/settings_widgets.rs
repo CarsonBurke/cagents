@@ -347,7 +347,7 @@ pub fn editor_options<'a, Message: Clone + 'static>(
         .keywords("Word wrap word_wrap prose markdown"),
         field(
             "Syntax theme",
-            "Syntax highlighting in editors and diffs. Match app follows the application appearance theme.",
+            "Syntax highlighting in editors, diffs and chat code blocks. Match app uses a named app theme's own colors, or a light or dark palette for System, Dark and Light.",
             crate::ui_controls::field::select(
                 EditorSyntaxTheme::ALL
                     .iter()

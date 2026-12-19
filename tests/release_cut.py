@@ -96,7 +96,7 @@ case "$1 $2" in
         elif [[ -e $FIXTURE/view-fails ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1
         else cat "$FIXTURE/release-draft" 2>/dev/null; fi ;;
     "run list") cat "$FIXTURE/runs" 2>/dev/null \
-        || echo '[{"status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
+        || echo '[{"databaseId": 1, "status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
     "release download")
         version=${3#v} patterns=()
         while (($#)); do [[ $1 == -D ]] && directory=$2; [[ $1 == -p ]] && patterns+=("$2"); shift; done
@@ -113,6 +113,20 @@ case "$1 $2" in
         echo "archive of $version" > "cagents-$version-x86_64-unknown-linux-gnu.tar.gz"
         echo "#!/bin/sh" > install.sh
         sha256sum "cagents-$version-x86_64-unknown-linux-gnu.tar.gz" install.sh > SHA256SUMS ;;
+    "release list") cat "$FIXTURE/published-releases" 2>/dev/null ;;
+    "api --hostname")
+        # A release tag as GitHub reads it, from the stand-in origin.
+        case $4 in
+            repos/*/git/ref/tags/*)
+                sha=$(git --git-dir="$FIXTURE/origin.git" rev-parse --verify "refs/tags/${4##*/}") || exit 1
+                kind=$(git --git-dir="$FIXTURE/origin.git" cat-file -t "$sha") || exit 1 ;;
+            repos/*/git/tags/*)
+                contents=$(git --git-dir="$FIXTURE/origin.git" cat-file tag "${4##*/}") || exit 1
+                sha=$(sed -n '1s/^object //p' <<< "$contents")
+                kind=$(sed -n '2s/^type //p' <<< "$contents") ;;
+            *) exit 99 ;;
+        esac
+        printf '{"object":{"sha":"%s","type":"%s"}}\n' "$sha" "$kind" ;;
     "variable list") [[ ! -e $FIXTURE/variables-fail ]] || exit 1
         echo '[{"name":"RELEASE_SIGNING_PUBLIC_KEY","value":"ssh-ed25519 FIXTURE"}]' ;;
     "api --silent")
@@ -122,6 +136,24 @@ case "$1 $2" in
         mkdir -p "$FIXTURE/statuses"
         printf '{"sha":"%s","statuses":[{"context":"cagents/fw16-tests","state":"success"}]}\n' "$sha" \
             > "$FIXTURE/statuses/$sha" ;;
+    "api --method")
+        [[ $3 == GET ]] || exit 99
+        case $4 in
+            repos/*/actions/workflows/release.yml/runs)
+                [[ -e $FIXTURE/qualified-runs ]] || exit 1
+                cat "$FIXTURE/qualified-runs" ;;
+            repos/*/actions/runs/*/artifacts)
+                run=${4%/artifacts}
+                cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
+            repos/*/actions/runs/*/jobs)
+                run=${4%/jobs}
+                [[ -e $FIXTURE/run-jobs-${run##*/} ]] || exit 1
+                cat "$FIXTURE/run-jobs-${run##*/}" ;;
+            repos/*/*)
+                [[ $4 != */*/*/* ]] || exit 99
+                echo 94 ;;
+            *) exit 99 ;;
+        esac ;;
     "api repos/"*/status\?per_page=100)
         [[ ! -e $FIXTURE/status-read-fails ]] || exit 1
         sha=${2%/status\?per_page=100}
@@ -289,25 +321,32 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-github-tags.sh", "release-metadata"):
+        for name in ("release", "release-github-tags.sh", "release-metadata", "check-update-sources",
+                     "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
         self.tool(self.repo / "scripts/land-pr", LAND)
         self.tool(self.repo / "scripts/rehearse-update", REHEARSE)
         self.tool(self.repo / "scripts/release-actions", ADMIT)
-        (self.repo / ".gitignore").write_text(".worktrees/\n")
+        # As the repository's own, which ignores what Python caches beside the scripts.
+        (self.repo / ".gitignore").write_text(".worktrees/\n__pycache__/\n")
         lock = ["version = 4\n"]
         for name, manifest in (("cagents", "Cargo.toml"), ("cagents-cli", "crates/cagents-cli/Cargo.toml"),
                                ("cagents-host", "crates/cagents-host/Cargo.toml"),
                                ("cagents-ui", "crates/cagents-ui/Cargo.toml"),
                                ("ceditor", "crates/ceditor/Cargo.toml"),
-                               ("cagents-dictate", "crates/cagents-dictate/Cargo.toml")):
+                               ("cagents-dictate", "crates/cagents-dictate/Cargo.toml"),
+                               ("cagents-browser", "crates/cagents-browser/Cargo.toml")):
             path = self.repo / manifest
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f'[package]\nname = "{name}"\nversion = "0.2.3"\n')
             lock.append(f'\n[[package]]\nname = "{name}"\nversion = "0.2.3"\n')
         (self.repo / "Cargo.lock").write_text("".join(lock))
+        # Builds of every release check for signed updates from protocol 9.
+        (self.repo / "src/update").mkdir(parents=True)
+        (self.repo / "src/update/release-keys.pub").write_text("# Release keys.\n")
+        self.write_sources(9)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "user.name", "fixture")
@@ -329,7 +368,7 @@ class ReleaseCut(unittest.TestCase):
         self.bundles = []
         self.write_status()
         # The stand-in host only sees system tools and the executables its fixture supplies.
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_"))} | {
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_", "GITHUB_"))} | {
             "HOME": str(self.home), "FIXTURE": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin",
             "CAGENTS_RELEASE_BUNDLES": str(self.root / "bundles"), "XDG_STATE_HOME": str(self.home / ".state"),
             "CAGENTS_RELEASE_REHEARSAL_ROOT": str(self.root / "cr")}
@@ -337,6 +376,17 @@ class ReleaseCut(unittest.TestCase):
     def tool(self, path, text):
         path.write_text(text)
         path.chmod(0o755)
+
+    def write_sources(self, protocol, released=(), retired=()):
+        """The daemon protocol and the live-update source decisions of the next commit."""
+        ipc = self.repo / "src/terminal/ipc.rs"
+        ipc.parent.mkdir(parents=True, exist_ok=True)
+        ipc.write_text(f"pub const PROTOCOL_VERSION: u16 = {protocol};\n")
+        (self.repo / "src/update/source.rs").write_text(
+            "pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[\n"
+            + "".join(f'    ReleasedSource {{ protocol: {value}, release: "fixture" }},\n' for value in released)
+            + "];\npub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[\n"
+            + "".join(f'    ({value}, "fixture"),\n' for value in retired) + "];\n")
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", "-C", str(cwd or self.repo), *args], check=True, text=True,
@@ -430,6 +480,24 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual([line for line in self.log("prebuild.log") if line.split()[0] in ("pin", "unpin")],
                          [f"pin {self.feature}", f"unpin {self.feature}"] * 2)
         self.assertFalse((self.root / "bundles/0.2.4.partial").exists())
+
+    def test_cut_signs_the_notes_it_prints_led_by_the_tagged_summary(self):
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        summarized = self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(summarized)
+        result = self.release("cut", "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())["notes"]
+        self.assertTrue(notes.startswith(
+            "Share chats\\.\n\n### New\n- Share a chat\\.\n\n"
+            "[Release notes for v0.2.4 on the website](https://cagents.carsonburke.com/releases/#v0.2.4)\n\n"
+            "## Every change\n\n### New\n- Something people asked for\n\n### Fixed\n- Something that broke\n"), notes)
+        printed = result.stdout.split(". Its notes:\n\n", 1)[1]
+        self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
+                        printed)
 
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)
@@ -694,7 +762,7 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
 
-    def test_rehearsal_reads_ended_provider_capability_from_the_published_source_tag(self):
+    def test_rehearsal_reads_what_the_published_source_tag_supports(self):
         candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
         bundle = self.root / "bundles/0.2.6"
         shutil.copytree(candidate, bundle)
@@ -710,6 +778,13 @@ class ReleaseCut(unittest.TestCase):
         marker.write_text("ended-provider\n")
         self.git("add", str(marker.relative_to(publisher)), cwd=publisher)
         self.git("commit", "-qm", "test: publish the ended-provider capability", cwd=publisher)
+        # It also has the Permission reviewer's own command, from before it
+        # was a built-in automation.
+        reviewer = publisher / "crates/cagents-cli/src/control/permission_review.rs"
+        reviewer.parent.mkdir(parents=True, exist_ok=True)
+        reviewer.write_text("// the Permission reviewer's own command\n")
+        self.git("add", str(reviewer.relative_to(publisher)), cwd=publisher)
+        self.git("commit", "-qm", "test: publish the Permission reviewer's own command", cwd=publisher)
         self.git("tag", "-a", "v0.2.5", "-m", "published fixture", cwd=publisher)
         self.git("push", "-q", "origin", "refs/tags/v0.2.5", cwd=publisher)
         self.git("push", "-q", "origin", f"{self.fix}:refs/tags/v0.2.2")
@@ -717,7 +792,9 @@ class ReleaseCut(unittest.TestCase):
         fetch_head = (self.repo / ".git/FETCH_HEAD").read_bytes()
         refs = self.git("for-each-ref", "refs/tags", "refs/remotes")
         self.tool(self.bin / "git", r"""#!/bin/bash
-if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob ) ]]; then
+# Only the published tag's reads fail; release first reads main to compare its tooling.
+if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob )
+      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) && ${!#} == *"${FIXTURE_GIT_FAIL_PATH:-}" ]]; then
     echo 'fixture Git failure' >&2
     exit 1
 fi
@@ -725,18 +802,22 @@ exec /usr/bin/git "$@"
 """)
         (self.root / "published").write_text("v0.2.5\n")
         passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt"
-        for operation, error in (("ls-remote", "read"),
-                                 ("fetch", "fetch"),
-                                 ("ls-tree", "inspect rehearsal capabilities in"),
-                                 ("cat-file", "read rehearsal capabilities in")):
-            with self.subTest(git_failure=operation):
+        for operation, path, error in (("ls-remote", "", "read"),
+                                       ("fetch", "", "fetch"),
+                                       ("ls-tree", "permission_review.rs", "inspect the Permission reviewer in"),
+                                       ("ls-tree", "release-rehearsal-capabilities.txt",
+                                        "inspect rehearsal capabilities in"),
+                                       ("cat-file", "", "read rehearsal capabilities in")):
+            with self.subTest(git_failure=operation, path=path):
                 self.env["FIXTURE_GIT_FAIL"] = operation
+                self.env["FIXTURE_GIT_FAIL_PATH"] = path
                 result = self.release("rehearse", "0.2.6")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"cannot {error} published source tag v0.2.5", result.stderr)
                 self.assertFalse(passed.exists())
                 self.assertEqual(self.log("rehearse.log"), [])
         self.env.pop("FIXTURE_GIT_FAIL")
+        self.env.pop("FIXTURE_GIT_FAIL_PATH")
         for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
             with self.subTest(version=version):
                 (self.root / "published").write_text(f"v{version}\n")
@@ -745,6 +826,8 @@ exec /usr/bin/git "$@"
                 run = [line for line in self.log("rehearse.log") if " run " in line][-1]
                 self.assertIn(f"--old-version {version}", run)
                 self.assertEqual("--ended-provider" in run, supported)
+                self.assertEqual("--permission-reviewer" in run.split(), supported)
+                self.assertEqual("has its own Permission reviewer" in result.stdout, supported)
                 self.assertNotIn("--expect-refusal", run)
         self.assertEqual(len(self.log("rehearse-heads.log")), 3)
         self.assertEqual(self.git("for-each-ref", "refs/tags", "refs/remotes"), refs)
@@ -1102,7 +1185,7 @@ exec /usr/bin/git "$@"
         self.assertIn('version = "0.2.5"', branch)
         lock = self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin)
         self.assertIn('name = "cagents-cli"\nversion = "0.2.5"', lock)
-        self.assertEqual(lock.count('version = "0.2.5"'), 6)
+        self.assertEqual(lock.count('version = "0.2.5"'), 7)
         self.assertEqual(self.git("log", "-1", "--format=%s", "release/bump-0.2.5", cwd=self.origin),
                          "chore(release): start 0.2.5 after v0.2.4")
         self.assertFalse((self.repo / ".worktrees/release-bump-0.2.5").exists())
@@ -1196,7 +1279,7 @@ exec /usr/bin/git "$@"
         self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
                  "tag", "-f", "-a", "v0.2.3", "-m", "last release", maintenance, cwd=self.origin)
         self.git("tag", "-a", "v0.2.3", "-m", "stale local tag", self.fix)
-        candidate = self.commit("perf(release): qualify bundles faster")
+        candidate = self.commit("perf(chat): draw long transcripts faster")
         self.git("push", "-q", "origin", "main")
         self.git("update-ref", "refs/remotes/origin/main", self.fix)
         self.bundle(candidate)
@@ -1210,7 +1293,7 @@ exec /usr/bin/git "$@"
         normal = self.release("cut", "--commit", candidate)
         self.assertEqual(normal.returncode, 0, normal.stderr)
         metadata = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())
-        self.assertEqual(metadata["notes"], "### Fixed\n- Something that broke\n\n### Faster\n- Qualify bundles faster\n")
+        self.assertEqual(metadata["notes"], "### Fixed\n- Something that broke\n\n### Faster\n- Draw long transcripts faster\n")
         dry_notes = dry.stdout.split(". Its notes:\n\n", 1)[1]
         self.assertEqual(dry_notes.splitlines()[:len(metadata["notes"].splitlines())],
                          [f"  {line}" for line in metadata["notes"].splitlines()])
@@ -1410,6 +1493,122 @@ printf '%s\n' '{pinned / "zig"}'
         refused = self.release("cut", "--actions", "--key", str(self.root / "key"))
         self.assertIn("drop --key", refused.stderr)
 
+    def test_a_cut_that_drops_a_published_live_update_source_is_refused_before_anything_is_tagged(self):
+        (self.root / "published-releases").write_text("v0.2.3\n")
+        self.write_sources(10, retired=(9,))
+        dropped = self.commit("fix(update): retire protocol 9")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(dropped)
+        key = str(self.root / "key")
+        for args in (("cut", "--commit", dropped, "--key", key), ("cut", "--actions", "--commit", dropped),
+                     ("cut", "--dry-run", "--commit", dropped), ("cut", "--wait")):
+            with self.subTest(args=args):
+                result = self.release(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("v0.2.3 published protocol 9, which is retired in this release", result.stderr)
+                self.assertIn("v0.2.4 drops a published live-update source. Keep each protocol above in "
+                              "RELEASED_SOURCES", result.stderr)
+                self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+                self.assertFalse((self.root / "bundles/0.2.4").exists())
+                self.assertFalse(any(line.startswith("ssh-keygen") for line in self.log("calls.log")))
+        # Refused before waiting for a prebuild of the tip.
+        self.assertFalse(any(line.startswith("wait ") for line in self.log("prebuild.log")))
+        # Pinning the published protocol lets the release through.
+        self.write_sources(10, released=(9,))
+        pinned = self.commit("fix(update): keep protocol 9 a live-update source")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(pinned)
+        result = self.release("cut", "--commit", pinned, "--key", key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Every published release can start a live update by protocol", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), pinned)
+
+    def test_release_acts_only_with_the_tooling_main_has_on_origin(self):
+        # main's tooling moves on after this checkout last updated, as when a
+        # newer refusal lands; the checkout still declares the same version.
+        self.bundle(self.fix)
+        other = self.root / "tooling-author"
+        self.git("clone", "-q", "--branch", "main", str(self.origin), str(other))
+        with (other / "scripts/real-release-actions").open("a") as script:
+            script.write("# main refuses more now\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-qam", "fix(release): refuse more before tagging", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        refs = self.git("for-each-ref")
+        key = str(self.root / "key")
+        stale = (("cut", "--actions", "--commit", self.fix), ("cut", "--commit", self.fix, "--key", key),
+                 ("cut", "--dry-run", "--commit", self.fix), ("cut", "--wait"), ("build", "0.2.4"),
+                 ("prepare-macos", "--commit", self.fix, "--macos-host", "mac"), ("rehearse", "0.2.4"),
+                 ("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4"),
+                 ("publish", "0.2.4", "--actions", "--yes"))
+        for args in stale:
+            with self.subTest(args=args):
+                result = self.release(*args, stdin="0.2.4\n")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("release tooling differs from main on origin", result.stderr)
+                self.assertIn("  scripts/real-release-actions\n", result.stderr)
+                self.assertIn(f"git -C {self.repo} worktree add --detach {self.repo}/.worktrees/release origin/main",
+                              result.stderr)
+                self.assertIn(f"  {self.repo}/.worktrees/release/scripts/release {' '.join(args)}\n", result.stderr)
+                self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+                self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+                self.assertFalse((self.root / "bundles/0.2.4").exists())
+                for log in ("ssh.log", "gh.log", "calls.log", "prebuild.log", "sentinel.log"):
+                    self.assertEqual(self.log(log), [], log)
+        # It read main without moving this checkout's refs.
+        self.assertEqual(self.git("for-each-ref"), refs)
+
+        # Up to date with main, it tags; an uncommitted edit to the tooling is
+        # refused like an older copy, and nothing is pushed.
+        self.git("pull", "-q", "--ff-only", "origin", "main")
+        result = self.release("cut", "--actions", "--commit", self.fix)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        metadata = self.repo / "scripts/release-metadata"
+        original = metadata.read_bytes()
+        metadata.write_bytes(original + b"# an unreviewed local change\n")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("  scripts/release-metadata\n", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        self.assertFalse(any(line.startswith("release-actions admit") for line in self.log("calls.log")))
+        metadata.write_bytes(original)
+        # An untracked file there could shadow a module the tooling imports.
+        stray = self.repo / "scripts/json.py"
+        stray.write_text("raise SystemExit('not the standard library')\n")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("  scripts/json.py\n", result.stderr)
+        stray.unlink()
+        # Without main to compare with, nothing is done either.
+        self.env["FIXTURE_ORIGIN_DOWN"] = "1"
+        self.tool(self.bin / "git", """#!/bin/bash
+[[ -z ${FIXTURE_ORIGIN_DOWN:-} || ${3:-} != ls-remote ]] || { echo 'fixture: origin unreachable' >&2; exit 128; }
+exec /usr/bin/git "$@"
+""")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cannot read main on origin to compare this checkout's release tooling with it", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        del self.env["FIXTURE_ORIGIN_DOWN"]
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Pushed v0.2.4", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), self.fix)
+
+    def test_bump_and_feed_run_with_any_tooling(self):
+        # Neither acts on a release: bump edits this checkout's manifests and
+        # feed reads a signed bundle into a file feed for a rehearsal.
+        self.cut_signed()
+        with (self.repo / "scripts/release-github-tags.sh").open("a") as script:
+            script.write("# a local change\n")
+        feed = self.root / "feed"
+        result = self.release("feed", "0.2.4", "--feed", str(feed))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.release("bump", "0.2.5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("release tooling", result.stderr)
+
     def test_explicit_actions_cut_uses_the_tested_commit_even_without_a_fw16_bundle(self):
         self.verdict(self.feature)
         result = self.release("cut", "--actions", "--commit", self.feature)
@@ -1544,7 +1743,7 @@ printf '%s\n' '{pinned / "zig"}'
                                       f"Rehearsed harness: {tagged}"])
         self.assertIn("Outcome: PASS", passed)
         self.assertIn(f"run list -R CarsonBurke/cagents --workflow release.yml --branch v0.2.4 --event push --limit 1 "
-                      f"--json status,conclusion,url", self.log("gh.log"))
+                      f"--json databaseId,status,conclusion,url", self.log("gh.log"))
 
     def test_draft_can_use_a_descendant_harness_with_the_tagged_bundle(self):
         draft = self.drafted()
@@ -1794,6 +1993,113 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"on origin at {self.feature} but not published", result.stderr)
         self.assertIn(f"scripts/release cut --commit {self.feature} --key KEY", result.stderr)
+
+    def test_cut_for_actions_prefers_qualified_actions_bundles_over_missing_local_prebuild(self):
+        # Neither commit has a local fw16 prebuild bundle, only passing fw16 test verdicts.
+        verdicts = self.host / ".local/state/cagents-main-sentinel/verdicts"
+        verdicts.mkdir(parents=True, exist_ok=True)
+        for sha in (self.feature, self.fix):
+            (verdicts / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": True}))
+
+        def write_run(run_id, sha, platforms):
+            artifacts = []
+            for idx, platform in enumerate(platforms, start=1):
+                artifacts.append({
+                    "id": run_id * 10 + idx,
+                    "name": f"qualified-{platform}-1",
+                    "expired": False,
+                    "workflow_run": {
+                        "id": run_id,
+                        "repository_id": 94,
+                        "head_repository_id": 94,
+                        "head_sha": sha,
+                        "head_branch": "main",
+                    },
+                })
+            (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
+            return {
+                "id": run_id,
+                "path": ".github/workflows/release.yml",
+                "head_branch": "main",
+                "event": "workflow_dispatch",
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": sha,
+                "repository": {"id": 94},
+                "head_repository": {"id": 94},
+            }
+
+        # Tip (self.fix) has both Linux and macOS qualified on Actions, even with zero local fw16 prebuilds.
+        (self.root / "qualified-runs").write_text(json.dumps({
+            "workflow_runs": [
+                write_run(11, self.feature, ("linux",)),
+                write_run(12, self.fix, ("linux", "macos")),
+            ]
+        }))
+        result = self.release("cut", "--actions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Linux and Apple Silicon bundles ready", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.assertFalse(any(line.startswith("pin ") for line in self.log("prebuild.log")))
+
+        # An outside_code verdict on tip must NOT be selected; cut falls back to behind > 0
+        # without falsely printing "Selected GitHub Actions qualified commit".
+        self.git("tag", "-d", "v0.2.4")
+        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True, "outside_code": True}))
+        behind = self.release("cut", "--actions")
+        self.assertNotEqual(behind.returncode, 0)
+        self.assertIn(f"--commit {self.feature}", behind.stderr)
+        self.assertNotIn("Selected GitHub Actions qualified commit", behind.stdout)
+
+        # --wait skips querying qualified-commits and never prints a stale selection.
+        (self.root / "gh.log").unlink(missing_ok=True)
+        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True}))
+        self.bundle(self.fix, where=self.root / "waiting")
+        waited = self.release("cut", "--actions", "--wait")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
+        self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
+
+    def test_draft_accepts_cancelled_run_when_fallback_and_publish_succeeded(self):
+        self.drafted()
+        run_url = "https://github.com/CarsonBurke/cagents/actions/runs/77"
+        (self.root / "runs").write_text(json.dumps([{
+            "databaseId": 77,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "url": run_url,
+        }]))
+        # Without a successful publish job (or if jobs API fails), a cancelled run is refused.
+        refused = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ended cancelled", refused.stderr)
+
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "skipped"},
+        ]}))
+        refused_skipped = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_skipped.returncode, 0)
+        self.assertIn("ended cancelled", refused_skipped.stderr)
+
+        # A cancelled run that also has a failed job is refused even if publish somehow ran.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "failure"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        refused_failed = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_failed.returncode, 0)
+        self.assertIn("ended cancelled", refused_failed.stderr)
+
+        # When macOS primary was cancelled by capacity and fallback + publish succeeded, draft is accepted.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
+            {"name": "Qualify the Apple Silicon bundle (fallback)", "status": "completed", "conclusion": "success"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        accepted = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
 
 if __name__ == "__main__":

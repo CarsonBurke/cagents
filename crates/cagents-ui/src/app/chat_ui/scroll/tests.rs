@@ -190,7 +190,22 @@ fn a_pane_inspector_keeps_modifier_releases_without_scrolling_covered_history() 
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
     assert_eq!(read(&mut exposed, &mut tree, &node), before);
+    let now = iced::time::Instant::now();
     send(&mut exposed, &mut tree, &node, wheel());
+    send(
+        &mut exposed,
+        &mut tree,
+        &node,
+        Event::Window(iced::window::Event::RedrawRequested(now)),
+    );
+    send(
+        &mut exposed,
+        &mut tree,
+        &node,
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
+    );
     assert!(
         read(&mut exposed, &mut tree, &node) > before,
         "released Shift must not redirect vertical wheel input to the horizontal axis"
@@ -862,6 +877,7 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
             Some(if pending { 1_600.0 } else { saved_top.round() }),
             "cold native default is deliberately different from the saved middle"
         );
+        let now = iced::time::Instant::now();
         reader.as_widget_mut().update(
             &mut tree,
             &Event::Mouse(mouse::Event::WheelScrolled { delta }),
@@ -872,6 +888,40 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
             &mut Shell::new(&mut vec![]),
             &viewport,
         );
+        // Pump RedrawRequested frames even while `pending` is still true: a
+        // cold-reveal wheel cancels any provisional wheel animation so later
+        // redraws before hydration cannot overwrite saved restoration state.
+        if matches!(delta, mouse::ScrollDelta::Lines { .. }) {
+            if pending {
+                let read = operated(
+                    &mut reader,
+                    &mut tree,
+                    &node,
+                    &renderer,
+                    ReadAnchorTop::default(),
+                );
+                assert!(
+                    !read.2,
+                    "provisional cold-reveal wheel must not leave a wheel animation running"
+                );
+            }
+            for at in [
+                now,
+                now + std::time::Duration::from_millis(40),
+                now + std::time::Duration::from_millis(200),
+            ] {
+                reader.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(iced::window::Event::RedrawRequested(at)),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut vec![]),
+                    &viewport,
+                );
+            }
+        }
         let mut ready = make(false);
         tree.diff(ready.as_widget_mut());
         let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -890,6 +940,69 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
         );
         assert_eq!(painted.0, Some(expected.round()));
     }
+    // Also verify a shorter provisional placeholder height with RedrawRequested
+    // frames pumped before hydration completes: without cancelling the
+    // provisional wheel animation, later RedrawRequested frames would advance
+    // the 1000px provisional scrollable to top=540 and overwrite saved top=1040.
+    let memory = Memory::default();
+    let make_height = |pending, height: f32| {
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(height).width(Length::Fill),
+        ))
+    };
+    {
+        let mut initial = make_height(false, 2_000.0);
+        let mut tree = Tree::new(&initial);
+        let node = initial
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        operated(&mut initial, &mut tree, &node, &renderer, SetBottom(500.0));
+    }
+    let mut reader = make_height(true, 1_000.0);
+    let mut tree = Tree::new(&reader);
+    let node = reader.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let now = iced::time::Instant::now() + std::time::Duration::from_secs(1);
+    for event in [
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        }),
+        Event::Window(iced::window::Event::RedrawRequested(now)),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(40),
+        )),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
+    ] {
+        reader.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut vec![]),
+            &viewport,
+        );
+    }
+    let mut ready = make_height(false, 2_000.0);
+    tree.diff(ready.as_widget_mut());
+    let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let logical = operated(
+        &mut ready,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert_eq!(logical.0, Some(1_040.0));
 }
 
 #[test]
@@ -1727,6 +1840,7 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         let mut wheel = |delta| {
+            let now = iced::time::Instant::now();
             element.as_widget_mut().update(
                 &mut tree,
                 &Event::Mouse(mouse::Event::WheelScrolled { delta }),
@@ -1737,6 +1851,20 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
                 &mut Shell::new(&mut vec![]),
                 &viewport,
             );
+            if matches!(delta, mouse::ScrollDelta::Lines { .. }) {
+                for at in [now, now + std::time::Duration::from_millis(200)] {
+                    element.as_widget_mut().update(
+                        &mut tree,
+                        &Event::Window(iced::window::Event::RedrawRequested(at)),
+                        Layout::new(&node),
+                        mouse::Cursor::Available(iced::Point::new(100.0, 100.0)),
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut Shell::new(&mut vec![]),
+                        &viewport,
+                    );
+                }
+            }
             observations.borrow()[&None].offset_from_top()
         };
         let whole = wheel(mouse::ScrollDelta::Lines { x: 0.0, y: 5.0 });
@@ -3131,7 +3259,7 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let identity = selection::logical_identity(&format!("unbound-{}", cached.revision), &path);
         cases.push((
@@ -3350,20 +3478,33 @@ fn native_geometry_updates_the_reader_without_echoing_a_model_message() {
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    element.as_widget_mut().update(
-        &mut tree,
-        &Event::Mouse(mouse::Event::WheelScrolled {
+    let now = iced::time::Instant::now();
+    for event in [
+        Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
         }),
-        Layout::new(&node),
-        mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
-        &renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut Shell::new(&mut messages),
-        &bounds,
-    );
-    // Leaving the end is told once, so the window there can stop following
-    // the newest items out from under the reader.
+        Event::Window(iced::window::Event::RedrawRequested(now)),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(40),
+        )),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
+    ] {
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+    }
+    // Leaving the end is told once across the whole smooth wheel glide, so the
+    // window there can stop following the newest items without per-frame
+    // model/view rebuilds.
     assert!(
         matches!(
             messages.as_slice(),
@@ -3381,18 +3522,27 @@ fn native_geometry_updates_the_reader_without_echoing_a_model_message() {
         !observations.borrow()[&None].at_bottom(),
         "the real wheel moved away from the end"
     );
-    element.as_widget_mut().update(
-        &mut tree,
-        &Event::Mouse(mouse::Event::WheelScrolled {
+    let now = now + std::time::Duration::from_secs(1);
+    for event in [
+        Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
         }),
-        Layout::new(&node),
-        mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
-        &renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut Shell::new(&mut messages),
-        &bounds,
-    );
+        Event::Window(iced::window::Event::RedrawRequested(now)),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
+    ] {
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+    }
     assert!(
         messages.iter().any(|message| matches!(
             message,
@@ -4627,14 +4777,16 @@ fn entirely_replaced_window_starts_at_its_newest_boundary() {
 /// sending them to its end (#3102).
 #[test]
 fn moving_into_unloaded_history_lands_where_the_reader_asked() {
-    let spaced = |landing| History {
-        unloaded: view::Unloaded {
-            before: 8_000.0,
-            after: 0.0,
-        },
-        landing,
-        ..History::default()
-    };
+    fn spaced(landing: Option<&str>) -> History<'_> {
+        History {
+            unloaded: view::Unloaded {
+                before: 8_000.0,
+                after: 0.0,
+            },
+            landing: landing.map(Cow::Borrowed),
+            ..History::default()
+        }
+    }
     fn settle(
         anchor: &mut Anchor,
         rows: &[(&str, Rectangle)],
@@ -4649,9 +4801,9 @@ fn moving_into_unloaded_history_lands_where_the_reader_asked() {
             top,
             false,
             true,
-            history,
+            &history,
         ) {
-            Placement::Settled(bottom) => bottom,
+            Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
         }
     }
@@ -4728,9 +4880,9 @@ fn a_reader_sent_to_the_start_waits_there_for_its_pages() {
             None,
             false,
             true,
-            history,
+            &history,
         ) {
-            Placement::Settled(bottom) => bottom,
+            Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
         }
     }
@@ -4775,4 +4927,293 @@ fn a_reader_sent_to_the_start_waits_there_for_its_pages() {
     );
     assert_eq!(anchor.contexts[context].top, Some(0.0));
     assert_eq!(anchor.contexts[context].edge, None);
+}
+
+#[test]
+fn smooth_wheel_animates_across_frames_with_zero_idle_wakeups_and_zero_per_frame_model_messages() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let observations = Observations::default();
+    let memory = Memory::default();
+    let bounds = Rectangle::with_size(Size::new(720.0, 400.0));
+    let limits = layout::Limits::new(Size::ZERO, bounds.size());
+    let mut element = Observed {
+        items: vec![(item_id("body"), "body")],
+        observations: observations.clone(),
+        memory,
+        ..Observed::new(target)
+    }
+    .view(item(
+        "body",
+        widget::Space::new().height(2_000.0).width(Length::Fill),
+    ));
+    let mut tree = Tree::new(&element);
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(800.0));
+    let t0 = iced::time::Instant::now() + std::time::Duration::from_secs(1);
+    let cursor = mouse::Cursor::Available(iced::Point::new(50.0, 50.0));
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Window(iced::window::Event::RedrawRequested(t0)),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    messages.clear();
+
+    // Send one wheel notch upward from mid-transcript (top 800 -> target 740).
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert!(shell.is_event_captured());
+    assert_eq!(
+        shell.redraw_request(),
+        iced::window::RedrawRequest::NextFrame
+    );
+
+    // Pump 16ms frames until settled: verify smooth progression, zero per-frame
+    // model messages, and zero redraw requests once landed.
+    let mut prev_top = 800.0_f32;
+    let mut intermediate = 0usize;
+    let mut settled_at = None;
+    for step in 0..=15 {
+        let now = t0 + std::time::Duration::from_millis(step * 16);
+        let mut frame_messages = Vec::new();
+        let mut shell = Shell::new(&mut frame_messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        let redraw_req = shell.redraw_request();
+        assert!(
+            frame_messages.is_empty(),
+            "mid-transcript wheel animation must not emit per-frame model messages: {frame_messages:?}"
+        );
+        let read = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadAnchorTop::default(),
+        );
+        let top = read.0.unwrap();
+        assert!(
+            top <= prev_top + 1e-4,
+            "monotonic upward: {top} > {prev_top}"
+        );
+        assert!(top >= 740.0 - 1e-4, "no overshoot past target: {top}");
+        if top < 800.0 && top > 740.0 {
+            intermediate += 1;
+        }
+        prev_top = top;
+        if !read.2 {
+            assert_eq!(top, 740.0);
+            assert_eq!(
+                redraw_req,
+                iced::window::RedrawRequest::Wait,
+                "final landing frame must not schedule another idle redraw"
+            );
+            settled_at = Some(step);
+            break;
+        }
+        assert_eq!(redraw_req, iced::window::RedrawRequest::NextFrame);
+    }
+    assert!(
+        intermediate >= 5,
+        "expected smooth multi-frame glide, saw {intermediate} intermediate frames"
+    );
+    assert!(settled_at.is_some(), "wheel animation must settle");
+
+    // Trackpad Pixels scroll cancels any in-flight wheel animation immediately.
+    let mut dummy = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut dummy),
+        &bounds,
+    );
+    assert!(
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadAnchorTop::default()
+        )
+        .2
+    );
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -15.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut dummy),
+        &bounds,
+    );
+    let after_pixels = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert!(!after_pixels.2, "Pixels scroll must cancel wheel animation");
+    assert_eq!(after_pixels.0, Some(755.0));
+}
+
+#[test]
+fn transcript_anchor_shift_preserves_in_flight_wheel_animation() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let observations = Observations::default();
+    let bounds = Rectangle::with_size(Size::new(720.0, 400.0));
+    let limits = layout::Limits::new(Size::ZERO, bounds.size());
+    let make = |tail_height: f32| {
+        Observed {
+            items: vec![(item_id("a"), "a"), (item_id("b"), "b")],
+            observations: observations.clone(),
+            memory: memory.clone(),
+            ..Observed::new(target)
+        }
+        .view(
+            widget::column::with_children(vec![
+                item(
+                    "a",
+                    widget::Space::new().height(1_200.0).width(Length::Fill),
+                ),
+                item(
+                    "b",
+                    widget::Space::new().height(tail_height).width(Length::Fill),
+                ),
+            ])
+            .width(Length::Fill),
+        )
+    };
+    let mut element = make(800.0);
+    let mut tree = Tree::new(&element);
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(800.0));
+    let t0 = iced::time::Instant::now() + std::time::Duration::from_secs(1);
+    let cursor = mouse::Cursor::Available(iced::Point::new(50.0, 50.0));
+    for event in [
+        Event::Window(iced::window::Event::RedrawRequested(t0)),
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        }),
+        Event::Window(iced::window::Event::RedrawRequested(t0)),
+        Event::Window(iced::window::Event::RedrawRequested(
+            t0 + std::time::Duration::from_millis(40),
+        )),
+    ] {
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &bounds,
+        );
+    }
+    let mid = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    let mid_top = mid.0.unwrap();
+    assert!(mid.2, "wheel animation should still be in flight");
+    assert!(mid_top > 740.0 && mid_top < 800.0);
+
+    // Streaming growth below the reader increases total height by +200px,
+    // triggering an anchor shift of bottom offset (+200px) while visual top
+    // stays anchored at `mid_top`.
+    let mut grown = make(1_000.0);
+    tree.diff(grown.as_widget_mut());
+    let grown_node = grown.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let after_layout = operated(
+        &mut grown,
+        &mut tree,
+        &grown_node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert!(
+        after_layout.2,
+        "layout anchor shift must preserve the in-flight wheel animation"
+    );
+    assert!(
+        (after_layout.0.unwrap() - mid_top).abs() < 1e-3,
+        "visual top stays anchored across tail growth"
+    );
+    assert!(
+        (after_layout.1.unwrap() - 740.0).abs() < 1e-3,
+        "animation target shifts with the anchor so it still lands at top 740.0"
+    );
+
+    // Completing the animation lands smoothly at visual top 740.0.
+    grown.as_widget_mut().update(
+        &mut tree,
+        &Event::Window(iced::window::Event::RedrawRequested(
+            t0 + std::time::Duration::from_millis(200),
+        )),
+        Layout::new(&grown_node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &bounds,
+    );
+    let landed = operated(
+        &mut grown,
+        &mut tree,
+        &grown_node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert!(!landed.2);
+    assert!((landed.0.unwrap() - 740.0).abs() < 1e-3);
 }

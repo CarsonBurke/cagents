@@ -38,8 +38,10 @@ def fixture_sources():
     names = ('scripts/rehearse-update', 'scripts/git-ancestry.sh',
              'scripts/rehearse_update_retry.py', 'scripts/rehearse_update_pty.py',
              'scripts/rehearse_update_run.py', 'scripts/rehearse_update_records.py', 'scripts/rehearse_update_restart.py',
+             'scripts/rehearse_update_reviewer.py',
              'tests/fixtures/rehearsal-startup-bind.c', 'tests/fixtures/rehearsal-codex.py',
-             'tests/fixtures/codex-tool-rows.py', 'tests/fixtures/chat-composer-claude.sh',
+             'tests/fixtures/codex-tool-rows.py', 'tests/fixtures/codex-permission-review.py',
+             'tests/fixtures/chat-composer-claude.sh',
              'scripts/fixture_home.py', 'tests/fixtures/lib/fixture-home.sh')
     return {name: sha256(repository / name) for name in names}
 

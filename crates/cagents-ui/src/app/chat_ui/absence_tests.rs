@@ -72,6 +72,7 @@ fn world() -> World {
             ordinal,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         app.workspace_model.views.push(View {
             revision: 1,
@@ -122,6 +123,7 @@ fn unrelated_snapshot(world: &World, shape: Unrelated, step: u64) -> WorkspaceMo
                 ordinal: 10 + step as u32,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
             model.views.push(View {
                 revision: 1,
@@ -160,6 +162,7 @@ fn unrelated_snapshot(world: &World, shape: Unrelated, step: u64) -> WorkspaceMo
                     ),
                     scope: None,
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                 });
             }

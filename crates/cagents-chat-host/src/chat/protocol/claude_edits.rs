@@ -69,6 +69,7 @@ pub(super) fn changes(name: &str, input: &Value) -> Option<Vec<FileChange>> {
         kind,
         diff,
         lines,
+        patch_too_large: false,
     }])
 }
 

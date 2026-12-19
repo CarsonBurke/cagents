@@ -1,22 +1,22 @@
 """Contracts for scripts/release-metadata."""
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release-metadata"
-loader = importlib.machinery.SourceFileLoader("release_metadata", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-metadata = importlib.util.module_from_spec(spec)
-loader.exec_module(metadata)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+SCRIPT = ROOT / "scripts" / "release-metadata"
+metadata = script_loader.load_script("release_metadata", SCRIPT)
 
 VERSION = "1.2.3"
 COMMIT = "a" * 40
@@ -316,7 +316,8 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("already exists", result.stderr)
 
-    def test_notes_group_features_fixes_and_speedups(self):
+    def repository(self):
+        """An empty Git repository, and a function that runs Git in it."""
         repository = self.root / "repository"
         environment = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
@@ -327,6 +328,18 @@ class ReleaseMetadata(unittest.TestCase):
 
         repository.mkdir()
         git("init", "-q")
+        return repository, git
+
+    def commit(self, git, repository, subject, *paths, content="change"):
+        """Commits SUBJECT changing PATHS, or nothing without them."""
+        for path in paths:
+            (repository / path).parent.mkdir(parents=True, exist_ok=True)
+            (repository / path).write_text(content + subject)
+            git("add", "--", path)
+        git("commit", "-q", "--allow-empty", "-m", subject)
+
+    def test_notes_group_features_fixes_and_speedups(self):
+        repository, git = self.repository()
         git("commit", "-q", "--allow-empty", "-m", "feat: the previous release")
         git("tag", "v1.2.10")
         for subject in ("chore: bump", "fix(chat): keep drafts across a restart (#2)",
@@ -341,17 +354,123 @@ class ReleaseMetadata(unittest.TestCase):
                 printed = run("notes", "--repository", str(repository), "--to", "HEAD", *options).stdout
                 self.assertEqual(printed, expected)
 
+    def test_notes_list_plain_subjects_and_leave_out_what_no_one_installs(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "v1.0.0")
+        for subject, *paths in (
+            ("fix(ui): keep a draft (#9)", "crates/ui/src/draft.rs"),
+            ("Attach any file to a chat (#8)", "crates/ui/src/attach.rs", "tests/fixtures/attach.json"),
+            ("test(ui): count widgets (#7)", "crates/ui/src/tests.rs"),
+            ("fix(release): refuse a stale cut (#6)", "scripts/release"),
+            ("Summarize the 0.9.9 release for the website (#5)", "website/releases.json"),
+            ("Keep v0.9.8 eligible for live updates (#4)", "Cargo.toml"),
+            ("Give the terminal tests a readable colour (#3)", "crates/host/src/colour_tests.rs"),
+            ("Configure and test phone alerts from the CLI (#12)", "src/control/mobile_notify.rs"),
+            ("Restore live updates from the published v0.2.4 protocol (#11)", "src/update.rs"),
+            ("Change the bundled skill (#13)", "assets/skills/cagents/SKILL.md"),
+            ("Wait for each login probe in the recovery test (#14)", "src/login.rs"),
+            ("Lint tests while building them (#15)", "src/lint.rs"),
+            ("Fix a startup crash after updating from v0.2.9 (#16)", "src/main.rs"),
+            ("Let the fixture device borrow a user manager (#17)", "src/device.rs"),
+            ("Update two chat tests for the picker (#2)", "crates/ui/src/chat/tests.rs", "crates/ui/src/view_tests.rs"),
+            ("Explain fixtures in the guide (#1)", "docs/guide.md", "README.md"),
+            ("Pace every frame to the display (#0)", "vendor/winit/src/pace.rs"),
+            ("perf(diff): diff large files faster (#10)", "crates/ui/src/diff.rs"),
+        ):
+            self.commit(git, repository, subject, *paths)
+        printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1").stdout
+        self.assertEqual(printed, "### Fixed\n- Keep a draft (#9)\n\n### Changed\n- Pace every frame to the display (#0)\n"
+                         "- Let the fixture device borrow a user manager (#17)\n"
+                         "- Fix a startup crash after updating from v0.2.9 (#16)\n"
+                         "- Change the bundled skill (#13)\n- Restore live updates from the published v0.2.4 protocol (#11)\n"
+                         "- Configure and test phone alerts from the CLI (#12)\n- Attach any file to a chat (#8)\n\n"
+                         "### Faster\n- Diff large files faster (#10)\n")
+
+    def test_notes_lead_with_the_released_sources_curated_summary(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "v1.0.0")
+        entry = {"tag": "v1.0.1", "date": "2026-01-02", "headline": "Attach files.", "new": ["Attach any file."],
+                 "fixed": ["Drafts stay."], "install": ["An AppImage."]}
+        (repository / "website").mkdir()
+        (repository / "website/releases.json").write_text(json.dumps([entry]))
+        git("add", "website/releases.json")
+        git("commit", "-q", "-m", "Summarize the release for the website (#2)")
+        self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
+        git("tag", "v1.0.1")
+        # Main may have moved on, or lost the entry: the tagged source decides.
+        (repository / "website/releases.json").write_text("[]")
+        git("commit", "-q", "-am", "Drop the summary")
+        summary = (self.summaries([entry]), "1.0.1")
+        lead = run("summary", "--releases", str(summary[0]), "--version", summary[1]).stdout
+        self.assertTrue(lead.startswith("Attach files\\.\n\n### New\n- Attach any file\\.\n\n### Fixed\n"), lead)
+        self.assertIn("### Install\n- An AppImage\\.\n", lead)
+        printed = run("notes", "--repository", str(repository), "--to", "v1.0.1", "--version", "1.0.1").stdout
+        self.assertEqual(printed, lead + "\n## Every change\n\n### Changed\n- Attach any file to a chat (#3)\n")
+        self.assertLessEqual(len(printed.encode()), metadata.NOTES_LIMIT)
+        # The release body, which leads with main's summary, keeps only the changes.
+        self.assertEqual(metadata.commit_notes(printed, "1.0.1"), "### Changed\n- Attach any file to a chat (#3)\n")
+        self.assertEqual(metadata.commit_notes("### New\n- Old notes\n", "1.0.1"), "### New\n- Old notes\n")
+        # Without a version there is no summary to look for: the changes alone.
+        self.assertEqual(run("notes", "--repository", str(repository), "--to", "v1.0.1", "--from", "v1.0.0").stdout,
+                         "### Changed\n- Attach any file to a chat (#3)\n")
+        # A summary with no changes to follow it stands alone.
+        with patch.object(metadata, "changes", return_value=[]):
+            self.assertEqual(metadata.notes(repository, "v1.0.0", "v1.0.1", "1.0.1"), lead)
+
+    def test_notes_without_a_valid_summary_warn_and_list_the_changes(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "v1.0.0")
+        (repository / "website").mkdir()
+        (repository / "website/releases.json").write_text(json.dumps([{"tag": "v1.0.1", "headline": "No date."}]))
+        git("add", "website/releases.json")
+        self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
+        for actions, prefix in (("", "release-metadata: "), ("true", "::warning::")):
+            with self.subTest(actions=actions):
+                result = subprocess.run(
+                    ["python3", "-I", str(SCRIPT), "notes", "--repository", str(repository), "--to", "HEAD",
+                     "--version", "1.0.1"], text=True, capture_output=True, check=True,
+                    env={**os.environ, "GITHUB_ACTIONS": actions})
+                self.assertEqual(result.stdout, "### Changed\n- Attach any file to a chat (#3)\n")
+                self.assertIn(f"\n{prefix}the notes leave out the curated summary of v1.0.1: "
+                              "v1.0.1 needs a YYYY-MM-DD date\n", "\n" + result.stderr)
+
+    def test_notes_stay_within_the_limit_the_installed_updater_accepts(self):
+        # A short change after a long one that no longer fits is left out too:
+        # the list stops where the limit falls, so it has no gaps.
+        found = ([("feat", f"Feature {index}") for index in range(3)]
+                 + [("other", f"A change {index} " + "x" * (200 if index % 2 else 20)) for index in range(600)]
+                 + [("perf", f"Faster {index}") for index in range(3)])
+        comparison = "https://github.com/CarsonBurke/cagents/compare/a...b"
+        printed = metadata.render_changes(found, metadata.NOTES_LIMIT, comparison)
+        self.assertLessEqual(len(printed.encode()), metadata.NOTES_LIMIT)
+        self.assertTrue(printed.startswith("### New\n- Feature 0\n- Feature 1\n- Feature 2\n\n### Changed\n- A change 0 "))
+        entries = [line for line in printed.splitlines() if line.startswith("- ")]
+        changed = [int(line.split()[3]) for line in entries if line.startswith("- A change ")]
+        self.assertEqual(changed, list(range(len(changed))))
+        self.assertNotIn("### Faster", printed)
+        self.assertTrue(printed.endswith(
+            f"\n\n{len(found) - len(entries)} more changes are not listed here; "
+            f"see [the commits on GitHub]({comparison}).\n"), printed[-300:])
+        self.assertTrue(metadata.render_changes(found, 4096, None).endswith(" more changes are not listed here.\n"))
+        self.assertEqual(metadata.render_changes(found[:3], metadata.NOTES_LIMIT, None),
+                         "### New\n- Feature 0\n- Feature 1\n- Feature 2\n")
+        # With a summary in front, the whole still fits.
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        with patch.object(metadata, "changes", return_value=found), \
+                patch.object(metadata, "source_summary", return_value="A summary.\n" * 400):
+            combined = metadata.notes(repository, "HEAD", "HEAD", "1.0.1")
+        self.assertLessEqual(len(combined.encode()), metadata.NOTES_LIMIT)
+        self.assertTrue(combined.startswith("A summary.\n" * 400 + "\n## Every change\n\n### New\n"))
+        head = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.assertIn(f"(https://github.com/CarsonBurke/cagents/compare/{head}...{head}).\n", combined)
+
     def test_notes_skip_a_tag_that_was_never_published(self):
-        repository = self.root / "repository"
-        environment = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-
-        def git(*args):
-            subprocess.run(["git", "-C", str(repository), *args], check=True, env=environment,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        repository.mkdir()
-        git("init", "-q")
+        repository, git = self.repository()
         git("commit", "-q", "--allow-empty", "-m", "feat: the published release")
         git("tag", "v0.2.4")
         git("commit", "-q", "--allow-empty", "-m", "feat: share chats (#1)")
@@ -367,6 +486,20 @@ class ReleaseMetadata(unittest.TestCase):
                                   "--version", "0.2.6", "--tags-from-stdin"], input=advertised,
                                  check=True, capture_output=True, text=True).stdout
         self.assertEqual(printed, expected)
+
+    def test_notes_after_an_abandoned_tag_start_at_the_last_published_release(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Ship 0.2.12", "src/main.rs")
+        git("tag", "v0.2.12")
+        self.commit(git, repository, "Attach any file to a chat (#1)", "src/attach.rs")
+        git("tag", "v0.2.13")
+        self.commit(git, repository, "Show edits as cards (#2)", "src/cards.rs")
+        self.assertIn("v0.2.13", metadata.ABANDONED_TAGS)
+        self.assertIn("v0.2.14", metadata.ABANDONED_TAGS)
+        self.assertIn("v0.2.16", metadata.ABANDONED_TAGS)
+        self.assertIn("v0.2.17", metadata.ABANDONED_TAGS)
+        printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "0.2.14").stdout
+        self.assertEqual(printed, "### Changed\n- Show edits as cards (#2)\n- Attach any file to a chat (#1)\n")
 
     def summaries(self, entries) -> Path:
         path = self.root / "releases.json"

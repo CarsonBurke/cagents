@@ -1,0 +1,1535 @@
+use super::*;
+use std::{ffi::OsStr, sync::Mutex};
+
+fn wait_for_permit_waiters(pool: &CheckPermits, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pool.lock().waiters.len() != count {
+        assert!(Instant::now() < deadline, "permit waiter did not register");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn successful_last_budget_response_is_read_then_future_calls_pause_until_reset() {
+    let host = "headers-budget-test.invalid";
+    let reset = polling::now() + 120;
+    let output = format!(
+        "HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{\"data\":{{\"ok\":true}}}}"
+    );
+    let executor = Arc::new(FakeExecutor::with_outputs(vec![success(output.as_bytes())]));
+    let service = GitHubService::new("gh", executor.clone());
+    let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    assert_eq!(
+        service
+            .graphql(
+                &repository,
+                "query{viewer{login}}",
+                vec![],
+                &CancellationToken::new()
+            )
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(polling::rate_limit(host).unwrap().retry_at, reset);
+    assert!(matches!(
+        service.graphql(
+            &repository,
+            "query{viewer{login}}",
+            vec![],
+            &CancellationToken::new()
+        ),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert_eq!(
+        executor.commands.lock().unwrap().len(),
+        1,
+        "a paused read never launches gh"
+    );
+    let availability = GitHubAvailability::from_error(GitHubError::RateLimited {
+        limit: polling::RateLimit::secondary(reset),
+    });
+    assert!(availability.guidance().contains("Retrying at"));
+    assert!(!availability.guidance().contains("Could not connect"));
+}
+
+#[test]
+fn review_discovery_and_auth_pause_before_launching_gh_on_a_limited_remote() {
+    let host = "review-discovery-pause.invalid";
+    let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let remotes = [remote("origin", &format!("https://{host}/o/r"))];
+    let executor = Arc::new(FakeExecutor::default());
+    let service = GitHubService::new("gh", executor.clone());
+    let cancellation = CancellationToken::new();
+    polling::failed(
+        host,
+        &GitHubError::RateLimited {
+            limit: polling::RateLimit::secondary(polling::now() + 120),
+        },
+    );
+    assert!(matches!(
+        service.has_associated_remote(&remotes, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert!(matches!(
+        service.resolve_repository(Path::new("/repo"), &remotes, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert!(matches!(
+        service.auth_status(&repository, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert!(executor.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn review_discovery_failure_shares_its_reset_with_the_next_project_read() {
+    let host = "review-discovery-observed-limit.invalid";
+    let remotes = [remote("origin", &format!("https://{host}/o/r"))];
+    let executor = Arc::new(FakeExecutor::with_outputs(vec![Ok(ProcessOutput {
+        exit_code: Some(1),
+        signal: None,
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"secondary rate limit\nRetry-After: 120".to_vec(),
+    })]));
+    let service = GitHubService::new("gh", executor.clone());
+    let cancellation = CancellationToken::new();
+    assert!(matches!(
+        service.resolve_repository(Path::new("/repo"), &remotes, &cancellation),
+        Err(GitHubError::Process(_))
+    ));
+    assert!(polling::rate_limit(host).is_some());
+    assert!(matches!(
+        service.resolve_repository(Path::new("/repo"), &remotes, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert_eq!(executor.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cancelled_github_command_never_reaches_executor() {
+    let fake = Arc::new(FakeExecutor::default());
+    let service = GitHubService::new("custom-gh", fake.clone());
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let failure = service
+        .execute(&CommandSpec::new("custom-gh"), &cancellation)
+        .unwrap_err();
+    assert_eq!(failure.kind, ProcessFailureKind::Cancelled);
+    assert_eq!(failure.program, PathBuf::from("custom-gh"));
+    assert!(!failure.started);
+    assert!(fake.commands.lock().unwrap().is_empty());
+    let pool = CheckPermits::new(1);
+    assert!(pool.acquire(&cancellation).is_none());
+    assert_eq!(pool.lock().available, 1);
+    assert!(pool.lock().waiters.is_empty());
+}
+
+#[test]
+fn github_permit_cancellation_wakes_without_releasing_capacity() {
+    let pool = Arc::new(CheckPermits::new(1));
+    let active = CancellationToken::new();
+    let held = pool.acquire(&active).unwrap();
+    let cancellation = CancellationToken::new();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let worker = {
+        let pool = pool.clone();
+        let cancellation = cancellation.clone();
+        thread::spawn(move || {
+            finished_tx
+                .send(pool.acquire(&cancellation).is_none())
+                .unwrap();
+        })
+    };
+    wait_for_permit_waiters(&pool, 1);
+    cancellation.cancel();
+    let cancelled = finished_rx.recv_timeout(Duration::from_secs(2));
+    // Release even if the assertion fails, so a regression cannot strand the worker.
+    drop(held);
+    worker.join().unwrap();
+    assert!(cancelled.unwrap());
+    assert_eq!(pool.lock().available, 1);
+    assert!(pool.lock().waiters.is_empty());
+}
+
+#[test]
+fn cancelled_notified_github_waiter_passes_available_capacity() {
+    let pool = CheckPermits::new(1);
+    let (first_tx, first_rx) = mpsc::sync_channel(1);
+    let (second_tx, second_rx) = mpsc::sync_channel(1);
+    let first = PermitWaiter {
+        pool: &pool,
+        sender: Arc::new(first_tx),
+    };
+    let second = PermitWaiter {
+        pool: &pool,
+        sender: Arc::new(second_tx),
+    };
+    {
+        let mut state = pool.lock();
+        state
+            .waiters
+            .extend([first.sender.clone(), second.sender.clone()]);
+        state.wake_next();
+        // Repeated releases/notifications never block behind a full signal.
+        state.wake_next();
+    }
+    first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        second_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    // This is the cancellation/unwind deregistration path after selection.
+    drop(first);
+    second_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pool.lock().available, 1);
+    drop(second);
+    assert!(pool.lock().waiters.is_empty());
+    // Disconnected registration cannot absorb a capacity notification.
+    let (dead_tx, dead_rx) = mpsc::sync_channel(1);
+    drop(dead_rx);
+    let mut state = pool.lock();
+    state.waiters.push_back(Arc::new(dead_tx));
+    state.wake_next();
+    assert!(state.waiters.is_empty());
+}
+
+#[test]
+fn github_permits_preserve_concurrency_bound_and_release_after_unwind() {
+    let pool = Arc::new(CheckPermits::new(2));
+    let active = CancellationToken::new();
+    let first = pool.acquire(&active).unwrap();
+    let second = pool.acquire(&active).unwrap();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker = {
+        let pool = pool.clone();
+        thread::spawn(move || {
+            let _permit = pool.acquire(&CancellationToken::new()).unwrap();
+            acquired_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    wait_for_permit_waiters(&pool, 1);
+    assert!(matches!(
+        acquired_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(pool.lock().available, 0);
+    drop(first);
+    acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pool.lock().available, 0);
+    drop(second);
+    assert_eq!(pool.lock().available, 1);
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(pool.lock().available, 2);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _permit = pool.acquire(&active).unwrap();
+        panic!("injected holder unwind");
+    }));
+    assert_eq!(pool.lock().available, 2);
+    assert!(pool.lock().waiters.is_empty());
+}
+
+#[test]
+fn cancelled_checks_flight_waiter_finishes_while_original_flight_is_held() {
+    let repository = repository();
+    let pr = parse_pull_request(
+        br#"{"number":9859,"title":"Cancellation fixture","state":"OPEN","headRefName":"permit-flight","headRefOid":"permit-flight-unique","baseRefName":"main","updatedAt":"permit-flight-unique","url":"https://github.com/owner/repo/pull/9859"}"#,
+        &repository,
+    ).unwrap();
+    let key = ChecksCacheKey {
+        pull_request: PullRequestKey::new(repository.clone(), pr.number).unwrap(),
+        updated_at: pr.updated_at.clone(),
+        head_oid: pr.head_ref_oid.clone(),
+    };
+    let flight = Arc::new(CheckPermits::new(1));
+    CHECKS_FLIGHTS
+        .lock()
+        .unwrap()
+        .insert(key.clone(), flight.clone());
+    let held = flight.acquire(&CancellationToken::new()).unwrap();
+    let fake = Arc::new(FakeExecutor::default());
+    let service = GitHubService::new("gh", fake.clone());
+    let cancellation = CancellationToken::new();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let worker = {
+        let cancellation = cancellation.clone();
+        thread::spawn(move || {
+            finished_tx
+                .send(service.cached_checks(&repository, &pr, &cancellation))
+                .unwrap();
+        })
+    };
+    wait_for_permit_waiters(&flight, 1);
+    cancellation.cancel();
+    let result = finished_rx.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    worker.join().unwrap();
+    CHECKS_FLIGHTS.lock().unwrap().remove(&key);
+    assert_eq!(result.unwrap().unwrap_err(), "Checks request cancelled.");
+    assert!(fake.commands.lock().unwrap().is_empty());
+    assert_eq!(flight.lock().available, 1);
+}
+
+#[derive(Default)]
+struct FakeExecutor {
+    commands: Mutex<Vec<CommandSpec>>,
+    outputs: Mutex<Vec<Result<ProcessOutput, ProcessFailure>>>,
+}
+
+impl FakeExecutor {
+    fn with_outputs(outputs: Vec<Result<ProcessOutput, ProcessFailure>>) -> Self {
+        Self {
+            commands: Mutex::new(Vec::new()),
+            outputs: Mutex::new(outputs.into_iter().rev().collect()),
+        }
+    }
+}
+
+fn remote(name: &str, fetch_url: &str) -> crate::git::RemoteRecord {
+    crate::git::RemoteRecord {
+        name: name.into(),
+        fetch_url: Some(fetch_url.into()),
+        push_url: None,
+        gh_resolved: None,
+    }
+}
+
+#[test]
+fn discovery_rate_limits_are_published_only_for_an_unambiguous_authority() {
+    for association in [false, true] {
+        for mixed in [false, true] {
+            let host = format!("discovery-{association}-{mixed}.invalid");
+            let first = GitHubRepoKey::new(&host, Some(8443), "o", "r").unwrap();
+            let second = GitHubRepoKey::new(&host, Some(9443), "o", "r").unwrap();
+            let remotes = [
+                remote("origin", &format!("https://{}:{}/o/r", host, 8443)),
+                remote(
+                    "upstream",
+                    &format!("https://{}:{}/o/r", host, if mixed { 9443 } else { 8443 }),
+                ),
+            ];
+            let executor = Arc::new(FakeExecutor::with_outputs(vec![Ok(ProcessOutput {
+                success: false,
+                exit_code: Some(1),
+                signal: None,
+                stdout: vec![],
+                stderr: b"secondary rate limit\nRetry-After: 120".to_vec(),
+            })]));
+            let service = GitHubService::new("gh", executor.clone());
+            polling::with_scope("discovery-account", || {
+                if association {
+                    assert!(
+                        service
+                            .has_associated_remote(&remotes, &CancellationToken::new())
+                            .is_err()
+                    );
+                } else {
+                    assert!(
+                        service
+                            .resolve_repository(
+                                Path::new("/fixture/repo"),
+                                &remotes,
+                                &CancellationToken::new()
+                            )
+                            .is_err()
+                    );
+                }
+                assert_eq!(polling::rate_limit(&first.authority()).is_some(), !mixed);
+                assert!(polling::rate_limit(&second.authority()).is_none());
+            });
+            assert_eq!(executor.commands.lock().unwrap().len(), 1);
+            if association && !mixed {
+                assert!(
+                    executor.commands.lock().unwrap()[0]
+                        .arguments
+                        .iter()
+                        .any(|arg| arg == first.authority().as_str())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn discovery_can_select_an_unlimited_port_when_another_candidate_is_paused() {
+    let host = "discovery-mixed-admission.invalid";
+    let first = GitHubRepoKey::new(host, Some(8443), "o", "r").unwrap();
+    let second = GitHubRepoKey::new(host, Some(9443), "o", "r").unwrap();
+    let remotes = [
+        remote("origin", &format!("https://{host}:8443/o/r")),
+        remote("upstream", &format!("https://{host}:9443/o/r")),
+    ];
+    let body = format!(r#"{{"nameWithOwner":"o/r","url":"https://{host}:9443/o/r"}}"#);
+    let executor = Arc::new(FakeExecutor::with_outputs(vec![success(body.as_bytes())]));
+    let service = GitHubService::new("gh", executor.clone());
+    polling::with_scope("mixed-admission-account", || {
+        polling::failed(
+            &first.authority(),
+            &GitHubError::RateLimited {
+                limit: polling::RateLimit::secondary(polling::now() + 120),
+            },
+        );
+        let selected = service
+            .resolve_repository(
+                Path::new("/fixture/repo"),
+                &remotes,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(selected, second);
+        assert!(polling::rate_limit(&first.authority()).is_some());
+        assert!(polling::rate_limit(&second.authority()).is_none());
+    });
+    assert_eq!(executor.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn remote_for_repository_prefers_origin_among_matching_remotes() {
+    let key = GitHubRepoKey::new("github.com", None, "Acme", "Widgets").unwrap();
+    let remotes = [
+        remote("upstream", "git@github.com:ACME/widgets.git"),
+        remote("fork", "https://github.com/someone/widgets.git"),
+        remote("origin", "https://github.com/acme/WIDGETS"),
+    ];
+    assert_eq!(
+        remote_for_repository(&remotes, &key).as_deref(),
+        Some("origin")
+    );
+    assert_eq!(
+        remote_for_repository(&remotes[..2], &key).as_deref(),
+        Some("upstream"),
+        "without origin the first matching remote is used",
+    );
+    assert_eq!(
+        remote_for_repository(&remotes[1..2], &key),
+        None,
+        "a remote of another repository never matches",
+    );
+    assert_eq!(
+        remote_for_repository(
+            &[crate::git::RemoteRecord {
+                name: "origin".into(),
+                fetch_url: None,
+                push_url: None,
+                gh_resolved: None,
+            }],
+            &key,
+        ),
+        None,
+        "a remote without a fetch URL cannot be fetched from",
+    );
+}
+
+#[test]
+fn remote_for_repository_keeps_host_port_and_repository_boundaries() {
+    let key = GitHubRepoKey::new("github.example", Some(8443), "Acme", "Widgets").unwrap();
+    for url in [
+        "https://other.example:8443/acme/widgets.git",
+        "https://github.example/acme/widgets.git",
+        "https://github.example:9443/acme/widgets.git",
+        "https://github.example:8443/another/widgets.git",
+        "https://github.example:8443/acme/another.git",
+    ] {
+        assert_eq!(
+            remote_for_repository(&[remote("origin", url)], &key),
+            None,
+            "{url} must not match {key:?}",
+        );
+    }
+    assert_eq!(
+        remote_for_repository(
+            &[remote(
+                "origin",
+                "ssh://git@github.example:8443/acme/widgets.git"
+            )],
+            &key,
+        )
+        .as_deref(),
+        Some("origin"),
+    );
+}
+
+impl ProcessExecutor for FakeExecutor {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        _cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        self.commands.lock().unwrap().push(command.clone());
+        self.outputs.lock().unwrap().pop().unwrap()
+    }
+}
+
+fn success(stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure> {
+    Ok(ProcessOutput {
+        exit_code: Some(0),
+        signal: None,
+        success: true,
+        stdout: stdout.into(),
+        stderr: Vec::new(),
+    })
+}
+
+fn repository() -> GitHubRepoKey {
+    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap()
+}
+
+#[test]
+fn remote_association_requires_public_github_or_a_known_enterprise_host() {
+    let remote = |url: &str| crate::git::RemoteRecord {
+        name: "origin".into(),
+        fetch_url: Some(url.into()),
+        push_url: None,
+        gh_resolved: None,
+    };
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::default()));
+    assert!(
+        service
+            .has_associated_remote(
+                &[remote("git@github.com:owner/repo.git")],
+                &CancellationToken::new()
+            )
+            .unwrap()
+    );
+    assert!(
+        !service
+            .has_associated_remote(&[remote("/local/repository")], &CancellationToken::new())
+            .unwrap()
+    );
+    let service = GitHubService::new(
+        "gh",
+        Arc::new(FakeExecutor::with_outputs(vec![
+            success(br#"{"hosts":{}}"#),
+            success(br#"{"hosts":{"enterprise.example":[]}}"#),
+        ])),
+    );
+    assert!(
+        !service
+            .has_associated_remote(
+                &[remote("https://gitlab.com/owner/repo")],
+                &CancellationToken::new()
+            )
+            .unwrap()
+    );
+    assert!(
+        service
+            .has_associated_remote(
+                &[remote("ssh://git@enterprise.example/owner/repo.git")],
+                &CancellationToken::new()
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn auth_parser_uses_active_state_without_exposing_token_source() {
+    let output = br#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"octo","tokenSource":"secret/path","scopes":"repo","gitProtocol":"https"}]}}"#;
+    let status = parse_auth_status(output, "github.com").unwrap();
+    assert_eq!(status.login.as_deref(), Some("octo"));
+    assert_eq!(status.state, GhAuthState::Authenticated);
+    assert_eq!(status.scopes.as_deref(), Some("repo"));
+}
+
+fn unsupported_auth_json() -> Result<ProcessOutput, ProcessFailure> {
+    let mut output = failed(1, b"")?;
+    output.stderr = b"unknown flag: --json\n\nUsage: gh auth status [flags]\n".to_vec();
+    Ok(output)
+}
+
+#[test]
+fn auth_status_reports_unsupported_json_without_authorizing_a_repository() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![unsupported_auth_json()]));
+    let service = GitHubService::new("gh", fake.clone());
+    let error = service
+        .auth_status(&repository(), &CancellationToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(&error, GitHubError::UnsupportedAuthStatus { failure }
+        if failure.exit_code == Some(1) && failure.stderr.starts_with(b"unknown flag: --json"))
+    );
+    let availability = GitHubAvailability::from_error(error);
+    assert_eq!(availability, GitHubAvailability::UnsupportedCli);
+    assert!(availability.repository_key().is_none());
+    assert!(availability.guidance().contains("Upgrade gh"));
+    assert!(!availability.guidance().contains("connection"));
+    assert_eq!(fake.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn enterprise_remote_probe_reports_unsupported_auth_json() {
+    let service = GitHubService::new(
+        "gh",
+        Arc::new(FakeExecutor::with_outputs(vec![unsupported_auth_json()])),
+    );
+    let error = service
+        .has_associated_remote(
+            &[remote("origin", "https://enterprise.example/owner/repo")],
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, GitHubError::UnsupportedAuthStatus { .. }));
+}
+
+#[test]
+fn auth_json_capability_diagnosis_preserves_other_failures_and_valid_json() {
+    for (code, stderr, expected_authentication) in [
+        (4, "Sign in with gh auth login", true),
+        (1, "error connecting to api.github.com", false),
+        (1, "The API returned unknown flag: --json", false),
+    ] {
+        let mut output = failed(code, b"").unwrap();
+        output.stderr = stderr.as_bytes().to_vec();
+        let service =
+            GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![Ok(output)])));
+        let error = service
+            .auth_status(&repository(), &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(
+            matches!(error, GitHubError::AuthenticationRequired { .. }),
+            expected_authentication,
+        );
+        assert!(!matches!(error, GitHubError::UnsupportedAuthStatus { .. }));
+    }
+    // Invalid accounts can still provide configured enterprise hosts.
+    let service = GitHubService::new(
+        "gh",
+        Arc::new(FakeExecutor::with_outputs(vec![failed(
+            1,
+            br#"{"hosts":{"enterprise.example":[]}}"#,
+        )])),
+    );
+    assert!(
+        service
+            .has_associated_remote(
+                &[remote("origin", "https://enterprise.example/owner/repo")],
+                &CancellationToken::new(),
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn list_parser_accepts_unknown_remote_enum_values() {
+    let output = br#"[{"number":7,"title":"Title","state":"FUTURE_STATE","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/owner/repo/pull/7","mergeable":"FUTURE","mergeStateStatus":null,"reviewDecision":null,"labels":[]}]"#;
+    let pull_requests = parse_pull_request_list(output, &repository()).unwrap();
+    assert_eq!(pull_requests[0].state.0, "FUTURE_STATE");
+    assert_eq!(pull_requests[0].mergeable.as_ref().unwrap().0, "FUTURE");
+}
+
+#[test]
+fn review_request_reads_preserve_current_authority_and_page_history_without_review_heuristics() {
+    let executor = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"viewer":{"id":"USER_1","login":"reader"},"repository":{"pullRequests":{"nodes":[{"number":7,"title":"Review","url":"https://github.com/owner/repo/pull/7","viewerLatestReviewRequest":{"id":"REQ_2","asCodeOwner":true,"requestedReviewer":{"__typename":"EnterpriseTeam","id":"TEAM_1"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}}"#),
+        success(br#"{"data":{"viewer":{"id":"USER_1","login":"reader"},"repository":{"pullRequest":{"viewerLatestReviewRequest":{"id":"REQ_2","asCodeOwner":true,"requestedReviewer":{"__typename":"EnterpriseTeam","id":"TEAM_1"}},"timelineItems":{"nodes":[{"id":"EVENT_2","createdAt":"2026-09-26T00:00:00Z","requestedReviewer":{"__typename":"EnterpriseTeam","id":"TEAM_1"}}],"pageInfo":{"hasPreviousPage":true,"startCursor":"older"}}}}}}"#),
+    ]));
+    let service = GitHubService::new("gh", executor.clone());
+    let page = service
+        .review_request_page(&repository(), None, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(page.next_cursor.as_deref(), Some("next"));
+    let current = page.entries[0]
+        .viewer_latest_review_request
+        .as_ref()
+        .unwrap();
+    assert_eq!(current.id, "REQ_2");
+    assert_eq!(
+        current.requested_reviewer.as_ref().unwrap().kind,
+        "EnterpriseTeam"
+    );
+    let history = service
+        .review_request_history_page(
+            &PullRequestKey::new(repository(), 7).unwrap(),
+            Some("current-cursor"),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(history.current.as_ref(), Some(current));
+    assert_eq!(history.previous_cursor.as_deref(), Some("older"));
+    let commands = executor.commands.lock().unwrap();
+    let args = commands[1]
+        .arguments
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>();
+    assert!(args.windows(2).any(|args| args == ["-F", "number=7"]));
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_ref() == "before=current-cursor")
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg.contains("REVIEW_REQUESTED_EVENT"))
+    );
+    assert!(!args.iter().any(|arg| arg.contains("viewerLatestReview{")));
+}
+
+#[test]
+fn rollup_preserves_running_completed_failures_and_legacy_statuses() {
+    let output = br#"[{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","statusCheckRollup":[
+            {"__typename":"CheckRun","name":"running","status":"IN_PROGRESS","conclusion":"SUCCESS","detailsUrl":""},
+            {"__typename":"CheckRun","name":"failed","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":null},
+            {"__typename":"StatusContext","context":"legacy","state":"SUCCESS","targetUrl":"https://ci.example/check/1"}
+        ]}]"#;
+    let prs = parse_pull_request_list(output, &repository()).unwrap();
+    let checks = prs[0].check_summaries();
+    assert_eq!(
+        checks
+            .iter()
+            .map(|check| (check.name.as_str(), check.bucket.0.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("running", "pending"),
+            ("failed", "fail"),
+            ("legacy", "pass")
+        ]
+    );
+    assert_eq!(checks[0].link, prs[0].url);
+    assert_eq!(checks[2].link.as_str(), "https://ci.example/check/1");
+}
+
+#[test]
+fn parsers_reject_truncated_json_and_wrong_repository_urls() {
+    assert!(parse_pull_request_list(b"[{", &repository()).is_err());
+    let wrong = br#"[{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/other/repo/pull/7"}]"#;
+    assert!(parse_pull_request_list(wrong, &repository()).is_err());
+}
+
+#[test]
+fn create_command_uses_stdin_and_distinct_arguments() {
+    let service = GitHubService::new("/usr/bin/gh", Arc::new(FakeExecutor::default()));
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature; echo pwned".into(),
+        title: "Title $(touch /tmp/nope)".into(),
+        body: "Body with 'quotes' and newlines\n".into(),
+        draft: true,
+        labels: vec!["priority 1".into()],
+        reviewers: vec!["octocat".into()],
+    };
+    let command = service.create_command(&request).unwrap();
+    assert_eq!(command.program, PathBuf::from("/usr/bin/gh"));
+    assert_eq!(command.stdin.as_deref(), Some(request.body.as_bytes()));
+    assert!(
+        command
+            .arguments
+            .contains(&OsString::from("feature; echo pwned"))
+    );
+    assert!(
+        !command
+            .arguments
+            .iter()
+            .any(|argument| argument == OsStr::new("sh"))
+    );
+    assert_eq!(
+        command.environment.get(OsStr::new("GH_PROMPT_DISABLED")),
+        Some(&OsString::from("1"))
+    );
+}
+
+#[test]
+fn rejects_credentials_queries_and_untrusted_pr_urls() {
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::default()));
+    let command = service.auth_status_command(&repository());
+    assert!(
+        !command
+            .arguments
+            .iter()
+            .any(|argument| argument == OsStr::new("--show-token"))
+    );
+    for value in [
+        "http://github.com/owner/repo/pull/1",
+        "https://user@github.com/owner/repo/pull/1",
+        "https://github.com/other/repo/pull/1",
+        "https://github.com/owner/repo/pull/0",
+        "https://github.com/owner/repo/pull/1?x=1",
+    ] {
+        let url = Url::parse(value).unwrap();
+        assert!(pull_request_number(&url, &repository()).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn create_normalizes_the_returned_url_with_pr_view_json() {
+    let created = b"https://github.com/owner/repo/pull/7\n";
+    let detail = br#"{"number":7,"title":"Title","body":"Body","state":"OPEN","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"createdAt":"now","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","labels":[]}"#;
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(created),
+        success(detail),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: "Body".into(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    let outcome = service.create(&request, &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        outcome,
+        PullRequestCreationOutcome::Created { ref pull_request, .. } if pull_request.is_some()
+    ));
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[1].arguments[0], OsString::from("pr"));
+    assert_eq!(commands[1].arguments[1], OsString::from("view"));
+    assert!(commands[1].arguments.contains(&OsString::from("--json")));
+}
+
+#[test]
+fn started_cancellation_is_an_unknown_create_outcome() {
+    let failure = ProcessFailure {
+        kind: ProcessFailureKind::Cancelled,
+        program: "gh".into(),
+        exit_code: None,
+        signal: None,
+        stdout: Vec::new(),
+        stderr: b"cancelled".into(),
+        message: "cancelled".into(),
+        started: true,
+    };
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![Err(failure.clone())]));
+    let service = GitHubService::new("gh", fake);
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: String::new(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    assert_eq!(
+        service.create(&request, &CancellationToken::new()).unwrap(),
+        PullRequestCreationOutcome::OutcomeUnknown { failure }
+    );
+}
+
+#[test]
+fn nonzero_create_after_launch_is_conservatively_unknown() {
+    let output = Ok(ProcessOutput {
+        exit_code: Some(1),
+        signal: None,
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"connection closed after request".into(),
+    });
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![output]));
+    let service = GitHubService::new("gh", fake);
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: String::new(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    assert!(matches!(
+        service.create(&request, &CancellationToken::new()).unwrap(),
+        PullRequestCreationOutcome::OutcomeUnknown { .. }
+    ));
+}
+
+#[test]
+fn a_pr_without_checks_is_empty_but_other_stderr_is_an_error() {
+    let output = |stderr: &[u8]| {
+        Ok(ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        })
+    };
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        output(b"no checks reported on the 'feature' branch\n"),
+        output(b"error connecting to api.github.com\n"),
+    ]));
+    let service = GitHubService::new("gh", fake);
+    let key = PullRequestKey::new(repository(), 7).unwrap();
+    assert!(
+        service
+            .checks(&key, &CancellationToken::new())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(service.checks(&key, &CancellationToken::new()).is_err());
+}
+
+#[test]
+fn failed_checks_are_data_but_command_errors_are_not_empty_checks() {
+    let output = |stdout: &[u8]| {
+        Ok(ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: stdout.to_vec(),
+            stderr: b"failed".to_vec(),
+        })
+    };
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        output(br#"[{"bucket":"fail","state":"FAILURE","name":"CI","link":"https://github.com/owner/repo/actions/runs/1"}]"#),
+        output(br#"{"message":"API unavailable"}"#),
+    ]));
+    let service = GitHubService::new("gh", fake);
+    let key = PullRequestKey::new(repository(), 7).unwrap();
+    let checks = service.checks(&key, &CancellationToken::new()).unwrap();
+    assert_eq!(checks[0].bucket.0, "fail");
+    assert_eq!(checks[0].state.0, "FAILURE");
+    assert!(service.checks(&key, &CancellationToken::new()).is_err());
+}
+
+#[test]
+fn graphql_partial_errors_and_broken_pagination_do_not_look_complete() {
+    assert!(
+        parse_graphql(br#"{"data":{"repository":null},"errors":[{"message":"Forbidden"}]}"#)
+            .is_err()
+    );
+    assert!(parse_graphql(br#"{"data":null}"#).is_err());
+    let info = PageInfo {
+        has_next_page: true,
+        end_cursor: None,
+    };
+    assert!(next_cursor(&info, None).is_err());
+    let info = PageInfo {
+        has_next_page: true,
+        end_cursor: Some("same".into()),
+    };
+    assert!(next_cursor(&info, Some("same")).is_err());
+}
+
+#[test]
+fn branch_lookup_requires_source_repository_even_for_identical_commits() {
+    let own = repository();
+    let pr: PullRequest = serde_json::from_value(serde_json::json!({
+        "number":466,"title":"Unrelated master","state":"OPEN",
+        "headRefName":"master","headRefOid":"abc","baseRefName":"master",
+        "headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"another-fork"},
+        "updatedAt":"now","url":"https://github.com/owner/repo/pull/466"
+    }))
+    .unwrap();
+    assert!(
+        select_branch_pull_request(std::slice::from_ref(&pr), &own, "master", Some("abc"))
+            .unwrap()
+            .is_none()
+    );
+    let mut ours = pr.clone();
+    ours.head_repository_owner.as_mut().unwrap().login = own.owner.to_ascii_uppercase();
+    ours.number = 7;
+    assert_eq!(
+        select_branch_pull_request(&[pr, ours.clone()], &own, "master", Some("abc"))
+            .unwrap()
+            .unwrap()
+            .number,
+        7
+    );
+    ours.head_repository = None;
+    assert!(
+        select_branch_pull_request(&[ours], &own, "master", Some("abc"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn branch_lookup_never_chooses_an_ambiguous_fork_by_list_order() {
+    let first = parse_pull_request(
+        br#"{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7"}"#,
+        &repository(),
+    ).unwrap();
+    let mut second = first.clone();
+    second.number = 8;
+    second.head_ref_oid = "def".into();
+    let candidates = [first, second];
+    assert!(select_branch_pull_request(&candidates, &repository(), "feature", None).is_err());
+    assert_eq!(
+        select_branch_pull_request(&candidates, &repository(), "feature", Some("def"))
+            .unwrap()
+            .unwrap()
+            .number,
+        8
+    );
+    assert!(
+        select_branch_pull_request(&candidates, &repository(), "unrelated", Some("def"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn conversation_paginates_replies_and_issue_comments_independently() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"thread","path":"src/lib.rs","line":null,"originalLine":12,"isOutdated":true,"isResolved":false,"comments":{"nodes":[{"author":null,"body":"Root","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r1"}],"pageInfo":{"hasNextPage":true,"endCursor":"reply-cursor"}}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+        success(br#"{"data":{"node":{"comments":{"nodes":[{"author":{"login":"reviewer"},"body":"Reply","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r2"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"issue-cursor"}}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"author":{"login":"author"},"body":"Issue comment","createdAt":"now","url":"https://github.com/owner/repo/pull/7#issuecomment-1"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+    ]));
+    let service = GitHubService::new("gh", fake);
+    let conversation = service
+        .conversation(
+            &PullRequestKey::new(repository(), 7).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(conversation.threads[0].line, Some(12));
+    assert!(conversation.threads[0].outdated);
+    assert_eq!(conversation.threads[0].comments[1].body, "Reply");
+    assert_eq!(conversation.comments[0].body, "Issue comment");
+    assert!(!conversation.truncated);
+    assert!(!conversation.threads[0].truncated);
+}
+fn pull_request_key() -> PullRequestKey {
+    PullRequestKey::new(repository(), 7).unwrap()
+}
+
+fn argument_strings(command: &CommandSpec) -> Vec<String> {
+    command
+        .arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn started_failure(kind: ProcessFailureKind, started: bool) -> ProcessFailure {
+    ProcessFailure {
+        kind,
+        program: "gh".into(),
+        exit_code: None,
+        signal: None,
+        stdout: Vec::new(),
+        stderr: b"boom".into(),
+        message: "boom".into(),
+        started,
+    }
+}
+
+fn failed(exit_code: i32, stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure> {
+    Ok(ProcessOutput {
+        exit_code: Some(exit_code),
+        signal: None,
+        success: false,
+        stdout: stdout.into(),
+        stderr: Vec::new(),
+    })
+}
+
+const THREAD_JSON: &str = r#"{"id":"PRRT_1","path":"src/lib.rs","line":12,"originalLine":12,"startLine":10,"originalStartLine":10,"diffSide":"RIGHT","startDiffSide":"RIGHT","isOutdated":false,"isResolved":false,"isCollapsed":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"comments":{"nodes":[{"id":"PRRC_1","author":{"login":"me"},"body":"Draft","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r1","viewerDidAuthor":true,"viewerCanUpdate":true,"viewerCanDelete":true,"commentState":"PENDING"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}"#;
+
+#[test]
+fn browser_reads_one_cursor_page_and_checks_repository_identity() {
+    let page = serde_json::json!({"data":{"repository":{"pullRequests":{
+        "nodes":[{"number":7,"title":"Review","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],
+        "pageInfo":{"hasNextPage":true,"endCursor":"next"}
+    }}}});
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        page.to_string().as_bytes(),
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    let result = service
+        .pull_request_page(&repository(), Some("prior"), &CancellationToken::new())
+        .unwrap();
+    assert_eq!(result.next_cursor.as_deref(), Some("next"));
+    assert_eq!(
+        result.pull_requests[0].check_summaries()[0].bucket.0,
+        "fail"
+    );
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert!(argument_strings(&commands[0]).contains(&"cursor=prior".to_owned()));
+    drop(commands);
+
+    for (url, cursor) in [
+        ("https://github.com/other/repo/pull/7", "next"),
+        ("https://github.com/owner/repo/pull/7", "prior"),
+    ] {
+        let mut page = page.clone();
+        page["data"]["repository"]["pullRequests"]["nodes"][0]["url"] = url.into();
+        page["data"]["repository"]["pullRequests"]["pageInfo"]["endCursor"] = cursor.into();
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+            page.to_string().as_bytes(),
+        )]));
+        assert!(
+            GitHubService::new("gh", fake)
+                .pull_request_page(&repository(), Some("prior"), &CancellationToken::new())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn graphql_sends_integers_typed_and_never_interpolates_the_number() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    service
+        .conversation(&pull_request_key(), &CancellationToken::new())
+        .unwrap();
+    let commands = fake.commands.lock().unwrap();
+    for command in commands.iter() {
+        let arguments = argument_strings(command);
+        let query = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("query="))
+            .expect("query argument");
+        assert!(query.contains("$number:Int!"), "{query}");
+        assert!(!query.contains("number:7"), "{query}");
+        let position = arguments
+            .iter()
+            .position(|argument| argument == "number=7")
+            .expect("number variable");
+        assert_eq!(arguments[position - 1], "-F");
+        let owner = arguments
+            .iter()
+            .position(|argument| argument == "owner=owner")
+            .expect("owner variable");
+        assert_eq!(arguments[owner - 1], "-f");
+    }
+}
+
+#[test]
+fn review_context_adopts_only_the_viewers_pending_review() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefOid":"def","viewerDidAuthor":false,"reviews":{"nodes":[{"id":"PRR_other","author":{"login":"someone"},"comments":{"totalCount":9}},{"id":"PRR_mine","author":{"login":"me"},"comments":{"totalCount":2}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+        success(br#"{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefOid":"def","viewerDidAuthor":true,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+    ]));
+    let service = GitHubService::new("gh", fake);
+    let context = service
+        .review_context(&pull_request_key(), &CancellationToken::new())
+        .unwrap();
+    assert_eq!(context.pull_request_id, "PR_1");
+    assert_eq!(context.head_oid, "abc");
+    assert_eq!(context.base_oid, "def");
+    assert_eq!(
+        context.pending,
+        Some(PendingReview {
+            id: "PRR_mine".into(),
+            comment_count: 2,
+            commit_oid: None,
+        })
+    );
+    let context = service
+        .review_context(&pull_request_key(), &CancellationToken::new())
+        .unwrap();
+    assert!(context.viewer_is_author);
+    assert_eq!(context.pending, None);
+}
+
+#[test]
+fn a_file_page_returns_its_authority_without_fetching_the_next_page() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(br#"{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"id":"PR_1","headRefOid":"head","baseRefOid":"base","files":{"nodes":[{"path":"a.rs","viewerViewedState":"VIEWED"}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}}}"#)]));
+    let service = GitHubService::new("gh", fake.clone());
+    let page = service
+        .pull_request_file_page(
+            &pull_request_key(),
+            Some("previous"),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(page.viewer, "me");
+    assert_eq!(page.head_oid, "head");
+    assert_eq!(page.base_oid, "base");
+    assert_eq!(page.next_cursor.as_deref(), Some("next"));
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert!(argument_strings(&commands[0]).contains(&"cursor=previous".to_owned()));
+}
+
+#[test]
+fn files_paginate_and_keep_the_forges_viewed_states() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"repository":{"pullRequest":{"files":{"nodes":[{"path":"a.rs","additions":1,"deletions":2,"changeType":"MODIFIED","viewerViewedState":"VIEWED"}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}}"#),
+        success(br#"{"data":{"repository":{"pullRequest":{"files":{"nodes":[{"path":"b.rs","additions":3,"deletions":0,"changeType":"ADDED","viewerViewedState":"DISMISSED"},{"path":"c.rs","viewerViewedState":"SOMETHING_NEW"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let files = service
+        .pull_request_files(&pull_request_key(), &CancellationToken::new())
+        .unwrap();
+    assert!(!files.truncated);
+    assert_eq!(files.files.len(), 3);
+    assert_eq!(files.files[0].viewer_viewed_state, FileViewedState::Viewed);
+    assert!(files.files[0].viewer_viewed_state.is_viewed());
+    assert_eq!(
+        files.files[1].viewer_viewed_state,
+        FileViewedState::Dismissed
+    );
+    assert_eq!(files.files[2].viewer_viewed_state, FileViewedState::Unknown);
+    assert_eq!(files.files[1].additions, 3);
+    let commands = fake.commands.lock().unwrap();
+    assert!(
+        !argument_strings(&commands[0])
+            .iter()
+            .any(|a| a.starts_with("cursor="))
+    );
+    assert!(argument_strings(&commands[1]).contains(&"cursor=c1".to_owned()));
+}
+
+#[test]
+fn a_review_thread_carries_its_range_and_pending_state() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        format!(r#"{{"data":{{"addPullRequestReviewThread":{{"thread":{THREAD_JSON}}}}}}}"#)
+            .as_bytes(),
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    let request = line_thread(12, Some(10), None);
+    let outcome = service
+        .add_review_thread(&repository(), &request, &CancellationToken::new())
+        .unwrap();
+    let ReviewMutationOutcome::Applied(thread) = outcome else {
+        panic!("expected an applied thread");
+    };
+    assert_eq!(thread.id, "PRRT_1");
+    assert_eq!(thread.start_line, Some(10));
+    assert_eq!(thread.line, Some(12));
+    assert_eq!(thread.side, ReviewDiffSide::Right);
+    assert!(thread.viewer_can_resolve);
+    assert!(thread.comments[0].is_pending());
+    assert!(thread.comments[0].viewer_did_author);
+    let arguments = argument_strings(&fake.commands.lock().unwrap()[0]);
+    let line = arguments.iter().position(|a| a == "line=12").unwrap();
+    assert_eq!(arguments[line - 1], "-F");
+    assert!(arguments.contains(&"startLine=10".to_owned()));
+    assert!(arguments.contains(&"startSide=RIGHT".to_owned()));
+    assert!(arguments.contains(&"side=RIGHT".to_owned()));
+
+    let single = line_thread(12, None, None);
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        format!(r#"{{"data":{{"addPullRequestReviewThread":{{"thread":{THREAD_JSON}}}}}}}"#)
+            .as_bytes(),
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    service
+        .add_review_thread(&repository(), &single, &CancellationToken::new())
+        .unwrap();
+    let arguments = argument_strings(&fake.commands.lock().unwrap()[0]);
+    assert!(!arguments.iter().any(|a| a.starts_with("startLine=")));
+    assert!(!arguments.iter().any(|a| a.starts_with("startSide=")));
+}
+
+fn line_thread(
+    line: u64,
+    start_line: Option<u64>,
+    start_side: Option<ReviewDiffSide>,
+) -> AddReviewThreadRequest {
+    AddReviewThreadRequest {
+        review_id: "PRR_1".into(),
+        path: "src/lib.rs".into(),
+        subject: ReviewThreadSubject::Lines {
+            line,
+            side: ReviewDiffSide::Right,
+            start_line,
+            start_side,
+        },
+        body: "Draft".into(),
+    }
+}
+
+#[test]
+fn a_file_thread_names_the_file_subject_and_sends_no_line() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        format!(r#"{{"data":{{"addPullRequestReviewThread":{{"thread":{THREAD_JSON}}}}}}}"#)
+            .as_bytes(),
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    let request = AddReviewThreadRequest {
+        subject: ReviewThreadSubject::File,
+        ..line_thread(12, None, None)
+    };
+    service
+        .add_review_thread(&repository(), &request, &CancellationToken::new())
+        .unwrap();
+    let arguments = argument_strings(&fake.commands.lock().unwrap()[0]);
+    let query = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("query="))
+        .unwrap();
+    assert!(query.contains("subjectType:FILE"));
+    assert!(!query.contains("$line"));
+    assert!(arguments.contains(&"path=src/lib.rs".to_owned()));
+    assert!(
+        !arguments
+            .iter()
+            .any(|a| a.starts_with("line=") || a.starts_with("side="))
+    );
+}
+
+#[test]
+fn review_requests_refuse_inputs_the_forge_would_misread() {
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::default()));
+    let valid = line_thread(12, None, None);
+    let refused = |request: AddReviewThreadRequest| {
+        assert!(
+            service
+                .add_review_thread(&repository(), &request, &CancellationToken::new())
+                .is_err()
+        );
+    };
+    refused(line_thread(0, None, None));
+    refused(line_thread(12, Some(13), None));
+    // A one-line range is legal: the selection was one line.
+    assert!(line_thread(12, Some(12), None).validate().is_ok());
+    refused(line_thread(12, None, Some(ReviewDiffSide::Left)));
+    refused(AddReviewThreadRequest {
+        subject: ReviewThreadSubject::File,
+        path: "../secret".into(),
+        ..valid.clone()
+    });
+    refused(AddReviewThreadRequest {
+        path: "../secret".into(),
+        ..valid.clone()
+    });
+    refused(AddReviewThreadRequest {
+        path: "/abs".into(),
+        ..valid.clone()
+    });
+    refused(AddReviewThreadRequest {
+        body: "   ".into(),
+        ..valid.clone()
+    });
+    refused(AddReviewThreadRequest {
+        review_id: "not a node id".into(),
+        ..valid.clone()
+    });
+    assert!(
+        service
+            .set_file_viewed(
+                &repository(),
+                "PR_1",
+                "a/../b",
+                true,
+                &CancellationToken::new()
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .update_comment(&repository(), "PRRC_1", "", &CancellationToken::new())
+            .is_err()
+    );
+    // Nothing reached gh.
+    assert!(service.executor.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_mutation_is_classified_by_what_the_forge_proved() {
+    let repository = repository();
+    let outcomes = |output: Result<ProcessOutput, ProcessFailure>| {
+        let service = GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![output])));
+        service.set_file_viewed(
+            &repository,
+            "PR_1",
+            "src/lib.rs",
+            true,
+            &CancellationToken::new(),
+        )
+    };
+    assert!(matches!(
+        outcomes(Err(started_failure(ProcessFailureKind::Spawn, false))),
+        Ok(ReviewMutationOutcome::NotApplied { .. })
+    ));
+    assert!(matches!(
+        outcomes(Err(started_failure(ProcessFailureKind::Cancelled, true))),
+        Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        outcomes(success(
+            br#"{"data":{"markFileAsViewed":{"clientMutationId":null}}}"#
+        )),
+        Ok(ReviewMutationOutcome::Applied(()))
+    ));
+    // Errors beside a payload are field errors on an applied mutation.
+    assert!(matches!(
+        outcomes(failed(
+            1,
+            br#"{"data":{"markFileAsViewed":{"clientMutationId":null}},"errors":[{"message":"partial"}]}"#
+        )),
+        Ok(ReviewMutationOutcome::Applied(()))
+    ));
+    // A typed refusal is raised before the write, so it proves non-application.
+    match outcomes(failed(
+        1,
+        br#"{"data":{"markFileAsViewed":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node"}]}"#,
+    )) {
+        Ok(ReviewMutationOutcome::NotApplied { failure }) => {
+            assert!(failure.message.contains("Could not resolve"), "{failure}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // So does a response that never reached execution: no `data` at all.
+    assert!(matches!(
+        outcomes(failed(
+            1,
+            br#"{"errors":[{"message":"Variable $path of type String! was provided invalid value"}]}"#
+        )),
+        Ok(ReviewMutationOutcome::NotApplied { .. })
+    ));
+    // An untyped error beside a null payload is how a timeout or internal
+    // failure reports, and those can land after the write.
+    match outcomes(failed(
+        1,
+        br#"{"data":{"markFileAsViewed":null},"errors":[{"message":"Something went wrong while executing your query."}]}"#,
+    )) {
+        Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
+            assert!(failure.message.contains("did not confirm"), "{failure}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // One typed refusal beside an untyped error does not prove anything.
+    assert!(matches!(
+        outcomes(failed(
+            1,
+            br#"{"data":{"markFileAsViewed":null},"errors":[{"type":"NOT_FOUND","message":"a"},{"message":"b"}]}"#
+        )),
+        Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        outcomes(failed(1, b"error connecting to api.github.com\n")),
+        Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        outcomes(success(b"{}")),
+        Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        outcomes(failed(4, b"")),
+        Err(GitHubError::AuthenticationRequired { .. })
+    ));
+}
+
+#[test]
+fn an_applied_payload_this_build_cannot_read_is_unknown_not_refused() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        br#"{"data":{"addPullRequestReview":{"pullRequestReview":{"id":42}}}}"#,
+    )]));
+    let service = GitHubService::new("gh", fake);
+    let outcome = service
+        .start_review(
+            &repository(),
+            "PR_1",
+            &"a".repeat(40),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    match outcome {
+        ReviewMutationOutcome::OutcomeUnknown { failure } => {
+            assert!(failure.started);
+            assert!(failure.message.contains("unreadable"), "{failure}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn submitting_picks_the_mutation_the_pending_state_needs() {
+    let review_payload = br#"{"data":{"submitPullRequestReview":{"pullRequestReview":{"id":"PRR_1","state":"APPROVED","url":"https://github.com/owner/repo/pull/7#pullrequestreview-1"}}}}"#;
+    let fresh_payload = br#"{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_2","state":"COMMENTED","url":"https://github.com/owner/repo/pull/7#pullrequestreview-2"}}}}"#;
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(review_payload),
+        success(fresh_payload),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let submitted = service
+        .submit_review(
+            &repository(),
+            &SubmitReviewRequest {
+                pull_request_id: "PR_1".into(),
+                commit_oid: "a".repeat(40),
+                review_id: Some("PRR_1".into()),
+                event: ReviewEvent::Approve,
+                body: "LGTM".into(),
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let ReviewMutationOutcome::Applied(review) = submitted else {
+        panic!("expected an applied review");
+    };
+    assert_eq!(review.state.0, "APPROVED");
+    let commented = service
+        .submit_review(
+            &repository(),
+            &SubmitReviewRequest {
+                pull_request_id: "PR_1".into(),
+                commit_oid: "a".repeat(40),
+                review_id: None,
+                event: ReviewEvent::Comment,
+                body: "  ".into(),
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(matches!(commented, ReviewMutationOutcome::Applied(_)));
+    let commands = fake.commands.lock().unwrap();
+    let first = argument_strings(&commands[0]);
+    assert!(first.iter().any(|a| a.contains("submitPullRequestReview")));
+    assert!(first.contains(&"event=APPROVE".to_owned()));
+    assert!(first.contains(&"body=LGTM".to_owned()));
+    assert!(first.contains(&"review=PRR_1".to_owned()));
+    let second = argument_strings(&commands[1]);
+    assert!(second.iter().any(|a| a.contains("addPullRequestReview(")));
+    assert!(second.contains(&"pullRequest=PR_1".to_owned()));
+    assert!(second.contains(&format!("commit={}", "a".repeat(40))));
+    assert!(
+        second
+            .iter()
+            .any(|argument| argument.contains("commitOID:$commit"))
+    );
+    assert!(!second.iter().any(|a| a.starts_with("body=")));
+}
+
+#[test]
+fn viewed_and_resolved_toggles_name_the_matching_mutation() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"markFileAsViewed":{"clientMutationId":null}}}"#),
+        success(br#"{"data":{"unmarkFileAsViewed":{"clientMutationId":null}}}"#),
+        success(
+            br#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}"#,
+        ),
+        success(
+            br#"{"data":{"unresolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":false}}}}"#,
+        ),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let token = CancellationToken::new();
+    for viewed in [true, false] {
+        assert!(matches!(
+            service
+                .set_file_viewed(&repository(), "PR_1", "src/lib.rs", viewed, &token)
+                .unwrap(),
+            ReviewMutationOutcome::Applied(())
+        ));
+    }
+    for resolved in [true, false] {
+        assert!(matches!(
+            service
+                .set_thread_resolved(&repository(), "PRRT_1", resolved, &token)
+                .unwrap(),
+            ReviewMutationOutcome::Applied(())
+        ));
+    }
+    let commands = fake.commands.lock().unwrap();
+    let mutation = |index: usize| {
+        argument_strings(&commands[index])
+            .into_iter()
+            .find(|a| a.starts_with("query="))
+            .unwrap()
+    };
+    assert!(mutation(0).contains("markFileAsViewed"));
+    assert!(mutation(1).contains("unmarkFileAsViewed"));
+    assert!(mutation(2).contains("resolveReviewThread"));
+    assert!(mutation(3).contains("unresolveReviewThread"));
+    assert!(argument_strings(&commands[0]).contains(&"path=src/lib.rs".to_owned()));
+}

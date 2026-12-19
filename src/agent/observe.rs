@@ -378,7 +378,7 @@ impl Observer {
                 .flatten();
             if !entry.unchanged(inputs.as_ref(), process.pid) {
                 entry.census = match provider {
-                    Provider::Claude => claude::census(recipe).map(Inventory::Claude),
+                    Provider::Claude => claude::census(recipe, &key.home).map(Inventory::Claude),
                     Provider::Codex => codex::census(&key).map(Inventory::Codex),
                     Provider::Omp | Provider::Antigravity | Provider::Muse => unreachable!(),
                 }

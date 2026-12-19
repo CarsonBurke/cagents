@@ -36,7 +36,7 @@ person.
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
-| An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--cef`; its header lists its commands |
+| An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume conversation in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
@@ -87,8 +87,8 @@ saved conversation:
 
 ```sh
 scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
-    "$CAGENTS_EVIDENCE_TASK/fixture/project" --tool-bytes 4194304
-scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project"
+    "$CAGENTS_EVIDENCE_TASK/fixture/home/project" --tool-bytes 4194304
+scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project"
 ```
 
 Choose **Resume conversation** from the new-tab menu and open **History paging
@@ -111,7 +111,7 @@ in that project:
 
 ```sh
 scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
-    "$CAGENTS_EVIDENCE_TASK/fixture/project" --turns 129 --final-bytes 7900000 \
+    "$CAGENTS_EVIDENCE_TASK/fixture/home/project" --turns 129 --final-bytes 7900000 \
     --bare-fences --tag bare --title "Bare fenced report"
 ```
 
@@ -181,6 +181,9 @@ a commit the project has not fetched, so the #47 row also marks commits not
 pulled here, and keeps its worktree. Commit IDs differ
 between sessions, since the fixture project's first commit does, so the
 pushed range in the retry-budget output differs between Before and After.
+Add `--merged N` (up to 60) for a long list: the turn also merges N more pull
+requests, #100 onwards, which the forge lists as merged, so the Work section
+folds them.
 `host::work::transcript::tests` checks that the daemon reads from these frames
 the pull requests, branches and edited directories the table names, with
 their relations.
@@ -227,11 +230,11 @@ evidence env python3 "$tool/tests/fixtures/conversation-work.py" >/dev/null
 # From here GitHub answers 3 s late, so nothing about the project's pull
 # requests is known before the inspector opens; the replay asks GitHub nothing.
 evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge-delay"'
-evidence cli project open '{fixture}/project' >/dev/null
-channel=$(evidence cli --json channel spawn --repository '{fixture}/project' --title 'Locale cache work' |
+evidence cli project open '{fixture}/home/project' >/dev/null
+channel=$(evidence cli --json channel spawn --repository '{fixture}/home/project' --title 'Locale cache work' |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
 evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository '{fixture}/project' --channel "$channel" \
+    --repository '{fixture}/home/project' --channel "$channel" \
     --prompt 'Key the response cache by locale, finish the retry budget and land the legacy flag cleanup.' >/dev/null
 # The turn has replayed once its answer is in the transcript.
 evidence env sh -c 'for _ in $(seq 60); do grep -qs work-answer "$HOME"/.claude/projects/*/*.jsonl && exit 0; sleep 1; done; exit 1'
@@ -304,39 +307,59 @@ In progress, In review and Stale.
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
 scripts/native-evidence build after .
 tests/fixtures/website-scene.sh prepare
-scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence start after --width 3000 --height 1900 --acp --codex tool-rows
 scripts/native-evidence nested niri msg output winit scale 2
 tests/fixtures/website-scene.sh live
 ```
 
-Each image is a crop of the 3200×2000 window, given below as
-width×height+left+top in its pixels:
+The hero, the whole window as someone working with several agents sees it,
+is a task of its own with no seed but the calm device load. Run
+`tests/fixtures/website-scene.sh hero-prepare` once with no session, then
+`hero` in place of `live`. It opens five projects with their owners' avatars
+and starts nine agents across Claude Code, Codex, Antigravity and Muse: in
+acme-api's **Fix the token refresh race**, Claude Code has fixed the race and
+opened #148 while Codex is still running the suite; Work's Claude Code stays
+busy in the feat-webhook-retries worktree, whose #143 is approved; Side
+project's waits for its plan's approval; the rest have finished, unread. The
+busy turns hold for 50 minutes, through Codex's `running` script in
+[`codex-tool-rows.py`](../tests/fixtures/codex-tool-rows.py) and Claude Code's
+`fixture-turn-seconds`. Relaunch once, so the linked accounts and every
+allowance show, then open the channel, turn on **Show checkouts**, and expand
+Codex's running `cargo test --workspace` row, its tool group, and Claude
+Code's **Ran 3 commands**. The row expansions don't survive a relaunch, so
+expand them again after each theme change.
 
-| Image | What the window shows | Crop |
-| --- | --- | --- |
-| `workspace` | The channel, both chats side by side | 3196x1860+2+88 |
-| `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
-| `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
-| `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
-| `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
-| `review` | feat-webhook-retries' working-tree diff of `src/api.rs` filling the workspace, with source control beside it | 3092x1858+104+90 |
-| `editor` | The same file open in the editor, with source control beside it | 3092x1858+104+90 |
-| `worktrees` | The Work board filling the window | 2668x1404+528+88 |
-| `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
-| `compare-claude-terminal` | The same chat switched to its terminal, cropped like the chat so the frame keeps its height | 1330x1856+522+90 |
-| `compare-claude-chat-mobile` | The chat, scrolled to its prompt, with the sidebar collapsed to its rail and the window narrowed by `scripts/native-evidence nested niri msg action set-column-width 534` | 840x1850+100+90 |
-| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x1850+100+90 |
-| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' chat: acme-api's checkouts, from the pane's left edge | 1330x1320+1852+90 |
-| `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
-| `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
-| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>E</kbd>) | 1248x460+1852+1480 |
-| `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
-| `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
-| `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
+```sh
+export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website-hero
+scripts/native-evidence build after .
+tests/fixtures/website-scene.sh hero-prepare
+scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence nested niri msg output winit scale 2
+tests/fixtures/website-scene.sh hero
+```
 
-Take both themes of a scene in the same session, one shot straight after the
-other, and move the pointer off every control first, so neither frame has a
-hover the other lacks. Park it with `evidence drive hover 1,1`. A pointer left
+The hero uses the whole 3200×2000 window. For the other product previews,
+capture the dark app at 3000×1900 at scale 2. Both site themes use the same
+capture. Keep a full WebP for expansion and export each inline preview as
+AVIF and WebP. Check the full window for private information, including
+terminal prompts and paths outside the inline crop.
+
+[The screen manifest](../website/screens.json) lists the full image for
+each crop, the alternate mobile preview where needed and the pixel origin
+for panning to the relevant pane on phones. For each crop, use the current
+WebP dimensions and update the origin if the pane moves.
+
+| Preview | Native scene |
+| --- | --- |
+| Accounts | Open Accounts beside the conversation after seeding [usage history](../tests/fixtures/account-history.py). Open the account picker in a new chat for the detail. |
+| Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
+| Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
+| Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
+| CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. Hide the inspectors, which name the build host too. |
+| Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
+| Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
+
+Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
 the fixture's `config/cagents-development/settings.toml`, and run
@@ -354,10 +377,9 @@ beside them. A few things only settle after a step of their own:
   Codex. One terminal at a time keeps Claude Code on the left. A terminal
   started from the CLI is a pane of no channel, so the agents are typed into
   shells the channel already holds.
-  Switch **App theme** in Settings between the frames: a relaunch would end
-  the agents' turns.
-- Reset times count down, so press each account's refresh button just before
-  each accounts shot.
+- Reset times count down, so read each account again with
+  `scripts/native-evidence cli account info --account ID --refresh` just
+  before each accounts shot.
 - Take the Work board in a session of its own, running
   `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
   no card's age is counted in minutes, so it reads the same in both frames.
@@ -402,8 +424,8 @@ through the forge's `fixture-forge-graphql-reset` switch, as many agents
 sharing one GitHub account do, until the start of the hour after next, so a
 Before and an After session in the same hour show the same reset time.
 `rate-limit off` gives it back. The board reports it once it reads GitHub
-again: press its refresh button, run `cagents work --all --fresh`, or wait
-for its next reread. Projects read
+again: run `cagents work --all --fresh`, or wait for its next reread while
+the board is in view. Projects read
 before the limit keep their pull requests and say they may be out of date.
 
 ```sh
@@ -727,8 +749,8 @@ prs='[{"number": 12, "title": "Teach the sidebar about avatars", "state": "OPEN"
   "author": {"login": "fixture"}, "updatedAt": "2026-11-02T00:00:00Z",
   "url": "https://github.com/octo-org/fixture-app/pull/12"}]'
 evidence env sh -c 'printf "%s\n" "$1" >"$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge-prs.json"' sh "$prs"
-evidence env git -C '{fixture}/project' remote add origin https://github.com/octo-org/fixture-app
-evidence cli project open '{fixture}/project'
+evidence env git -C '{fixture}/home/project' remote add origin https://github.com/octo-org/fixture-app
+evidence cli project open '{fixture}/home/project'
 # The app reads GitHub in the background; give it time before the shot.
 sleep 12
 evidence shot sidebar-avatar
@@ -745,7 +767,7 @@ repository.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
-scripts/native-evidence cli project open '{fixture}/project'
+scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
 Open **Pull requests in project** from the Worktrees pane and select
@@ -845,7 +867,7 @@ no authority for, and the app panics. A steps file:
 
 ```sh
 evidence env python3 -I "$tool/tests/fixtures/offline-review-cache.py" >/dev/null
-evidence cli project open '{fixture}/project' >/dev/null
+evidence cli project open '{fixture}/home/project' >/dev/null
 evidence drive wait 'Worktrees' --timeout 60 >/dev/null
 evidence drive key ctrl+shift+e >/dev/null
 evidence drive wait 'Pull requests in project' --timeout 60 >/dev/null
@@ -918,8 +940,9 @@ without the `development` feature, and contacts no provider.
 ## An interrupted chat cache read
 
 Start a native-evidence session with the offline Claude fixture. Open a chat
-and its **Files changed** panel, then arm either refusal before choosing
-**Refresh files**, **More files**, or a file's edit history:
+and its **Files changed** panel, then arm either refusal before the panel next
+reads: choosing **More files** or a file's edit history, or a new edit the
+panel follows by itself:
 
 ```sh
 # Refuse a read as though the requesting view was hidden.
@@ -931,9 +954,12 @@ scripts/native-evidence env touch '{fixture}/refuse-chat-cache-read-attachment-c
 
 The development daemon consumes the marker on the next visible, attached
 Files changed read; text copies, which also run in the background for long
-messages, leave it alone. Capture the notice with the chat still visible. Choose **Reload files**, **Reload more files**, or **Reload edits**
-to retry. The fixture leaves the cached data, visibility, and attachment in
-place.
+messages, leave it alone. The panel sends a refused read again at once, so a
+single marker shows no notice: the refusal is recovered from before it is
+drawn. Arm both markers to see the notice the second refusal leaves, with
+**Try again**; the panel also reads again by itself with the next edit or
+when the chat is next shown. The fixture leaves the cached data, visibility,
+and attachment in place.
 
 To give the offline chat a file to review, configure a successful `Edit` in
 the synthetic provider's `fixture-tools.jsonl` and send a prompt before opening
@@ -991,7 +1017,7 @@ evidence env touch '{fixture}/home/.config/fixture-omp-release-extension'
 
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
-    --repository '{fixture}/project' --prompt 'Run the offline check.'
+    --repository '{fixture}/home/project' --prompt 'Run the offline check.'
 ```
 
 To replay a late roster reply, run `evidence env touch
@@ -1009,10 +1035,10 @@ the separate option below.
 | PEER | Script | Each prompt |
 | --- | --- | --- |
 | `tool-rows` | `codex-tool-rows.py` | plays one turn of MCP, dynamic and function tools, collaboration calls, a hook prompt, image generation, a compaction, a renamed and edited file, and a diff, started then completed |
-| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
+| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. The Permission reviewer's prompt gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps the reviewer deciding for 25 seconds first |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and
@@ -1067,7 +1093,11 @@ With `home/.codex/fixture-multi-agent-v2` present, each prompt to the
 `tool-rows` peer plays a turn of Codex's second multi-agent version instead, as
 Codex 0.172 sends one. It starts two subagents, Arendt and Hume, and announces
 each only with a `subAgentActivity` item: no `thread/started` and no
-collaboration call names either. It waits for both to report, then answers.
+collaboration call names either. It waits for both to report, then sends
+Arendt a follow-up, whose text Codex keeps encrypted and so never shows, and
+Arendt reports again in a second turn before the conversation answers. Each
+child's turn history lists all of its turns, newest first, so a reopened chat
+reads every report's answer back.
 The thread listing names each child, with its agent path, once its turn has
 started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
@@ -1102,6 +1132,32 @@ accepted whose turn has not begun, and what is sent meanwhile. The peer accepts
 a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
+Without it, a sent prompt and its attachments never show, so create it before
+capturing anything sent from the composer.
+`home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
+one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
+app-server items such as `commandExecution` and `fileChange`, and give the
+reply. An optional `"threadId"` UUID keeps the conversation's ID across
+captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
+publishes its context counts. Without the file the thread is named `Offline
+tool rows`; the sidebar's row is the `Open channel NAME` target that
+`evidence drive click` takes, not screen text. For example, to capture a sent
+prompt with a file attached:
+
+```sh
+evidence env sh -c 'c=$CODEX_HOME; touch "$c/fixture-user-items"
+printf %s "{\"name\": \"Read the budget\", \"items\": [], \"answer\": \"One sheet.\"}" >"$c/fixture-turn.json"'
+evidence cli project open '{fixture}/home/project' >/dev/null
+evidence cli --json agent spawn --provider codex --surface chat \
+    --repository '{fixture}/home/project' --prompt 'Fixture: read the budget.' >/dev/null
+evidence drive click 'Open channel Read the budget' >/dev/null
+evidence drive wait 'One sheet.' --timeout 20 >/dev/null
+evidence drive click 'Attach files and more actions' >/dev/null
+evidence drive click 'Attach files or images…' >/dev/null
+```
+
+With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
+file chooser; then click `Message`, type and press `Return` to send.
 Create `home/.codex/fixture-turn-audit.json` containing `[]` to record the last
 16 accepted turn IDs and the actual requested model/effort fields, including
 only fields present in the request. This private audit excludes prompt input and
@@ -1143,8 +1199,14 @@ conversation shows only what follows it. In the home that played the thread,
 the peer also keeps its last finished turn beside the rollout, as
 `turn-THREAD.json`, and the peer that next resumes the thread there replays it,
 as Codex replays a rollout: after the daemon is killed and its Codex servers
-with it, a reconnected conversation shows what it had said. A turn still under
-way then is not kept. Give each home its own
+with it, a reconnected conversation shows what it had said. It replays only that
+last turn unless `fixture-thread-history` is also in the home; then it keeps the
+thread's every finished turn and serves them all, newest first, as Codex pages
+a resumed thread, so a restarted conversation reads back from its first prompt. A turn still under
+way then is not kept. Each finished turn is also appended to the rollout as Codex
+records it, with an `apply_patch` call and a `FileChange` item for each edit,
+so what reads the rollout alone, such as a finished automation run's history,
+shows the turn and its edits. Give each home its own
 `fixture-rate-limits.json`, with `{"ordinaryUsageAllowed": false}` on the
 account that should send its conversations elsewhere, and choose automatic
 routing with `cli account default codex automatic`.
@@ -1424,7 +1486,7 @@ Save its JSON output and pass that unchanged to `close PREPARED.json`.
 
 Start the ordinary empty native session first; `native-evidence cli` requires a
 live session. For an initial legacy fixture, create a new channel with
-`native-evidence cli channel spawn --repository "$task/fixture/project" --title 'Codex Fresh fixture'`,
+`native-evidence cli channel spawn --repository "$task/fixture/home/project" --title 'Codex Fresh fixture'`,
 where `task` is the absolute task directory on the execution host.
 Use its channel ID for `scope` and new pane/native UUIDs in the target. Start
 only your own isolated Codex listener at
@@ -1504,11 +1566,11 @@ From the build host's User shell, in a fresh task with `TASK` its directory:
 helper=tests/fixtures/cleared-terminal-recovery.py
 scripts/native-evidence --task "$TASK" start before
 python3 -I "$helper" history "$TASK/fixture"
-scripts/native-evidence --task "$TASK" cli project open "$TASK/fixture/project"
+scripts/native-evidence --task "$TASK" cli project open "$TASK/fixture/home/project"
 scripts/native-evidence --task "$TASK" drive click main --settle 2
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-1111-4111-8111-000000003390   # prints the terminal ID
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390
 scripts/native-evidence --task "$TASK" cli terminal write FIRST_TERMINAL_ID $'/clear\r'
 python3 -I "$helper" inspect "$TASK/fixture"   # hint_version 2 for the first, 1 for the second
@@ -1533,7 +1595,7 @@ an option recovery doesn't know beside the conversation it resumes, and
 `/clear` it too:
 
 ```sh
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390 --fixture-unrecognized-option
 scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/clear\r'
 ```
@@ -1556,7 +1618,7 @@ build host and `SIDE` the session's side, `before` or `after`:
 
 ```sh
 scripts/native-evidence --task "$TASK" drive click main --settle 3   # the saved pane
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390
 pkill -KILL -f "^$TASK/target-$SIDE/dev-runtime/cagentsd"
 scripts/native-evidence --task "$TASK" cli terminal list   # a new daemon lists the spawned terminal
@@ -1941,7 +2003,7 @@ Write the scene as steps, not as instructions in a PR comment, so the next
 agent can rerun it:
 
 ```sh
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence env sh -c 'printf "%s\n" "# Findings" "The cache key ignores the locale." \
     >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-reply.md"'
 evidence drive click 'Open repository'
@@ -1967,7 +2029,9 @@ its older `models` and `modes` lists. Run as `muse...` or with
 `FAKE_ACP_SHAPE=muse`, it copies Muse 1.4.24 instead: its four modes, a
 `-contributor` model beside each ordinary one, a reasoning option only on
 `muse-spark-1.2` (offering only `xhigh`), a two-word session name sent as
-soon as a session opens, and usage with no context size. It ignores its
+soon as a session opens, and usage with no context size. Either shape lists
+`/compact` and `/review` as its commands and `/commits`, `/solve-task` and
+`/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,
 except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
 with it keeps its conversations apart from the ones it lists otherwise, so
@@ -2022,6 +2086,7 @@ The first of these words a prompt contains chooses what it does:
 | `hold` | runs a long step and thinks until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
 | `foreground` | runs `cargo test` in the foreground and waits for it, `FAKE_ACP_FOREGROUND_SECONDS` (default 8) or until `release-foreground` exists; a message sent meanwhile is read only after the command returns. Stop fails the command |
+| `status` | starts a subagent, which stays at work without reporting, then streams a long Markdown status reply under one message ID; the subagent's usage arrives mid-reply, inside a code span. A message sent meanwhile joins the transcript after the whole reply, before its answer. `FAKE_ACP_STATUS_CHUNK_SECONDS` (or `acp/agy/status-chunk-seconds`) paces each 12 characters (default 0.08); `FAKE_ACP_STATUS_HOLD_SECONDS` (or `acp/agy/status-hold-seconds`) holds the reply there until a message arrives |
 | `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request. Add `recorded` to give the two roles no matching command in their prompts, with Release Checker identifiable by its saved invocation result. Add `idle approval` or `idle question` for a Release Checker request after the parent prompt has replied |
 | `fleet` | in the Antigravity shape, starts `FAKE_ACP_FLEET` Track Checker subagents (default 26), each with its own conversation on disk and nothing of it streamed, as a parent steered for hours does. All but the last three report back within seconds, one of them failing, while the parent holds the turn for `FAKE_ACP_FLEET_SECONDS` (default 600), answering steers. Stop ends it |
 | `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
@@ -2163,7 +2228,7 @@ evidence() {
 }
 evidence build after HEAD
 evidence start after --acp --width 1500 --height 900
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence env rm -f '{fixture}/acp/agy/release-broken-pipe'
 ```
 

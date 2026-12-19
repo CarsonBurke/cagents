@@ -228,7 +228,8 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let _wire = HostClientWire::start(&host, &proof);
     let initial = chat::fresh_session(
         Provider::Claude,
@@ -239,7 +240,7 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     .unwrap();
     let initial_id = initial.id;
     start(&host, initial).unwrap();
-    let handle = host.lock().unwrap().chats[&initial_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&initial_id].handle();
     let wait = |stage: &str, observed: &Handle, condition: &mut dyn FnMut() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !condition() {
@@ -348,9 +349,9 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
                 let state = host.lock().unwrap();
                 let record = &state.chats[&requested.id];
                 (
-                    record.session.clone(),
-                    record.handle.clone(),
-                    record.execution_instance,
+                    record.session(),
+                    record.handle(),
+                    record.execution_instance(),
                 )
             };
             let owner = old.actor_identity().unwrap().record;
@@ -365,14 +366,14 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
             {
                 let mut state = host.lock().unwrap();
                 let record = state.chats.get_mut(&requested.id).unwrap();
-                assert!(record.handle.same_attachment(&old));
-                record.handle = replacement.clone();
+                assert!(record.handle().same_attachment(&old));
+                record.set_handle_for_test(replacement.clone());
             }
             resume.send(()).unwrap();
             let result = starting.join().unwrap();
             assert!(
                 host.lock().unwrap().chats[&requested.id]
-                    .handle
+                    .handle()
                     .same_attachment(&replacement)
             );
             assert!(host.lock().unwrap().native_actor_startups.is_empty());
@@ -529,7 +530,7 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     // The adapter does not broadcast daemon change notifications. Wait for
     // normal history loading, then exercise the real Client visibility/read
     // path rather than asserting a potentially still-loading initial body.
-    let resumed_handle = host.lock().unwrap().chats[&requested.id].handle.clone();
+    let resumed_handle = host.lock().unwrap().chats[&requested.id].handle();
     wait("resumed HOST history", &resumed_handle, &mut || {
         resumed_handle
             .snapshot(None)
@@ -876,7 +877,8 @@ fn installed_startup_with_uncommitted_attention_adopts_before_cleanup_retry() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let mut requested = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -976,7 +978,7 @@ fn installed_startup_with_uncommitted_attention_adopts_before_cleanup_retry() {
         panic!("retry did not attach");
     };
     assert_eq!(session.id, requested.id);
-    let handle = host.lock().unwrap().chats[&requested.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&requested.id].handle();
     assert_eq!(handle.actor_identity().unwrap(), before.identity);
     assert_eq!(handle.provider_process(), before.state.provider_process);
     assert_eq!(

@@ -1,0 +1,1223 @@
+use super::*;
+use cagents::work::{
+    Activity, ActivitySource, Checks, Comparison, Dirty, Head, LinearTicket, PullRequest, Session,
+    TicketSource, Worktree,
+};
+
+const NOW: u64 = 1_800_000_000_000;
+
+fn item() -> Item {
+    Item {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        key: ItemKey::Branch("fix/main-12-login".into()),
+        branch: Some("fix/main-12-login".into()),
+        worktree: Some(Worktree {
+            path: "/repo/.worktrees/login".into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        }),
+        head: None,
+        comparison: Some(Comparison {
+            base: "origin/main".into(),
+            ahead: 3,
+            behind: 1,
+        }),
+        dirty: Some(Dirty {
+            paths: 4,
+            conflicted: 1,
+            newest_modified_at_unix_ms: Some(NOW - 60_000),
+        }),
+        pull_request: Some(PullRequest {
+            number: 42,
+            title: "Fix login".into(),
+            url: "https://github.com/me/repo/pull/42".into(),
+            state: PullRequestState::Open,
+            draft: false,
+            head_oid: "a".into(),
+            contains_local_head: true,
+            checks: Some(Checks {
+                passed: 3,
+                failed: 1,
+                pending: 0,
+                ..Default::default()
+            }),
+            review: Some(Review::Approved),
+            updated_at: "2026-10-01T00:00:00Z".into(),
+            read: None,
+        }),
+        linear: Some(LinearTicket {
+            identifier: Some("MAIN-12".into()),
+            title: None,
+            url: None,
+            source: TicketSource::BranchName,
+        }),
+        sessions: vec![Session {
+            id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            provider: Some(cagents::agent::Provider::Claude),
+            title: None,
+            state: cagents::agent::ActivityState::Working,
+        }],
+        last_activity: Some(Activity {
+            at_unix_ms: NOW - 60_000,
+            source: ActivitySource::Files,
+        }),
+        error: None,
+        column: Column::Active,
+        derived: Column::Active,
+        pinned: true,
+        head_comparison: None,
+    }
+}
+
+fn project(name: &str) -> cagents::work::Project {
+    cagents::work::Project {
+        repository: format!("/{name}/.git").into(),
+        name: name.into(),
+        root: Some(format!("/{name}").into()),
+        base: Some("origin/main".into()),
+        scanned_at_unix_ms: Some(NOW),
+        scan_error: None,
+        forge: Forge::NotGitHub,
+    }
+}
+
+fn board(projects: Vec<cagents::work::Project>, items: Vec<Item>) -> Board {
+    Board {
+        generated_at_unix_ms: NOW,
+        stale_after_days: 7,
+        projects,
+        items,
+        linear_unavailable: None,
+    }
+}
+
+fn card(branch: &str, column: Column) -> Item {
+    let mut item = item();
+    item.key = ItemKey::Branch(branch.into());
+    item.branch = Some(branch.into());
+    item.column = column;
+    item.pinned = false;
+    item.linear = None;
+    item.worktree = None;
+    item
+}
+
+fn listing(limit: usize, placed: bool) -> Listing<'static> {
+    Listing {
+        column: None,
+        limit,
+        program: "cagents",
+        project: None,
+        all: false,
+        placed,
+        current: None,
+    }
+}
+
+#[test]
+fn card_json_states_each_fact_once() {
+    let mut card = item();
+    card.head = Some(Head {
+        oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        committed_at_unix_ms: Some(NOW),
+    });
+    assert_eq!(
+        card_json(&card, Some("origin/main"), Detail::Sparse),
+        json!({
+            "card": "fix/main-12-login",
+            "project": "repo",
+            "column": "active",
+            "pinned": true,
+            "worktree": "/repo/.worktrees/login",
+            "head": "0123456789ab",
+            "ahead": 3,
+            "behind": 1,
+            "changed_paths": 4,
+            "conflicted_paths": 1,
+            "pull_request": {
+                "number": 42,
+                "title": "Fix login",
+                "checks": "failing",
+                "review": "approved",
+            },
+            "ticket": {"identifier": "MAIN-12"},
+            "sessions": [{"id": "00000000-0000-4000-8000-000000000001", "state": "working"}],
+            "active_at": (NOW - 60_000) / 1000,
+        })
+    );
+    // Selected, it states each field, even the ones that repeat.
+    let complete = card_json(&card, Some("origin/main"), Detail::Complete);
+    assert_eq!(complete["branch"], "fix/main-12-login");
+    assert_eq!(complete["base"], "origin/main");
+    assert_eq!(complete["primary"], false);
+    assert_eq!(complete["pull_request"]["state"], "open");
+    // Open, what Git has not answered is not claimed either way.
+    assert_eq!(complete["pull_request"]["unpushed"], Value::Null);
+    assert_eq!(complete["pull_request"]["unpulled"], Value::Null);
+    let mut moved = card.clone();
+    moved.head_comparison = Some(cagents::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(true),
+    });
+    let moved = card_json(&moved, Some("origin/main"), Detail::Sparse);
+    assert_eq!(moved["pull_request"]["unpushed"], true);
+    assert_eq!(moved["pull_request"]["unpulled"], true);
+    assert_eq!(complete["error"], Value::Null);
+    // A card named by its worktree names its branch too, and a base
+    // other than the project's is given.
+    card.key = ItemKey::Worktree("/repo/.worktrees/login".into());
+    card.pull_request.as_mut().unwrap().contains_local_head = false;
+    card.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    let value = card_json(&card, Some("origin/trunk"), Detail::Sparse);
+    assert_eq!(value["card"], "/repo/.worktrees/login");
+    assert_eq!(value["branch"], "fix/main-12-login");
+    assert_eq!(value["base"], "origin/main");
+    assert_eq!(value["pull_request"]["state"], "merged");
+    assert_eq!(value["pull_request"]["unpushed"], true);
+}
+
+#[test]
+fn rows_name_every_fact_a_card_carries() {
+    assert_eq!(
+        row(&item(), Some(Path::new("/repo")), NOW),
+        [
+            "fix/main-12-login (pinned)".to_owned(),
+            "repo".into(),
+            "1 min ago".into(),
+            "+3 -1".into(),
+            "4 (1 conflicted)".into(),
+            "#42 open, checks fail, approved".into(),
+            "MAIN-12".into(),
+            "1 working".into(),
+            ".worktrees/login".into(),
+        ]
+    );
+    // Across projects, a worktree keeps its whole path.
+    assert_eq!(row(&item(), None, NOW)[8], "/repo/.worktrees/login");
+    // A detached worktree is named by that path, in its own cell.
+    let mut detached = item();
+    detached.key = ItemKey::Worktree("/repo/.worktrees/login".into());
+    detached.pinned = false;
+    let cells = row(&detached, Some(Path::new("/repo")), NOW);
+    assert_eq!([&cells[0], &cells[8]], ["(detached)", ".worktrees/login"]);
+}
+
+#[test]
+fn a_cards_sessions_are_counted_busiest_first() {
+    use cagents::agent::ActivityState::{Idle, Unknown, Waiting, Working};
+    let session = |state| Session {
+        id: cagents::model::TerminalId::new(),
+        provider: Some(cagents::agent::Provider::Claude),
+        title: None,
+        state,
+    };
+    assert_eq!(sessions(&[]), "-");
+    assert_eq!(
+        sessions(&[
+            session(Idle),
+            session(Working),
+            session(Idle),
+            session(Unknown),
+            session(Waiting),
+            session(Working),
+        ]),
+        "2 working, 1 waiting, 2 idle, 1 running"
+    );
+}
+
+/// #5706: a terminal with no observed agent has no state, so a card
+/// counts it as a shell rather than as a session running unseen.
+#[test]
+fn a_cards_shells_are_counted_apart_from_its_agents() {
+    use cagents::agent::ActivityState::{Unknown, Working};
+    let session = |provider, state| Session {
+        id: cagents::model::TerminalId::new(),
+        provider,
+        title: None,
+        state,
+    };
+    let shell = || session(None, Unknown);
+    let claude = Some(cagents::agent::Provider::Claude);
+    assert_eq!(sessions(&[shell()]), "1 shell");
+    assert_eq!(
+        sessions(&[
+            shell(),
+            session(claude, Working),
+            shell(),
+            session(claude, Unknown)
+        ]),
+        "1 working, 1 running, 2 shells"
+    );
+    let mut card = item();
+    card.sessions = vec![shell(), session(claude, Unknown)];
+    let [shell, agent] = [0, 1].map(|index| card.sessions[index].id);
+    assert_eq!(
+        card_json(&card, None, Detail::Sparse)["sessions"],
+        json!([{"id": shell}, {"id": agent, "state": "unknown"}])
+    );
+    assert_eq!(
+        card_json(&card, None, Detail::Complete)["sessions"],
+        json!([{"id": shell, "state": null}, {"id": agent, "state": "unknown"}])
+    );
+}
+
+#[test]
+fn boards_group_by_column_and_report_what_could_not_be_read() {
+    let mut stale = item();
+    stale.column = Column::Stale;
+    stale.key = ItemKey::Branch("old".into());
+    stale.branch = Some("old".into());
+    let mut repo = project("repo");
+    repo.forge = Forge::Unavailable {
+        reason: "gh is not\ninstalled".into(),
+    };
+    let mut board = board(vec![repo], vec![item(), stale]);
+    board.linear_unavailable = Some("Add a Linear key".into());
+    let human = board_human(&board, &listing(DEFAULT_LIMIT, false), NOW);
+    let active = human.find("ACTIVE (1)").unwrap();
+    let stale = human.find("STALE (1)").unwrap();
+    assert!(active < stale);
+    assert!(
+        human.ends_with(
+            "repo: GitHub is unavailable: gh is not installed\n\
+                 Linear tickets could not be looked up: Add a Linear key\n\
+                 (project repo at /repo)"
+        ),
+        "{human}"
+    );
+    let empty = Board {
+        items: Vec::new(),
+        projects: Vec::new(),
+        linear_unavailable: None,
+        ..board
+    };
+    assert_eq!(
+        board_human(&empty, &listing(DEFAULT_LIMIT, false), NOW),
+        "No cards"
+    );
+    let landed = Listing {
+        column: Some(Column::Landed),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(board_human(&empty, &landed, NOW), "No cards in Landed");
+    // An empty board of one project says which.
+    let scoped = Board {
+        projects: vec![project("repo")],
+        ..empty
+    };
+    assert_eq!(
+        board_human(&scoped, &listing(DEFAULT_LIMIT, true), NOW),
+        "No cards in project repo\nhint: `cagents work --all` lists every project"
+    );
+}
+
+#[test]
+fn one_projects_board_names_it_once_and_drops_columns_no_card_has() {
+    let single = board(vec![project("repo")], vec![card("a", Column::Active)]);
+    let human = board_human(&single, &listing(DEFAULT_LIMIT, true), NOW);
+    let header = human.lines().nth(1).unwrap();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        [
+            "CARD", "ACTIVITY", "BASE", "CHANGES", "PULL", "REQUEST", "SESSIONS"
+        ],
+        "{human}"
+    );
+    assert!(
+        human
+            .ends_with("\n(project repo at /repo)\nhint: `cagents work --all` lists every project"),
+        "{human}"
+    );
+
+    let mut other = card("b", Column::Stale);
+    other.project = "/other/.git".into();
+    other.project_name = "other".into();
+    let both = board(
+        vec![project("repo"), project("other")],
+        vec![card("a", Column::Active), other],
+    );
+    let mut both = both;
+    both.items[0].worktree = item().worktree;
+    let human = board_human(&both, &listing(DEFAULT_LIMIT, false), NOW);
+    // Every section keeps the same columns, so they read as one table.
+    let headers: Vec<&str> = human
+        .lines()
+        .filter(|line| line.starts_with("CARD"))
+        .collect();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0], headers[1]);
+    assert!(headers[0].contains("PROJECT"), "{human}");
+    // With no one root to be relative to, a worktree is shown in full.
+    assert!(human.contains(" /repo/.worktrees/login\n"), "{human}");
+    assert!(!human.contains("(project"), "{human}");
+    assert!(!human.contains("hint:"), "{human}");
+
+    // A listing of every project names the card's project to remove it.
+    both.items[1].column = Column::Landed;
+    let all = Listing {
+        all: true,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert!(
+        board_human(&both, &all, NOW).ends_with(
+            "hint: `cagents work rm CARD --project PROJECT --dry-run` \
+                 shows what removing a landed worktree loses"
+        ),
+        "{human}"
+    );
+}
+
+#[test]
+fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
+    let items = (0..12)
+        .map(|index| card(&format!("work-{index}"), Column::InProgress))
+        .chain([card("done", Column::Landed)])
+        .collect();
+    let board = board(vec![project("repo")], items);
+    let human = board_human(&board, &listing(DEFAULT_LIMIT, true), NOW);
+    assert!(human.contains("IN PROGRESS (10 of 12)\n"), "{human}");
+    assert!(human.contains("\nwork-9 "), "{human}");
+    assert!(!human.contains("work-10"), "{human}");
+    assert!(human.contains("LANDED (1)\n"), "{human}");
+    assert!(
+        human.ends_with(
+            "hint: `cagents work --column in-progress --limit 0` lists the rest; \
+                 `cagents work --all` lists every project; \
+                 `cagents work rm CARD --dry-run` shows what removing a landed worktree loses"
+        ),
+        "{human}"
+    );
+
+    let all = board_human(&board, &listing(0, false), NOW);
+    assert!(all.contains("IN PROGRESS (12)\n"), "{all}");
+    assert!(all.contains("work-11"), "{all}");
+
+    let cards = listing(2, false).select(&board.items);
+    assert_eq!(
+        cards
+            .visible
+            .into_iter()
+            .map(Item::label)
+            .collect::<Vec<_>>(),
+        ["work-0", "work-1", "done"]
+    );
+    assert_eq!(cards.omitted, [(Column::InProgress, 10)].into());
+    let all_cards = listing(0, false).select(&board.items);
+    assert_eq!(all_cards.visible.len(), board.items.len());
+    assert!(all_cards.omitted.is_empty());
+}
+
+/// The card of the worktree this shell is in is listed however old, so
+/// an agent always finds its own branch.
+#[test]
+fn a_listing_keeps_the_card_of_the_current_worktree() {
+    let mut items: Vec<Item> = (0..12)
+        .map(|index| {
+            let mut card = card(&format!("work-{index}"), Column::InProgress);
+            card.worktree = Some(Worktree {
+                path: format!("/repo/.worktrees/{index}").into(),
+                primary: false,
+                locked: false,
+                created_at_unix_ms: None,
+            });
+            card
+        })
+        .collect();
+    let mut primary = card("main", Column::InProgress);
+    primary.worktree = Some(Worktree {
+        path: "/repo".into(),
+        primary: true,
+        locked: false,
+        created_at_unix_ms: None,
+    });
+    items.insert(3, primary);
+    let board = board(vec![project("repo")], items);
+    // The innermost worktree holding the directory is the current one,
+    // not the primary checkout the linked worktrees sit inside.
+    let current = current_worktree(&board.items, Path::new("/repo/.worktrees/11/src"));
+    assert_eq!(current.as_deref(), Some(Path::new("/repo/.worktrees/11")));
+    let inside = Listing {
+        current: current.as_deref(),
+        ..listing(DEFAULT_LIMIT, true)
+    };
+    let human = board_human(&board, &inside, NOW);
+    assert!(human.contains("IN PROGRESS (11 of 13)\n"), "{human}");
+    assert!(human.contains("\nwork-11 "), "{human}");
+    assert!(!human.contains("work-10 "), "{human}");
+    let limited = Listing { limit: 3, ..inside }.select(&board.items);
+    assert_eq!(
+        limited
+            .visible
+            .into_iter()
+            .map(Item::label)
+            .collect::<Vec<_>>(),
+        ["work-0", "work-1", "work-2", "work-11"]
+    );
+}
+
+#[test]
+fn work_listing_formats_agree_on_interleaved_cards_and_omissions() {
+    let mut skipped = card("active-older", Column::Active);
+    skipped.error = Some("git index unreadable".into());
+    let current_path = Path::new("/repo/.worktrees/current");
+    let mut current = card("review-current", Column::InReview);
+    current.worktree = Some(Worktree {
+        path: current_path.into(),
+        primary: false,
+        locked: false,
+        created_at_unix_ms: None,
+    });
+    let board = board(
+        vec![project("repo")],
+        vec![
+            card("review-new", Column::InReview),
+            card("active-new", Column::Active),
+            skipped,
+            card("review-older", Column::InReview),
+            current,
+        ],
+    );
+    let listing = Listing {
+        current: Some(current_path),
+        ..listing(1, false)
+    };
+    let cards = listing.select(&board.items);
+    let json = board_json(&board, &Scope::All, &cards, &["card".into()]);
+    assert_eq!(
+        json,
+        json!({
+            "cards": [
+                {"card": "review-new"},
+                {"card": "active-new"},
+                {"card": "review-current"},
+            ],
+            "omitted": {"active": 1, "in_review": 1},
+        }),
+    );
+
+    let human = board_human(&board, &listing, NOW);
+    let visible: Vec<_> = human
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(first, _)| first))
+        .filter(|first| matches!(*first, "active-new" | "review-new" | "review-current"))
+        .collect();
+    assert_eq!(visible, ["active-new", "review-new", "review-current"]);
+    assert!(human.contains("ACTIVE (1 of 2)\n"), "{human}");
+    assert!(human.contains("IN REVIEW (2 of 3)\n"), "{human}");
+    assert!(!human.contains("\nreview-older "), "{human}");
+    assert!(!human.contains("\nactive-older "), "{human}");
+    assert!(
+        human.contains("active-older: its changes could not be read: git index unreadable"),
+        "{human}"
+    );
+    assert!(
+        human.contains("cagents work --column COLUMN --limit 0"),
+        "{human}"
+    );
+}
+
+/// The listing's own options carry into its hints: the device, the
+/// project and the column.
+#[test]
+fn hints_extend_the_command_that_listed_the_board() {
+    let items = (0..12)
+        .map(|index| card(&format!("work-{index}"), Column::InProgress))
+        .chain([card("done", Column::Landed)])
+        .collect();
+    let board = board(vec![project("repo")], items);
+    let named = Listing {
+        program: "cagents --device fw16",
+        project: Some("'my repo'"),
+        column: Some(Column::InProgress),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let mut filtered = board.clone();
+    filtered
+        .items
+        .retain(|item| item.column == Column::InProgress);
+    assert!(board_human(&filtered, &named, NOW).ends_with(
+        "hint: `cagents --device fw16 work --project 'my repo' --column in-progress --limit 0` \
+                 lists the rest"
+    ));
+    let named = Listing {
+        column: None,
+        ..named
+    };
+    assert!(board_human(&board, &named, NOW).ends_with(
+        "`cagents --device fw16 work rm CARD --project 'my repo' --dry-run` \
+                 shows what removing a landed worktree loses"
+    ));
+}
+
+/// The current directory is placed as the daemon places a session's: a
+/// checkout or linked worktree belongs to its open repository; an open
+/// folder, or no open project, widens to every project.
+#[test]
+fn the_current_directory_selects_the_open_git_project_containing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let repository = root.join("app/.git");
+    std::fs::create_dir_all(repository.join("worktrees/linked")).unwrap();
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    let linked = root.join("linked");
+    std::fs::create_dir_all(linked.join("src")).unwrap();
+    std::fs::write(
+        linked.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repository.join("worktrees/linked").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(repository.join("worktrees/linked/commondir"), "../..\n").unwrap();
+    let folder = root.join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let open = |repository: &Path, kind| cagents::workspace_model::ModelProject {
+        repository: repository.to_owned(),
+        name: "fixture".into(),
+        kind,
+        ordinal: 0,
+    };
+    let projects = [
+        open(&repository, cagents::model::ProjectKind::Git),
+        open(&folder, cagents::model::ProjectKind::Folder),
+    ];
+    assert_eq!(
+        containing(&root.join("app/src"), &projects),
+        Some(repository.clone())
+    );
+    assert_eq!(containing(&linked.join("src"), &projects), Some(repository));
+    assert_eq!(containing(&folder, &projects), None);
+    assert_eq!(containing(&root, &projects), None);
+}
+
+#[test]
+fn work_alone_lists_and_takes_the_list_options() {
+    let parse = |arguments: &[&str]| {
+        Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
+            .and_then(Cli::validated)
+    };
+    let Ok(Cli {
+        command: TopCommand::Work {
+            command: None,
+            list,
+        },
+        ..
+    }) = parse(&["work", "--column", "in-review", "--limit", "3"])
+    else {
+        panic!("`cagents work` alone should list");
+    };
+    assert_eq!(list.column, Some(Column::InReview));
+    assert_eq!(list.limit, Some(3));
+    assert!(matches!(
+        parse(&["work", "ls", "--all"]),
+        Ok(Cli {
+            command: TopCommand::Work {
+                command: Some(WorkCommand::List(WorkListArgs { all: true, .. })),
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(parse(&["work", "--all", "rm", "x"]).is_err());
+    // Global options still combine with a subcommand.
+    assert!(matches!(
+        parse(&["work", "--json", "rm", "x", "--dry-run"]),
+        Ok(Cli {
+            global: GlobalOptions { json: true, .. },
+            command: TopCommand::Work {
+                command: Some(WorkCommand::Rm(_)),
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(parse(&["work", "--all", "--project", "x"]).is_err());
+}
+
+/// A detached card is named by the path a listing shows, which a
+/// quoted `~` must not break.
+#[test]
+fn a_card_named_by_a_home_relative_path_is_sent_whole() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(home.join("linked")).unwrap();
+    std::fs::write(home.join("linked/.git"), "gitdir: elsewhere\n").unwrap();
+    assert_eq!(
+        item_in("~/linked".into(), Some(&home), true),
+        home.join("linked").to_string_lossy()
+    );
+    // A branch, or a path only the daemon can place, is sent as given.
+    assert_eq!(item_in("fix/login".into(), Some(&home), true), "fix/login");
+    assert_eq!(item_in("~/absent".into(), Some(&home), true), "~/absent");
+    std::fs::create_dir_all(home.join("placeholder/.git")).unwrap();
+    assert_eq!(
+        item_in("~/placeholder".into(), Some(&home), true),
+        "~/placeholder"
+    );
+    assert_eq!(
+        item_in(".worktrees/linked".into(), Some(&home), true),
+        ".worktrees/linked"
+    );
+}
+
+#[test]
+fn remote_card_paths_are_expanded_without_opening_local_checkouts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let checkout = fixture.path().join("checkout");
+    let alias = fixture.path().join("alias");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+    std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+
+    let target = alias.to_str().unwrap();
+    assert_eq!(item_in(target.into(), None, false), target);
+    assert_eq!(
+        item_in("~/alias".into(), Some(fixture.path()), false),
+        target
+    );
+    assert_eq!(
+        item_in("~//alias".into(), Some(fixture.path()), false),
+        target
+    );
+    assert_eq!(
+        item_in(target.into(), None, true),
+        checkout.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(item_in("fix/login".into(), None, false), "fix/login");
+}
+
+#[test]
+fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
+    let mut invalid = card(r"legacy-\xFF", Column::InProgress);
+    invalid.key = ItemKey::Branch(":6c65676163792dff".into());
+    let literal = card("legacy-\u{fffd}", Column::InProgress);
+    let raw = card_json(&invalid, None, Detail::Sparse);
+    let text = card_json(&literal, None, Detail::Sparse);
+    assert_eq!(raw["card"], "branch::6c65676163792dff");
+    assert_eq!(raw["branch"], r"legacy-\xFF");
+    assert_ne!(raw["card"], text["card"]);
+    assert_ne!(raw["branch"], text["branch"]);
+    assert_eq!(row(&invalid, None, 0)[0], r"legacy-\xFF");
+}
+
+/// #7377: a project with many snapshots lists a page of them, newest
+/// first, each on one line, and says how to list the rest; scripts still
+/// get them all unless they ask for fewer.
+#[test]
+fn many_snapshots_list_in_a_bounded_page() {
+    let snapshots: Vec<SavedSnapshot> = (0..60u64)
+        .map(|index| SavedSnapshot {
+            project: "/home/person/notes/.git".into(),
+            project_name: "notes".into(),
+            refname: format!("stash@{{{index}}}"),
+            oid: "0123456789ab".into(),
+            created_at_unix_ms: Some(1_800_000_000_000 - index * 60_000),
+            subject: format!(
+                "WIP on fix/{index}: 0123456789ab a commit message that goes on and on \
+                     about what it changed and why it had to"
+            ),
+            worktree: Some(format!("/home/person/notes/.worktrees/fix-{index}").into()),
+        })
+        .collect();
+    let output = snapshots_output(
+        snapshots.clone(),
+        None,
+        "cagents work snapshots --project notes",
+        1_800_000_000_000,
+    );
+    let lines: Vec<&str> = output.human.lines().collect();
+    assert_eq!(lines.len(), 1 + 20 + 2, "{}", output.human);
+    assert!(lines[1].starts_with("stash@{0} "), "{}", output.human);
+    assert!(
+        lines
+            .iter()
+            .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= 120
+                || line.starts_with("hint: "))
+    );
+    assert_eq!(lines[21], "+40 more snapshots");
+    assert_eq!(
+        lines[22],
+        "hint: `cagents work snapshots --project notes --limit 0` lists them all"
+    );
+    assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 60);
+    assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
+    assert!(output.data.get("omitted").is_none());
+
+    let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);
+    assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
+    assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
+    assert_eq!(output.data["omitted"], 55);
+}
+
+fn init_setup_repo(root: &Path) -> (PathBuf, PathBuf) {
+    let primary = root.join("repo");
+    std::fs::create_dir_all(&primary).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_git(&primary, &["init", "-b", "main"]);
+    run_git(&primary, &["config", "user.name", "Test"]);
+    run_git(&primary, &["config", "user.email", "test@example.com"]);
+    std::fs::write(primary.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(primary.join("README.md"), "hello\n").unwrap();
+    run_git(&primary, &["add", ".gitignore", "README.md"]);
+    run_git(&primary, &["commit", "-m", "initial"]);
+    let linked = root.join("linked");
+    run_git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/setup",
+            linked.to_str().unwrap(),
+        ],
+    );
+    (primary, linked)
+}
+
+fn local_user_context() -> ServiceRequestContext {
+    ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    }
+}
+
+fn hosted_agent_context() -> ServiceRequestContext {
+    ServiceRequestContext {
+        authority: Authority::session("test-token".into()),
+        person_in_shell: Some(false),
+    }
+}
+
+#[test]
+fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical_root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (primary, linked) = init_setup_repo(&canonical_root);
+    let user = local_user_context();
+    let hosted = hosted_agent_context();
+
+    // Without .cagents/worktree.toml, show reports configured = false.
+    let empty = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Show {
+                project: Some(linked.clone()),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(empty.data["configured"], false);
+
+    // Add a config with both copy pattern and setup command.
+    std::fs::create_dir_all(primary.join(".cagents")).unwrap();
+    std::fs::write(
+        primary.join(".cagents/worktree.toml"),
+        "copy = [\".env\"]\nsetup = \"echo ready\"\n",
+    )
+    .unwrap();
+    std::fs::write(primary.join(".env"), "SECRET=1\n").unwrap();
+
+    let shown = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Show {
+                project: Some(linked.clone()),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(shown.data["configured"], true);
+    assert_eq!(shown.data["requires_trust"], true);
+    assert_eq!(shown.data["trusted"], false);
+    let fingerprint = shown.data["plan"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Prepare is refused before trust.
+    let untrusted = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Prepare {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &user,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("prepare must fail before trust"),
+    };
+    assert_eq!(untrusted.kind, "work_setup_trust_required");
+
+    // Hosted agent sessions cannot grant trust.
+    let agent_trust = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Trust {
+                project: Some(primary.clone()),
+                fingerprint: Some(fingerprint.clone()),
+            },
+        },
+        &hosted,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("hosted agent must not grant worktree setup trust"),
+    };
+    assert_eq!(agent_trust.kind, "work_setup_user_only");
+
+    // Mismatched fingerprint is refused.
+    let wrong_fp = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Trust {
+                project: Some(primary.clone()),
+                fingerprint: Some("0000".into()),
+            },
+        },
+        &user,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("fingerprint mismatch must be refused"),
+    };
+    assert_eq!(wrong_fp.kind, "work_setup_config_changed");
+
+    // Explicit user trust with exact fingerprint succeeds.
+    let trusted = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Trust {
+                project: Some(linked.clone()),
+                fingerprint: Some(fingerprint.clone()),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(trusted.data["trusted"], true);
+
+    // Prepare now copies `.env` and returns the prepared command without executing it.
+    let prepared = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Prepare {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(prepared.data["configured"], true);
+    assert_eq!(prepared.data["prepared"]["skipped"], false);
+    assert_eq!(
+        std::fs::read_to_string(linked.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert!(
+        prepared.data["prepared"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("echo ready")
+    );
+
+    // --skip short-circuits cleanly.
+    let skipped = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Prepare {
+                worktree: linked,
+                project: None,
+                skip: true,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(skipped.data["prepared"]["skipped"], true);
+}
+
+#[test]
+fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical_root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (primary, linked) = init_setup_repo(&canonical_root);
+    let user = local_user_context();
+
+    std::fs::create_dir_all(primary.join(".cagents")).unwrap();
+    std::fs::write(
+        primary.join(".cagents/worktree.toml"),
+        "copy = [\".env\"]\nsetup = [\"printf '%s' ok > setup-ran.txt\", \"echo ran-ok\"]\n",
+    )
+    .unwrap();
+    std::fs::write(primary.join(".env"), "TOKEN=abc\n").unwrap();
+
+    // Untrusted run must be refused without executing commands.
+    let untrusted = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Run {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &user,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("run must refuse untrusted setup"),
+    };
+    assert_eq!(untrusted.kind, "work_setup_trust_required");
+    assert!(!linked.join("setup-ran.txt").exists());
+
+    // --skip short-circuits even before execution.
+    let skipped = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Run {
+                worktree: linked.clone(),
+                project: None,
+                skip: true,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(skipped.data["executed"], false);
+    assert_eq!(skipped.data["prepared"]["skipped"], true);
+
+    // Trust and run end-to-end.
+    execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Trust {
+                project: Some(primary.clone()),
+                fingerprint: None,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+
+    let ran = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Run {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(ran.data["executed"], true);
+    assert_eq!(ran.data["exit_code"], 0);
+    assert_eq!(
+        std::fs::read_to_string(linked.join(".env")).unwrap(),
+        "TOKEN=abc\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.join("setup-ran.txt")).unwrap(),
+        "ok"
+    );
+    assert!(ran.data["stdout"].as_str().unwrap().contains("ran-ok"));
+
+    // A failing command returns work_setup_failed and preserves the worktree and copies.
+    std::fs::write(
+        primary.join(".cagents/worktree.toml"),
+        "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+    )
+    .unwrap();
+    execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Trust {
+                project: Some(primary.clone()),
+                fingerprint: None,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    let failed = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Run {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &user,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("failing setup command must return error"),
+    };
+    assert_eq!(failed.kind, "work_setup_failed");
+    assert!(failed.message.contains("boom"));
+    assert!(linked.join(".env").exists());
+
+    // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.
+    let scoped = hosted_agent_context();
+    let scoped_err = match execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Untrust {
+                project: Some(primary.clone()),
+            },
+        },
+        &scoped,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("hosted session must not untrust worktree setup"),
+    };
+    assert_eq!(scoped_err.kind, "work_setup_user_only");
+
+    let revoked = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Untrust {
+                project: Some(primary.clone()),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(revoked.command, "work.setup.untrust");
+    assert_eq!(revoked.data["revoked"], json!(true));
+    assert_eq!(revoked.data["trusted"], json!(false));
+
+    let again = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Untrust {
+                project: Some(primary.clone()),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(again.data["revoked"], json!(false));
+
+    let shown = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Show {
+                project: Some(primary),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(shown.data["trusted"], json!(false));
+}
+
+#[test]
+fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
+    use clap::Parser;
+    let parsed = Cli::try_parse_from(["cagents", "work", "setup", "init", "--dry-run", "--force"])
+        .expect("parse work setup init");
+    let TopCommand::Work {
+        command:
+            Some(WorkCommand::Setup {
+                command:
+                    WorkSetupCommand::Init {
+                        project,
+                        force,
+                        dry_run,
+                    },
+            }),
+        ..
+    } = parsed.command
+    else {
+        panic!("expected WorkSetupCommand::Init");
+    };
+    assert!(project.is_none());
+    assert!(force);
+    assert!(dry_run);
+
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("repo");
+    std::fs::create_dir(&primary).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&primary)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(primary.join("mise.toml"), "[tools]\n").unwrap();
+    std::fs::write(primary.join(".env"), "TOKEN=dev\n").unwrap();
+
+    let user = local_user_context();
+    let preview = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: true,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(preview.command, "work.setup.init");
+    assert_eq!(preview.data["dry_run"], json!(true));
+    assert_eq!(preview.data["written"], json!(false));
+    assert_eq!(preview.data["detected"], json!(["dotenv", "mise"]));
+    assert!(!primary.join(".cagents/worktree.toml").exists());
+
+    let created = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(created.data["written"], json!(true));
+    assert!(primary.join(".cagents/worktree.toml").exists());
+
+    let conflict = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: false,
+            },
+        },
+        &user,
+    );
+    assert!(conflict.is_err());
+
+    let overwritten = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: true,
+                dry_run: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(overwritten.data["written"], json!(true));
+
+    let shown = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Show {
+                project: Some(primary),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(shown.data["configured"], json!(true));
+    assert_eq!(shown.data["requires_trust"], json!(true));
+    assert_eq!(shown.data["trusted"], json!(false));
+}

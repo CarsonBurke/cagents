@@ -301,8 +301,21 @@ impl<'a> Failure<'a> {
     pub fn parse(provider: Provider, message: &'a str) -> Option<Self> {
         // Provider diagnostics can include many megabytes of request bodies.
         // Classifying a visible notice must have a bounded allocation/work cost.
-        let prefix: String = message.chars().take(8192).collect();
-        let (structured_kind, signal) = classification_signal(&prefix)?;
+        // An adapter's report is classified by what it repeats, as the item
+        // carrying the same text is, so the two read as one failure. Its code
+        // decides only what the text leaves open.
+        let (code, text) = match claude_error_parts(message) {
+            Some((code, body)) if !body.trim().is_empty() => (Some(code), body),
+            _ => (None, message),
+        };
+        let reported_kind = code
+            .filter(|code| *code == "rate_limit")
+            .map(|_| FailureKind::AccountLimit);
+        let prefix: String = text.chars().take(8192).collect();
+        let (structured_kind, signal) = match classification_signal(&prefix) {
+            Some(classified) => classified,
+            None => (Some(reported_kind?), Cow::Borrowed("")),
+        };
         let lower = signal.to_ascii_lowercase();
         let contains = |needles: &[&str]| needles.iter().any(|s| lower.contains(s));
         // The runtime's own exit reports lead their message; provider text
@@ -376,6 +389,9 @@ impl<'a> Failure<'a> {
         } else if runtime_report.starts_with(PROVIDER_EXITED) {
             // Last: the output it carries often names a more specific cause.
             FailureKind::Exited
+        } else if let Some(kind) = reported_kind {
+            // Only what the words leave open.
+            kind
         } else {
             return None;
         };
@@ -467,10 +483,12 @@ impl<'a> Failure<'a> {
                 limit_name(reached).to_ascii_lowercase(),
                 reset.to_ascii_lowercase()
             )),
-            None => Cow::Borrowed(message),
+            // The adapter's report of an error and the item it repeats
+            // are one failure.
+            None => Cow::Borrowed(text),
         };
         let reason = (kind == FailureKind::NoAllowance)
-            .then(|| super::no_allowance_reason(provider, message.trim_start()))
+            .then(|| super::no_allowance_reason(provider, text.trim_start()))
             .flatten();
         Some(Self {
             kind,
@@ -498,19 +516,122 @@ pub fn missing_claude_transcript_details(message: &str) -> Option<&str> {
     (summary == MISSING_CLAUDE_TRANSCRIPT).then_some(diagnostic)
 }
 
-/// A failure's message in one line: its first line of prose, or "Request
-/// failed" for a raw provider payload, which reads as nothing.
-pub fn headline(message: &str) -> &str {
+/// How the Claude adapter reports an assistant message the API marked as
+/// failed: the error's code, then the message's own text, which the
+/// transcript carries as well, marked by [`mark_provider_error`].
+pub fn claude_error_report(code: &str, body: &str) -> String {
+    if body.is_empty() {
+        format!("Claude: {code}")
+    } else {
+        format!("Claude: {code}\n{body}")
+    }
+}
+
+/// The code and message text of a [`claude_error_report`]. Only a code as
+/// the API spells one, such as `invalid_request`, makes a report; other
+/// text that opens with "Claude: " is prose.
+pub fn claude_error_parts(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("Claude: ")?;
+    let (code, body) = rest.split_once('\n').unwrap_or((rest, ""));
+    (!code.is_empty()
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'))
+    .then_some((code, body))
+}
+
+/// What a failure says in the provider's own words, without the envelope a
+/// [`claude_error_report`] adds around them. The report and the transcript
+/// item it repeats are one failure, so this is what identifies it.
+pub fn reported_text(message: &str) -> &str {
+    match claude_error_parts(message) {
+        Some((_, body)) if !body.trim().is_empty() => body,
+        _ => message,
+    }
+}
+
+/// A failure's message in one line: its first line of prose, or for a
+/// provider's API error, the first sentence of what it says, which a raw
+/// envelope would hide. "Request failed" stands for an API error that says
+/// nothing a reader can use, such as a bare status or request body.
+pub fn headline(message: &str) -> Cow<'_, str> {
+    const FAILED: &str = "Request failed";
+    let message = reported_text(message);
     let first = message
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
         .trim();
-    if first.starts_with(['{', '[']) || first.starts_with("API Error:") {
-        "Request failed"
-    } else {
-        first
+    let api_error = first.strip_prefix("API Error:").map(|tail| {
+        // An HTTP status may lead what the provider says.
+        let tail = tail.trim_start();
+        let status = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let after = &tail[status..];
+        if status > 0
+            && (after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with('{'))
+        {
+            after.trim_start()
+        } else {
+            tail
+        }
+    });
+    let structured = first.starts_with(['{', '['])
+        || api_error.is_some_and(|tail| tail.is_empty() || tail.starts_with(['{', '[']));
+    if structured {
+        let prefix: String = message.chars().take(8192).collect();
+        return match classification_signal(&prefix) {
+            Some((_, Cow::Owned(said))) if !said.trim().is_empty() => {
+                Cow::Owned(first_sentence(&said))
+            }
+            _ => Cow::Borrowed(FAILED),
+        };
     }
+    match api_error {
+        Some(said) => Cow::Owned(first_sentence(said)),
+        None => Cow::Borrowed(first),
+    }
+}
+
+/// The first sentence of a provider's prose, without a parenthesis that
+/// only holds a link: the details keep the whole of it.
+fn first_sentence(prose: &str) -> String {
+    let line = prose
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    let end = line
+        .char_indices()
+        .find(|&(at, c)| {
+            matches!(c, '.' | '!' | '?')
+                && line[at + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        })
+        .map_or(line.len(), |(at, c)| at + c.len_utf8());
+    let mut sentence = String::with_capacity(end);
+    let mut rest = &line[..end];
+    while let Some(open) = rest.find(" (") {
+        let inner = &rest[open + 2..];
+        let Some(close) = inner.find(')') else {
+            break;
+        };
+        let link = &inner[..close];
+        sentence.push_str(&rest[..open]);
+        if !((link.starts_with("https://") || link.starts_with("http://"))
+            && !link.contains(char::is_whitespace))
+        {
+            sentence.push_str(&rest[open..open + 2 + close + 1]);
+        }
+        rest = &inner[close + 1..];
+    }
+    sentence.push_str(rest);
+    sentence
 }
 
 /// A failure as one line for a listing: what it means when it is a known
@@ -518,7 +639,7 @@ pub fn headline(message: &str) -> &str {
 pub fn summary(provider: Provider, message: &str) -> Cow<'_, str> {
     match Failure::parse(provider, message) {
         Some(failure) => Cow::Owned(failure.summary),
-        None => Cow::Borrowed(headline(message)),
+        None => headline(message),
     }
 }
 
@@ -1703,5 +1824,91 @@ mod tests {
                 "{quoted}"
             );
         }
+    }
+
+    #[test]
+    fn a_headline_says_what_an_api_error_says() {
+        let flagged = "API Error: Opus 5.5's safeguards flagged this session \
+            (https://policy.example.test/usage). You may be seeing this for the first time.\n\n\
+            Request ID: req_fixture";
+        assert_eq!(
+            headline(flagged),
+            "Opus 5.5's safeguards flagged this session."
+        );
+        // The adapter's report reads as what it repeats.
+        let report = claude_error_report("invalid_request", flagged);
+        assert_eq!(
+            headline(&report),
+            "Opus 5.5's safeguards flagged this session."
+        );
+        assert_eq!(reported_text(&report), flagged);
+        assert_eq!(
+            claude_error_parts(&report),
+            Some(("invalid_request", flagged))
+        );
+        // Prose that opens like a report is not one.
+        assert_eq!(claude_error_parts("Claude: Its provider stopped."), None);
+        assert_eq!(
+            reported_text("Claude: invalid_request"),
+            "Claude: invalid_request"
+        );
+        // A structured body says its message; a status or a request says
+        // nothing a reader can use.
+        assert_eq!(
+            headline(
+                r#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error. Retry later."}}"#
+            ),
+            "Internal server error."
+        );
+        assert_eq!(headline("API Error: 529 Overloaded"), "Overloaded");
+        // Only a number standing alone is a status.
+        assert_eq!(
+            headline("API Error: 1M context is unavailable"),
+            "1M context is unavailable"
+        );
+        assert_eq!(headline("API Error: 429\nrequest-id: x"), "Request failed");
+        assert_eq!(headline(r#"{"request":"A"}"#), "Request failed");
+        // A parenthesis with words, or a link among words, stays.
+        assert_eq!(
+            headline("API Error: Model busy (try later). More text"),
+            "Model busy (try later)."
+        );
+        // Other failures keep their first line.
+        assert_eq!(
+            headline("\nGit failed. See log\nmore"),
+            "Git failed. See log"
+        );
+    }
+
+    #[test]
+    fn the_report_of_an_error_and_its_item_share_an_identity() {
+        let limit = "You've hit your weekly limit\nAPI Error: 429";
+        let item = Failure::parse(Provider::Claude, limit).unwrap();
+        let report = claude_error_report("rate_limit", limit);
+        let reported = Failure::parse(Provider::Claude, &report).unwrap();
+        assert_eq!(item.key, reported.key);
+        assert_eq!(item.kind, reported.kind);
+        // A request the report quotes is not its cause, as for the item.
+        let quoted = r#"API Error: 400 {"error":{"type":"invalid_request_error","message":"Bad request"},"request":{"prompt":"quota exceeded"}}"#;
+        assert!(Failure::parse(Provider::Claude, quoted).is_none());
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                &claude_error_report("invalid_request", quoted)
+            )
+            .is_none()
+        );
+        // The code says what words that name no cause leave open.
+        let neutral = "API Error: Request rejected · temporary issue";
+        assert!(Failure::parse(Provider::Claude, neutral).is_none());
+        let limited = claude_error_report("rate_limit", neutral);
+        let limited = Failure::parse(Provider::Claude, &limited).unwrap();
+        assert_eq!(limited.kind, FailureKind::AccountLimit);
+        assert_eq!(limited.key, neutral);
+        let truncated = claude_error_report("rate_limit", r#"API Error: 429 {"error":"#);
+        assert_eq!(
+            Failure::parse(Provider::Claude, &truncated).map(|failure| failure.kind),
+            Some(FailureKind::AccountLimit)
+        );
     }
 }

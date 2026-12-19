@@ -34,7 +34,6 @@ impl EditorProjectionInputs {
             RepositoryAction::EditorAction { .. }
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
-                | RepositoryAction::PreviewViewport { .. }
                 | RepositoryAction::DiskComparisonViewport { .. }
         )
         .then(|| action.card())
@@ -103,7 +102,7 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        if self.modal_is_open() && !repository_action_allowed_while_modal(&action) {
+        if self.modal_is_open() && !action.allowed_while_modal() {
             return ControlFlow::Break(Task::none());
         }
         let card = action.card();
@@ -142,7 +141,16 @@ impl Cagents {
             RepositoryAction::FilesLoaded { identity, .. } => Some(identity.clone()),
             _ => None,
         };
-        let closing_card = self.dirty_repository_close.as_ref().map(|close| close.card);
+        let copy_image = if matches!(action, RepositoryAction::CopyImage { .. }) {
+            self.copy_pane_image(card)
+        } else {
+            Task::none()
+        };
+        let closing_card = self
+            .dialogs
+            .dirty_repository_close
+            .as_ref()
+            .map(|close| close.card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -164,7 +172,7 @@ impl Cagents {
         // runtime and has so far reached nothing. Draining here rather
         // than at the individual actions is what makes that true of all
         // of them, including the ones a later action adds.
-        let mut tasks = vec![task, self.drain_lsp_intents(card)];
+        let mut tasks = vec![task, copy_image, self.drain_lsp_intents(card)];
         if find_preferences_changed {
             let preferences = match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) => Some(runtime.find_preferences()),
@@ -192,8 +200,8 @@ impl Cagents {
         tasks.push(self.restore_repository_editor_focus());
         if let Some(character) = completion_character
             && let Some(doc) = self.lsp_document(card)
-            && self.lsp.completion_trigger(doc, character)
-            && let Some(version) = self.lsp.document_version(doc)
+            && self.lsp_ui.manager.completion_trigger(doc, character)
+            && let Some(version) = self.lsp_ui.manager.document_version(doc)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
             && let Some(at) = runtime.cursor_position()
         {

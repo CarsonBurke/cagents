@@ -2,8 +2,21 @@ use super::*;
 
 /// Postcard's structs are positional. Older peers use these exact layouts,
 /// including when a definition is followed by more fields or list entries.
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "Definition", rename = "Definition")]
+/// The baseline knows only schedules: a definition with another trigger
+/// travels only as [`crate::terminal_ipc::named::AutomationJson`].
+#[derive(Serialize)]
+#[serde(rename = "Definition")]
+struct BaselineDefinitionRef<'a> {
+    name: &'a String,
+    prompt: &'a String,
+    agent: &'a agent_execution::Spec,
+    schedule: &'a Schedule,
+    session_mode: &'a SessionMode,
+    precheck: &'a Option<Precheck>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "Definition")]
 struct BaselineDefinition {
     name: String,
     prompt: String,
@@ -11,9 +24,11 @@ struct BaselineDefinition {
     schedule: Schedule,
     session_mode: SessionMode,
     precheck: Option<Precheck>,
-    #[serde(skip)]
-    visibility: Option<Visibility>,
 }
+
+/// What an older peer is told when it reads a definition it has no layout for.
+pub const NEEDS_NEWER_PEER: &str =
+    "This automation starts on an event this version of cagents can't show; update cagents";
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Summary", rename = "Summary")]
@@ -30,6 +45,10 @@ struct BaselineSummary {
     blocked: Option<String>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
+    #[serde(skip)]
+    event: Option<When>,
+    #[serde(skip)]
+    builtin: Option<builtin::Reference>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,20 +109,40 @@ impl<'de> Deserialize<'de> for Automation {
 impl Serialize for Definition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            Definition::serialize(self, serializer)
-        } else {
-            BaselineDefinition::serialize(self, serializer)
+            return Definition::serialize(self, serializer);
         }
+        let Some(schedule) = self.when.schedule() else {
+            return Err(serde::ser::Error::custom(NEEDS_NEWER_PEER));
+        };
+        BaselineDefinitionRef {
+            name: &self.name,
+            prompt: &self.prompt,
+            agent: &self.agent,
+            schedule,
+            session_mode: &self.session_mode,
+            precheck: &self.precheck,
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Definition {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
-            Definition::deserialize(deserializer)
-        } else {
-            BaselineDefinition::deserialize(deserializer)
+            return Definition::deserialize(deserializer);
         }
+        let baseline = BaselineDefinition::deserialize(deserializer)?;
+        Ok(Definition {
+            name: baseline.name,
+            prompt: baseline.prompt,
+            agent: baseline.agent,
+            when: When::Schedule(baseline.schedule),
+            session_mode: baseline.session_mode,
+            reuse_minutes: None,
+            precheck: baseline.precheck,
+            visibility: None,
+            builtin: None,
+        })
     }
 }
 

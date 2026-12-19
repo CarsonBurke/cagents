@@ -211,11 +211,13 @@ fn definition(fixture: &Fixture, name: &str, placement: Option<Placement>) -> De
         name: name.into(),
         prompt: "Summarize the project".into(),
         agent,
-        schedule: Schedule {
+        when: crate::automations::When::Schedule(Schedule {
             pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
             timezone: "UTC".into(),
-        },
+        }),
+        builtin: None,
         session_mode: Default::default(),
+        reuse_minutes: None,
         precheck: None,
         visibility: None,
     }
@@ -273,8 +275,7 @@ fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
         .resolve_automation_proposal(&proposal, next(2_000), 11)
         .unwrap();
     let crate::automations::ProposalState::Approved {
-        automation: requested,
-        ..
+        target: requested, ..
     } = approved.state
     else {
         panic!("{approved:?}")
@@ -429,11 +430,13 @@ fn an_automation_saved_before_requested_by_still_loads() {
                     name: "Legacy".into(),
                     prompt: "Summarize".into(),
                     agent: spec.clone(),
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Hourly { minute: 5 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     session_mode: Default::default(),
+                    reuse_minutes: None,
                     precheck: None,
                     visibility: None,
                 }

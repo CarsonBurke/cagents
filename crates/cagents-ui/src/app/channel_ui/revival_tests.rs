@@ -126,6 +126,7 @@ fn fixture_with(unsent: bool) -> Fixture {
         ordinal: home.creation_ordinal,
         checkout: None,
         internal: false,
+        agent_title: None,
     });
     let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
     app.workspace_model.views.push(View {
@@ -536,7 +537,7 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
             // Keep the workspace connection open: a seed sent into a closed one
             // is refused until an explicit retry, and the successor must seed.
             let _requests = fixture.retire();
-            let before_settings = fixture.app.settings_save_generation;
+            let before_settings = fixture.app.settings_persistence.save_generation;
             if picker {
                 drop(fixture.app.resume_saved_conversation(saved));
             } else {
@@ -573,8 +574,9 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
                 manual.then_some("Parser recovery")
             );
             if manual {
-                assert_eq!(inserted.title, "Parser recovery");
-                assert!(fixture.app.settings_save_generation > before_settings);
+                // The name is published beside the conversation's own title.
+                assert_eq!(inserted.title, "Explain the parser");
+                assert!(fixture.app.settings_persistence.save_generation > before_settings);
                 assert_eq!(
                     fixture
                         .app
@@ -589,18 +591,18 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
             let changed = fixture
                 .app
                 .apply_reported_title(resumed.id, "Original provider prompt".into());
-            assert_eq!(changed, !manual, "automatic titles remain provider-owned");
+            // The provider keeps the pane's own title current beneath a name.
+            assert!(changed);
             let current = fixture.app.card_state(resumed.id).unwrap();
+            assert_eq!(current.title, "Original provider prompt");
             if manual {
                 assert_eq!(
                     fixture.app.chrome_ui.user_titles[&resumed.id],
                     "Parser recovery"
                 );
-                assert_eq!(current.title, "Parser recovery");
                 assert_eq!(fixture.app.card_display_title(current), "Parser recovery");
             } else {
                 assert!(!fixture.app.chrome_ui.user_titles.contains_key(&resumed.id));
-                assert_eq!(current.title, "Original provider prompt");
             }
         }
     }
@@ -650,7 +652,7 @@ fn resuming_from_the_picker_returns_to_the_revived_channel() {
 
 /// A channel the user deleted stays deleted: reopening a card that was closed
 /// in it opens nothing, and resuming it from the picker opens it in its
-/// checkout's channel, made for it under the branch's name.
+/// checkout's channel, a new one its conversation names.
 #[test]
 fn a_deleted_channel_is_not_revived() {
     let mut fixture = fixture();
@@ -678,7 +680,7 @@ fn a_deleted_channel_is_not_revived() {
 
     drop(fixture.app.resume_saved_conversation(saved));
     assert_eq!(fixture.app.durable.channels.len(), channels + 1);
-    assert_eq!(fixture.resumed_in_checkout_channel().title, "main");
+    assert_eq!(fixture.resumed_in_checkout_channel().title, "");
     assert_eq!(fixture.resumed().title, TITLE);
 }
 
@@ -1658,10 +1660,13 @@ fn reopening_in_another_project_leaves_a_retired_channel_alone() {
 /// A pane that reopens outside the window leaves nothing to bring a channel
 /// back for, so a revival made for it is retired again and remains available
 /// to the next card closed in that channel.
-#[cfg(not(feature = "integrated-browser"))]
 #[test]
 fn a_pane_reopened_outside_the_window_does_not_leave_an_empty_channel() {
     let mut fixture = fixture();
+    #[cfg(target_os = "linux")]
+    let _ = fixture
+        .app
+        .browser_factory_unavailable(crate::capability::BrowserUnavailable::HostUnavailable);
     let saved = fixture.saved();
     let mut browser = fixture.app.card_state(fixture.card).unwrap().clone();
     browser.id = CardId::new();
@@ -1787,6 +1792,7 @@ fn a_channel_named_from_its_conversation_gets_the_name_back() {
         ordinal: 9,
         checkout: None,
         internal: false,
+        agent_title: None,
     });
     model.views.push(View {
         scope: Scope::Channel(revived),

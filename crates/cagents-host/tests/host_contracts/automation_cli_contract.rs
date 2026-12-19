@@ -363,8 +363,12 @@ fn enabled_automation_dispatches_without_a_window_and_restart_does_not_repeat_it
             .unwrap()
             .contains("SCHEDULED_RESULT")
     );
+    // A visible fresh run keeps its conversation in the workspace as history
+    // (#7600), with its provider stopped before the firing released its slot.
+    assert_eq!(detail["run"]["agent"]["closed"], false);
     assert_eq!(
-        detail["run"]["agent"]["closed"], true,
+        fixture.cli(&["chat", "capacity"])["used"],
+        0,
         "fresh session cleanup is proved before releasing its slot"
     );
     let target = cagents::notifications::Target::AgentRun(
@@ -842,7 +846,7 @@ fn automation_cli_runs_headless_precheck_once_and_keeps_history_after_restart_an
         .to_string();
     fixture.cli(&["automation", "remove", &id, "--revision", &revision]);
     assert_eq!(
-        fixture.cli(&["automation", "list"])["automations"],
+        own_automations(&fixture.cli(&["automation", "list"])),
         json!([])
     );
     assert_eq!(
@@ -1049,8 +1053,8 @@ fn automation_cli_visibility_survives_restart_and_legacy_edits() {
     ]);
 
     fixture.restart();
-    let listed = fixture.cli(&["automation", "list"]);
-    let rows = listed["automations"].as_array().unwrap();
+    let listed = own_automations(&fixture.cli(&["automation", "list"]));
+    let rows = listed.as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for (id, mode) in [(headfull_id, "headfull"), (headless_id, "headless")] {
         let shown = fixture.cli(&["automation", "show", id]);
@@ -1058,4 +1062,16 @@ fn automation_cli_visibility_survives_restart_and_legacy_edits() {
         let row = rows.iter().find(|entry| entry["id"] == id).unwrap();
         assert_eq!(row["visibility"], mode);
     }
+}
+
+/// The listed automations this test made, leaving out the built-in defaults
+/// the daemon adds, off, once a project is open.
+fn own_automations(listed: &serde_json::Value) -> serde_json::Value {
+    listed["automations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["builtin"].is_null())
+        .cloned()
+        .collect()
 }

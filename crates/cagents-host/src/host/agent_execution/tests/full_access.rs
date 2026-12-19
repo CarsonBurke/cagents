@@ -26,6 +26,7 @@ fn pane(kind: CardKind) -> Pane {
         id: CardId::new(),
         title: "pane".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         kind,
@@ -202,7 +203,8 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     // It renames a channel and arranges, stops or closes another session's
     // terminal, as the person could.
     let retitle = ClientRequest::EditWorkspaceModel {
-        edit: ModelEdit::RetitleChannel {
+        // An agent gives its own name; the person's stays theirs.
+        edit: ModelEdit::AgentRetitleChannel {
             id: other,
             title: "Reviewers".into(),
         },
@@ -226,7 +228,7 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     };
     // Renaming a pane changes how it reads, not what it starts.
     let mut renamed = workers.clone();
-    renamed.user_title = Some("Reviewer".into());
+    renamed.agent_title = Some("Reviewer".into());
     let rename = ClientRequest::EditWorkspaceModel {
         edit: ModelEdit::ChangeView {
             scope: Scope::Channel(other),
@@ -317,10 +319,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
                 answers: vec![],
             },
             delivery: uuid::Uuid::new_v4(),
-        },
-        ClientRequest::PermissionReviewer {
-            authority: authority(lead.id),
-            operation: crate::permission_review::Request::SetEnabled { enabled: false },
         },
         ClientRequest::DeviceOperation {
             operation: crate::device_service::Operation::AccountsRead,

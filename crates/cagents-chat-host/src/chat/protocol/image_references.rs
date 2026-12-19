@@ -21,7 +21,7 @@ pub(super) fn caption(reference: &ImageReference) -> Result<String, String> {
 
 /// The number of a label exactly as [`ImageReference::token`] writes it.
 /// Only a canonical number counts, so `[Image 07]` is ordinary prose.
-fn label_number(text: &str) -> Option<u64> {
+pub(super) fn label_number(text: &str) -> Option<u64> {
     let digits = text.strip_prefix("[Image ")?.strip_suffix(']')?;
     let number: u64 = digits.parse().ok()?;
     (number != 0 && number.to_string() == digits).then_some(number)
@@ -51,6 +51,15 @@ pub(super) fn claimed_label(text: &str, source: &str) -> String {
         .map(|number| format!("Image {number}"))
         .or_else(|| legacy::candidate(text).map(|reference| reference.label()))
         .unwrap_or_else(|| "Image reference".into())
+}
+
+/// What the transcript says of a claimed image whose receipt can't be
+/// verified on this device, in place of its pixels or path.
+pub(super) fn unverified(text: &str, source: &str) -> String {
+    format!(
+        "{} is unavailable on this device: its owned image receipt could not be verified. Use the originating device or attach the image again.",
+        claimed_label(text, source)
+    )
 }
 
 /// The attachment the caption `text` and its adjacent image at `source`
@@ -116,7 +125,9 @@ pub(super) fn ordered<'a>(
         .collect())
 }
 
-const MAX_IMAGE_LIST: usize = 128;
+/// The most images one prompt's image list captions, and so the most a
+/// provider given one is sent inline; any more go by their paths.
+pub(super) const MAX_IMAGE_LIST: usize = 128;
 const LIST_HEADING: &str = "\nImage inputs (in order):";
 const UNLABELED: &str = "Unlabeled image";
 

@@ -9,6 +9,8 @@ use crate::{
     model::{AgentId, ChannelId, RunId},
 };
 
+pub mod builtin;
+pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
 
@@ -20,6 +22,8 @@ pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
+/// The longest [`Definition::reuse_minutes`]: thirty days.
+pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
 
 /// Active schedule management requires user authority. Hosted conversations
 /// may inspect their own project and prepare immutable requests for approval.
@@ -98,6 +102,23 @@ pub enum Request {
         before: Option<u64>,
         limit: usize,
     },
+    /// Which automations answer each live session's permission prompts, and
+    /// the prompts they left for the person. Sent only as
+    /// [`crate::terminal_ipc::named::AutomationJson`], as are those below.
+    PromptAnswering,
+    /// Turns answering a session's prompts off, or back on, for every
+    /// automation and for the sessions that resume it.
+    SetSessionPrompts {
+        session: crate::model::TerminalId,
+        answered: bool,
+    },
+    /// What automations decided about prompts, newest first; `automation`
+    /// and `session` narrow it.
+    PromptDecisions {
+        automation: Option<Uuid>,
+        session: Option<crate::model::TerminalId>,
+        limit: usize,
+    },
 }
 
 impl Request {
@@ -137,6 +158,8 @@ pub enum Response {
     Proposal(Box<Proposal>),
     Proposals(Vec<ProposalSummary>),
     Audit(LifecyclePage),
+    PromptAnswering(prompts::Status),
+    PromptDecisions(Vec<prompts::Decision>),
 }
 
 /// Actor classes describe the admitted operation, never a guessed person.
@@ -174,6 +197,7 @@ pub enum LifecycleCause {
     ReleaseBlocked,
     RunInterrupted,
     ReleaseRecovered,
+    Moved,
 }
 
 impl LifecycleCause {
@@ -190,7 +214,33 @@ impl LifecycleCause {
             | Self::ProjectUnavailable
             | Self::ReleaseBlocked
             | Self::RunInterrupted
-            | Self::ReleaseRecovered => LifecycleActor::System,
+            | Self::ReleaseRecovered
+            | Self::Moved => LifecycleActor::System,
+        }
+    }
+
+    /// Why an automation is paused when the system paused it with this
+    /// receipt, worded to follow "Paused · " as the receipt's [`label`]
+    /// reads; `None` for a receipt that doesn't pause it.
+    ///
+    /// [`label`]: Self::label
+    pub fn pause_reason(self) -> Option<&'static str> {
+        match self {
+            Self::ProjectClosed => Some("project closed"),
+            Self::ProjectUnavailable => Some("project unavailable"),
+            Self::StartPaused => Some("before launch"),
+            Self::PrecheckPaused => Some("after precheck"),
+            Self::PrecheckInterrupted => Some("precheck interrupted"),
+            Self::RunInterrupted => Some("run interrupted"),
+            Self::ReleaseBlocked => Some("session cleanup blocked"),
+            Self::Created
+            | Self::Edited
+            | Self::Enabled
+            | Self::Disabled
+            | Self::Removed
+            | Self::PrecheckRecovered
+            | Self::ReleaseRecovered
+            | Self::Moved => None,
         }
     }
 
@@ -210,6 +260,7 @@ impl LifecycleCause {
             Self::ReleaseBlocked => "Session cleanup blocked",
             Self::RunInterrupted => "Run interrupted",
             Self::ReleaseRecovered => "Session cleanup recovered",
+            Self::Moved => "Moved to another project",
         }
     }
 }
@@ -250,17 +301,57 @@ pub struct Proposal {
     pub target_identity: DirectoryIdentity,
     pub channel_title: Option<String>,
     pub created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProposalState {
-    Pending,
-    Approved {
-        automation: Uuid,
-        execution_revision: u64,
-    },
-    Declined,
+pub use crate::proposals::ProposalState;
+
+mod proposal_state_wire {
+    use super::ProposalState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uuid::Uuid;
+
+    #[derive(Serialize, Deserialize)]
+    enum Wire {
+        Pending,
+        Approved {
+            automation: Uuid,
+            execution_revision: u64,
+        },
+        Declined,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &ProposalState,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = match *value {
+            ProposalState::Pending => Wire::Pending,
+            ProposalState::Approved { target, revision } => Wire::Approved {
+                automation: target,
+                execution_revision: revision,
+            },
+            ProposalState::Declined => Wire::Declined,
+        };
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ProposalState, D::Error> {
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Pending => ProposalState::Pending,
+            Wire::Approved {
+                automation,
+                execution_revision,
+            } => ProposalState::Approved {
+                target: automation,
+                revision: execution_revision,
+            },
+            Wire::Declined => ProposalState::Declined,
+        })
+    }
 }
 
 /// Pending lists do not load or transfer every saved prompt and precheck.
@@ -366,6 +457,77 @@ impl SchedulePattern {
     }
 }
 
+/// What starts an automation's runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    Schedule(Schedule),
+    /// An agent stopping on a permission prompt or question. Each run is
+    /// shown the prompts waiting, after the automation's own prompt, and
+    /// answers them as the person would; see [`prompts`].
+    PermissionPrompt {
+        scope: PromptScope,
+    },
+}
+
+impl When {
+    pub fn schedule(&self) -> Option<&Schedule> {
+        match self {
+            Self::Schedule(schedule) => Some(schedule),
+            Self::PermissionPrompt { .. } => None,
+        }
+    }
+
+    pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
+        match self {
+            Self::Schedule(schedule) => Some(schedule),
+            Self::PermissionPrompt { .. } => None,
+        }
+    }
+
+    /// Whether an event starts it, rather than a schedule. One an event
+    /// starts has no next occurrence and can't be run by hand.
+    pub fn is_event(&self) -> bool {
+        !matches!(self, Self::Schedule(_))
+    }
+
+    /// What starts an automation an event starts, as a list or editor
+    /// says it; `None` for a schedule, which describes itself.
+    pub fn event_summary(&self) -> Option<&'static str> {
+        match self {
+            Self::Schedule(_) => None,
+            Self::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            } => Some("When an agent asks for permission"),
+            Self::PermissionPrompt {
+                scope: PromptScope::Project,
+            } => Some("When an agent in this project asks for permission"),
+        }
+    }
+}
+
+/// Whose prompts a [`When::PermissionPrompt`] automation answers. A prompt
+/// goes to one automation: one for its own project before one for every
+/// project, then the oldest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptScope {
+    /// The agents working in the automation's project.
+    Project,
+    /// Every agent, in any open project.
+    #[default]
+    Everywhere,
+}
+
+impl PromptScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Project => "In this project",
+            Self::Everywhere => "In every project",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
     pub pattern: SchedulePattern,
@@ -396,8 +558,22 @@ pub struct Definition {
     pub name: String,
     pub prompt: String,
     pub agent: agent_execution::Spec,
-    pub schedule: Schedule,
+    /// Saved as its own key beside the others: `schedule`, as every
+    /// definition before events had, or the event's, such as
+    /// `permission_prompt`. A scheduled definition keeps that one shape in
+    /// storage, files, `--json` and every capability that carries it.
+    #[serde(flatten)]
+    pub when: When,
     pub session_mode: SessionMode,
+    /// With [`SessionMode::Reuse`], how many minutes after its last run
+    /// finished the automation's agent may still take the next run. Once
+    /// that has passed, the agent is closed and the next run starts a new
+    /// conversation. `None` reuses it for as long as it stays open.
+    ///
+    /// Carried only as JSON: the positional layout older peers read has no
+    /// place for it, and a peer from before it drops it when saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_minutes: Option<u32>,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -406,14 +582,20 @@ pub struct Definition {
         skip_serializing_if = "Option::is_none"
     )]
     pub visibility: Option<Visibility>,
+    /// The built-in default this automation is, and which revision of its
+    /// definition it started from; see [`builtin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<builtin::Reference>,
 }
 
 impl Definition {
-    /// Name and visibility are presentation settings.
+    /// Name, visibility and reuse time are presentation settings: none
+    /// changes what a run may do, so changing one keeps the person's
+    /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
             && self.agent == other.agent
-            && self.schedule == other.schedule
+            && self.when == other.when
             && self.session_mode == other.session_mode
             && self.precheck == other.precheck
     }
@@ -438,6 +620,18 @@ impl Definition {
                 "Use an automation name with visible text, up to {MAX_NAME_BYTES} bytes, without control characters"
             ));
         }
+        if let Some(minutes) = self.reuse_minutes {
+            if self.session_mode != SessionMode::Reuse {
+                return Err(
+                    "A reuse time applies only to an automation that reuses its agent".into(),
+                );
+            }
+            if !(1..=MAX_REUSE_MINUTES).contains(&minutes) {
+                return Err(format!(
+                    "Reuse time must be between 1 and {MAX_REUSE_MINUTES} minutes (30 days)"
+                ));
+            }
+        }
         agent_execution::Submit {
             name: None,
             destination: agent_execution::Destination::New(self.agent.clone()),
@@ -445,13 +639,29 @@ impl Definition {
             idempotency_key: "validate-automation".into(),
         }
         .validate()?;
-        self.schedule.pattern.expression()?;
-        if self.schedule.timezone.is_empty()
-            || self.schedule.timezone.len() > 128
-            || self.schedule.timezone.chars().any(char::is_whitespace)
-            || self.schedule.timezone.chars().any(char::is_control)
-        {
-            return Err("Choose an explicit IANA timezone, such as America/Vancouver".into());
+        match &self.when {
+            When::Schedule(schedule) => {
+                schedule.pattern.expression()?;
+                if schedule.timezone.is_empty()
+                    || schedule.timezone.len() > 128
+                    || schedule.timezone.chars().any(char::is_whitespace)
+                    || schedule.timezone.chars().any(char::is_control)
+                {
+                    return Err(
+                        "Choose an explicit IANA timezone, such as America/Vancouver".into(),
+                    );
+                }
+            }
+            When::PermissionPrompt { .. } => {
+                // A prompt waits a minute at most; a precheck would spend it.
+                if self.precheck.is_some() {
+                    return Err(
+                        "An automation that answers permission prompts runs without a precheck"
+                            .into(),
+                    );
+                }
+                prompts::check_answerer(&self.agent)?;
+            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -580,7 +790,7 @@ pub struct RelatedAutomations {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Trigger {
     Scheduled {
         occurrence: Occurrence,
@@ -590,6 +800,53 @@ pub enum Trigger {
     Manual {
         request: Uuid,
     },
+    /// Agents stopped on `prompts` permission prompts or questions, which
+    /// the firing decides. The firing's input describes them.
+    PermissionPrompts {
+        request: Uuid,
+        prompts: u32,
+    },
+}
+
+/// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
+/// prompts started as one started by hand, the trigger it knows.
+///
+/// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
+impl Serialize for Trigger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::PermissionPrompts { request, .. }
+                if crate::terminal_ipc::encoding_before(
+                    crate::terminal_ipc::AUTOMATION_TRIGGERS,
+                ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *request }, serializer)
+            }
+            trigger => Trigger::serialize(trigger, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Trigger::deserialize(deserializer)
+    }
+}
+
+impl Trigger {
+    /// Whether a firing of this kind stops when its automation is turned
+    /// off before it starts. One the person started by hand runs anyway.
+    pub fn follows_enabled(&self) -> bool {
+        !matches!(self, Self::Manual { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Scheduled { .. } => "Scheduled",
+            Self::Manual { .. } => "Run manually",
+            Self::PermissionPrompts { .. } => "Permission prompt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,6 +969,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scheduled_definition_keeps_its_saved_shape_and_an_event_names_itself() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let mut definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let event = serde_json::to_value(&definition).unwrap();
+        assert_eq!(event["permission_prompt"]["scope"], "everywhere");
+        assert!(event.get("schedule").is_none() && event.get("when").is_none());
+        assert_eq!(
+            serde_json::from_value::<Definition>(event).unwrap(),
+            definition
+        );
+
+        // The shape every definition had before events, as saved rows,
+        // definition files and older peers' JSON hold it.
+        let schedule = Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        };
+        definition.when = When::Schedule(schedule.clone());
+        definition.builtin = None;
+        let saved = serde_json::to_value(&definition).unwrap();
+        assert_eq!(saved["schedule"], serde_json::to_value(&schedule).unwrap());
+        assert!(saved.get("permission_prompt").is_none() && saved.get("when").is_none());
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved).unwrap(),
+            definition
+        );
+    }
+
+    #[test]
+    fn a_reuse_time_needs_a_reused_agent_and_stays_off_the_positional_wire() {
+        let mut definition = builtin::default(
+            builtin::PERMISSION_REVIEWER,
+            agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        definition.builtin = None;
+        definition.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        });
+        definition.validate().unwrap();
+        for minutes in [0, MAX_REUSE_MINUTES + 1] {
+            definition.reuse_minutes = Some(minutes);
+            assert!(definition.validate().is_err(), "{minutes} minutes");
+        }
+        definition.reuse_minutes = Some(MAX_REUSE_MINUTES);
+        definition.validate().unwrap();
+        definition.session_mode = SessionMode::Fresh;
+        assert!(definition.validate().is_err(), "only a reused agent ages");
+        definition.session_mode = SessionMode::Reuse;
+
+        let saved = serde_json::to_value(&definition).unwrap();
+        assert_eq!(saved["reuse_minutes"], MAX_REUSE_MINUTES);
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved).unwrap(),
+            definition
+        );
+        // An older peer's positional layout is unchanged: it neither sees
+        // the reuse time nor shifts what follows it.
+        let mut without = definition.clone();
+        without.reuse_minutes = None;
+        let positional = postcard::to_allocvec(&definition).unwrap();
+        assert_eq!(positional, postcard::to_allocvec(&without).unwrap());
+        let mut read = postcard::from_bytes::<Definition>(&positional).unwrap();
+        assert_eq!(read.reuse_minutes, None);
+        read.visibility = without.visibility;
+        assert_eq!(read, without);
+    }
+
+    #[test]
     fn schedule_and_firing_identity_roundtrip_on_the_shared_wire() {
         let schedule = Schedule {
             pattern: SchedulePattern::Weekly {
@@ -793,13 +1128,15 @@ mod tests {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
+                builtin: None,
             },
             target_identity: DirectoryIdentity {
                 device: 1,
@@ -902,6 +1239,12 @@ pub struct Summary {
     pub blocked: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
+    /// What starts it, when an event does rather than a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<When>,
+    /// The built-in it began as, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<builtin::Reference>,
 }
 
 impl Automation {
@@ -918,6 +1261,12 @@ impl Automation {
             last_state,
             blocked: self.blocked.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
+            event: self
+                .definition
+                .when
+                .is_event()
+                .then(|| self.definition.when.clone()),
+            builtin: self.definition.builtin.clone(),
         }
     }
 }
@@ -939,3 +1288,4 @@ pub struct HistoryPage {
 mod history_wire_tests;
 
 mod visibility_wire;
+pub use visibility_wire::NEEDS_NEWER_PEER;

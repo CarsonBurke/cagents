@@ -44,6 +44,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Viewport<'_> {
         renderer: &cosmic::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        let _relayout_stand_ins = flow_layout::hold_relayout_stand_ins();
         let limits = limits.min_width(self.minimum_width);
         let mut node =
             self.content

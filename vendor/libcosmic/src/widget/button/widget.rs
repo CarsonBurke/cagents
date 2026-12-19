@@ -16,7 +16,7 @@ use iced_core::widget::Operation;
 use iced_core::widget::tree::{self, Tree};
 use iced_core::{
     Background, Border, Clipboard, Color, Layout, Length, Padding, Point, Rectangle, Shadow, Shell,
-    Vector, Widget, layout, mouse, overlay, svg, touch,
+    Size, Vector, Widget, layout, mouse, overlay, svg, touch,
 };
 use iced_renderer::core::widget::operation;
 
@@ -520,7 +520,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
 
         let mut icon_color = styling.icon_color.unwrap_or(renderer_style.icon_color);
 
-        // Menu roots should share the accent color that icons get in the header.
+        // Menu roots share the color that icons get in the header.
         let mut text_color = if matches!(self.style, crate::theme::Button::MenuRoot) {
             icon_color
         } else {
@@ -1056,14 +1056,29 @@ pub fn layout<Renderer>(
 ) -> layout::Node {
     let limits = limits.width(width).height(height);
 
-    let mut content = layout_content(renderer, &limits.shrink(padding));
+    // The content keeps its own height rather than being stretched to a
+    // fixed-height button's: text and a row stretched that way draw what
+    // they hold from their top, so a label in a fixed-height row sat high
+    // unless every caller filled and centred its content itself. Content
+    // that fills keeps filling, and the minimum width stays, so a label
+    // centred across a fixed-width button stays centred.
+    let content_limits = limits.shrink(padding);
+    let content_limits = layout::Limits::with_compression(
+        Size::new(content_limits.min().width, 0.0),
+        content_limits.max(),
+        content_limits.compression(),
+    );
+    let mut content = layout_content(renderer, &content_limits);
     let padding = padding.fit(content.size(), limits.max());
     let size = limits
         .shrink(padding)
         .resolve(width, height, content.size())
         .expand(padding);
 
-    content = content.move_to(Point::new(padding.left, padding.top));
+    // A button taller than its content centres it vertically, as
+    // libcosmic's own text and icon buttons do with a row of their height.
+    let slack = (size.height - padding.top - padding.bottom - content.size().height).max(0.0);
+    content = content.move_to(Point::new(padding.left, padding.top + slack / 2.0));
 
     layout::Node::with_children(size, vec![content])
 }

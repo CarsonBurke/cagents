@@ -51,6 +51,70 @@ pub enum WorkCommand {
         #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
         limit: Option<usize>,
     },
+    /// Inspect, initialize, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
+    Setup {
+        #[command(subcommand)]
+        command: WorkSetupCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkSetupCommand {
+    /// Generate a starter `.cagents/worktree.toml` in the repository's primary checkout.
+    Init {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Overwrite an existing `.cagents/worktree.toml`.
+        #[arg(long)]
+        force: bool,
+        /// Print the generated `.cagents/worktree.toml` without writing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the repository's `.cagents/worktree.toml` plan and whether it is trusted.
+    Show {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Record explicit user trust for the current `.cagents/worktree.toml` setup commands.
+    Trust {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Require this exact SHA-256 fingerprint from `cagents work setup show`.
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Revoke any recorded trust for the repository's `.cagents/worktree.toml` setup commands.
+    Untrust {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Copy approved files from `.cagents/worktree.toml` into a linked worktree and print the prepared command.
+    Prepare {
+        /// Path to the linked worktree to prepare.
+        worktree: PathBuf,
+        /// Repository or primary checkout path (default: inferred from the worktree).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Skip copying and command preparation without modifying the worktree.
+        #[arg(long)]
+        skip: bool,
+    },
+    /// Copy approved files and run trusted `.cagents/worktree.toml` setup commands in a linked worktree.
+    Run {
+        /// Path to the linked worktree to set up.
+        worktree: PathBuf,
+        /// Repository or primary checkout path (default: inferred from the worktree).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Skip copying and command execution without modifying the worktree.
+        #[arg(long)]
+        skip: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]

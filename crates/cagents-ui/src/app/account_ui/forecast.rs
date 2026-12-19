@@ -57,9 +57,8 @@ impl ChartRange {
     }
 }
 
-/// The account with the most to spare: the most of its allowance left
-/// beyond the share of its window's time still to run, as automation
-/// routing scores accounts.
+/// The account with the most to spare: the one capacity routing would
+/// choose for a new conversation, ahead of its window's pace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NextUp {
     pub account: AccountId,
@@ -141,6 +140,9 @@ pub struct Forecasts {
     /// The span either side of now the charts were plotted over, which the
     /// reader's choice runs ahead of until they are plotted again.
     pub range: ChartRange,
+    /// Whether the selected device cannot supply usage history (for example,
+    /// a remote daemon without `AccountsHistory`).
+    pub history_unavailable: bool,
     /// The history file's modification time when it was read, so an
     /// unchanged file is not read again.
     stamp: Option<SystemTime>,
@@ -152,6 +154,9 @@ pub(super) struct Input {
     pub id: AccountId,
     /// What the pane calls the account.
     pub name: String,
+    /// The daemon-canonical cache key when reading a remote device's history,
+    /// so symlinks or host-specific paths on the remote still match.
+    pub cache_key: Option<String>,
     pub account: Account,
     pub snapshot: Option<UsageSnapshot>,
     /// Whether the pane lists the account, so it counts toward its pool.
@@ -177,14 +182,13 @@ fn window_of(snapshot: &UsageSnapshot, kind: WindowKind) -> Option<&account::Usa
 
 /// The account with the most to spare among the listed accounts of
 /// `provider` in `inputs`, as of `now`, Unix milliseconds: the one
-/// [`routing::route_command`] picks by pace surplus, where it has at least
-/// two to choose between, chose by pace rather than for want of a figure,
-/// and the winner is ahead of its window's pace.
+/// [`routing::route_command`] picks by capacity, where it has at least two to
+/// choose between, chose on figures rather than for want of them, judged it
+/// safe, and the winner is ahead of its window's pace.
 ///
-/// This is advice. New conversations do not launch through
-/// `route_command` (automatic accounts switch only once one runs out; see
-/// issue #7137), so the pane must not claim routing starts the next one
-/// here.
+/// This is advice. The pane knows nothing of the conversations each account
+/// is running, which the daemon's own choice counts, so it must not claim
+/// the next conversation starts here.
 fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
     let accounts: Vec<CommandAccount> = inputs
         .iter()
@@ -199,10 +203,7 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
             signed_in: input.signed_in,
             usage: input.snapshot.as_ref(),
             antigravity_models: None,
-            // The pane knows of no launch since the reading beyond what the
-            // live reports already moved; routing's in-flight estimate is
-            // for a batch of launches it is about to make.
-            runs_since_reading: 0,
+            sessions: &[],
         })
         .collect();
     if accounts.len() < 2 {
@@ -213,13 +214,20 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
         model: None,
         effort: None,
     };
-    let evaluation = routing::route_command(&[variant], &accounts, None, now);
+    let evaluation = routing::route_command(
+        &[variant],
+        &accounts,
+        None,
+        routing::Proposal { autonomous: false },
+        now,
+    );
     let chosen = evaluation.chosen()?;
-    let Ok(RoutingBasis::Pace(score)) = &chosen.outcome else {
+    let Ok(RoutingBasis::Capacity(score)) = &chosen.outcome else {
         return None;
     };
+    let window_remaining_basis_points = score.time_left_basis_points(now);
     // Behind its window's pace, the best is still not worth recommending.
-    if score.surplus_basis_points() <= 0 {
+    if !score.safe() || score.spare_basis_points() <= window_remaining_basis_points {
         return None;
     }
     evaluation
@@ -227,8 +235,8 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
         .any(|(candidate, _)| candidate.outcome.is_ok())
         .then(|| NextUp {
             account: chosen.account.clone(),
-            remaining_basis_points: score.effective_remaining_basis_points(),
-            window_remaining_basis_points: score.window_remaining_basis_points,
+            remaining_basis_points: score.spare_basis_points(),
+            window_remaining_basis_points,
             window: score.window,
         })
 }
@@ -251,7 +259,56 @@ pub(super) fn compute(
     } else {
         Arc::new(cache.history(now))
     };
-    forecast(inputs, history, stamp, previous, now, range)
+    forecast(inputs, history, stamp, false, previous, now, range)
+}
+
+/// Reads usage history from the selected remote daemon and forecasts `inputs`
+/// as of `now`, Unix milliseconds. Blocking.
+pub(super) fn compute_remote(
+    inputs: Vec<Input>,
+    previous: &Forecasts,
+    now: u64,
+    range: ChartRange,
+) -> Forecasts {
+    compute_from_remote_result(
+        inputs,
+        crate::device_service::request_accounts_history(),
+        previous,
+        now,
+        range,
+    )
+}
+
+/// Computes remote forecasts from an [`crate::device_service::request_accounts_history`]
+/// reply: `Ok(None)` records that this device lacks `AccountsHistory`; an
+/// error keeps the previous history rather than claiming it is unsupported.
+pub(super) fn compute_from_remote_result(
+    inputs: Vec<Input>,
+    result: Result<Option<UsageHistory>, String>,
+    previous: &Forecasts,
+    now: u64,
+    range: ChartRange,
+) -> Forecasts {
+    let (history, history_unavailable) = match result {
+        Ok(Some(mut history)) => {
+            history.hide_future(now);
+            (Arc::new(history), false)
+        }
+        Ok(None) => (Arc::new(UsageHistory::default()), true),
+        Err(error) => {
+            tracing::debug!(%error, "remote account usage history could not be read");
+            (previous.history.clone(), previous.history_unavailable)
+        }
+    };
+    forecast(
+        inputs,
+        history,
+        None,
+        history_unavailable,
+        previous,
+        now,
+        range,
+    )
 }
 
 /// [`compute`] from `history`, read when its file had the modification
@@ -260,6 +317,7 @@ fn forecast(
     inputs: Vec<Input>,
     history: Arc<UsageHistory>,
     stamp: Option<SystemTime>,
+    history_unavailable: bool,
     previous: &Forecasts,
     now: u64,
     range: ChartRange,
@@ -285,8 +343,8 @@ fn forecast(
             )
         });
         let series = input
-            .account
-            .cache_key()
+            .cache_key
+            .or_else(|| input.account.cache_key())
             .and_then(|key| history.accounts.get(&key));
         let forecast = |kind| {
             let snapshot = snapshot?;
@@ -349,8 +407,7 @@ fn forecast(
                 .filter_map(|forecast| forecast.pace.central())
                 .collect();
             let pace = (!paces.is_empty()).then(|| paces.iter().sum::<f64>() / paces.len() as f64);
-            let learning = pace
-                .is_none()
+            let learning = (!history_unavailable && pace.is_none())
                 .then(|| {
                     weekly
                         .iter()
@@ -404,6 +461,7 @@ fn forecast(
         providers,
         next_up: next_ups,
         range,
+        history_unavailable,
         stamp,
         history: history.clone(),
     };
@@ -513,7 +571,7 @@ fn chart_data(
                         .map(|(low, high)| format!(" ({}–{})", percent_figure(low), percent(high)))
                         .unwrap_or_default();
                     format!(
-                        "{moment} · ≈ {} left{range}\nProjected at the recent pace",
+                        "{moment} · ≈\u{a0}{} left{range}\nProjected at the recent pace",
                         percent(*left)
                     )
                 }
@@ -523,19 +581,12 @@ fn chart_data(
         .collect();
     let run_out = run_out
         .filter(|at| (plot.now..=plot.end).contains(at))
-        .map(|at| {
-            let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
-            let words = if moment.starts_with("in ") {
-                format!("Runs out {moment}")
-            } else {
-                format!("Runs out ≈ {moment}")
-            };
-            (at, words)
-        });
+        .map(|at| (at, format!("Runs out {}", runs_out_when(at, now))));
     Some(Arc::new(UsageChartData {
         start: plot.start,
         end: plot.end,
         now: plot.now,
+        resets: plot.resets.clone(),
         observed: plot.observed(),
         projected: plot.projected(),
         band: plot.band(),
@@ -552,10 +603,56 @@ pub(super) struct VerdictWords {
     pub short: String,
     pub detail: String,
     /// One line that leads with the verdict, for where the window's figure
-    /// and reset are shown just above: `Weekly forecast: lasts until reset,
-    /// at ≈ 11% of the weekly allowance a day`.
+    /// and reset are shown just above: `Weekly forecast: lasts until reset
+    /// · pace ≈ 11% a day`.
     pub line: String,
     pub warning: bool,
+}
+
+/// How soon a run-out has to come for its words to warn: within a day,
+/// when a reader can still act on it today. One days away is stated in the
+/// ordinary tone, since its words already say it comes before the reset.
+const URGENT: u64 = 86_400;
+
+/// Whether running out at `at` is near enough, as of `now`, to warn of.
+fn urgent(at: u64, now: u64) -> bool {
+    at.saturating_sub(now) < URGENT
+}
+
+/// When something runs out, as words that follow "runs out": `in ≈ 3 h`
+/// within a day, `around Mon evening` beyond. A central estimate is no
+/// deadline, so it is never "by".
+fn runs_out_when(at: u64, now: u64) -> String {
+    let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
+    if moment.starts_with("in ") {
+        moment
+    } else {
+        format!("around {moment}")
+    }
+}
+
+/// The span `from..to` a run-out may fall in, in the verdict's own terms:
+/// `between ≈ 2 h and ≈ 5 h from now` within a day, and otherwise each end
+/// as the day and its part, or as hours from now where that end is within
+/// a day: `between ≈ 20 h from now and Tue morning`.
+fn run_out_range(from: u64, to: u64, now: u64) -> Option<String> {
+    use cagents_ui_accounts::forecast::approximate_moment;
+    let end = |at: u64| {
+        let moment = approximate_moment(at, now);
+        match moment.strip_prefix("in ") {
+            Some(ahead) => (ahead.to_owned(), true),
+            None => (moment, false),
+        }
+    };
+    let ((from, near_from), (to, near_to)) = (end(from), end(to));
+    if from == to {
+        return None;
+    }
+    Some(match (near_from, near_to) {
+        (true, true) => format!("between {from} and {to} from now"),
+        (true, false) => format!("between {from} from now and {to}"),
+        _ => format!("between {from} and {to}"),
+    })
 }
 
 /// How long, in whole hours, as a reader counts history: `2 h`.
@@ -587,8 +684,8 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
         .central()
         .map(|pace| {
             format!(
-                ", at {}",
-                cagents_ui_accounts::forecast::describe_pace(forecast.kind, pace)
+                " · pace {}",
+                cagents_ui_accounts::forecast::pace_rate(forecast.kind, pace)
             )
         })
         .unwrap_or_default();
@@ -646,13 +743,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             latest,
             resets_at,
         } => {
+            // As precisely as the pace places them, like the verdict.
             let range = match latest {
-                Some(latest) if latest.saturating_sub(earliest) >= 3_600 => format!(
-                    ", between {} and {}",
-                    moment(earliest.max(now)),
-                    moment(latest)
-                ),
-                Some(_) => String::new(),
+                Some(latest) => run_out_range(earliest.max(now), latest, now)
+                    .map(|range| format!(", {range}"))
+                    .unwrap_or_default(),
                 None => "; at its slowest recent pace it lasts until the reset".into(),
             };
             let reset = resets_at
@@ -672,12 +767,12 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             let runs_out = if at <= now {
                 "it may already have run out".to_owned()
             } else {
-                format!("it runs out {}", approximate_moment(at, now))
+                format!("it runs out {}", runs_out_when(at, now))
             };
             words(
                 short,
                 format!("{}, {runs_out}{range}.{reset}", basis(forecast)),
-                true,
+                urgent(at, now),
                 format!("{}{pace}", runs_out.trim_start_matches("it ")),
             )
         }
@@ -693,84 +788,104 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                 if earliest <= now {
                     "may already have run out".to_owned()
                 } else {
-                    format!("runs out {}", approximate_moment(earliest, now))
+                    format!("runs out {}", runs_out_when(earliest, now))
                 }
             ),
-            true,
+            // Possible, not expected: stated, not warned of.
+            false,
             format!("may run out before it resets{pace}"),
         ),
     })
 }
 
-/// A provider summary's outlook sentence, and whether it warns.
+/// A provider summary's outlook: what runs out first, or that nothing does,
+/// whether that warns, and how fast the pool drains, apart, so the verdict
+/// leads and the pace reads as its basis.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PoolOutlook {
-    pub sentence: String,
+    pub verdict: Option<String>,
     pub warning: bool,
+    pub pace: Option<String>,
 }
 
 /// What `forecast` says about a provider's accounts together as of `now`,
-/// Unix seconds, naming accounts with `name`: how fast they drain, and what
-/// runs out first, or `None` when there is nothing to say.
+/// Unix seconds, naming accounts with `name`: what runs out first, and how
+/// fast they drain, or `None` when there is nothing to say.
 pub(super) fn pool_outlook(
     forecast: &ProviderForecast,
     now: u64,
     name: impl Fn(&AccountId) -> Option<String>,
 ) -> Option<PoolOutlook> {
-    use cagents_ui_accounts::forecast::{PoolVerdict, approximate_moment, describe_pace};
+    use cagents_ui_accounts::forecast::{PoolVerdict, pace_rate};
     let moment = |at: u64| account::format_local_moment(at as i64, now as i64);
     let pool = &forecast.pool;
-    let every = if pool.unmeasured > 0 {
-        "every measured account"
+    let all = if pool.unmeasured > 0 {
+        "All measured accounts"
     } else {
-        "every account"
+        "All accounts"
     };
     let named = |index: usize| forecast.accounts.get(index).and_then(&name);
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(pace) = forecast.pace {
-        parts.push(format!("Using {}", describe_pace(WindowKind::Weekly, pace)));
-    } else if let Some((covered, needed)) = forecast.learning {
-        parts.push(format!(
-            "Not enough history for a pace yet ({} of {})",
-            hours(covered.min(needed)),
-            hours(needed)
-        ));
-    }
+    let pace = if let Some(pace) = forecast.pace {
+        Some(format!("Pace {}", pace_rate(WindowKind::Weekly, pace)))
+    } else {
+        forecast.learning.map(|(covered, needed)| {
+            format!(
+                "Not enough history for a pace yet ({} of {})",
+                hours(covered.min(needed)),
+                hours(needed)
+            )
+        })
+    };
     let until = |until: Option<u64>| {
         until
             .map(|until| format!(" until {}", moment(until)))
             .unwrap_or_default()
     };
-    let verdict = match pool.verdict {
-        PoolVerdict::Unknown => None,
-        PoolVerdict::Spent { until: reset } => Some(format!("{every} is spent{}", until(reset))),
-        PoolVerdict::RunsOut { at } => {
-            Some(format!("{every} runs out {}", approximate_moment(at, now)))
+    let (verdict, warning) = match pool.verdict {
+        PoolVerdict::Unknown => (None, false),
+        PoolVerdict::Spent { until: reset } => {
+            (Some(format!("{all} are spent{}", until(reset))), true)
         }
+        PoolVerdict::RunsOut { at } => (
+            Some(format!("{all} run out {}", runs_out_when(at, now))),
+            urgent(at, now),
+        ),
         PoolVerdict::NextSpent {
             account,
             until: reset,
-        } => named(account).map(|name| format!("{name} is spent{}", until(reset))),
-        PoolVerdict::NextRunsOut { account, at } => named(account).map(|name| {
-            if at <= now {
-                format!("{name} may already have run out")
+        } => (
+            named(account).map(|name| format!("{name} is spent{}", until(reset))),
+            true,
+        ),
+        PoolVerdict::NextRunsOut { account, at } => (
+            named(account).map(|name| {
+                if at <= now {
+                    format!("{name} may already have run out")
+                } else {
+                    format!("{name} runs out {}", runs_out_when(at, now))
+                }
+            }),
+            urgent(at, now),
+        ),
+        PoolVerdict::NextMayRunOut { account, .. } => (
+            named(account).map(|name| format!("{name} may run out before it resets")),
+            false,
+        ),
+        PoolVerdict::Lasts => (
+            Some(if pool.unmeasured > 0 {
+                "Every measured account lasts until it resets".into()
             } else {
-                format!("{name} runs out {}", approximate_moment(at, now))
-            }
-        }),
-        PoolVerdict::NextMayRunOut { account, .. } => {
-            named(account).map(|name| format!("{name} may run out before it resets"))
-        }
-        PoolVerdict::Lasts => Some("lasts until each account resets".into()),
+                "Every account lasts until it resets".into()
+            }),
+            false,
+        ),
     };
-    let warning =
-        verdict.is_some() && !matches!(pool.verdict, PoolVerdict::Lasts | PoolVerdict::Unknown);
-    parts.extend(verdict);
-    // Names can hold a middle dot themselves.
-    let mut sentence = parts.join("; ");
-    let first = sentence.chars().next()?;
-    sentence.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
-    Some(PoolOutlook { sentence, warning })
+    let warning = warning && verdict.is_some();
+    (verdict.is_some() || pace.is_some()).then_some(PoolOutlook {
+        verdict,
+        warning,
+        pace,
+    })
 }
 
 #[cfg(test)]
@@ -813,13 +928,13 @@ mod tests {
         assert_eq!(lasts.short, "Until reset");
         assert_eq!(
             lasts.line,
-            "Weekly forecast: lasts until reset, at ≈ 9% of the weekly allowance a day"
+            "Weekly forecast: lasts until reset · pace ≈\u{a0}9% a day"
         );
         assert!(!lasts.warning);
         assert!(
-            lasts
-                .detail
-                .starts_with("At ≈ 9% of the weekly allowance a day, some is left when it resets "),
+            lasts.detail.starts_with(
+                "At ≈\u{a0}9% of the weekly allowance a day, some is left when it resets "
+            ),
             "{}",
             lasts.detail
         );
@@ -837,16 +952,16 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(soon.short, "≈ 3 h more");
-        assert!(
-            soon.line
-                .starts_with("Weekly forecast: runs out in ≈ 3 h, at "),
-            "{}",
-            soon.line
+        assert_eq!(soon.short, "≈\u{a0}3\u{a0}h more");
+        assert_eq!(
+            soon.line,
+            "Weekly forecast: runs out in ≈\u{a0}3\u{a0}h · pace ≈\u{a0}9% a day"
         );
-        assert!(soon.warning);
+        assert!(soon.warning, "within a day, it warns");
+        // The range is as approximate as the verdict, not to the minute.
         assert!(
-            soon.detail.contains("it runs out in ≈ 3 h, between "),
+            soon.detail
+                .contains("it runs out in ≈\u{a0}3\u{a0}h, between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now."),
             "{}",
             soon.detail
         );
@@ -866,7 +981,28 @@ mod tests {
         .unwrap();
         assert!(later.short.starts_with("Until "), "{}", later.short);
         assert!(later.detail.contains("a rough figure"));
+        assert!(
+            later.detail.contains("it runs out around "),
+            "{}",
+            later.detail
+        );
         assert!(!later.detail.contains("between"));
+        // Days away, its words say when without warning.
+        assert!(!later.warning);
+
+        let may = verdict_words(
+            &weekly(
+                pace,
+                Verdict::MayRunOut {
+                    earliest: NOW + 3_600,
+                    resets_at: Some(NOW + 3 * 86_400),
+                },
+            ),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(may.short, "May run out");
+        assert!(!may.warning, "a possibility is stated, not warned of");
 
         let unknown = verdict_words(
             &weekly(
@@ -955,6 +1091,7 @@ mod tests {
         Input {
             id: account.id(),
             name: format!("account {key}"),
+            cache_key: None,
             account,
             snapshot: Some(snapshot),
             listed: true,
@@ -1099,7 +1236,15 @@ mod tests {
                 .expect("the pool has history to chart")
         };
         let run = |previous: &Forecasts, range| {
-            forecast(inputs(), history.clone(), None, previous, NOW_MS, range)
+            forecast(
+                inputs(),
+                history.clone(),
+                None,
+                false,
+                previous,
+                NOW_MS,
+                range,
+            )
         };
         // Now is taken at the last whole step of the chart's grid.
         let spans = |chart: &UsageChartData, days: u64| {
@@ -1123,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_outlook_names_what_runs_out_and_whom_it_covers() {
+    fn a_pool_outlook_leads_with_what_runs_out_and_warns_only_when_near() {
         use cagents_ui_accounts::forecast::{PoolForecast, PoolVerdict};
         let first = Account::system(Provider::Codex).id();
         let provider = |verdict, unmeasured| ProviderForecast {
@@ -1149,23 +1294,23 @@ mod tests {
             0,
         );
         assert_eq!(
-            all.sentence,
-            "Using ≈ 9% of the weekly allowance a day; every account runs out in ≈ 3 h"
+            all.verdict.as_deref(),
+            Some("All accounts run out in ≈\u{a0}3\u{a0}h")
         );
+        assert_eq!(all.pace.as_deref(), Some("Pace ≈\u{a0}9% a day"));
         assert!(all.warning);
-        let measured = outlook(
+        let later = outlook(
             PoolVerdict::RunsOut {
-                at: NOW + 3 * 3_600,
+                at: NOW + 3 * 86_400,
             },
             1,
         );
+        let verdict = later.verdict.unwrap();
         assert!(
-            measured
-                .sentence
-                .ends_with("every measured account runs out in ≈ 3 h"),
-            "{}",
-            measured.sentence
+            verdict.starts_with("All measured accounts run out around "),
+            "{verdict}"
         );
+        assert!(!later.warning, "days away, it is stated, not warned of");
         let spent = outlook(
             PoolVerdict::NextSpent {
                 account: 0,
@@ -1173,11 +1318,7 @@ mod tests {
             },
             0,
         );
-        assert!(
-            spent.sentence.ends_with("; work is spent"),
-            "{}",
-            spent.sentence
-        );
+        assert_eq!(spent.verdict.as_deref(), Some("work is spent"));
         assert!(spent.warning);
         let risky = outlook(
             PoolVerdict::NextMayRunOut {
@@ -1186,13 +1327,121 @@ mod tests {
             },
             0,
         );
-        assert!(
-            risky
-                .sentence
-                .ends_with("work may run out before it resets")
+        assert_eq!(
+            risky.verdict.as_deref(),
+            Some("work may run out before it resets")
         );
+        assert!(!risky.warning);
         let lasts = outlook(PoolVerdict::Lasts, 0);
-        assert!(lasts.sentence.ends_with("lasts until each account resets"));
+        assert_eq!(
+            lasts.verdict.as_deref(),
+            Some("Every account lasts until it resets")
+        );
         assert!(!lasts.warning);
+    }
+
+    #[test]
+    fn a_run_out_range_keeps_each_end_in_its_own_terms() {
+        const HOUR: u64 = 3_600;
+        assert_eq!(
+            run_out_range(NOW + 2 * HOUR, NOW + 5 * HOUR, NOW).as_deref(),
+            Some("between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now")
+        );
+        let mixed = run_out_range(NOW + 20 * HOUR, NOW + 3 * 86_400, NOW).unwrap();
+        assert!(
+            mixed.starts_with("between ≈\u{a0}20\u{a0}h from now and "),
+            "{mixed}"
+        );
+        assert!(!mixed.contains(" and ≈"), "{mixed}");
+        // Ends that read the same are no range.
+        assert_eq!(
+            run_out_range(NOW + 2 * HOUR, NOW + 2 * HOUR + 60, NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_history_unsupported_marks_unavailable_and_suppresses_learning_copy() {
+        let inputs = vec![input(1, 0.4, 3 * DAY), input(2, 0.2, 5 * DAY)];
+        let forecasts = compute_from_remote_result(
+            inputs,
+            Ok(None),
+            &Forecasts::default(),
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(forecasts.history_unavailable);
+        let provider = forecasts
+            .providers
+            .get(&Provider::Claude)
+            .expect("pool summary is still computed from snapshots");
+        assert!(provider.chart.is_none());
+        assert!(provider.learning.is_none());
+        assert!(provider.latest_reading.is_none());
+        assert_eq!(
+            pool_outlook(provider, NOW, |_| Some("account".into())),
+            None,
+            "unsupported device must not claim history is still warming up"
+        );
+    }
+
+    #[test]
+    fn remote_history_matches_remote_cache_key_and_preserves_history_on_transient_error() {
+        use crate::account::history::{AccountHistory, Point, UsageHistory, WindowHistory};
+
+        let mut account_input = input(1, 0.4, 3 * DAY);
+        let remote_key = "claude:/remote/canonical/home".to_owned();
+        account_input.cache_key = Some(remote_key.clone());
+
+        let mut history = UsageHistory::default();
+        let mut account_history = AccountHistory::default();
+        account_history.windows.insert(
+            "weekly".into(),
+            WindowHistory {
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                span_secs: Some(7 * DAY),
+                points: vec![Point {
+                    from: NOW - 2 * DAY,
+                    until: NOW,
+                    used: 4_000,
+                    resets_at: Some((NOW + 3 * DAY) as i64),
+                }],
+            },
+        );
+        history.accounts.insert(remote_key, account_history);
+
+        let loaded = compute_from_remote_result(
+            vec![account_input],
+            Ok(Some(history)),
+            &Forecasts::default(),
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(!loaded.history_unavailable);
+        let chart = loaded.providers[&Provider::Claude]
+            .chart
+            .clone()
+            .expect("remote cache key matches history");
+
+        // A transient error keeps the already-loaded history and does not claim
+        // the device lacks AccountsHistory.
+        let mut account_input = input(1, 0.4, 3 * DAY);
+        account_input.cache_key = Some("claude:/remote/canonical/home".to_owned());
+        let after_error = compute_from_remote_result(
+            vec![account_input],
+            Err("device busy".into()),
+            &loaded,
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(!after_error.history_unavailable);
+        assert!(Arc::ptr_eq(
+            &chart,
+            after_error.providers[&Provider::Claude]
+                .chart
+                .as_ref()
+                .expect("previous remote chart retained across transient error"),
+        ));
     }
 }

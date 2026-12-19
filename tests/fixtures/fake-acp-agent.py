@@ -37,6 +37,11 @@ word:
               `release-foreground` exists under FAKE_ACP_STATE), reading what
               is sent meanwhile only once it returns; stopping the turn fails
               the command
+  status      starts a subagent, then streams a long Markdown status reply;
+              the subagent's usage arrives mid-reply, mid-code-span. A
+              message sent meanwhile is read after the whole reply
+              (FAKE_ACP_STATUS_CHUNK_SECONDS per 12 characters, default
+              0.08; FAKE_ACP_STATUS_HOLD_SECONDS to wait mid-reply for one)
   subagent    starts a subagent, which asks to run `make check`; refusing
               it leaves the checks unrun, stopping the turn fails it. Add
               "recorded" for two invocations whose child link is on disk,
@@ -249,11 +254,13 @@ AGY_MODES = [
     ("auto", "Auto", "Approve edits and safe commands; ask before irreversible actions."),
     ("plan", "Plan", "Plan carefully before executing a task."),
 ]
+# Real identifiers, which routing and levels key on, under names that say
+# they are the fixture's.
 AGY_MODELS = [
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("gemini-4-neon", "Gemini 4 Neon"),
-    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-    ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ("gemini-3.8-flash", "Fixture Flash"),
+    ("gemini-4-neon", "Fixture Neon"),
+    ("gemini-pro-orchestrator-neon", "Fixture Orchestrator"),
+    ("gpt-oss-120b-medium", "Fixture GPT-OSS"),
 ]
 AGY_LEVELS = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra")]
 # As agy 1.x lists them: its thinking option names every level, but each
@@ -270,9 +277,9 @@ MUSE_MODES = [
     ("onRequest", "Ask on request", "Ask for approval only when the action requires it"),
     ("denyUnmatched", "Deny unmatched actions", "Refuse any action no permission rule covers"),
 ]
-MUSE_MODELS = [("muse-spark-1.2", "muse-spark-1.2"), ("muse-spark-1.2-contributor",
-                                                    "muse-spark-1.2-contributor"),
-               ("muse-wonder-1.0", "muse-wonder-1.0")]
+MUSE_MODELS = [("muse-spark-1.2", "Fixture Spark"),
+               ("muse-spark-1.2-contributor", "Fixture Spark Contributor"),
+               ("muse-wonder-1.0", "Fixture Wonder")]
 # Muse 1.4.24 offers a reasoning option only for some models, listing just
 # the tiers its catalog describes, with the description as the name.
 MUSE_LEVELS = {
@@ -281,10 +288,16 @@ MUSE_LEVELS = {
 }
 # Muse names a new session with two random words before it is asked anything.
 MUSE_NAMES = ["cyan-wezen", "quiet-heron", "weathered-planetesimal"]
+# The agent's own commands, then the skills it can be asked for, which ACP
+# lists alike: Antigravity 1.5.30 lists its commands first, Muse 1.4.24 marks
+# those taking an argument with an input hint.
 COMMANDS = [
     {"name": "compact", "description": "Summarize the conversation to free context"},
     {"name": "review", "description": "Review the current changes",
      "input": {"hint": "what to review"}},
+    {"name": "commits", "description": "Create Conventional Commit commit(s) from all current changes."},
+    {"name": "solve-task", "description": "Solve a discrete ticket."},
+    {"name": "writing-copy", "description": "Use when writing prose that people will read."},
 ]
 
 out_lock = threading.Lock()
@@ -387,6 +400,19 @@ def agy_proceeds_without_asking():
         return json.loads(settings.read_text()).get("toolPermission") == "always-proceed"
     except FileNotFoundError:
         return False
+
+
+STATUS_REPLY = (
+    "Status update:\n\n"
+    "1. **Release build (`v2.4.0-rc1`):** green on all three lanes.\n"
+    "   - **Packaging (`44d950fb`):** cancelled the redundant `43137` run and folding `uint8",
+    "` `unpack_bits`, `smiles_score` formal charge, `batch.py` `heads>0`, and per-adduct "
+    "`iso_delta` before `v10-f0` trains.\n"
+    "   - **Docs (`9fdc30a4`):** the migration guide is in review; screenshots are current.\n"
+    "2. **Release checks:** the subagent is running `make check`; the last run passed all "
+    "214 checks.\n\n"
+    "Next: tag `v2.4.0-rc1` once the checks report back.",
+)
 
 
 def child_command_seconds():
@@ -936,6 +962,8 @@ class Agent:
             stop = self.background(session)
         elif "foreground" in words:
             stop = self.foreground(session)
+        elif "status" in words and SHAPE == "agy":
+            stop = self.status(session)
         elif SHAPE == "agy" and {"subagent", "idle"} <= words:
             child = self.start_idle_child(session)
             if "question" in words:
@@ -1445,6 +1473,35 @@ class Agent:
                         "rawOutput": {"output": "test result: ok. 214 passed\n", "exit_code": 0}})
         self.answer_steered(session)
         self.say(session, "The tests pass.")
+        return "end_turn"
+
+    def status(self, session):
+        """A long status reply streamed while a subagent works, as the
+        Antigravity conversation that split a reply around a steer did. The
+        subagent's usage arrives mid-reply, on the parent's session. A
+        message sent meanwhile is read only by the response after the reply.
+        The reply can wait just after that usage, mid-code-span, until a
+        message arrives (FAKE_ACP_STATUS_HOLD_SECONDS, default 0)."""
+        self.think(session, "Checking the release work before reporting.")
+        self.invoke_subagent(session, "Release Checker", "Run the release checks and report.")
+        self.usage(session)
+        message = "step-" + str(uuid.uuid4().int)[:6]
+        pace = float(os.environ.get("FAKE_ACP_STATUS_CHUNK_SECONDS", "0.08"))
+        for part, text in enumerate(STATUS_REPLY):
+            for start in range(0, len(text), 12):
+                session.update({"sessionUpdate": "agent_message_chunk", "messageId": message,
+                                "content": {"type": "text", "text": text[start:start + 12]}})
+                if self.pause(pace, session):
+                    return "cancelled"
+            if part == 0:
+                # The subagent's usage: not the end of the parent's reply.
+                streaming = session.streaming
+                self.usage(session)
+                session.streaming = streaming
+                end = time.time() + float(os.environ.get("FAKE_ACP_STATUS_HOLD_SECONDS", "0"))
+                while time.time() < end and not self.steered.get(session.id):
+                    if self.pause(0.05, session):
+                        return "cancelled"
         return "end_turn"
 
     def start_idle_child(self, session):

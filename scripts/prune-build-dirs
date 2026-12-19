@@ -40,6 +40,33 @@ are renamed aside, put back if a rustc locked or wrote to them meanwhile,
 and removed. Rustc remakes what a later build needs, at the cost of that
 crate's next compile being a full one.
 
+A native-evidence task as a whole, beside its builds, holds a fixture, its
+seed, logs and older layouts' installations and attempts, often gigabytes,
+and the remote route keeps three checkouts of the repository for it, in its
+.worktrees as cev-NAME-before, -after and -tool, each detached at the commit
+refs/native-evidence/NAME/ROLE names. A worktree with such a name counts as
+one only while it is exactly that: one on a branch, at another commit,
+locked, or holding any change, untracked or ignored file is somebody's work
+and stays, and a write in it within the time keeps the task. Once nothing in the task or those
+checkouts was written within
+--evidence-task-days, no process uses them or names the task with --task,
+nothing is mounted in them, and neither the task's session locks nor the
+remote route's lock on it are held, all but its screenshots go. Under those
+locks, Git's records of the checkouts are locked so no `git worktree prune`
+drops them, the task's contents move into one renamed directory beside it
+and the checkouts are renamed aside, then checked again as a build directory
+is; anything used or written meanwhile is put back, merged into what a
+command made meanwhile and never replacing it, and what cannot go back is
+kept as .NAME.cagents-unrestored-PID, which no run removes as such: inside a
+task it is the task's, and goes with it after another idle time. Still under the locks, the checkouts'
+records go, and the task's refs but those of checkouts that stay, each only
+if it still names the commit it did at the first look; a `reclaimed` note
+says what went. The renamed copies are removed after, and what an
+interrupted run left, by the next. Its shots/ and marker stay until the
+task's owner cleans it: a task's owner may come back to the task by any
+host, and the screenshots are small. The remote route's checkouts of a task
+that no longer exists go after the same time.
+
 A directory that
 holds a `.git` or `Cargo.toml` is a checkout, never build output. A main checkout's own build, whose workspace has a `.git`
 directory, seeds new worktrees, so it waits four times as long. Never
@@ -57,6 +84,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import math
 import os
@@ -66,8 +95,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
@@ -93,6 +124,13 @@ PRUNED = re.compile(r"^\.(?P<name>.+)\.cagents-pruned-(?P<pid>\d+)$")
 # What scripts/native-evidence names a task's builds, beside this marker.
 EVIDENCE_TARGET = re.compile(r"^target-(before|after)$")
 EVIDENCE_TASK = ".native-evidence"
+# What a reclaimed task keeps: its screenshots, its marker and the note that
+# says what went.
+EVIDENCE_NOTE = "reclaimed"
+EVIDENCE_KEPT = {EVIDENCE_TASK, "shots", EVIDENCE_NOTE}
+# A task's checkouts that scripts/native-evidence-remote makes in the
+# repository's .worktrees, as cev-NAME-ROLE, NAME being the task's.
+REMOTE_CHECKOUT = re.compile(r"^cev-(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,17})-(?P<role>before|after|tool)$")
 
 
 def default_roots() -> list[Path]:
@@ -128,6 +166,180 @@ def evidence_target(path: Path, names: set[str] | None = None) -> bool:
         return stat.S_ISREG((path.parent / EVIDENCE_TASK).lstat().st_mode)
     except OSError:
         return False
+
+
+def evidence_task(path: Path, names: set[str] | None = None) -> bool:
+    """A native-evidence task directory: its marker is a regular file, and
+    it is no checkout."""
+    if names is None:
+        names = {name for name in (EVIDENCE_TASK, ".git", "Cargo.toml")
+                 if os.path.lexists(path / name)}
+    if EVIDENCE_TASK not in names or {".git", "Cargo.toml"} & names:
+        return False
+    try:
+        return stat.S_ISREG((path / EVIDENCE_TASK).lstat().st_mode)
+    except OSError:
+        return False
+
+
+class Checkout(NamedTuple):
+    """A checkout native-evidence-remote made for a task: path, the
+    repository it belongs to, Git's record of it there, and the commit it is,
+    which refs/native-evidence/NAME/ROLE names."""
+    path: Path
+    repository: Path
+    admin: Path
+    head: str
+    ref: str
+
+
+# What this writes as the reason in a checkout's `locked` record while it
+# removes the checkout, so an interrupted removal's leftovers are known.
+CHECKOUT_LOCK = "scripts/prune-build-dirs is removing this native-evidence checkout, process "
+
+
+def git(repository: Path, *arguments: str) -> subprocess.CompletedProcess | None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(repository), *arguments],
+                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    return None
+
+
+def worktree_record(checkout: Path, worktrees: Path) -> Path | None:
+    """Git's record of a linked worktree, in the repository's worktrees
+    directory, when its `.git` file and the record name each other."""
+    with contextlib.suppress(OSError, ValueError):
+        link = checkout / ".git"
+        if not stat.S_ISREG(link.lstat().st_mode):
+            return None
+        gitdir = link.read_text().strip()
+        if not gitdir.startswith("gitdir: "):
+            return None
+        admin = Path(os.path.realpath(checkout / gitdir.removeprefix("gitdir: ")))
+        if admin.parent != worktrees:
+            return None
+        back = (admin / "gitdir").read_text().strip()
+        if os.path.realpath(back) == os.path.realpath(link):
+            return admin
+    return None
+
+
+def removing(admin: Path) -> int | None:
+    """The process whose removal locked this worktree record, if one did."""
+    with contextlib.suppress(OSError, ValueError):
+        reason = (admin / "locked").read_text()
+        if reason.startswith(CHECKOUT_LOCK):
+            return int(reason.removeprefix(CHECKOUT_LOCK).split()[0])
+    return None
+
+
+def interrupted(admin: Path) -> bool:
+    """Whether a removal that has ended locked this worktree record, as one
+    interrupted before it renamed the checkout aside."""
+    pid = removing(admin)
+    return pid is not None and not alive(pid)
+
+
+def lock_record(admin: Path) -> None:
+    """Lock a worktree record, as `git worktree lock` does, so that no
+    `git worktree prune` removes it while its checkout is renamed aside."""
+    path = admin / "locked"
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        if not interrupted(admin):
+            raise
+        descriptor = os.open(path, flags | os.O_TRUNC)
+    with os.fdopen(descriptor, "w") as locked:
+        locked.write(f"{CHECKOUT_LOCK}{os.getpid()}\n")
+
+
+def route_checkout(path: Path, match: re.Match, repository: Path, worktrees: Path,
+                   refs: dict[str, str], stale: list[Path]) -> Checkout | None:
+    """The checkout at path, if it is one the route left as it leaves one;
+    a record an ended removal left locked goes in stale."""
+    with contextlib.suppress(OSError, ValueError):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            return None
+        admin = worktree_record(path, worktrees)
+        if admin is None:
+            return None
+        if os.path.lexists(admin / "locked"):
+            if not interrupted(admin):
+                return None
+            stale.append(admin)
+        head = (admin / "HEAD").read_text().strip()
+        ref = f"refs/native-evidence/{match['name']}/{match['role']}"
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) and refs.get(ref) == head:
+            return Checkout(path, repository, admin, head, ref)
+    return None
+
+
+def remote_checkouts(repositories: list[Path]) -> tuple[dict[str, list[Checkout]], dict[str, list[Path]],
+                                                        list[tuple[Path, Path]], list[Path]]:
+    """The checkouts native-evidence-remote keeps for each task name in the
+    repositories' .worktrees, and the renamed copies an interrupted removal
+    left there, with their repository's worktree records, and the records of
+    checkouts still in place that such a removal left locked; and, by task
+    name, the worktrees that have a checkout's name but are not one, whose
+    use keeps the task. A worktree counts only as the route
+    leaves one: owned by this user, not locked, its HEAD detached at the
+    commit refs/native-evidence/NAME/ROLE names. One on a branch, or at any
+    other commit, is somebody's own work that happens to share the name."""
+    found: dict[str, list[Checkout]] = {}
+    others: dict[str, list[Path]] = {}
+    leftovers: list[tuple[Path, Path]] = []
+    stale: list[Path] = []
+    for repository in repositories:
+        try:
+            with os.scandir(repository / ".worktrees") as entries:
+                entries = list(entries)
+        except OSError:
+            continue
+        common = git(repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        listed = git(repository, "for-each-ref", "--format=%(objectname) %(refname)",
+                     "refs/native-evidence/")
+        if common is None or common.returncode != 0 or listed is None or listed.returncode != 0:
+            continue
+        worktrees = Path(os.path.realpath(common.stdout.strip())) / "worktrees"
+        refs = dict(reversed(line.split(" ", 1)) for line in listed.stdout.splitlines() if " " in line)
+        for entry in entries:
+            leftover = PRUNED.match(entry.name)
+            if leftover and REMOTE_CHECKOUT.match(leftover["name"]):
+                leftovers.append((Path(entry.path), worktrees))
+                continue
+            match = REMOTE_CHECKOUT.match(entry.name)
+            if not match:
+                continue
+            checkout = route_checkout(Path(entry.path), match, repository, worktrees, refs, stale)
+            if checkout is not None:
+                found.setdefault(match["name"], []).append(checkout)
+            else:
+                others.setdefault(match["name"], []).append(Path(entry.path))
+    return found, others, leftovers, stale
+
+
+def pristine(checkout: Path) -> bool:
+    """Whether a checkout holds exactly its commit: nothing changed,
+    untracked or ignored in it, as the route leaves one."""
+    status = git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored=matching")
+    return status is not None and status.returncode == 0 and not status.stdout
+
+
+def mounts_within(paths: list[Path]) -> str | None:
+    """A mount point inside any of the paths, such as a document portal's,
+    which a removal must not descend into."""
+    prefixes = tuple(f"{path}/" for path in paths)
+    with contextlib.suppress(OSError), open("/proc/self/mountinfo") as mounts:
+        for line in mounts:
+            fields = line.split(" ")
+            if len(fields) > 4:
+                point = re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), fields[4])
+                if point.startswith(prefixes):
+                    return point
+    return None
 
 
 # Never build output, and often large: not worth reading.
@@ -185,6 +397,11 @@ def find(roots: list[Path], excluded: list[Path], depth: int, mirror: Path):
                     seen.add(directory_)
                     yield directory_
                 continue
+            # A task as a whole, then its builds, which go sooner while the
+            # task is still in use; once reclaimed, they are gone.
+            if directory_ != root and directory_ not in seen and evidence_task(directory_, names):
+                seen.add(directory_)
+                yield directory_
             # A bare Git repository holds no build output.
             if level >= depth or {"HEAD", "objects", "refs"} <= names:
                 continue
@@ -203,10 +420,11 @@ def find(roots: list[Path], excluded: list[Path], depth: int, mirror: Path):
 
 def survey(root: Path, cutoff: float) -> tuple[int, list[Path]] | None:
     """Allocated bytes and profile locks, or None when anything inside was
-    written after cutoff or cannot be read, or the budget ran out: a partial
-    survey proves nothing."""
+    written after cutoff or cannot be read, holds another file system's
+    mount, or the budget ran out: a partial survey proves nothing."""
     total, locks, pending = 0, [], [root]
     try:
+        device = root.lstat().st_dev
         while pending:
             if deadline_passed():
                 return None
@@ -215,7 +433,7 @@ def survey(root: Path, cutoff: float) -> tuple[int, list[Path]] | None:
                 for entry in entries:
                     info = entry.stat(follow_symlinks=False)
                     # Copies keep their source's mtime; their ctime is new.
-                    if max(info.st_mtime, info.st_ctime) > cutoff:
+                    if max(info.st_mtime, info.st_ctime) > cutoff or info.st_dev != device:
                         return None
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(Path(entry.path))
@@ -270,16 +488,18 @@ def evidence_session(arguments: list[bytes], task: Path, cwd: str = "/") -> bool
     return False
 
 
-def in_use(directory: Path, task: Path | None = None) -> int | None:
-    """A process with anything inside the directory, or None.
+def in_use(directory: Path | list[Path], task: Path | None = None) -> int | None:
+    """A process with anything inside the directory, or any of a list, or None.
 
-    For a native-evidence build, task is its task directory, and a session of
-    that task counts as using it.
+    For a native-evidence build or task, task is its task directory, and a
+    session of that task, or any native-evidence command naming it, counts as
+    using it.
     """
-    prefix = f"{directory}/"
+    directories = [str(path) for path in (directory if isinstance(directory, list) else [directory])]
+    prefixes = tuple(f"{path}/" for path in directories)
     def inside(target: str) -> bool:
         target = target.removesuffix(" (deleted)")
-        return target == str(directory) or target.startswith(prefix)
+        return target in directories or target.startswith(prefixes)
     if task is not None:
         task = task.resolve()
     for process in os.listdir("/proc"):
@@ -307,18 +527,64 @@ def in_use(directory: Path, task: Path | None = None) -> int | None:
     return None
 
 
+RENAME_NOREPLACE = 1
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def rename_noreplace(source: Path, destination: Path) -> None:
+    """rename(2) that fails with EEXIST rather than replace what is at
+    destination, an empty directory included."""
+    renameat2 = getattr(LIBC, "renameat2", None)
+    if renameat2 is not None:
+        at_cwd = -100
+        if renameat2(at_cwd, os.fsencode(source), at_cwd, os.fsencode(destination), RENAME_NOREPLACE) == 0:
+            return
+        error = ctypes.get_errno()
+        if error not in (errno.ENOSYS, errno.EINVAL):
+            raise OSError(error, os.strerror(error), str(source), None, str(destination))
+    # A file system without it: a creation racing this check is still lost.
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
+    os.rename(source, destination)
+
+
 def put_back(aside: Path, directory: Path) -> bool:
     """Undo a removal's rename, unless directory was meanwhile created again:
     then a later run removes the copy once nothing uses it."""
     if aside == directory:
         return True
     try:
-        os.rename(aside, directory)
+        rename_noreplace(aside, directory)
     except OSError as error:
         print(f"kept {aside}, which was in use as it was removed, but cannot "
               f"put it back as {directory}: {error}", file=sys.stderr, flush=True)
         return False
     return True
+
+
+def merge_back(aside: Path, path: Path) -> bool:
+    """Put a renamed entry back where it was. Where a command made a
+    directory of that name meanwhile, as `mkdir -p logs session` does, what
+    is inside goes back into it, never replacing anything there. Returns
+    whether all of it went back."""
+    try:
+        rename_noreplace(aside, path)
+        return True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    try:
+        if not (stat.S_ISDIR(aside.lstat().st_mode) and stat.S_ISDIR(path.lstat().st_mode)):
+            return False
+        with os.scandir(aside) as entries:
+            names = [entry.name for entry in entries]
+    except OSError:
+        return False
+    whole = all([merge_back(aside / name, path / name) for name in names])
+    with contextlib.suppress(OSError):
+        aside.rmdir()
+    return whole
 
 
 def rustc_holds(crate: Path) -> bool:
@@ -510,6 +776,85 @@ def write_managed_log(path: Path, record: bytes = b"") -> None:
         os.replace(staging, path)
 
 
+def report_usage(directory: Path, roots: list[Path] | None, checkouts: list[Path], tasks: Path,
+                 mirror: Path, budget: float) -> None:
+    """Says how much of the file system holding directory the places builds
+    and native evidence fill take, largest first, as measured within budget
+    seconds: a place still being measured then shows what it holds at least.
+    Each file counts once however many links it has; extents files share,
+    as reflinked copies do, and compression are not seen, so a total can
+    exceed what the disk holds. Roots are CAGENTS_BUILD_PRUNE_ROOTS, or None
+    for the account's usual places."""
+    try:
+        device = directory.stat().st_dev
+    except OSError:
+        return
+    places = [(tasks, "native-evidence tasks; `scripts/native-evidence --remote HOST --task DIR clean` "
+                      "removes a finished one, and idle ones go after a week")]
+    for checkout in checkouts:
+        places += [(checkout / ".worktrees", "worktrees, the remote native-evidence route's cev-* "
+                                             "among them; remove those you no longer need"),
+                   (checkout / "target", "the main checkout's build")]
+    places += [(mirror, "build directories mirrored from worktrees")]
+    if roots is None:
+        home = HOMES[0]
+        places += [(home / ".cache/cagents-offload", "offload build slots, which their leases bound"),
+                   (home / ".cache", "other caches"),
+                   (home / ".local/state", "other state"),
+                   (home / ".local/share", "installed applications and their data"),
+                   (Path("/var/tmp"), "other temporary files")]
+    else:
+        places += [(root, "other files there") for root in roots]
+    places = [(Path(os.path.realpath(place)), what) for place, what in places]
+    measured = {place: [0, False] for place, _ in places}
+    deadline = time.monotonic() + budget
+
+    def walk(place):
+        # Another place nested inside is counted on its own.
+        nested = [other for other, _ in places if other != place and place in other.parents]
+        seen, pending = set(), [place]
+        while pending:
+            if time.monotonic() >= deadline:
+                return
+            directory_ = pending.pop()
+            with contextlib.suppress(OSError), os.scandir(directory_) as entries:
+                for entry in entries:
+                    with contextlib.suppress(OSError):
+                        info = entry.stat(follow_symlinks=False)
+                        if info.st_dev != device:
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if Path(entry.path) not in nested:
+                                pending.append(Path(entry.path))
+                        elif info.st_ino not in seen:
+                            seen.add(info.st_ino)
+                            measured[place][0] += info.st_blocks * 512
+        measured[place][1] = True
+
+    threads = []
+    for place, _ in places:
+        try:
+            info = place.stat()
+        except OSError:
+            info = None
+        if info is None or info.st_dev != device or not stat.S_ISDIR(info.st_mode):
+            measured.pop(place, None)
+            continue
+        threads.append(threading.Thread(target=walk, args=(place,), daemon=True))
+        threads[-1].start()
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()) + 1)
+    descriptions = dict(places)
+    rows = sorted(measured.items(), key=lambda row: row[1][0], reverse=True)
+    for place, (size, complete) in rows:
+        if not size:
+            continue
+        amount = f"{size / 2**30:.0f} GiB" if size >= 2**30 else f"{size / 2**20:.0f} MiB"
+        print(f"  {amount + ('' if complete else '+'):>10}  {place}: {descriptions[place]}", flush=True)
+    if not all(complete for _, complete in measured.values()):
+        print(f"  (+: still counting after {budget:g} seconds)", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0],
@@ -531,6 +876,15 @@ def main() -> int:
     parser.add_argument("--evidence-hours", type=nonnegative, default=12.0, metavar="HOURS",
                         help="remove native-evidence tasks' builds unwritten and unused "
                              "this long (default 12)")
+    parser.add_argument("--evidence-task-days", type=nonnegative, default=7.0, metavar="DAYS",
+                        help="reclaim all but the screenshots of native-evidence tasks, and the "
+                             "remote route's checkouts for them, unwritten and unused this long "
+                             "(default 7)")
+    parser.add_argument("--evidence-tasks", type=Path, default=account_home() / ".local/state/cev",
+                        metavar="DIR",
+                        help="where scripts/native-evidence-remote keeps the tasks whose checkouts "
+                             "are in the --keep-checkout repositories' .worktrees, its locks in "
+                             "DIR/../cev-locks (default: %(default)s)")
     parser.add_argument("--root", action="append", type=Path, default=[], metavar="DIR",
                         help="also search DIR; repeatable")
     parser.add_argument("--keep", action="append", type=Path, default=[], metavar="DIR",
@@ -543,7 +897,8 @@ def main() -> int:
                              "(default: %(default)s)")
     parser.add_argument("--keep-checkout", action="append", type=Path, default=[], metavar="DIR",
                         help="never remove the build of the checkout at DIR, in its "
-                             "target or the mirror; repeatable")
+                             "target or the mirror; its .worktrees holds the remote "
+                             "native-evidence checkouts; repeatable")
     logs = parser.add_mutually_exclusive_group()
     logs.add_argument("--log", type=Path, metavar="FILE",
                       help="append a tab-separated line per removal to FILE")
@@ -560,6 +915,9 @@ def main() -> int:
     parser.add_argument("--output", type=Path, metavar="FILE",
                         help="once this run holds the lock, write its output to FILE, "
                              "keeping the last run's as FILE.1")
+    parser.add_argument("--usage", type=Path, metavar="DIR",
+                        help="instead of pruning, say what the places builds and native evidence "
+                             "fill take on DIR's file system, within --budget seconds (default 15)")
     parser.add_argument("--verbose", action="store_true",
                         help="also say why each build directory in use stays")
     parser.add_argument("--lock", type=Path, default=Path(f"/var/tmp/cagents-prune-build-dirs-{os.getuid()}.lock"),
@@ -567,6 +925,12 @@ def main() -> int:
     arguments = parser.parse_args()
 
     configured = os.environ.get("CAGENTS_BUILD_PRUNE_ROOTS")
+    if arguments.usage:
+        report_usage(arguments.usage, None if configured is None else [Path(p) for p in configured.split(":") if p],
+                     [Path(os.path.realpath(path)) for path in arguments.keep_checkout],
+                     arguments.evidence_tasks, arguments.mirror,
+                     15.0 if arguments.budget is None else arguments.budget)
+        return 0
     roots = [Path(p) for p in configured.split(":") if p] if configured is not None \
         else default_roots()
     # Descriptors inherited from a build must not stay open for the run.
@@ -581,6 +945,8 @@ def main() -> int:
         first.append(arguments.mirror)
     roots = first + roots
     excluded = [real(path) for path in never() + arguments.keep]
+    repositories = [real(checkout) for checkout in arguments.keep_checkout]
+    arguments.evidence_tasks = real(arguments.evidence_tasks)
     for checkout in arguments.keep_checkout:
         checkout = real(checkout)
         excluded += [checkout / "target",
@@ -623,7 +989,8 @@ def main() -> int:
     grace_cutoff = now - arguments.incremental_grace_hours * 3600
     orphan_cutoff = now - arguments.orphan_hours * 3600
     evidence_cutoff = now - arguments.evidence_hours * 3600
-    removed = kept = trimmed = 0
+    task_cutoff = now - arguments.evidence_task_days * 86400
+    removed = kept = trimmed = reclaimed = 0
     freed = 0
     failed = complete = False
     def note(message):
@@ -736,11 +1103,306 @@ def main() -> int:
             record(crate, bytes_, reason)
         return count, size
 
+    # The remote route's checkouts by task name, as the run starts; each is
+    # looked at again before it goes.
+    checkouts_of, namesakes, checkout_leftovers, stale_locks = remote_checkouts(repositories)
+    # A run that ended between locking a checkout's record and moving the
+    # checkout left it locked, which `git worktree remove` would refuse.
+    for admin in stale_locks if arguments.apply else []:
+        if interrupted(admin):
+            with contextlib.suppress(FileNotFoundError):
+                (admin / "locked").unlink()
+
+    def remove_record(admin: Path, checkout: Path) -> None:
+        """Remove Git's record of a removed checkout, which this locked, so
+        nothing names the checkout's path any more."""
+        with contextlib.suppress(OSError):
+            if removing(admin) == os.getpid() or interrupted(admin):
+                back = (admin / "gitdir").read_text().strip()
+                if os.path.realpath(back) == os.path.realpath(checkout / ".git"):
+                    shutil.rmtree(admin)
+
+    def unlock(admin: Path) -> None:
+        if removing(admin) == os.getpid():
+            with contextlib.suppress(FileNotFoundError):
+                (admin / "locked").unlink()
+
+    def task_refs(task: Path) -> list[tuple[Path, str, str]]:
+        """The remote route's refs for a task, which keep the commits its
+        checkouts were made from: repository, ref and commit, as they are
+        at the first look, so one a build pushes after it is kept."""
+        if task.parent != arguments.evidence_tasks:
+            return []
+        found = []
+        for repository in repositories:
+            listed = git(repository, "for-each-ref", "--format=%(objectname) %(refname)",
+                         f"refs/native-evidence/{task.name}/")
+            if listed is not None and listed.returncode == 0:
+                found += [(repository, *reversed(line.split(" ", 1)))
+                          for line in listed.stdout.splitlines() if " " in line]
+        return found
+
+    def reclaim_task(task: Path, checkouts: list[Checkout]):
+        """Reclaims all of an idle native-evidence task but its screenshots,
+        and the remote route's checkouts and refs for it; task need not
+        exist, as for checkouts whose task is gone. Returns nothing; counts
+        what it did."""
+        nonlocal reclaimed, kept, freed, failed
+        days = f"{arguments.evidence_task_days:g}"
+        try:
+            with os.scandir(task) as entries:
+                entries = list(entries)
+        except FileNotFoundError:
+            entries = []
+        except OSError:
+            kept += 1
+            return
+        bulk = [Path(entry.path) for entry in entries if entry.name not in EVIDENCE_KEPT]
+        if not bulk and not checkouts:
+            return  # Reclaimed already, or empty.
+        sizes = {}
+        # Anything written in it within the time keeps it all, its
+        # screenshots included; the note this writes does not count. So does
+        # a worktree named as its checkout that is somebody's, which stays.
+        related = namesakes.get(task.name, []) if task.parent == arguments.evidence_tasks else []
+        for path in [Path(entry.path) for entry in entries if entry.name != EVIDENCE_NOTE] + \
+                [checkout.path for checkout in checkouts] + related:
+            try:
+                info = path.lstat()
+            except OSError:
+                surveyed = None
+            else:
+                surveyed = (info.st_blocks * 512, []) if max(info.st_mtime, info.st_ctime) <= task_cutoff \
+                    else None
+                if surveyed is not None and stat.S_ISDIR(info.st_mode):
+                    surveyed = survey(path, task_cutoff)
+            if surveyed is None:
+                note(f"keep {path}: written within {days} days, unreadable, or not surveyed in time")
+                kept += 1
+                return
+            sizes[path] = surveyed[0]
+        # A checkout holding anything but its commit is somebody's work,
+        # whatever its name; the route's own never does.
+        for checkout in [checkout for checkout in checkouts if not pristine(checkout.path)]:
+            note(f"keep {checkout.path}: it holds changes to its commit")
+            kept += 1
+            checkouts = [other for other in checkouts if other != checkout]
+        if not bulk and not checkouts:
+            return
+        paths = [checkout.path for checkout in checkouts]
+        size = sum(sizes[path] for path in bulk + paths)
+        what = "native-evidence task" if entries else "native-evidence checkouts of a removed task"
+        reason = f"{what}, unused for {days} days; its shots stay"
+        label = task if entries else ", ".join(map(str, paths))
+        users = [task, *paths]
+        refs = task_refs(task)
+        if not arguments.apply:
+            user = in_use(users, task)
+            if user is not None:
+                note(f"keep {label}: process {user} uses it")
+                kept += 1
+                return
+            print(f"would reclaim {label} ({size / 2**30:.1f} GiB, {reason})", flush=True)
+            freed += size
+            reclaimed += 1
+            return
+        # Its session's locks, and the remote route's on the task, which a
+        # command holds while it works on the task. That one is made if it
+        # does not exist yet, so a command starting now waits for none.
+        locks = []
+        with contextlib.suppress(OSError):
+            with os.scandir(task / "session") as session:
+                locks += [Path(entry.path) for entry in session
+                          if entry.name.endswith(".lock") and entry.is_file(follow_symlinks=False)]
+        if task.parent == arguments.evidence_tasks:
+            remote_lock = task.parent.parent / "cev-locks" / task.name
+            with contextlib.suppress(OSError):
+                remote_lock.parent.mkdir(parents=True, exist_ok=True)
+                os.close(os.open(remote_lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC, 0o644))
+            locks.append(remote_lock)
+        staging = task.with_name(f".{task.name}.cagents-pruned-{os.getpid()}")
+        moved: list[tuple[Path, Path]] = []
+        marked: list[Path] = []
+
+        def set_aside(aside: Path, beside: Path) -> Path | None:
+            """Rename what cannot go back to a name no run removes beside
+            beside, or None if no such name can be had."""
+            for attempt in range(100):
+                suffix = f"-{attempt}" if attempt else ""
+                unrestored = beside.with_name(f".{beside.name}.cagents-unrestored-{os.getpid()}{suffix}")
+                try:
+                    rename_noreplace(aside, unrestored)
+                    return unrestored
+                except FileExistsError:
+                    continue
+                except OSError:
+                    break
+            return None
+
+        def restore(why):
+            """Put everything back, never replacing what a command made
+            meanwhile. What cannot go back is kept under a name no run
+            removes, and reported. A checkout goes back whole or not at all:
+            its files are never merged into a directory someone made at its
+            path, and its record stays locked while its copy cannot be had
+            by that name."""
+            nonlocal kept, failed
+            kept += 1
+            stuck = set()
+            for path, aside in reversed(moved):
+                if path in paths:
+                    try:
+                        rename_noreplace(aside, path)
+                        continue
+                    except OSError:
+                        pass
+                elif merge_back(aside, path):
+                    continue
+                unrestored = set_aside(aside, path)
+                if unrestored is None:
+                    stuck.add(path)
+                print(f"could not put {aside} back as {path}; kept it as {unrestored or aside}",
+                      file=sys.stderr, flush=True)
+                failed = True
+            for checkout in checkouts:
+                if checkout.admin in marked and checkout.path not in stuck:
+                    unlock(checkout.admin)
+            with contextlib.suppress(OSError):
+                staging.rmdir()
+            if os.path.lexists(staging):
+                unrestored = set_aside(staging, task)
+                print(f"could not put all of {task} back; kept the rest in {unrestored or staging}",
+                      file=sys.stderr, flush=True)
+                failed = True
+            note(f"keep {label}: {why}")
+
+        with held(locks) as free:
+            if not free:
+                note(f"keep {label}: a native-evidence command holds its lock")
+                kept += 1
+                return
+            user = in_use(users, task)
+            if user is not None:
+                note(f"keep {label}: process {user} uses it")
+                kept += 1
+                return
+            mount = mounts_within(users)
+            if mount is not None:
+                note(f"keep {label}: {mount} is mounted in it")
+                kept += 1
+                return
+            # A checkout switched or committed to since the first look
+            # leaves no trace in its files.
+            for checkout in checkouts:
+                with contextlib.suppress(OSError):
+                    if worktree_record(checkout.path, checkout.admin.parent) == checkout.admin and \
+                            (checkout.admin / "HEAD").read_text().strip() == checkout.head and \
+                            not os.path.lexists(checkout.admin / "locked"):
+                        continue
+                note(f"keep {label}: {checkout.path} changed since it was looked at")
+                kept += 1
+                return
+            try:
+                for checkout in checkouts:
+                    lock_record(checkout.admin)
+                    marked.append(checkout.admin)
+                if bulk:
+                    os.mkdir(staging, 0o700)
+                for path in bulk:
+                    moved.append((path, staging / path.name))
+                    os.rename(path, staging / path.name)
+                for path in paths:
+                    moved.append((path, path.with_name(f".{path.name}.cagents-pruned-{os.getpid()}")))
+                    os.rename(*moved[-1])
+            except OSError as error:
+                if moved and not os.path.lexists(moved[-1][1]):
+                    moved.pop()
+                print(f"failed to reclaim {label}: {error}", file=sys.stderr, flush=True)
+                failed = True
+                restore("could not move it aside")
+                return
+            # A command that opened it as it moved, as one waiting for a lock.
+            if in_use([task, staging, *(aside for _, aside in moved)], task) is not None:
+                restore("used while it was being reclaimed")
+                return
+            # Anything written since the first look keeps it too. Moving a
+            # file aside changed only its own change time.
+            for _, aside in moved:
+                try:
+                    info = aside.lstat()
+                except OSError:
+                    info = None
+                if info is None or (survey(aside, task_cutoff) is None if stat.S_ISDIR(info.st_mode)
+                                    else info.st_mtime > task_cutoff):
+                    restore("written while it was being reclaimed")
+                    return
+            # It goes. What names it goes first, while no command can start
+            # on it: Git's records of its checkouts, and the task's refs,
+            # each only if it still names the commit it did, so a build
+            # pushing a new one keeps that.
+            for checkout in checkouts:
+                remove_record(checkout.admin, checkout.path)
+            # A ref goes with its checkout, or when it has none; a kept
+            # checkout keeps its own.
+            gone = {(checkout.repository, checkout.ref): checkout.head for checkout in checkouts}
+            for repository, ref, commit in refs:
+                if (repository, ref) in gone:
+                    # At the commit its checkout was verified at, so a push
+                    # since keeps it.
+                    git(repository, "update-ref", "-d", ref, gone[repository, ref])
+                elif not os.path.lexists(repository / ".worktrees" / f"cev-{task.name}-{ref.rsplit('/', 1)[-1]}"):
+                    git(repository, "update-ref", "-d", ref, commit)
+            if entries:
+                with contextlib.suppress(OSError):
+                    (task / EVIDENCE_NOTE).write_text(
+                        f"Reclaimed by scripts/prune-build-dirs on {time.strftime('%Y-%m-%d %H:%M %z')}: "
+                        f"nothing used this native-evidence task for {days} days, so its builds, fixture, "
+                        "seed, session and logs went, with the remote route's checkouts for it. Its shots "
+                        "stay. Build both sides again to use it.\n")
+        for aside in [staging] * bool(bulk) + [aside for path, aside in moved if path in paths]:
+            try:
+                shutil.rmtree(aside)
+            except OSError as error:
+                # The next run removes what is left of the renamed copy.
+                print(f"failed to remove {aside}: {error}", file=sys.stderr, flush=True)
+                failed = True
+        freed += size
+        reclaimed += 1
+        print(f"reclaimed {label} ({size / 2**30:.1f} GiB, {reason})", flush=True)
+        record(label, size, reason)
+
+    # What an interrupted removal of a checkout left: its renamed copy, and
+    # Git's record of it, which that removal locked.
+    for aside, worktrees in checkout_leftovers if arguments.apply else []:
+        try:
+            if alive(int(PRUNED.match(aside.name)["pid"])) or aside.lstat().st_uid != os.geteuid() \
+                    or in_use(aside) is not None:
+                continue
+        except OSError:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            gitdir = (aside / ".git").read_text().strip().removeprefix("gitdir: ")
+            admin = Path(os.path.realpath(aside / gitdir))
+            if admin.parent == worktrees:
+                remove_record(admin, aside.with_name(PRUNED.match(aside.name)["name"]))
+        try:
+            shutil.rmtree(aside)
+        except OSError as error:
+            print(f"failed to remove {aside}: {error}", file=sys.stderr, flush=True)
+            failed = True
+        else:
+            print(f"removed {aside} (interrupted removal)", flush=True)
+
     for directory in find(roots, excluded, arguments.max_depth, arguments.mirror):
         if deadline_passed():
             break
         leftover = PRUNED.match(directory.name)
         task = None
+        if not leftover and evidence_task(directory):
+            remote = directory.parent == arguments.evidence_tasks
+            reclaim_task(directory, checkouts_of.pop(directory.name, []) if remote else [])
+            continue
         if leftover:
             # Another run's renamed copy, which it did not finish removing.
             if alive(int(leftover["pid"])):
@@ -824,6 +1486,14 @@ def main() -> int:
         record(directory, size, reason)
     else:
         complete = True
+    # The remote route's checkouts whose task no longer exists.
+    for name, checkouts in checkouts_of.items():
+        if deadline_passed():
+            complete = False
+            break
+        task = arguments.evidence_tasks / name
+        if not os.path.lexists(task):
+            reclaim_task(task, checkouts)
     if not complete or deadline_passed():
         complete = False
         print("out of time; the rest waits for the next run", flush=True)
@@ -831,7 +1501,8 @@ def main() -> int:
         with contextlib.suppress(OSError):
             arguments.stamp.touch()
     verb = "removed" if arguments.apply else "would remove"
-    print(f"{verb} {removed} build directories and {trimmed} crates' stale incremental "
+    print(f"{verb} {removed} build directories, {'reclaimed' if arguments.apply else 'would reclaim'} "
+          f"{reclaimed} native-evidence tasks and {trimmed} crates' stale incremental "
           f"state in the rest ({freed / 2**30:.1f} GiB); kept {kept} in use or recently written",
           flush=True)
     return int(failed) if complete else INCOMPLETE

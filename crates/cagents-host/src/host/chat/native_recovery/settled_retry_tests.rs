@@ -164,7 +164,7 @@ impl Fixture {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         self.host = Some(host);
         self.broker = Some(broker);
     }
@@ -191,7 +191,7 @@ impl Fixture {
             ),
         )
         .unwrap();
-        let handle = self.host().lock().unwrap().chats[&id].handle.clone();
+        let handle = self.host().lock().unwrap().chats[&id].handle();
         self.owners.push(handle.actor_identity().unwrap());
         wait(
             || handle.attachment_snapshot().ready,
@@ -267,7 +267,7 @@ impl Fixture {
             .unwrap()
             .chats
             .values()
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .collect();
         for handle in &handles {
             if handle.owns_work() {
@@ -411,11 +411,11 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
         assert!(!state.chats.contains_key(&originally_paused.id));
         let record = &state.chats[&original_retry.id];
         assert_eq!(
-            record.handle.actor_identity(),
+            record.handle().actor_identity(),
             Some(fixture.owners[0].clone())
         );
-        assert_eq!(record.session.proof.as_ref(), Some(&fixture.proof));
-        record.session.clone()
+        assert_eq!(record.session().proof.as_ref(), Some(&fixture.proof));
+        record.session()
     };
     // An unavailable snapshot from a failed later restart adds the adopted
     // ID to the same floor that ordinarily excludes explicitly paused work.
@@ -442,11 +442,11 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
         assert!(!state.chats.contains_key(&originally_paused.id));
         let record = &state.chats[&retry.id];
         assert_eq!(
-            record.handle.actor_identity(),
+            record.handle().actor_identity(),
             Some(fixture.owners[0].clone())
         );
-        assert_eq!(record.session.proof.as_ref(), Some(&fixture.proof));
-        record.session.clone()
+        assert_eq!(record.session().proof.as_ref(), Some(&fixture.proof));
+        record.session()
     };
     let authenticated =
         Handle::inspect_remote(&fixture.owners[0].record, fixture.proof.clone()).unwrap();
@@ -518,11 +518,11 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
         assert!(!state.chats.contains_key(&originally_paused.id));
         let record = &state.chats[&adopted.id];
         assert_eq!(
-            record.handle.actor_identity(),
+            record.handle().actor_identity(),
             Some(fixture.owners[0].clone())
         );
-        assert_eq!(record.session.proof.as_ref(), Some(&fixture.proof));
-        record.session.clone()
+        assert_eq!(record.session().proof.as_ref(), Some(&fixture.proof));
+        record.session()
     };
     let store = crate::upgrade::handoff::Store::discover().unwrap();
     assert!(store.load().unwrap().is_none());
@@ -577,11 +577,11 @@ fn current_roster(
     let chats = state
         .chats
         .values()
-        .filter(|record| !record.handle.is_read_only_history())
+        .filter(|record| !record.handle().is_read_only_history())
         .map(|record| {
-            let mut session = record.session.clone();
-            session.launch.session_id = record.handle.session_id();
-            session.native_continuity = record.handle.native_continuity();
+            let mut session = record.session();
+            session.launch.session_id = record.handle().session_id();
+            session.native_continuity = record.handle().native_continuity();
             session
         })
         .collect();
@@ -720,7 +720,7 @@ fn settled_cold_host_keeps_real_actors_and_terminal_then_verifies_original_censu
     let mut capture = crate::upgrade::recovery::SnapshotCapture::default();
     for session in [&accepted, &originally_paused] {
         let handle = fixture.host().lock().unwrap().chats[&session.id]
-            .handle
+            .handle()
             .clone();
         capture
             .push(session.clone(), handle.snapshot(None).unwrap())
@@ -781,6 +781,7 @@ fn settled_cold_host_keeps_real_actors_and_terminal_then_verifies_original_censu
                 id: crate::model::CardId::new(),
                 title: "Retained paused fixture".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Chat(originally_paused.clone()),
@@ -850,7 +851,7 @@ fn settled_cold_host_keeps_real_actors_and_terminal_then_verifies_original_censu
     assert_eq!(chats[0].id, accepted.id);
     assert_eq!(
         fixture.host().lock().unwrap().chats[&accepted.id]
-            .handle
+            .handle()
             .actor_identity(),
         Some(actor.clone())
     );
@@ -1087,7 +1088,7 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
         if incarnation != "cold-after-explicit-close" {
             assert_eq!(state.chats.len(), 1);
             assert_eq!(
-                state.chats[&data.accepted.id].handle.actor_identity(),
+                state.chats[&data.accepted.id].handle().actor_identity(),
                 Some(data.actor.clone())
             );
             let aliases = state

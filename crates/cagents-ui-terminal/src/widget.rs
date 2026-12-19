@@ -1,9 +1,7 @@
 mod accessibility;
-// Run the renderer fixtures in the browserless UI kit harness. The browser
-// uses the same renderer and retains its own browser-specific UI tests.
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod accessibility_tests;
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod key_repeat_tests;
 mod links;
 mod preview;
@@ -46,7 +44,7 @@ use cagents::terminal::{
 use cagents_terminal_client::TerminalSurface;
 
 use cagents::{
-    design::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},
+    layout_metrics::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},
     settings::{LinkOpenGesture, TerminalCursorStyle},
 };
 
@@ -476,6 +474,26 @@ impl TerminalGeometry {
         line_height: f32,
         padding: f32,
     ) -> Self {
+        Self::with_top_inset(
+            bounds,
+            font_size,
+            scale_factor,
+            family,
+            line_height,
+            padding,
+            0.0,
+        )
+    }
+
+    fn with_top_inset(
+        bounds: Rectangle,
+        font_size: f32,
+        scale_factor: f32,
+        family: &str,
+        line_height: f32,
+        padding: f32,
+        top_inset: f32,
+    ) -> Self {
         let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
@@ -497,8 +515,9 @@ impl TerminalGeometry {
         // the card's fractional x/y position and reflow while panning.
         // Reserve the rail even when hidden: focusing or gaining history must
         // not resize the PTY, and no glyph or mouse cell may occupy this gutter.
+        let top_padding = padding.max(top_inset);
         let content_width = (bounds.width - padding * 2.0 - SCROLLBAR_GUTTER).max(0.0);
-        let content_height = (bounds.height - padding * 2.0).max(0.0);
+        let content_height = (bounds.height - top_padding - padding).max(0.0);
         let columns = ((content_width * scale_factor / cell_width_px as f32).floor() as u16).max(1);
         let rows = ((content_height * scale_factor / cell_height_px as f32).floor() as u16).max(1);
 
@@ -506,7 +525,7 @@ impl TerminalGeometry {
         // origin and a conservative clip. The fixed-size grid may lose a
         // fractional edge pixel to this clip, but its PTY extent stays fixed.
         let left = ((bounds.x + padding) * scale_factor).ceil() / scale_factor;
-        let top = ((bounds.y + padding) * scale_factor).ceil() / scale_factor;
+        let top = ((bounds.y + top_padding) * scale_factor).ceil() / scale_factor;
         let right = ((bounds.x + bounds.width - padding - SCROLLBAR_GUTTER) * scale_factor).floor()
             / scale_factor;
         let bottom = ((bounds.y + bounds.height - padding) * scale_factor).floor() / scale_factor;
@@ -1544,7 +1563,7 @@ impl ShapeCache {
 type ErrorMapper<Message> = dyn Fn(TerminalSendError) -> Message + Send + Sync + 'static;
 type LinkMapper<Message> = dyn Fn(url::Url, LinkOpenGesture) -> Message + 'static;
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     terminal_link_at(
         &RenderSnapshot {
@@ -1557,7 +1576,7 @@ fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     )
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 fn terminal_link_at(
     snapshot: &RenderSnapshot,
     row: usize,
@@ -1567,11 +1586,12 @@ fn terminal_link_at(
     links::at(snapshot, row, column, cwd).map(|link| link.url)
 }
 
-/// A lock-free iced view over a single immutable terminal snapshot.
+/// A lock-free iced view over a terminal surface's latest immutable snapshot.
 ///
-/// Construct this in the application's `view` function. It loads ArcSwap once,
-/// holds only owned data while drawing, and sends bounded commands back to the
-/// worker without ever borrowing or locking Ghostty state.
+/// Loads `ArcSwap` once per widget pass (`update`, `draw`, `a11y_nodes`,
+/// `mouse_interaction`), holds only owned `'static` data so enclosing retained
+/// panes stay live at 60 fps without rebuilding the widget, and sends bounded
+/// commands back to the worker without ever borrowing or locking Ghostty state.
 pub struct TerminalWidget<Message> {
     id: Option<Id>,
     accessible_name: String,
@@ -1583,11 +1603,13 @@ pub struct TerminalWidget<Message> {
     terminal_identity: cagents::model::TerminalId,
     read_only: bool,
     handle: TerminalSurface,
-    snapshot: Arc<RenderSnapshot>,
+    #[cfg(test)]
+    snapshot_override: Option<Arc<RenderSnapshot>>,
     font_size: f32,
     font_family: &'static str,
     line_height: f32,
     padding: f32,
+    top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
     cursor_style: TerminalCursorStyle,
@@ -1615,7 +1637,7 @@ impl<Message> std::fmt::Debug for TerminalWidget<Message> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TerminalWidget")
-            .field("generation", &self.snapshot.generation)
+            .field("generation", &self.handle.frame().generation)
             .field("font_size", &self.font_size)
             .field("font_family", &self.font_family)
             .finish_non_exhaustive()
@@ -1625,10 +1647,6 @@ impl<Message> std::fmt::Debug for TerminalWidget<Message> {
 impl<Message> TerminalWidget<Message> {
     pub fn new(handle: impl Into<TerminalSurface>) -> Self {
         let handle = handle.into();
-        // A hibernated terminal draws the last grid it showed. Its pointer
-        // and selection handling read the same grid, as they do the grid a
-        // hidden terminal kept, until the first live frame replaces it.
-        let snapshot = handle.frame();
         let terminal_identity = handle.terminal_id();
         Self {
             id: None,
@@ -1641,11 +1659,13 @@ impl<Message> TerminalWidget<Message> {
             terminal_identity,
             read_only: false,
             handle,
-            snapshot,
+            #[cfg(test)]
+            snapshot_override: None,
             font_size: DEFAULT_FONT_SIZE,
             font_family: "",
             line_height: LINE_HEIGHT_RATIO,
             padding: DEFAULT_PADDING,
+            top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
             cursor_style: TerminalCursorStyle::default(),
@@ -1668,6 +1688,14 @@ impl<Message> TerminalWidget<Message> {
             width_settled: true,
             _message: PhantomData,
         }
+    }
+
+    fn current_snapshot(&self) -> Arc<RenderSnapshot> {
+        #[cfg(test)]
+        if let Some(snapshot) = &self.snapshot_override {
+            return Arc::clone(snapshot);
+        }
+        self.handle.frame()
     }
 
     /// Names the input surface for focus handoffs from tabs and other panes.
@@ -1831,6 +1859,39 @@ impl<Message> TerminalWidget<Message> {
             DEFAULT_PADDING
         };
         self
+    }
+
+    /// Reserves extra logical-pixel clearance at the top of the terminal
+    /// surface (for example below a floating corner control) while letting the
+    /// terminal background fill the full bounds.
+    pub fn top_inset(mut self, inset: f32) -> Self {
+        self.top_inset = if inset.is_finite() {
+            inset.clamp(0.0, 128.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    fn geometry(&self, bounds: Rectangle) -> TerminalGeometry {
+        TerminalGeometry::with_top_inset(
+            bounds,
+            self.font_size,
+            self.scale_factor,
+            self.font_family,
+            self.line_height,
+            self.padding,
+            self.top_inset,
+        )
+    }
+
+    fn scrollbar_bounds(&self, bounds: Rectangle) -> Rectangle {
+        let inset = self.top_inset.min(bounds.height);
+        Rectangle {
+            y: bounds.y + inset,
+            height: (bounds.height - inset).max(0.0),
+            ..bounds
+        }
     }
     /// Sets the number of rows moved by one mouse-wheel notch.
     ///
@@ -2063,24 +2124,28 @@ impl<Message> TerminalWidget<Message> {
 
     /// The cell under a pointer position, within both the laid-out grid and
     /// the published one.
-    fn cell_at(&self, geometry: TerminalGeometry, position: Point) -> (u16, u16) {
-        geometry.cell_within(position, self.snapshot.columns, self.snapshot.rows)
+    fn cell_at(
+        snapshot: &RenderSnapshot,
+        geometry: TerminalGeometry,
+        position: Point,
+    ) -> (u16, u16) {
+        geometry.cell_within(position, snapshot.columns, snapshot.rows)
     }
 
     /// The grid this frame's selection resolves against.
-    fn selection_grid(&self) -> SelectionGrid<'_> {
+    fn selection_grid(snapshot: &RenderSnapshot) -> SelectionGrid<'_> {
         SelectionGrid {
-            rows: &self.snapshot.lines,
-            offset: self.snapshot.scroll.offset,
-            columns: self.snapshot.columns,
+            rows: &snapshot.lines,
+            offset: snapshot.scroll.offset,
+            columns: snapshot.columns,
         }
     }
 
     /// The absolute scrollback cell a viewport cell names, so that a selection
     /// keeps meaning the same text once the viewport moves under it.
-    fn selection_cell(&self, (column, row): (u16, u16)) -> SelectionCell {
+    fn selection_cell(snapshot: &RenderSnapshot, (column, row): (u16, u16)) -> SelectionCell {
         SelectionCell {
-            row: self.snapshot.scroll.offset + u64::from(row),
+            row: snapshot.scroll.offset + u64::from(row),
             column,
         }
     }
@@ -2088,14 +2153,14 @@ impl<Message> TerminalWidget<Message> {
     /// The selected text, or `None` when nothing is selected and when a
     /// selection covers only blanks - neither is worth putting on a clipboard
     /// the user can no longer get their previous contents back from.
-    fn selected_text(&self, state: &WidgetState) -> Option<String> {
+    fn selected_text(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<String> {
         let selection = state.selection?;
-        let grid = self.selection_grid();
+        let grid = Self::selection_grid(snapshot);
         let text = selection_text(grid, selection.span(grid));
         (!text.trim().is_empty()).then_some(text)
     }
-    fn selected_range(&self, state: &WidgetState) -> Option<SearchMatch> {
-        let (start, end) = state.selection?.span(self.selection_grid());
+    fn selected_range(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<SearchMatch> {
+        let (start, end) = state.selection?.span(Self::selection_grid(snapshot));
         Some(SearchMatch {
             start_row: start.row,
             start_column: start.column,
@@ -2167,14 +2232,14 @@ impl<Message> TerminalWidget<Message> {
     /// it is committed and the child echoes it back.
     fn input_method<'state>(
         &self,
+        snapshot: &RenderSnapshot,
         state: &'state WidgetState,
         geometry: TerminalGeometry,
     ) -> InputMethod<&'state str> {
         if self.read_only || !self.model_focused || state.a11y.borrow().review {
             return InputMethod::Disabled;
         }
-        let Some(caret) = self
-            .snapshot
+        let Some(caret) = snapshot
             .cursor
             .and_then(|caret| geometry.cell_bounds(caret.column, caret.row))
         else {
@@ -2199,32 +2264,26 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             A11yNode, A11yTree,
             accesskit::{Action, Node, Rect, Role},
         };
-        if self.snapshot.detached {
+        let snapshot = self.current_snapshot();
+        if snapshot.detached {
             return A11yTree::default();
         }
         let Some(id) = &self.id else {
             return A11yTree::default();
         };
         let bounds = layout.bounds() - layout.virtual_offset();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let state = tree.state.downcast_ref::<WidgetState>();
         let mut a11y = state.a11y.borrow_mut();
         a11y.barrier = self.review_input_barrier.clone();
         a11y.bind(id, self.terminal_identity);
         a11y.refresh(
-            &self.snapshot,
+            &snapshot,
             accessibility::View {
                 rows: geometry.exposed_rows(),
                 columns: geometry.columns,
-                offset: self.snapshot.scroll.offset,
-                alternate: self.snapshot.scroll.alternate_screen,
+                offset: snapshot.scroll.offset,
+                alternate: snapshot.scroll.alternate_screen,
                 focused: self.model_focused,
             },
             Instant::now(),
@@ -2254,7 +2313,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             f64::from(bounds.x + bounds.width),
             f64::from(bounds.y + bounds.height),
         ));
-        let cursor = self.snapshot.cursor.filter(|cursor| cursor.visible);
+        let cursor = snapshot.cursor.filter(|cursor| cursor.visible);
         terminal.set_description(format!(
             "{}. {}. {}. Visible grid only{}.",
             if a11y.review {
@@ -2277,18 +2336,18 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             if projection.truncated { "; capped" } else { "" }
         ));
         let visible_selection = state.selection.and_then(|selection| {
-            let (start, end) = selection.span(self.selection_grid());
+            let (start, end) = selection.span(Self::selection_grid(&snapshot));
             a11y.grid_selection(
                 (start.row, start.column),
                 (end.row, end.column),
-                self.snapshot.scroll.offset,
+                snapshot.scroll.offset,
             )
         });
         if let Some(selection) = a11y
             .selection
             .filter(|s| a11y.valid_selection(s))
             .or(visible_selection)
-            .or_else(|| a11y.cursor(&self.snapshot))
+            .or_else(|| a11y.cursor(&snapshot))
         {
             terminal.set_text_selection(selection);
         }
@@ -2424,15 +2483,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let snapshot = self.current_snapshot();
         let bounds = layout.bounds();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let state = tree.state.downcast_mut::<WidgetState>();
         {
             let mut a11y = state.a11y.borrow_mut();
@@ -2447,15 +2500,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         let view = accessibility::View {
             rows: geometry.exposed_rows(),
             columns: geometry.columns,
-            offset: self.snapshot.scroll.offset,
-            alternate: self.snapshot.scroll.alternate_screen,
+            offset: snapshot.scroll.offset,
+            alternate: snapshot.scroll.alternate_screen,
             focused: self.model_focused,
         };
-        if let Some(due) =
-            state
-                .a11y
-                .borrow_mut()
-                .refresh(&self.snapshot, view, Instant::now(), false)
+        if let Some(due) = state
+            .a11y
+            .borrow_mut()
+            .refresh(&snapshot, view, Instant::now(), false)
         {
             shell.request_redraw_at(due);
         }
@@ -2541,7 +2593,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         {
             state.pending_paste = None;
         }
-        if self.snapshot.scroll.total < state.history_total
+        if snapshot.scroll.total < state.history_total
             || (self.read_only && !state.completed_read_only)
             || self.selection_reset != state.selection_reset
         {
@@ -2550,7 +2602,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             state.selection_click = None;
         }
         state.selection_reset = self.selection_reset;
-        state.history_total = self.snapshot.scroll.total;
+        state.history_total = snapshot.scroll.total;
         state.completed_read_only = self.read_only;
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
@@ -2558,8 +2610,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             state.selection = Some(Selection {
                 anchor: SelectionCell { row: 0, column: 0 },
                 head: SelectionCell {
-                    row: self.snapshot.scroll.total.saturating_sub(1),
-                    column: self.snapshot.columns.saturating_sub(1),
+                    row: snapshot.scroll.total.saturating_sub(1),
+                    column: snapshot.columns.saturating_sub(1),
                 },
                 mode: SelectionMode::Line,
             });
@@ -2567,8 +2619,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
         // and scrollback coordinates do not carry across that swap.
-        if state.alternate_screen != self.snapshot.scroll.alternate_screen {
-            state.alternate_screen = self.snapshot.scroll.alternate_screen;
+        if state.alternate_screen != snapshot.scroll.alternate_screen {
+            state.alternate_screen = snapshot.scroll.alternate_screen;
             state.selection = None;
             state.selecting = false;
             state.selection_click = None;
@@ -2576,8 +2628,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         // Only the focused terminal's rail is draggable. An unfocused card may
         // still paint one (see [`TerminalScrollbar::visible`]), but the click
         // that reaches it focuses the terminal instead of grabbing the thumb.
-        let scrollbar =
-            TerminalScrollbar::new(bounds, self.snapshot.scroll).filter(|_| self.model_focused);
+        let scrollbar = TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
+            .filter(|_| self.model_focused);
         if scrollbar.is_none() {
             state.scrollbar_drag = None;
         }
@@ -2621,18 +2673,18 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(IcedMouseButton::Right))
                 if cursor.is_over(bounds)
-                    && (!self.snapshot.scroll.mouse_tracking || state.modifiers.shift) =>
+                    && (!snapshot.scroll.mouse_tracking || state.modifiers.shift) =>
             {
                 if let Some(callback) = &self.on_context {
                     let link = state
                         .links
                         .borrow_mut()
-                        .at_cursor(&self.snapshot, geometry, cursor, &self.working_directory)
+                        .at_cursor(&snapshot, geometry, cursor, &self.working_directory)
                         .map(|link| link.url);
                     let pointer = cursor.position().expect("cursor over terminal");
                     shell.publish(callback(
                         Point::new(pointer.x - bounds.x, pointer.y - bounds.y),
-                        self.selected_range(state),
+                        Self::selected_range(&snapshot, state),
                         link,
                     ));
                     shell.capture_event();
@@ -2668,10 +2720,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     match chord {
                         ClipboardChord::Copy => {
                             if let Some(callback) = &self.on_copy
-                                && let Some(range) = self.selected_range(state)
+                                && let Some(range) = Self::selected_range(&snapshot, state)
                             {
                                 shell.publish(callback(range));
-                            } else if let Some(text) = self.selected_text(state) {
+                            } else if let Some(text) = Self::selected_text(&snapshot, state) {
                                 clipboard.write(clipboard::Kind::Standard, text);
                             }
                         }
@@ -2712,7 +2764,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // it. Scrollback exists only on the primary screen, so an
                 // alternate-screen application still receives the shifted key
                 // and can bind it itself.
-                if self.snapshot.scroll.scrollable()
+                if snapshot.scroll.scrollable()
                     && let Some(scroll) = viewport_scroll(key, *modifiers, geometry.rows)
                 {
                     self.defer_scroll(state, scroll, shell);
@@ -2749,13 +2801,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     *repeat,
                 );
                 if self.key_pastes_images
-                    && holds_for_an_image(
-                        key,
-                        *physical_key,
-                        *modifiers,
-                        *repeat,
-                        self.snapshot.scroll,
-                    )
+                    && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
                     && let Some(callback) = &self.on_clipboard_paste
                 {
                     tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
@@ -2841,7 +2887,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     shell.capture_event();
                     return;
                 }
-                if self.snapshot.scroll.scrollable()
+                if snapshot.scroll.scrollable()
                     && viewport_scroll(key, *modifiers, geometry.rows).is_some()
                 {
                     shell.capture_event();
@@ -2869,13 +2915,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 if let Some(position) = geometry.cursor_position(cursor) {
                     state.last_cursor = Some(position);
-                    let cell = self.cell_at(geometry, position);
+                    let cell = Self::cell_at(&snapshot, geometry, position);
                     state.last_motion_cell = Some(cell);
                     if *button == IcedMouseButton::Left
                         && opens_links(&state.modifiers)
                         && let Some(open) = &self.on_open_link
                         && let Some(link) = state.links.borrow_mut().at(
-                            &self.snapshot,
+                            &snapshot,
                             usize::from(cell.1),
                             cell.0,
                             &self.working_directory,
@@ -2901,7 +2947,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // its controls still get clicks while drags select text.
                     let routing = selection_routing(
                         self.read_only,
-                        self.snapshot.scroll.mouse_tracking,
+                        snapshot.scroll.mouse_tracking,
                         self.handle.agent_activity().is_some(),
                         state.modifiers,
                     );
@@ -2910,8 +2956,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     match button {
                         IcedMouseButton::Left if ours || agent_drag => {
                             state.begin_selection(
-                                self.selection_grid(),
-                                self.selection_cell(cell),
+                                Self::selection_grid(&snapshot),
+                                Self::selection_cell(&snapshot, cell),
                                 position,
                                 agent_drag,
                             );
@@ -2949,7 +2995,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     selection.mode == SelectionMode::Character && selection.anchor == selection.head
                 }) {
                     state.selection = None;
-                } else if let Some(text) = self.selected_text(state) {
+                } else if let Some(text) = Self::selected_text(&snapshot, state) {
                     // Release is the gesture a middle-click paste consumes, so
                     // it is where the primary selection is written.
                     clipboard.write(clipboard::Kind::Primary, text);
@@ -3009,13 +3055,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 } else {
                     0
                 };
-                let scrolled = step != 0 && self.snapshot.scroll.scrollable();
+                let scrolled = step != 0 && snapshot.scroll.scrollable();
                 if scrolled {
                     self.defer_scroll(state, ViewportScroll::Lines(step), shell);
                 }
                 // Clamping happens in `cell_at`, so a pointer dragged outside
                 // the grid still extends along its nearest edge.
-                let cell = self.cell_at(
+                let cell = Self::cell_at(
+                    &snapshot,
                     geometry,
                     Point::new(position.x - grid.x, position.y - grid.y),
                 );
@@ -3023,7 +3070,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // unchanged cell, so that case may not be deduplicated away.
                 if scrolled || state.last_motion_cell != Some(cell) {
                     state.last_motion_cell = Some(cell);
-                    state.extend_selection(self.selection_cell(cell));
+                    state.extend_selection(Self::selection_cell(&snapshot, cell));
                     shell.request_redraw();
                 }
                 shell.capture_event();
@@ -3037,13 +3084,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // channel the user's keystrokes queue in. Report only what
                     // can be observed - tracking enabled, or a drag in progress
                     // - and then only on a cell crossing.
-                    let cell = self.cell_at(geometry, position);
+                    let cell = Self::cell_at(&snapshot, geometry, position);
                     if state.link_hover_cell != Some(cell) {
                         let spans = state
                             .links
                             .borrow_mut()
                             .at(
-                                &self.snapshot,
+                                &snapshot,
                                 usize::from(cell.1),
                                 cell.0,
                                 &self.working_directory,
@@ -3055,7 +3102,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         state.link_hover_cell = Some(cell);
                     }
-                    if (self.snapshot.scroll.mouse_tracking || state.pressed_buttons != 0)
+                    if (snapshot.scroll.mouse_tracking || state.pressed_buttons != 0)
                         && state.last_motion_cell != Some(cell)
                     {
                         state.last_motion_cell = Some(cell);
@@ -3086,7 +3133,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 };
                 match state.wheel_effect(
                     travel,
-                    self.snapshot.scroll,
+                    snapshot.scroll,
                     self.scroll_size,
                     self.scroll_speed,
                 ) {
@@ -3166,8 +3213,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some(owed) = state.take_owed_scroll() {
                     self.apply_scroll(owed, shell);
                 }
-                let caret = self
-                    .snapshot
+                let caret = snapshot
                     .cursor
                     .filter(|caret| caret.visible && !self.read_only);
                 let anchor = caret.map(|caret| (caret.column, caret.row));
@@ -3185,7 +3231,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // The shell only honours an input-method request raised during
                 // a redraw, and only the focused terminal returns an enabled
                 // one, so exactly one card claims the composition target.
-                shell.request_input_method(&self.input_method(state, geometry));
+                shell.request_input_method(&self.input_method(&snapshot, state, geometry));
             }
             Event::InputMethod(event) if self.model_focused && !self.read_only => match event {
                 input_method::Event::Opened => {
@@ -3234,22 +3280,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if self.snapshot.detached {
-            self.handle.acknowledge_redraw(self.snapshot.generation);
+        let snapshot = self.current_snapshot();
+        if snapshot.detached {
+            self.handle.acknowledge_redraw(snapshot.generation);
             return;
         }
 
         let bounds = layout.bounds();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let Some(widget_clip) = bounds.intersection(viewport) else {
-            self.handle.acknowledge_redraw(self.snapshot.generation);
+            self.handle.acknowledge_redraw(snapshot.generation);
             return;
         };
         let draw_started =
@@ -3263,7 +3303,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     shadow: Shadow::default(),
                     snap: true,
                 },
-                color(self.snapshot.background),
+                color(snapshot.background),
             );
 
             let Some(content_clip) = geometry.content_bounds.intersection(&widget_clip) else {
@@ -3271,9 +3311,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             };
             renderer.with_layer(content_clip, |renderer| {
                 let state = tree.state.downcast_ref::<WidgetState>();
-                let row_limit = usize::from(self.snapshot.rows.min(geometry.rows));
-                let column_limit = usize::from(self.snapshot.columns.min(geometry.columns));
-                let rows = &self.snapshot.lines[..self.snapshot.lines.len().min(row_limit)];
+                let row_limit = usize::from(snapshot.rows.min(geometry.rows));
+                let column_limit = usize::from(snapshot.columns.min(geometry.columns));
+                let rows = &snapshot.lines[..snapshot.lines.len().min(row_limit)];
                 for (row_index, row) in rows.iter().enumerate() {
                     let cells = &row.cells[..row.cells.len().min(column_limit)];
                     draw_row(
@@ -3281,7 +3321,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         &geometry,
                         row_index as u16,
                         cells,
-                        self.snapshot.background,
+                        snapshot.background,
                     );
                 }
 
@@ -3289,7 +3329,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // glyphs, so selected text keeps every colour it had and only
                 // gains the accent behind it.
                 if let Some((matches, selected)) = &self.find_matches {
-                    let offset = self.snapshot.scroll.offset;
+                    let offset = snapshot.scroll.offset;
                     let first = matches.partition_point(|hit| hit.end_row < offset);
                     for (index, hit) in matches
                         .iter()
@@ -3330,15 +3370,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     }
                 }
                 if let Some(selection) = state.selection {
-                    let span = selection.span(self.selection_grid());
-                    let columns = self.snapshot.columns.min(geometry.columns);
+                    let grid = Self::selection_grid(&snapshot);
+                    let span = selection.span(grid);
+                    let columns = snapshot.columns.min(geometry.columns);
                     let wash =
                         Color::from(*theme.cosmic().accent_color()).scale_alpha(SELECTION_ALPHA);
                     for row_index in 0..rows.len() {
                         let row = row_index as u16;
-                        let absolute = self.snapshot.scroll.offset + u64::from(row);
-                        let Some((first, last)) = self
-                            .selection_grid()
+                        let absolute = snapshot.scroll.offset + u64::from(row);
+                        let Some((first, last)) = grid
                             .selected_columns(span, absolute)
                             .map(|(first, last)| (first, last.min(columns.saturating_sub(1))))
                             .filter(|(first, last)| first <= last)
@@ -3363,9 +3403,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // Reuse glyph buffers for overlapping content after scrolling;
                 // only newly exposed or rewritten rows need shaping.
                 let mut shaped = state.shaped.borrow_mut();
-                shaped.scroll_to(self.snapshot.scroll.offset);
+                shaped.scroll_to(snapshot.scroll.offset);
                 shaped.refresh(&geometry, self.font_size, rows, column_limit);
-                let default_foreground = color(self.snapshot.foreground);
+                let default_foreground = color(snapshot.foreground);
                 for (row_index, cached) in shaped.rows.iter().enumerate() {
                     let Ok(row) = u16::try_from(row_index) else {
                         break;
@@ -3388,9 +3428,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 drop(shaped);
 
                 if let Some(position) = geometry.cursor_position(cursor) {
-                    let (column, row) = self.cell_at(geometry, position);
+                    let (column, row) = Self::cell_at(&snapshot, geometry, position);
                     if let Some(link) = state.links.borrow_mut().at(
-                        &self.snapshot,
+                        &snapshot,
                         usize::from(row),
                         column,
                         &self.working_directory,
@@ -3411,8 +3451,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                     }
                 }
-                if let Some((cursor, cell_bounds)) = self
-                    .snapshot
+                if let Some((cursor, cell_bounds)) = snapshot
                     .cursor
                     // Blinking hides the cursor outright for its dark phase,
                     // and only the focused terminal blinks: a card in the
@@ -3487,8 +3526,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     );
                 }
             });
-            if let Some(bar) = TerminalScrollbar::new(bounds, self.snapshot.scroll)
-                .filter(|_| TerminalScrollbar::visible(self.snapshot.scroll, self.model_focused))
+            if let Some(bar) =
+                TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
+                    .filter(|_| TerminalScrollbar::visible(snapshot.scroll, self.model_focused))
             {
                 renderer.fill_quad(
                     renderer::Quad {
@@ -3503,7 +3543,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // Dimmed when unfocused: the rail is there to say this card
                     // is looking at history, not to invite a drag that only the
                     // focused terminal services.
-                    color(self.snapshot.foreground).scale_alpha(if self.model_focused {
+                    color(snapshot.foreground).scale_alpha(if self.model_focused {
                         0.45
                     } else {
                         0.2
@@ -3515,12 +3555,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             // This records CPU draw-command construction, not GPU completion
             // or compositor presentation/scanout.
             tracing::trace!(target: "cagents::terminal_pipeline", stage = "draw",
-                generation = self.snapshot.generation,
-                activity_sequence = self.snapshot.activity.map_or(0, |fact| fact.sequence),
+                generation = snapshot.generation,
+                activity_sequence = snapshot.activity.map_or(0, |fact| fact.sequence),
                 elapsed_ns = started.elapsed().as_nanos() as u64);
         }
 
-        self.handle.acknowledge_redraw(self.snapshot.generation);
+        self.handle.acknowledge_redraw(snapshot.generation);
     }
 
     fn mouse_interaction(
@@ -3531,22 +3571,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
+        let snapshot = self.current_snapshot();
         if self.model_focused
-            && TerminalScrollbar::new(layout.bounds(), self.snapshot.scroll)
+            && TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll)
                 .is_some_and(|bar| cursor.is_over(bar.track))
         {
             return mouse::Interaction::Pointer;
         }
-        let geometry = TerminalGeometry::new(
-            layout.bounds(),
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(layout.bounds());
         if let Some(position) = geometry.cursor_position(cursor) {
-            let cell = self.cell_at(geometry, position);
+            let cell = Self::cell_at(&snapshot, geometry, position);
             if opens_links(&tree.state.downcast_ref::<WidgetState>().modifiers)
                 && self.on_open_link.is_some()
                 && tree
@@ -3555,7 +3589,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     .links
                     .borrow_mut()
                     .at(
-                        &self.snapshot,
+                        &snapshot,
                         usize::from(cell.1),
                         cell.0,
                         &self.working_directory,
@@ -3581,8 +3615,10 @@ fn color(value: Rgb) -> Color {
     Color::from_rgb8(value.red, value.green, value.blue)
 }
 
-// Ghostty's default faint-opacity is 0.5, rounded up to an 8-bit alpha.
-const FAINT_ALPHA: u8 = 128;
+// Ghostty's default faint-opacity is 0.5, rounded up to an 8-bit alpha;
+// shared with `LegibleInk` (which composites in linear light to match GPU
+// alpha blending on sRGB render targets).
+use cagents::terminal::FAINT_ALPHA;
 
 /// Draws one grid row's quads: backgrounds and decorations.
 ///
@@ -4270,2782 +4306,5 @@ fn is_escape(key: &keyboard::Key) -> bool {
     )
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
-mod tests {
-    use cagents::terminal::{CellText, HyperlinkSpan};
-
-    use super::*;
-
-    #[test]
-    fn scrollbar_requires_history_and_drag_clamps_to_real_offsets() {
-        let bounds = Rectangle {
-            x: 20.0,
-            y: 30.0,
-            width: 400.0,
-            height: 300.0,
-        };
-        let scroll = ScrollSnapshot {
-            total: 100,
-            offset: 40,
-            len: 20,
-            alternate_screen: false,
-            mouse_tracking: false,
-            bracketed_paste: false,
-        };
-        assert!(
-            TerminalScrollbar::new(
-                bounds,
-                ScrollSnapshot {
-                    alternate_screen: true,
-                    ..scroll
-                },
-            )
-            .is_none()
-        );
-        assert!(
-            TerminalScrollbar::new(
-                bounds,
-                ScrollSnapshot {
-                    total: 20,
-                    ..scroll
-                },
-            )
-            .is_none()
-        );
-        // An unfocused terminal paints its rail only while scrolled back, so a
-        // card left in history says so and a live one stays clean.
-        let live = ScrollSnapshot {
-            offset: scroll.max_offset(),
-            ..scroll
-        };
-        assert!(TerminalScrollbar::visible(scroll, false));
-        assert!(!TerminalScrollbar::visible(live, false));
-        assert!(TerminalScrollbar::visible(live, true));
-        let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
-        assert_eq!(bar.thumb.height, 60.0);
-        assert_eq!(bar.row_at(bar.thumb.y + 10.0, 10.0), 40);
-        assert_eq!(bar.row_at(-500.0, 10.0), 0);
-        assert_eq!(bar.row_at(900.0, 10.0), 80);
-        // The end of travel follows output instead of holding the row this
-        // frame shows at the bottom.
-        assert_eq!(
-            bar.scroll_at(bar.thumb.y + 10.0, 10.0),
-            ViewportScroll::Row(40)
-        );
-        assert_eq!(bar.scroll_at(900.0, 10.0), ViewportScroll::Bottom);
-        assert_eq!(bar.track.x + bar.track.width, bounds.x + bounds.width);
-    }
-
-    #[test]
-    fn shifted_paging_keys_move_the_viewport_and_nothing_else_does() {
-        let named = |key| keyboard::Key::Named(key);
-        let shift = keyboard::Modifiers::SHIFT;
-        assert_eq!(
-            viewport_scroll(&named(keyboard::key::Named::PageUp), shift, 24),
-            Some(ViewportScroll::Lines(-23))
-        );
-        assert_eq!(
-            viewport_scroll(&named(keyboard::key::Named::PageDown), shift, 24),
-            Some(ViewportScroll::Lines(23))
-        );
-        assert_eq!(
-            viewport_scroll(&named(keyboard::key::Named::Home), shift, 24),
-            Some(ViewportScroll::Top)
-        );
-        assert_eq!(
-            viewport_scroll(&named(keyboard::key::Named::End), shift, 24),
-            Some(ViewportScroll::Bottom)
-        );
-        // A one-row grid still steps by a row rather than standing still.
-        assert_eq!(
-            viewport_scroll(&named(keyboard::key::Named::PageUp), shift, 1),
-            Some(ViewportScroll::Lines(-1))
-        );
-        // Unshifted and over-modified paging keys belong to the child.
-        assert_eq!(
-            viewport_scroll(
-                &named(keyboard::key::Named::PageUp),
-                keyboard::Modifiers::empty(),
-                24
-            ),
-            None
-        );
-        assert_eq!(
-            viewport_scroll(
-                &named(keyboard::key::Named::PageUp),
-                shift | keyboard::Modifiers::CTRL,
-                24
-            ),
-            None
-        );
-        assert_eq!(
-            viewport_scroll(&keyboard::Key::Character("a".into()), shift, 24),
-            None
-        );
-    }
-
-    #[test]
-    fn a_key_hands_over_what_it_types_without_ctrl() {
-        let key = |text: &str| keyboard::Key::Character(text.into());
-        let named = |named| keyboard::Key::Named(named);
-        let physical_c = keyboard::key::Physical::Code(keyboard::key::Code::KeyC);
-
-        // Ctrl+C, Ctrl+C under Caps Lock, and Ctrl+[ as winit reports them.
-        assert_eq!(key_text(Some("\u{3}"), &key("c")).as_deref(), Some("c"));
-        assert_eq!(key_text(Some("\u{3}"), &key("C")).as_deref(), Some("C"));
-        assert_eq!(key_text(Some("\u{1b}"), &key("[")).as_deref(), Some("["));
-        for (text, key) in [
-            ("\r", keyboard::key::Named::Enter),
-            ("\t", keyboard::key::Named::Tab),
-            ("\u{1b}", keyboard::key::Named::Escape),
-            ("\u{8}", keyboard::key::Named::Backspace),
-        ] {
-            assert_eq!(key_text(Some(text), &named(key)), None, "{key:?}");
-        }
-        // Text without a control character is the key's own.
-        assert_eq!(key_text(Some("a"), &key("a")).as_deref(), Some("a"));
-        assert_eq!(key_text(Some("é"), &key("é")).as_deref(), Some("é"));
-        assert_eq!(key_text(None, &key("c")), None);
-
-        // The press a terminal sends for Ctrl+C names the key and its text,
-        // never the ETX winit typed for it.
-        let press = key_press(
-            &key("c"),
-            &key("c"),
-            physical_c,
-            keyboard::Modifiers::CTRL,
-            Some("\u{3}"),
-            false,
-        );
-        assert_eq!(press.key, TerminalKey::Character('c'));
-        assert!(press.modifiers.control);
-        assert_eq!(press.text.as_deref(), Some("c"));
-        assert_eq!(press.unshifted_codepoint, Some('c'));
-    }
-
-    #[test]
-    fn a_non_latin_layout_names_the_latin_key_in_its_place() {
-        let key = |text: &str| keyboard::Key::Character(text.into());
-        let physical = keyboard::key::Physical::Code;
-
-        // Ctrl+С on a Russian layout names C, which the encoder makes ETX of,
-        // and keeps the layout's text and character for the kitty protocol.
-        let press = key_press(
-            &key("с"),
-            &key("с"),
-            physical(keyboard::key::Code::KeyC),
-            keyboard::Modifiers::CTRL,
-            Some("с"),
-            false,
-        );
-        assert_eq!(press.key, TerminalKey::Character('c'));
-        assert_eq!(press.text.as_deref(), Some("с"));
-        assert_eq!(press.unshifted_codepoint, Some('с'));
-        // Its release names the same key, or a child reading releases would
-        // see one key go down and another come up.
-        let release = key_release(
-            &key("с"),
-            physical(keyboard::key::Code::KeyC),
-            keyboard::Modifiers::CTRL,
-        );
-        assert_eq!(release.action, KeyAction::Release);
-        assert_eq!(release.key, press.key);
-        assert_eq!(release.unshifted_codepoint, Some('с'));
-        assert_eq!(release.text, None);
-        // Punctuation positions too: Ctrl+Ъ is Ctrl+] and Ctrl+Ж is Ctrl+;.
-        assert_eq!(
-            map_iced_key(&key("ъ"), physical(keyboard::key::Code::BracketRight)),
-            TerminalKey::Character(']')
-        );
-        assert_eq!(
-            map_iced_key(&key("ж"), physical(keyboard::key::Code::Semicolon)),
-            TerminalKey::Character(';')
-        );
-        // A Latin layout's key is its own, wherever it sits.
-        assert_eq!(
-            map_iced_key(&key("q"), physical(keyboard::key::Code::KeyA)),
-            TerminalKey::Character('q')
-        );
-        assert_eq!(
-            map_iced_key(&key("ü"), physical(keyboard::key::Code::BracketLeft)),
-            TerminalKey::Character('ü')
-        );
-        // A non-Latin key with no US key in its place stays itself.
-        assert_eq!(
-            map_iced_key(&key("ё"), physical(keyboard::key::Code::IntlBackslash)),
-            TerminalKey::Character('ё')
-        );
-
-        // Copy and paste follow the same key.
-        let chord = if cfg!(target_os = "macos") {
-            keyboard::Modifiers::LOGO
-        } else {
-            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
-        };
-        assert_eq!(
-            clipboard_chord(&key("С"), physical(keyboard::key::Code::KeyC), chord),
-            Some(ClipboardChord::Copy)
-        );
-        assert_eq!(
-            clipboard_chord(&key("М"), physical(keyboard::key::Code::KeyV), chord),
-            Some(ClipboardChord::Paste)
-        );
-        assert_eq!(
-            clipboard_chord(&key("C"), physical(keyboard::key::Code::KeyC), chord),
-            Some(ClipboardChord::Copy)
-        );
-        assert_eq!(
-            clipboard_chord(
-                &key("с"),
-                physical(keyboard::key::Code::KeyC),
-                keyboard::Modifiers::CTRL
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn ctrl_v_is_held_for_an_image_only_by_a_line_editor_taking_pastes() {
-        let key = |text: &str| keyboard::Key::Character(text.into());
-        let v = keyboard::key::Physical::Code(keyboard::key::Code::KeyV);
-        let control = keyboard::Modifiers::CTRL;
-        let agent = ScrollSnapshot {
-            bracketed_paste: true,
-            ..ScrollSnapshot::default()
-        };
-        assert!(holds_for_an_image(&key("v"), v, control, false, agent));
-        // A non-Latin layout's key in the same place.
-        assert!(holds_for_an_image(&key("м"), v, control, false, agent));
-        let editor = ScrollSnapshot {
-            alternate_screen: true,
-            ..agent
-        };
-        let unbracketed = ScrollSnapshot::default();
-        for (input, modifiers, repeat, scroll) in [
-            (key("v"), control, false, editor),
-            (key("v"), control, false, unbracketed),
-            (key("v"), control, true, agent),
-            (key("v"), control | keyboard::Modifiers::SHIFT, false, agent),
-            (key("v"), control | keyboard::Modifiers::ALT, false, agent),
-            (key("v"), keyboard::Modifiers::empty(), false, agent),
-            (key("c"), control, false, agent),
-        ] {
-            let physical = match &input {
-                keyboard::Key::Character(text) if text.as_str() == "c" => {
-                    keyboard::key::Physical::Code(keyboard::key::Code::KeyC)
-                }
-                _ => v,
-            };
-            assert!(
-                !holds_for_an_image(&input, physical, modifiers, repeat, scroll),
-                "{input:?} {modifiers:?} repeat={repeat} {scroll:?}"
-            );
-        }
-    }
-
-    /// A read that found no text is still answered, in request order, so a
-    /// paste can look for an image instead; the primary selection is told
-    /// apart from the clipboard.
-    #[test]
-    fn pending_reads_answer_absent_text_with_the_clipboard_read() {
-        struct Answering;
-        impl Clipboard for Answering {
-            fn read_text(
-                &self,
-                kind: clipboard::Kind,
-                reply: Box<dyn FnOnce(Option<String>) + Send>,
-            ) {
-                reply(match kind {
-                    clipboard::Kind::Standard => None,
-                    clipboard::Kind::Primary => Some("selected".into()),
-                });
-            }
-            fn write(&mut self, _: clipboard::Kind, _: String) {}
-        }
-        let mut reads = clipboard::PendingText::default();
-        reads.request(&Answering, clipboard::Kind::Standard);
-        reads.request(&Answering, clipboard::Kind::Primary);
-        assert_eq!(
-            reads.drain_replies().collect::<Vec<_>>(),
-            [
-                (clipboard::Kind::Standard, None),
-                (clipboard::Kind::Primary, Some("selected".to_owned())),
-            ]
-        );
-        assert!(reads.is_empty());
-        reads.request(&Answering, clipboard::Kind::Standard);
-        reads.request(&Answering, clipboard::Kind::Primary);
-        assert_eq!(reads.drain_ready().collect::<Vec<_>>(), ["selected"]);
-    }
-
-    /// Control chords are the program's on every platform: Ctrl+C interrupts
-    /// and Ctrl+V quotes the next character. Only the platform's own copy and
-    /// paste chords stay in the terminal.
-    #[test]
-    fn control_chords_reach_the_program_and_command_chords_stay_on_macos() {
-        let key = |text: &str| keyboard::Key::Character(text.into());
-        let c = keyboard::key::Physical::Code(keyboard::key::Code::KeyC);
-        let control = keyboard::Modifiers::CTRL;
-        assert_eq!(clipboard_chord(&key("c"), c, control), None);
-        assert!(reaches_the_child(control));
-        assert!(reaches_the_child(control | keyboard::Modifiers::SHIFT));
-        let command = keyboard::Modifiers::LOGO;
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                clipboard_chord(&key("c"), c, command),
-                Some(ClipboardChord::Copy)
-            );
-            assert_eq!(
-                clipboard_chord(&key("c"), c, control | keyboard::Modifiers::SHIFT),
-                None
-            );
-            assert!(!reaches_the_child(command));
-        } else {
-            assert_eq!(clipboard_chord(&key("c"), c, command), None);
-            assert!(reaches_the_child(command));
-        }
-    }
-
-    #[test]
-    fn cursor_blink_alternates_per_phase_and_restarts_after_a_stall() {
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((3, 4));
-        // The first frame lights the cursor and asks for exactly one redraw,
-        // one phase out.
-        assert_eq!(
-            state.advance_blink(start, anchor, BLINK),
-            Some(start + BLINK_PHASE)
-        );
-        assert!(!state.cursor_dark);
-        // Crossing a boundary flips the phase once.
-        assert_eq!(
-            state.advance_blink(start + BLINK_PHASE, anchor, BLINK),
-            Some(start + BLINK_PHASE * 2)
-        );
-        assert!(state.cursor_dark);
-        // A frame inside the phase changes nothing and does not move the
-        // deadline.
-        assert_eq!(
-            state.advance_blink(start + BLINK_PHASE + BLINK_PHASE / 2, anchor, BLINK),
-            Some(start + BLINK_PHASE * 2)
-        );
-        assert!(state.cursor_dark);
-        // A long gap - unfocused, occluded - restarts the cycle lit instead of
-        // folding every elapsed phase.
-        let resumed = start + BLINK_PHASE * 9;
-        state.advance_blink(resumed, anchor, BLINK);
-        assert!(!state.cursor_dark);
-        state.advance_blink(resumed + BLINK_PHASE, anchor, BLINK);
-        assert!(state.cursor_dark);
-        // A cursor that moved - the user typed - is lit again immediately.
-        state.advance_blink(resumed + BLINK_PHASE, Some((3, 5)), BLINK);
-        assert!(!state.cursor_dark);
-    }
-
-    #[test]
-    fn a_still_cursor_stops_blinking_lit_until_it_moves() {
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((3, 4));
-        let mut frame = start;
-        let mut frames = 0;
-        // Follow every redraw the blink asks for, as the shell would.
-        while let Some(next) = state.advance_blink(frame, anchor, BLINK) {
-            assert!(next > frame);
-            frame = next;
-            frames += 1;
-            assert!(frames < 100, "the blink never came to rest");
-        }
-        assert_eq!(frame, start + BLINK.timeout);
-        assert!(!state.cursor_dark);
-        // Frames drawn for something else leave the resting cursor lit.
-        let later = frame + BLINK_PHASE * 7;
-        assert_eq!(state.advance_blink(later, anchor, BLINK), None);
-        assert!(!state.cursor_dark);
-        // Moving the cursor starts a fresh blink with a fresh timeout.
-        assert_eq!(
-            state.advance_blink(later, Some((3, 5)), BLINK),
-            Some(later + BLINK_PHASE)
-        );
-        state.advance_blink(later + BLINK_PHASE, Some((3, 5)), BLINK);
-        assert!(state.cursor_dark);
-    }
-
-    #[test]
-    fn a_desktop_blink_sets_the_phase_and_the_rest() {
-        let desktop = Blink {
-            interval: Duration::from_millis(600),
-            timeout: Duration::from_secs(3),
-        };
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((0, 0));
-        assert_eq!(
-            state.advance_blink(start, anchor, desktop),
-            Some(start + desktop.interval)
-        );
-        state.advance_blink(start + desktop.interval, anchor, desktop);
-        assert!(state.cursor_dark);
-        let mut frame = start + desktop.interval;
-        while let Some(next) = state.advance_blink(frame, anchor, desktop) {
-            frame = next;
-        }
-        assert_eq!(frame, start + desktop.timeout);
-        assert!(!state.cursor_dark);
-    }
-
-    #[test]
-    fn a_desktop_with_blinking_off_holds_even_a_blinking_program_steady() {
-        let desktop = Blink {
-            interval: Duration::from_millis(600),
-            timeout: Duration::from_secs(3),
-        };
-        assert_eq!(cursor_blink(true, None), Some(BLINK));
-        assert_eq!(cursor_blink(true, Some(desktop)), Some(desktop));
-        assert_eq!(cursor_blink(false, Some(desktop)), None);
-        assert_eq!(cursor_blink(true, Some(Blink::STEADY)), None);
-        // Turned off mid-blink, the dark cursor is lit again and a later blink
-        // starts afresh.
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((0, 0));
-        state.advance_blink(start, anchor, BLINK);
-        state.advance_blink(start + BLINK_PHASE, anchor, BLINK);
-        assert!(state.cursor_dark);
-        state.hold_blink(anchor);
-        assert!(!state.cursor_dark);
-        let later = start + BLINK_PHASE * 3;
-        assert_eq!(
-            state.advance_blink(later, anchor, BLINK),
-            Some(later + BLINK_PHASE)
-        );
-    }
-
-    #[test]
-    fn a_changed_timeout_moves_the_rest_without_new_input() {
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((0, 0));
-        state.advance_blink(start, anchor, BLINK);
-        let shorter = Blink {
-            interval: BLINK_PHASE,
-            timeout: Duration::from_secs(2),
-        };
-        let past_it = start + Duration::from_secs(2);
-        assert_eq!(state.advance_blink(past_it, anchor, shorter), None);
-        assert!(!state.cursor_dark);
-    }
-
-    #[test]
-    fn typing_wakes_a_resting_cursor_where_it_stands() {
-        let mut state = WidgetState::default();
-        let start = Instant::now();
-        let anchor = Some((3, 4));
-        // Nothing has blinked yet, so a key needs no frame of its own.
-        assert!(!state.restart_blink());
-        let mut frame = start;
-        while let Some(next) = state.advance_blink(frame, anchor, BLINK) {
-            frame = next;
-        }
-        // A key the child answers without moving the cursor, such as
-        // Backspace at the start of a prompt, still restarts the blink lit.
-        assert!(state.restart_blink());
-        let typed = frame + BLINK_PHASE * 3;
-        assert_eq!(
-            state.advance_blink(typed, anchor, BLINK),
-            Some(typed + BLINK_PHASE)
-        );
-        assert!(!state.cursor_dark);
-        state.advance_blink(typed + BLINK_PHASE, anchor, BLINK);
-        assert!(state.cursor_dark);
-        // Typing during the dark phase brings the cursor straight back.
-        assert!(state.restart_blink());
-        assert!(!state.cursor_dark);
-    }
-
-    #[test]
-    fn drag_uses_translated_cursor_coordinates_and_clamps_outside_the_grid() {
-        let geometry = TerminalGeometry::new(
-            Rectangle {
-                x: 900.0,
-                y: 40.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            DEFAULT_FONT_SIZE,
-            1.0,
-            "",
-            LINE_HEIGHT_RATIO,
-            DEFAULT_PADDING,
-        );
-        let cell = geometry.cell_bounds(9, 2).unwrap();
-        let translated = Point::new(cell.center_x(), cell.center_y());
-        let raw = Point::new(translated.x - 100.0, translated.y);
-        let position = drag_position(mouse::Cursor::Available(translated), raw);
-        assert_eq!(
-            geometry.cell_at(Point::new(
-                position.x - geometry.grid_bounds.x,
-                position.y - geometry.grid_bounds.y,
-            )),
-            (9, 2)
-        );
-        let outside = Point::new(geometry.grid_bounds.x - 10.0, translated.y);
-        let position = drag_position(mouse::Cursor::Available(outside), raw);
-        assert_eq!(
-            geometry.cell_at(Point::new(
-                position.x - geometry.grid_bounds.x,
-                position.y - geometry.grid_bounds.y,
-            )),
-            (0, 2)
-        );
-        assert_eq!(drag_position(mouse::Cursor::Unavailable, raw), raw);
-    }
-
-    #[test]
-    fn pointer_positions_inside_one_cell_share_a_motion_key() {
-        let bounds = Rectangle {
-            x: 12.0,
-            y: 18.0,
-            width: 400.0,
-            height: 300.0,
-        };
-        let geometry = TerminalGeometry::new(
-            bounds,
-            DEFAULT_FONT_SIZE,
-            1.0,
-            "",
-            LINE_HEIGHT_RATIO,
-            DEFAULT_PADDING,
-        );
-        let key = |x: f32, y: f32| {
-            geometry
-                .cursor_position(mouse::Cursor::Available(Point::new(x, y)))
-                .map(|position| geometry.cell_at(position))
-        };
-        let cell = geometry.cell_bounds(3, 2).unwrap();
-        assert_eq!(key(cell.x + 0.5, cell.y + 0.5), Some((3, 2)));
-        assert_eq!(
-            key(cell.x + cell.width - 0.5, cell.y + cell.height - 0.5),
-            Some((3, 2))
-        );
-        assert_eq!(key(cell.x + cell.width + 0.5, cell.y + 0.5), Some((4, 2)));
-        assert_eq!(key(cell.x + 0.5, cell.y + cell.height + 0.5), Some((3, 3)));
-    }
-
-    #[test]
-    fn pointer_cells_stay_inside_a_grid_still_awaiting_its_resize() {
-        let bounds = Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 400.0,
-            height: 300.0,
-        };
-        let geometry = TerminalGeometry::new(
-            bounds,
-            DEFAULT_FONT_SIZE,
-            1.0,
-            "",
-            LINE_HEIGHT_RATIO,
-            DEFAULT_PADDING,
-        );
-        let corner = geometry
-            .cell_bounds(geometry.columns - 1, geometry.rows - 1)
-            .unwrap();
-        let position = Point::new(
-            corner.center_x() - geometry.grid_bounds.x,
-            corner.center_y() - geometry.grid_bounds.y,
-        );
-        let laid_out = (geometry.columns - 1, geometry.rows - 1);
-        assert_eq!(geometry.cell_at(position), laid_out);
-        // The published grid is still the smaller one from before the resize.
-        assert_eq!(geometry.cell_within(position, 5, 3), (4, 2));
-        // A larger published grid never extends past the laid-out one.
-        assert_eq!(
-            geometry.cell_within(position, geometry.columns + 5, geometry.rows + 5),
-            laid_out
-        );
-    }
-
-    #[test]
-    fn scrollbar_gutter_never_overlaps_drawn_or_addressable_cells() {
-        for scale in [1.0, 1.25, 2.0] {
-            for padding in [0.0, 8.0, 16.0] {
-                let bounds = Rectangle {
-                    x: 10.2,
-                    y: 20.4,
-                    width: 360.0,
-                    height: 220.0,
-                };
-                let geometry = TerminalGeometry::new(
-                    bounds,
-                    DEFAULT_FONT_SIZE,
-                    scale,
-                    "",
-                    LINE_HEIGHT_RATIO,
-                    padding,
-                );
-                let scroll = ScrollSnapshot {
-                    total: 100,
-                    offset: 80,
-                    len: 20,
-                    alternate_screen: false,
-                    mouse_tracking: false,
-                    bracketed_paste: false,
-                };
-                let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
-                assert!(geometry.content_bounds.x + geometry.content_bounds.width <= bar.track.x);
-                let final_cell = geometry
-                    .cell_bounds(geometry.columns - 1, geometry.rows - 1)
-                    .unwrap();
-                assert!(final_cell.x + final_cell.width <= bar.track.x);
-                assert!(final_cell.y + final_cell.height <= bounds.y + bounds.height);
-                assert!(
-                    geometry
-                        .cursor_position(mouse::Cursor::Available(Point::new(
-                            bar.thumb.center_x(),
-                            bar.thumb.center_y(),
-                        )))
-                        .is_none()
-                );
-                let final_center = Point::new(final_cell.center_x(), final_cell.center_y());
-                let position = geometry
-                    .cursor_position(mouse::Cursor::Available(final_center))
-                    .unwrap();
-                assert_eq!(
-                    (position.x / geometry.cell_width).floor() as u16,
-                    geometry.columns - 1
-                );
-                assert_eq!(
-                    (position.y / geometry.cell_height).floor() as u16,
-                    geometry.rows - 1
-                );
-                assert!(bar.thumb.x >= bar.track.x);
-                assert!(bar.thumb.x + bar.thumb.width <= bar.track.x + bar.track.width);
-                assert_eq!(bar.row_at(bar.thumb.y, 0.0), scroll.max_offset());
-            }
-        }
-    }
-
-    #[test]
-    fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
-        let scroll = ScrollSnapshot {
-            total: 100,
-            offset: 80,
-            len: 20,
-            alternate_screen: false,
-            mouse_tracking: false,
-            bracketed_paste: false,
-        };
-        for width in [1.0, 4.0, 14.0] {
-            let bounds = Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height: 10.0,
-            };
-            let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
-            assert!(bar.thumb.x >= bounds.x);
-            assert!(bar.thumb.x + bar.thumb.width <= bounds.x + bounds.width);
-            assert_eq!(bar.thumb.height, bounds.height);
-            assert_eq!(bar.row_at(100.0, 0.0), 0);
-        }
-    }
-
-    fn pty_size(columns: u16) -> TerminalSize {
-        TerminalSize {
-            columns,
-            rows: 40,
-            cell_width_px: 10,
-            cell_height_px: 21,
-        }
-    }
-
-    /// Replays a card animating between two widths at 60 Hz, as the workspace
-    /// eases its layout, and returns every size the PTY was sent.
-    fn animate_card(from: f32, to: f32, pty: &mut PtySize, start: Instant) -> Vec<TerminalSize> {
-        const FRAME: Duration = Duration::from_micros(16_667);
-        let animation = Duration::from_millis(220);
-        let mut applied = Vec::new();
-        for frame in 0..60u32 {
-            let elapsed = FRAME * frame;
-            let progress = (elapsed.as_secs_f32() / animation.as_secs_f32()).min(1.0);
-            let eased = 1.0 - (1.0 - progress).powi(3);
-            let bounds = Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: from + (to - from) * eased,
-                height: 900.0,
-            };
-            let geometry =
-                TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.0, "", LINE_HEIGHT_RATIO, 8.0);
-            match pty.observe(geometry.terminal_size(), start + elapsed, false) {
-                SizeSync::Apply(size) => {
-                    pty.applied(size);
-                    applied.push(size);
-                }
-                SizeSync::Settle(due) => assert!(due > start + elapsed),
-                SizeSync::Current => {}
-            }
-        }
-        applied
-    }
-
-    fn settled_size(width: f32) -> TerminalSize {
-        let bounds = Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width,
-            height: 900.0,
-        };
-        TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.0, "", LINE_HEIGHT_RATIO, 8.0)
-            .terminal_size()
-    }
-
-    #[test]
-    fn an_animated_card_resizes_its_pty_once_at_the_final_width() {
-        for (from, to) in [(540.0, 1080.0), (1080.0, 540.0)] {
-            let start = Instant::now();
-            let mut pty = PtySize::default();
-            pty.applied(settled_size(from));
-
-            // Each frame of the animation crosses a column boundary; the child
-            // must see one SIGWINCH for the gesture, not one per frame.
-            assert_eq!(
-                animate_card(from, to, &mut pty, start),
-                vec![settled_size(to)],
-                "{from} -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_spawned_terminal_takes_its_first_size_without_waiting() {
-        let start = Instant::now();
-        let mut pty = PtySize::default();
-        assert_eq!(
-            pty.observe(pty_size(120), start, true),
-            SizeSync::Apply(pty_size(120))
-        );
-        pty.applied(pty_size(120));
-        assert_eq!(pty.observe(pty_size(120), start, false), SizeSync::Current);
-        assert_eq!(
-            pty.observe(pty_size(95), start, false),
-            SizeSync::Settle(start + RESIZE_SETTLE)
-        );
-        // A terminal that already has a size settles like any other resize,
-        // including through the first layouts of a card that is remounted.
-        assert_eq!(
-            PtySize::default().observe(pty_size(120), start, false),
-            SizeSync::Settle(start + RESIZE_SETTLE)
-        );
-    }
-
-    #[test]
-    fn a_resize_waits_for_its_size_to_hold_still() {
-        let start = Instant::now();
-        let mut pty = PtySize::default();
-        pty.applied(pty_size(80));
-
-        assert_eq!(pty.observe(pty_size(80), start, false), SizeSync::Current);
-        assert_eq!(
-            pty.observe(pty_size(90), start, false),
-            SizeSync::Settle(start + RESIZE_SETTLE)
-        );
-        // Seeing the same size again does not restart its wait.
-        let later = start + RESIZE_SETTLE / 2;
-        assert_eq!(
-            pty.observe(pty_size(90), later, false),
-            SizeSync::Settle(start + RESIZE_SETTLE)
-        );
-        // A different size does.
-        assert_eq!(
-            pty.observe(pty_size(95), later, false),
-            SizeSync::Settle(later + RESIZE_SETTLE)
-        );
-        assert_eq!(
-            pty.observe(pty_size(95), later + RESIZE_SETTLE, false),
-            SizeSync::Apply(pty_size(95))
-        );
-        pty.applied(pty_size(95));
-        assert_eq!(
-            pty.observe(pty_size(95), later + RESIZE_SETTLE, false),
-            SizeSync::Current
-        );
-    }
-
-    #[test]
-    fn returning_to_the_applied_size_cancels_a_pending_resize() {
-        let start = Instant::now();
-        let mut pty = PtySize::default();
-        pty.applied(pty_size(80));
-        assert!(matches!(
-            pty.observe(pty_size(60), start, false),
-            SizeSync::Settle(_)
-        ));
-        assert_eq!(
-            pty.observe(pty_size(80), start + Duration::from_millis(10), false),
-            SizeSync::Current
-        );
-        // The abandoned size gets a fresh wait if layout produces it again.
-        let again = start + RESIZE_SETTLE * 2;
-        assert_eq!(
-            pty.observe(pty_size(60), again, false),
-            SizeSync::Settle(again + RESIZE_SETTLE)
-        );
-    }
-
-    #[test]
-    fn a_failed_resize_is_retried_without_another_wait() {
-        let start = Instant::now();
-        let mut pty = PtySize::default();
-        pty.observe(pty_size(80), start, false);
-        let due = start + RESIZE_SETTLE;
-        assert_eq!(
-            pty.observe(pty_size(80), due, false),
-            SizeSync::Apply(pty_size(80))
-        );
-        // The send failed, so nothing was recorded as applied.
-        assert_eq!(
-            pty.observe(pty_size(80), due + Duration::from_millis(1), false),
-            SizeSync::Apply(pty_size(80))
-        );
-    }
-
-    #[test]
-    fn fractional_scale_grid_and_resize_share_one_geometry() {
-        let bounds = Rectangle {
-            x: 20.0,
-            y: 44.0,
-            width: 311.3,
-            height: 193.7,
-        };
-        let geometry =
-            TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.25, "", LINE_HEIGHT_RATIO, 4.0);
-        let size = geometry.terminal_size();
-
-        assert_eq!(size.columns, geometry.columns);
-        assert_eq!(size.rows, geometry.rows);
-        assert_eq!(size.cell_width_px, 11);
-        assert_eq!(size.cell_height_px, 23);
-        assert_eq!(geometry.cell_width * geometry.scale_factor, 11.0);
-        assert_eq!(geometry.cell_height * geometry.scale_factor, 23.0);
-        assert!(geometry.content_bounds.y > 44.0);
-    }
-
-    #[test]
-    fn panning_fractional_scale_terminal_keeps_grid_and_pty_extent_stable() {
-        let geometry_at = |x| {
-            TerminalGeometry::new(
-                Rectangle {
-                    x,
-                    y: 44.0,
-                    width: 483.2,
-                    height: 376.0,
-                },
-                DEFAULT_FONT_SIZE,
-                1.25,
-                "",
-                LINE_HEIGHT_RATIO,
-                4.0,
-            )
-        };
-        let baseline = geometry_at(0.0);
-
-        assert_eq!(baseline.rows, 20);
-        assert_eq!(baseline.cell_width_px, 11);
-        assert_eq!(baseline.cell_height_px, 23);
-        assert_eq!(baseline.screen_height_px(), 460);
-
-        assert!(
-            geometry_at(0.2).content_bounds.width <= baseline.content_bounds.width,
-            "absolute edge snapping should still conservatively clip the fixed grid"
-        );
-
-        for x in [0.2, 0.4, 0.6, 117.37] {
-            let panned = geometry_at(x);
-
-            assert_eq!(panned.terminal_size(), baseline.terminal_size());
-            assert_eq!(panned.screen_width_px(), baseline.screen_width_px());
-            assert_eq!(panned.screen_height_px(), baseline.screen_height_px());
-            assert_eq!(panned.grid_bounds.width, baseline.grid_bounds.width);
-            assert_eq!(panned.grid_bounds.height, baseline.grid_bounds.height);
-            assert_eq!(panned.grid_bounds.y, baseline.grid_bounds.y);
-            assert_eq!(panned.grid_bounds.x, ((x + 4.0) * 1.25).ceil() / 1.25);
-        }
-    }
-
-    #[test]
-    fn configured_spacing_and_padding_share_resize_drawing_and_mouse_boundaries() {
-        let bounds = Rectangle {
-            x: 10.2,
-            y: 20.4,
-            width: 360.0,
-            height: 220.0,
-        };
-        let geometry = TerminalGeometry::new(bounds, 16.0, 1.25, "", 1.75, 16.0);
-        let size = geometry.terminal_size();
-        assert_eq!(size.cell_height_px, 35);
-        assert_eq!(size.rows, 6);
-        assert_eq!(
-            size.columns,
-            ((bounds.width - 32.0 - SCROLLBAR_GUTTER) * 1.25 / size.cell_width_px as f32).floor()
-                as u16
-        );
-        let second_cell = geometry.cell_bounds(1, 1).unwrap();
-        let position = geometry
-            .cursor_position(mouse::Cursor::Available(Point::new(
-                second_cell.x + second_cell.width / 2.0,
-                second_cell.y + second_cell.height / 2.0,
-            )))
-            .unwrap();
-        assert!((position.x * 1.25 - size.cell_width_px as f32 * 1.5).abs() < 0.001);
-        assert!((position.y * 1.25 - size.cell_height_px as f32 * 1.5).abs() < 0.001);
-        assert!(
-            geometry
-                .cursor_position(mouse::Cursor::Available(Point::new(
-                    bounds.x + 8.0,
-                    bounds.y + 8.0,
-                )))
-                .is_none()
-        );
-        let last = geometry
-            .cell_bounds(size.columns - 1, size.rows - 1)
-            .unwrap();
-        assert!(last.x + last.width <= bounds.x + bounds.width - 16.0);
-        assert!(last.y + last.height <= bounds.y + bounds.height - 16.0);
-    }
-
-    #[test]
-    fn last_cell_and_clip_stay_inside_terminal_body_and_column() {
-        let bounds = Rectangle {
-            x: 400.0,
-            y: 44.0,
-            width: 317.3,
-            height: 401.2,
-        };
-        let geometry =
-            TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.25, "", LINE_HEIGHT_RATIO, 4.0);
-        let last = geometry
-            .cell_bounds(geometry.columns - 1, geometry.rows - 1)
-            .unwrap();
-        let right = |rectangle: Rectangle| rectangle.x + rectangle.width;
-        let bottom = |rectangle: Rectangle| rectangle.y + rectangle.height;
-
-        assert!(last.x >= geometry.content_bounds.x);
-        assert!(last.y >= geometry.content_bounds.y);
-        assert!(right(last) <= right(geometry.content_bounds));
-        assert!(bottom(last) <= bottom(geometry.content_bounds));
-        assert!(right(geometry.content_bounds) < right(bounds));
-
-        let neighboring_viewport = Rectangle {
-            x: bounds.x + 120.0,
-            y: bounds.y,
-            width: 80.0,
-            height: bounds.height,
-        };
-        let clip = geometry
-            .content_bounds
-            .intersection(&neighboring_viewport)
-            .unwrap();
-        assert!(clip.x >= neighboring_viewport.x);
-        assert!(right(clip) <= right(neighboring_viewport));
-    }
-
-    #[test]
-    fn the_text_anchor_is_the_first_cell_corner_inside_the_grid() {
-        // A raw buffer is drawn from its top-left corner and its line box is
-        // exactly one cell high, so the anchor must be the cell corner. The old
-        // centre anchor belonged to iced's `Vertical::Center` text path; keeping
-        // it here would push every row half a cell down.
-        let geometry = TerminalGeometry::new(
-            Rectangle {
-                x: 20.0,
-                y: 44.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            DEFAULT_FONT_SIZE,
-            1.25,
-            "",
-            LINE_HEIGHT_RATIO,
-            4.0,
-        );
-        let first_cell = geometry.cell_bounds(0, 0).unwrap();
-        let origin = geometry.text_origin(first_cell);
-
-        assert_eq!(origin.x, first_cell.x);
-        assert_eq!(origin.y, first_cell.y);
-        assert!(origin.y >= geometry.content_bounds.y);
-        let bottom = geometry.content_bounds.y + geometry.content_bounds.height;
-        assert!(origin.y + geometry.cell_height <= bottom);
-    }
-
-    #[test]
-    fn out_of_grid_cursor_coordinates_have_no_drawable_cell() {
-        let geometry = TerminalGeometry::new(
-            Rectangle {
-                x: 0.0,
-                y: 44.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            DEFAULT_FONT_SIZE,
-            1.5,
-            "",
-            LINE_HEIGHT_RATIO,
-            4.0,
-        );
-
-        assert!(
-            geometry
-                .cell_bounds(geometry.columns, geometry.rows - 1)
-                .is_none()
-        );
-        assert!(
-            geometry
-                .cell_bounds(geometry.columns - 1, geometry.rows)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn a_uniform_row_coalesces_into_one_run_and_a_styled_span_splits_it() {
-        let plain = cells("hello world", |_, cell| cell);
-        let keyed = runs(&plain, |cell| (cell.foreground, cell.style)).count();
-        assert_eq!(keyed, 1, "a uniformly styled row must be one run");
-
-        // A trailing styled span splits the row in two, and the space joins the
-        // unstyled run because it carries the same key.
-        let suffix = cells("hello world", |index, mut cell| {
-            cell.style.bold = index >= 6;
-            cell
-        });
-        let split = runs(&suffix, |cell| (cell.foreground, cell.style)).collect::<Vec<_>>();
-        assert_eq!(
-            split
-                .iter()
-                .map(|run| (run.start, run.len, run.key.1.bold))
-                .collect::<Vec<_>>(),
-            vec![(0, 6, false), (6, 5, true)]
-        );
-
-        // An interior span splits it in three, bounded exactly by the styling.
-        let interior = cells("hello world", |index, mut cell| {
-            cell.style.bold = (6..9).contains(&index);
-            cell
-        });
-        let split = runs(&interior, |cell| (cell.foreground, cell.style)).collect::<Vec<_>>();
-        assert_eq!(
-            split
-                .iter()
-                .map(|run| (run.start, run.len, run.key.1.bold))
-                .collect::<Vec<_>>(),
-            vec![(0, 6, false), (6, 3, true), (9, 2, false)]
-        );
-    }
-
-    #[test]
-    fn a_run_spans_its_cells_and_stops_at_the_grid_edge() {
-        let geometry = TerminalGeometry::new(
-            Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            DEFAULT_FONT_SIZE,
-            1.0,
-            "",
-            LINE_HEIGHT_RATIO,
-            4.0,
-        );
-        let single = geometry.run_bounds(3, 1, 0).unwrap();
-        let five = geometry.run_bounds(3, 5, 0).unwrap();
-        assert_eq!(five.x, single.x, "a run starts at its first cell");
-        assert_eq!(five.width, single.width * 5.0);
-        assert_eq!(five.height, single.height);
-
-        // A run reaching past the last column is clamped, never extended.
-        let clamped = geometry.run_bounds(geometry.columns - 2, 10, 0).unwrap();
-        let last = geometry.run_bounds(geometry.columns - 1, 1, 0).unwrap();
-        assert!(clamped.x + clamped.width <= last.x + last.width + f32::EPSILON);
-        assert!(geometry.run_bounds(0, 0, 0).is_none());
-    }
-
-    fn cells(text: &str, style: impl Fn(usize, CellSnapshot) -> CellSnapshot) -> Vec<CellSnapshot> {
-        text.chars()
-            .enumerate()
-            .map(|(index, character)| {
-                style(
-                    index,
-                    CellSnapshot {
-                        text: CellText::new(&character.to_string()),
-                        ..CellSnapshot::default()
-                    },
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_grid_pitch_is_a_whole_number_of_physical_pixels() {
-        // Backgrounds, the cursor and mouse hit-testing all derive from the
-        // pitch, so a fractional pitch would put them on half pixels at every
-        // scale factor a fractional display actually reports.
-        for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, scale, "");
-            let physical = metrics.width * scale;
-            assert!(
-                (physical - physical.round()).abs() <= 1e-3,
-                "scale {scale}: pitch {physical}px is not a whole pixel"
-            );
-            let physical = metrics.height * scale;
-            assert!(
-                (physical - physical.round()).abs() <= 1e-3,
-                "scale {scale}: row height {physical}px is not a whole pixel"
-            );
-        }
-    }
-
-    /// Startup leaves only faces that can be shaped, in time that does not
-    /// hold up the first frame on a desktop with many fonts installed.
-    #[test]
-    fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
-        // The installed fonts load on first use; only the check is timed.
-        drop(font_system().read());
-        let started = std::time::Instant::now();
-        let dropped = drop_faces_without_advances();
-        let elapsed = started.elapsed();
-        let guard = font_system()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let faces = guard.db().faces().count();
-        assert!(
-            guard
-                .db()
-                .faces()
-                .all(|face| face_has_advances(guard.db(), face.id))
-        );
-        drop(guard);
-        eprintln!(
-            "checked {} faces, dropped {dropped}, in {elapsed:?}",
-            faces + dropped
-        );
-        assert_eq!(drop_faces_without_advances(), 0);
-    }
-
-    /// Every installed family whose faces `fontdb` flags as `monospaced` or
-    /// not, interned and deduplicated.
-    ///
-    /// The flag is the font's own metadata, which is exactly what the grid
-    /// cannot trust - `AR PL New Sung Mono` claims to be monospaced and draws
-    /// Latin proportionally - so this is a source of candidate names, nothing
-    /// more.
-    fn installed_families(monospaced: bool) -> Vec<&'static str> {
-        let guard = font_system()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut names: Vec<&'static str> = guard
-            .db()
-            .faces()
-            .filter(|face| face.monospaced == monospaced)
-            .filter(|face| face_has_advances(guard.db(), face.id))
-            .filter_map(|face| face.families.first())
-            .map(|(name, _)| intern_family(name))
-            .collect();
-        drop(guard);
-        names.sort_unstable();
-        names.dedup();
-        names
-    }
-
-    /// Whether every face of `family` measures fixed-pitch, which is what
-    /// [`CellMetrics::measure`] accepts a family on.
-    fn family_is_fixed_pitch(font_size: f32, family: &'static str) -> bool {
-        (0..FACE_COUNT).all(|index| {
-            let key = Face::from_index(index);
-            advance(ADVANCE_SAMPLE, font_size, family, key)
-                .is_none_or(|base| is_fixed_pitch(font_size, family, key, base))
-        })
-    }
-
-    /// An OpenType table directory holding one `hhea` table, alone or as the
-    /// second face of a collection.
-    fn font_with_metric_count(count: u16, collection: bool) -> Vec<u8> {
-        let directory = if collection { 20 } else { 0 };
-        let table = directory + 12 + 16;
-        let mut data = Vec::new();
-        if collection {
-            data.extend(b"ttcf");
-            data.extend([0, 1, 0, 0]);
-            data.extend(2u32.to_be_bytes());
-            data.extend(0u32.to_be_bytes());
-            data.extend((directory as u32).to_be_bytes());
-        }
-        data.extend([0, 1, 0, 0]);
-        data.extend(1u16.to_be_bytes());
-        data.extend([0; 6]);
-        data.extend(b"hhea");
-        data.extend([0; 4]);
-        data.extend((table as u32).to_be_bytes());
-        data.extend(36u32.to_be_bytes());
-        data.extend([0; 34]);
-        data.extend(count.to_be_bytes());
-        data
-    }
-
-    #[test]
-    fn a_face_without_horizontal_metrics_is_recognized() {
-        assert_eq!(
-            horizontal_metric_count(&font_with_metric_count(0, false), 0),
-            Some(0)
-        );
-        assert_eq!(
-            horizontal_metric_count(&font_with_metric_count(7, false), 0),
-            Some(7)
-        );
-        assert_eq!(
-            horizontal_metric_count(&font_with_metric_count(7, true), 1),
-            Some(7)
-        );
-        // A single font has no second face, and a truncated one no table.
-        assert_eq!(
-            horizontal_metric_count(&font_with_metric_count(7, false), 1),
-            None
-        );
-        let truncated = font_with_metric_count(7, false);
-        assert_eq!(
-            horizontal_metric_count(&truncated[..truncated.len() - 1], 0),
-            None
-        );
-        assert_eq!(horizontal_metric_count(b"", 0), None);
-    }
-
-    #[test]
-    fn the_grid_pitch_follows_the_font_family() {
-        // `resolve` memoises on its inputs, so a family missing from that key
-        // would hand a newly chosen family the previous one's pitch and drift
-        // every glyph off its column.
-        for family in installed_families(true) {
-            let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, family);
-            let expected = advance(
-                ADVANCE_SAMPLE,
-                DEFAULT_FONT_SIZE,
-                metrics.family,
-                Face::PLAIN,
-            )
-            .unwrap_or((DEFAULT_FONT_SIZE * 0.6).max(1.0))
-            .round()
-            .max(1.0);
-
-            assert_eq!(
-                metrics.width, expected,
-                "{family} was memoised at another family's pitch"
-            );
-            assert_eq!(
-                metrics.family == family,
-                family_is_fixed_pitch(DEFAULT_FONT_SIZE, family),
-                "{family} must be drawn with exactly when every face of it \
-                 measures fixed-pitch"
-            );
-        }
-
-        // A name the system cannot resolve is served by an arbitrary face from
-        // cosmic-text's globally sorted match list, so the only thing that can
-        // be asserted of it is that same invariant.
-        for name in ["Cagents Test Alpha", "Cagents Test Beta"] {
-            let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, name);
-            assert_eq!(
-                metrics.family == name,
-                family_is_fixed_pitch(DEFAULT_FONT_SIZE, intern_family(name)),
-                "{name} names no installed family and must only be drawn with \
-                 if whatever answered for it holds the grid"
-            );
-        }
-        assert_eq!(
-            CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, "   ").family,
-            "",
-            "a family that names nothing must fall back to the system monospace"
-        );
-    }
-
-    #[test]
-    fn a_family_name_is_interned_once_and_an_empty_name_is_the_system_monospace() {
-        let first = intern_family("Cagents Interned Family");
-        let second = intern_family(&format!("  {first}  "));
-
-        assert!(
-            first.as_ptr() == second.as_ptr(),
-            "a repeated family must reuse its allocation instead of leaking again"
-        );
-        assert_eq!(
-            font("", Face::PLAIN).family,
-            cosmic::iced::font::Family::Monospace
-        );
-        assert_eq!(
-            font(first, Face::PLAIN).family,
-            cosmic::iced::font::Family::Name(first)
-        );
-    }
-
-    /// Shapes `cells` through the real text stack and returns the glyph
-    /// positions along with the width the shaper reports for the whole run.
-    fn shaped_positions(
-        metrics: &CellMetrics,
-        cells: &[CellSnapshot],
-        single: bool,
-    ) -> (Vec<f32>, f32) {
-        let mut content = String::new();
-        let mut spans = Vec::new();
-        let mut guard = font_system()
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let buffer = shape_segment(
-            guard.raw(),
-            metrics,
-            cells,
-            &mut content,
-            &mut spans,
-            single,
-        );
-        drop(guard);
-        let mut positions = Vec::new();
-        let mut width = 0.0f32;
-        for run in buffer.layout_runs() {
-            positions.extend(run.glyphs.iter().map(|glyph| glyph.x));
-            width += run.line_w;
-        }
-        (positions, width)
-    }
-
-    /// Asserts that shaping `cells` as one buffer puts the Nth glyph exactly N
-    /// pitches along and leaves the run exactly as wide as its columns.
-    fn assert_columns(metrics: &CellMetrics, cells: &[CellSnapshot], case: &str) {
-        let (positions, width) = shaped_positions(metrics, cells, false);
-
-        assert_eq!(positions.len(), cells.len(), "{case}: one glyph per cell");
-        for (column, x) in positions.iter().enumerate() {
-            let expected = metrics.width * column as f32;
-            assert!(
-                (x - expected).abs() <= 1e-3,
-                "{case}: column {column} drew at {x}, expected {expected}"
-            );
-        }
-        let expected = metrics.width * cells.len() as f32;
-        assert!(
-            (width - expected).abs() <= 1e-3,
-            "{case}: run is {width} wide, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn every_shaped_glyph_lands_on_its_own_column() {
-        // The invariant the whole design rests on, and the one a previous
-        // attempt at coalescing broke: drawing N cells as a single shaped
-        // primitive must put the Nth glyph exactly N pitches along. Measured
-        // from the real shaper at the scale factors a fractional display
-        // reports, not derived from an advance estimate.
-        //
-        // The family is user-settable, which is the axis the invariant breaks
-        // along, so every installed monospace family is exercised as well as
-        // the default, and at more than one font size: the pitch is rounded to
-        // whole physical pixels, so each size divides a face's own advance
-        // differently.
-        let cells = cells("the quick brown fox 0123456789", |_, cell| cell);
-        let mut families = installed_families(true);
-        families.push("");
-        for family in families {
-            for (font_size, scale) in [
-                (DEFAULT_FONT_SIZE, 1.0f32),
-                (DEFAULT_FONT_SIZE, 1.25),
-                (DEFAULT_FONT_SIZE, 1.5),
-                (DEFAULT_FONT_SIZE, 2.0),
-                (11.0, 1.0),
-                (23.0, 1.25),
-            ] {
-                let metrics = CellMetrics::resolve(font_size, scale, family);
-                assert_columns(
-                    &metrics,
-                    &cells,
-                    &format!("{family:?} at {font_size}px, scale {scale}"),
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_family_that_is_not_fixed_pitch_falls_back_instead_of_shearing_the_grid() {
-        // The pitch comes from `M` alone, so a family whose other glyphs
-        // advance less puts the Nth glyph of a coalesced run left of column N
-        // while its background, selection, decorations and cursor stay on the
-        // pitch. Nothing downstream can catch that: cosmic-text answers an
-        // unknown or proportional family with an arbitrary installed face, so a
-        // finite advance is no evidence of a usable grid.
-        let Some(proportional) = installed_families(false)
-            .into_iter()
-            .find(|family| !family_is_fixed_pitch(DEFAULT_FONT_SIZE, family))
-        else {
-            // Nothing to exercise on a host with no proportional font.
-            return;
-        };
-        let cells = cells("the quick brown fox 0123456789", |_, cell| cell);
-
-        // The family really is hostile: measured as `measure` used to, with the
-        // pitch taken from `M` and no fixed-pitch check, its glyphs leave their
-        // columns by whole cells.
-        let width = advance(ADVANCE_SAMPLE, DEFAULT_FONT_SIZE, proportional, Face::PLAIN)
-            .expect("a resolvable family measures an advance")
-            .round()
-            .max(1.0);
-        let unchecked = CellMetrics {
-            width,
-            height: (DEFAULT_FONT_SIZE * LINE_HEIGHT_RATIO).round(),
-            faces: std::array::from_fn(|index| {
-                let key = Face::from_index(index);
-                advance(ADVANCE_SAMPLE, DEFAULT_FONT_SIZE, proportional, key)
-                    .map_or(DEFAULT_FONT_SIZE, |base| DEFAULT_FONT_SIZE * width / base)
-            }),
-            family: proportional,
-        };
-        let (sheared, _) = shaped_positions(&unchecked, &cells, false);
-        assert!(
-            sheared
-                .iter()
-                .enumerate()
-                .any(|(column, x)| (x - width * column as f32).abs() > width),
-            "{proportional} was chosen for shearing the grid but did not"
-        );
-
-        // So it must not be drawn with at all.
-        let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, proportional);
-        assert_eq!(
-            metrics,
-            CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, ""),
-            "{proportional} must fall back to the system monospace whole"
-        );
-        assert_columns(&metrics, &cells, proportional);
-    }
-
-    #[test]
-    fn a_style_change_inside_a_run_does_not_move_the_grid() {
-        // Bold and italic faces have their own advances, which is why the
-        // previous design had to split a run at every style change. The
-        // monospace snap removes that constraint, so spans must now be able to
-        // carry the style without moving a single column.
-        let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, "");
-        let cells = cells("mixed weight text", |index, mut cell| {
-            cell.style.bold = index % 3 == 0;
-            cell.style.italic = index % 4 == 0;
-            cell
-        });
-
-        assert_columns(&metrics, &cells, "mixed styles");
-    }
-
-    #[test]
-    fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
-        let metrics = CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, "");
-        let cells = cells("ABC", |index, mut cell| {
-            cell.foreground = Rgb {
-                red: 200,
-                green: 100,
-                blue: 50,
-            };
-            cell.background = Rgb {
-                red: 20,
-                green: 40,
-                blue: 60,
-            };
-            cell.style.faint = index != 0;
-            cell.selected = index == 2;
-            cell
-        });
-        let mut content = String::new();
-        let mut spans = Vec::new();
-        let mut guard = font_system()
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let buffer = shape_segment(
-            guard.raw(),
-            &metrics,
-            &cells,
-            &mut content,
-            &mut spans,
-            false,
-        );
-        drop(guard);
-        let colors: Vec<_> = buffer
-            .layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.color_opt.unwrap()))
-            .collect();
-        assert_eq!(
-            colors,
-            [
-                cosmic_text::Color::rgba(200, 100, 50, 255),
-                cosmic_text::Color::rgba(200, 100, 50, 128),
-                cosmic_text::Color::rgba(20, 40, 60, 128),
-            ]
-        );
-    }
-
-    #[test]
-    fn segments_coalesce_ascii_and_isolate_everything_else() {
-        let plain = cells("hello world", |_, cell| cell);
-        assert_eq!(
-            segments(&plain).collect::<Vec<_>>(),
-            vec![Segment {
-                start: 0,
-                len: 11,
-                single: false
-            }],
-            "a plain ASCII row is one segment, spaces included"
-        );
-
-        // A blank ends a segment and draws nothing; a wide cluster is isolated
-        // so that its two-column advance cannot displace the cells after it.
-        let mixed = cells("ab漢cd", |index, mut cell| {
-            if index == 1 {
-                cell.text = CellText::new("");
-            }
-            cell
-        });
-        assert_eq!(
-            segments(&mixed).collect::<Vec<_>>(),
-            vec![
-                Segment {
-                    start: 0,
-                    len: 1,
-                    single: false
-                },
-                Segment {
-                    start: 2,
-                    len: 1,
-                    single: true
-                },
-                Segment {
-                    start: 3,
-                    len: 2,
-                    single: false
-                },
-            ]
-        );
-
-        // An invisible cell draws nothing, so it ends a segment too.
-        let hidden = cells("abcd", |index, mut cell| {
-            cell.style.invisible = index == 2;
-            cell
-        });
-        assert_eq!(
-            segments(&hidden)
-                .map(|segment| (segment.start, segment.len))
-                .collect::<Vec<_>>(),
-            vec![(0, 2), (3, 1)]
-        );
-    }
-
-    #[test]
-    fn printed_links_use_cell_columns_and_preserve_balanced_url_punctuation() {
-        let line = row("é (https://example.org/a_(b)). next");
-        assert_eq!(
-            printed_link_at(&line, 8).unwrap().as_str(),
-            "https://example.org/a_(b)"
-        );
-        assert!(printed_link_at(&line, 1).is_none());
-        assert!(printed_link_at(&row("javascript:alert(1)"), 5).is_none());
-        assert_eq!(
-            printed_link_at(&row("(file:///tmp/report%20one.html)."), 8)
-                .unwrap()
-                .to_file_path()
-                .unwrap(),
-            std::path::PathBuf::from("/tmp/report one.html")
-        );
-        assert!(printed_link_at(&row("file://remote/etc/passwd"), 5).is_none());
-        assert_eq!(
-            printed_link_at(&row("https://example.org/a?b=1&c=2"), 10)
-                .unwrap()
-                .query(),
-            Some("b=1&c=2")
-        );
-    }
-
-    fn row(text: &str) -> Arc<RowSnapshot> {
-        Arc::new(RowSnapshot {
-            wrapped: false,
-            hyperlinks: Vec::new(),
-            cells: cells(text, |_, cell| cell),
-        })
-    }
-
-    #[test]
-    fn copying_soft_wrapped_rows_preserves_spaces_and_hard_breaks() {
-        let mut first = (*row("long ")).clone();
-        first.wrapped = true;
-        let rows = vec![Arc::new(first), row("path"), row("next")];
-        let grid = selection_grid(&rows, 5);
-        assert_eq!(
-            selection_text(grid, (at(7, 0), at(9, 3))),
-            "long path\nnext"
-        );
-    }
-
-    /// Mac keyboards have no Insert key, so macOS binds no Insert chords.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn shift_insert_pastes_without_ctrl_or_alt() {
-        let key = keyboard::Key::Named(keyboard::key::Named::Insert);
-        let physical = keyboard::key::Physical::Code(keyboard::key::Code::Insert);
-        assert_eq!(
-            clipboard_chord(&key, physical, keyboard::Modifiers::SHIFT),
-            Some(ClipboardChord::Paste)
-        );
-        assert_eq!(
-            clipboard_chord(
-                &key,
-                physical,
-                keyboard::Modifiers::SHIFT | keyboard::Modifiers::ALT
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn links_use_osc8_wrapping_and_cwd_relative_file_positions() {
-        let mut first = (*row("https://exam")).clone();
-        first.wrapped = true;
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(first), row("ple.org/a?b=1")].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert_eq!(
-            terminal_link_at(&snapshot, 1, 3, std::path::Path::new("/repo"))
-                .unwrap()
-                .as_str(),
-            "https://example.org/a?b=1"
-        );
-        let snapshot = RenderSnapshot {
-            lines: vec![row("src/lib.rs:42:5")].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert_eq!(
-            terminal_link_at(&snapshot, 0, 4, std::path::Path::new("/repo"))
-                .unwrap()
-                .as_str(),
-            "file:///repo/src/lib.rs#L42:5"
-        );
-        let mut linked = (*row("friendly label")).clone();
-        linked.hyperlinks.push(HyperlinkSpan {
-            start: 0,
-            end: 14,
-            uri: "https://example.org/path".into(),
-        });
-        assert_eq!(
-            printed_link_at(&linked, 9).unwrap().as_str(),
-            "https://example.org/path"
-        );
-    }
-
-    #[test]
-    fn terminal_links_open_plain_and_quoted_paths_without_filesystem_probes() {
-        for (text, target) in [
-            ("./missing/report.md", "file:///repo/./missing/report.md"),
-            ("README.md", "file:///repo/README.md"),
-            (".gitignore", "file:///repo/.gitignore"),
-            (".env.local", "file:///repo/.env.local"),
-            ("/tmp/missing.txt", "file:///tmp/missing.txt"),
-            (
-                "\"docs/report one.md\"",
-                "file:///repo/docs/report%20one.md",
-            ),
-            (
-                "`docs/report one.md:12:3`",
-                "file:///repo/docs/report%20one.md#L12:3",
-            ),
-            ("www.example.org/path", "https://www.example.org/path"),
-        ] {
-            let snapshot = RenderSnapshot {
-                lines: vec![row(text)].into(),
-                ..RenderSnapshot::empty()
-            };
-            // URL normalization removes redundant ./ components.
-            let expected = url::Url::parse(target).unwrap();
-            assert_eq!(
-                terminal_link_at(&snapshot, 0, 5, std::path::Path::new("/repo")),
-                Some(expected),
-                "{text}"
-            );
-        }
-        for text in [
-            "ordinary",
-            ".",
-            "..",
-            ".5",
-            "javascript:alert(1)",
-            "mailto:person@example.org",
-            "src/lib.rs:0",
-            "src/lib.rs:0:2",
-        ] {
-            let snapshot = RenderSnapshot {
-                lines: vec![row(text)].into(),
-                ..RenderSnapshot::empty()
-            };
-            assert!(
-                terminal_link_at(&snapshot, 0, 2, std::path::Path::new("/repo")).is_none(),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn terminal_artifact_shorthand_is_not_a_concrete_file_link() {
-        let directory = tempfile::tempdir().unwrap();
-        for matches in [0, 1, 2] {
-            if matches > 0 {
-                std::fs::write(
-                    directory.path().join(format!("tree-real-{matches}.png")),
-                    "fixture",
-                )
-                .unwrap();
-            }
-            for text in [
-                "tree-real-*.png",
-                ".worktrees/review/docs/tree-fixture-dark-{collapsed,expanded,expanded-11,search}.png",
-                "docs/tree-?.png",
-                "docs/tree-[12].png",
-            ] {
-                let snapshot = RenderSnapshot {
-                    lines: vec![row(text)].into(),
-                    ..RenderSnapshot::empty()
-                };
-                assert!(
-                    terminal_link_at(&snapshot, 0, 5, directory.path()).is_none(),
-                    "{text}, {matches} matches"
-                );
-            }
-        }
-        for text in [
-            "\"tree-real-*.png\"",
-            "`tree-real-*.png`",
-            "'tree-real-*.png'",
-        ] {
-            let snapshot = RenderSnapshot {
-                lines: vec![row(text)].into(),
-                ..RenderSnapshot::empty()
-            };
-            assert_eq!(
-                terminal_link_at(&snapshot, 0, 5, directory.path()),
-                Some(url::Url::from_file_path(directory.path().join("tree-real-*.png")).unwrap()),
-                "quoted literal {text}"
-            );
-        }
-        let snapshot = RenderSnapshot {
-            lines: vec![row("file:///concrete/tree-real-*.png")].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert_eq!(
-            terminal_link_at(&snapshot, 0, 5, directory.path())
-                .unwrap()
-                .to_file_path()
-                .unwrap(),
-            std::path::PathBuf::from("/concrete/tree-real-*.png")
-        );
-    }
-
-    #[test]
-    fn terminal_link_spans_exclude_prose_and_follow_soft_wraps() {
-        let mut first = (*row("(https://example.")).clone();
-        first.wrapped = true;
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(first), row("org/a_(b)). next")].into(),
-            ..RenderSnapshot::empty()
-        };
-        let link = links::at(&snapshot, 1, 3, std::path::Path::new("/repo")).unwrap();
-        assert_eq!(link.url.as_str(), "https://example.org/a_(b)");
-        assert_eq!(link.spans, vec![(0, 1, 17), (1, 0, 9)]);
-        assert!(links::at(&snapshot, 0, 0, std::path::Path::new("/repo")).is_none());
-        assert!(links::at(&snapshot, 1, 9, std::path::Path::new("/repo")).is_none());
-    }
-
-    #[test]
-    fn terminal_links_validate_explicit_hyperlinks_and_bound_hover_work() {
-        let mut line = (*row("label")).clone();
-        line.hyperlinks.push(HyperlinkSpan {
-            start: 0,
-            end: 5,
-            uri: "file://remote/etc/passwd".into(),
-        });
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(line)].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert!(links::at(&snapshot, 0, 2, std::path::Path::new("/repo")).is_none());
-        let snapshot = RenderSnapshot {
-            lines: vec![row(&format!("https://example.org/{}", "x".repeat(5000)))].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert!(links::at(&snapshot, 0, 2, std::path::Path::new("/repo")).is_none());
-        let mut huge = (*row(&"x".repeat(65535))).clone();
-        huge.wrapped = true;
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(huge), row(" https://example.org")].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert_eq!(
-            links::at(&snapshot, 1, 5, std::path::Path::new("/repo"))
-                .unwrap()
-                .url
-                .as_str(),
-            "https://example.org/"
-        );
-    }
-
-    #[test]
-    fn terminal_file_hyperlinks_open_only_paths_on_the_terminals_machine() {
-        let hyperlink = |uri: &str| {
-            let mut line = (*row("label")).clone();
-            line.hyperlinks.push(HyperlinkSpan {
-                start: 0,
-                end: 5,
-                uri: uri.into(),
-            });
-            let snapshot = RenderSnapshot {
-                lines: vec![Arc::new(line)].into(),
-                ..RenderSnapshot::empty()
-            };
-            links::at(&snapshot, 0, 2, std::path::Path::new("/repo")).map(|link| link.url)
-        };
-        for uri in [
-            "file:///tmp/a%20b/%E7%95%8C.md",
-            "file://localhost/tmp/a%20b/%E7%95%8C.md",
-            "file://LOCALHOST/tmp/a%20b/%E7%95%8C.md",
-        ] {
-            let url = hyperlink(uri).unwrap_or_else(|| panic!("{uri} opens"));
-            assert_eq!(url.as_str(), "file:///tmp/a%20b/%E7%95%8C.md");
-            assert_eq!(
-                cagents::document_link::resolve(std::path::Path::new("/"), url.as_str()),
-                Ok(cagents::document_link::DocumentLink::Local {
-                    path: "/tmp/a b/界.md".into(),
-                    fragment: None,
-                })
-            );
-        }
-        // The terminal host respells links naming its own machine before
-        // they get here. This window may run elsewhere, so a host name that
-        // happens to be its own still names another machine's file.
-        for host in
-            std::iter::once("elsewhere".to_owned()).chain(cagents::file_url::test_host_name())
-        {
-            assert_eq!(hyperlink(&format!("file://{host}/tmp/a")), None, "{host}");
-        }
-    }
-
-    #[test]
-    fn terminal_link_cache_tracks_snapshot_and_directory_without_retaining_history() {
-        let mut cache = links::Cache::default();
-        let snapshot = Arc::new(RenderSnapshot {
-            lines: vec![row("README.md")].into(),
-            ..RenderSnapshot::empty()
-        });
-        assert_eq!(
-            cache
-                .at(&snapshot, 0, 2, std::path::Path::new("/one"))
-                .unwrap()
-                .url
-                .as_str(),
-            "file:///one/README.md"
-        );
-        assert_eq!(
-            cache
-                .at(&snapshot, 0, 2, std::path::Path::new("/two"))
-                .unwrap()
-                .url
-                .as_str(),
-            "file:///two/README.md"
-        );
-        let weak = Arc::downgrade(&snapshot);
-        drop(snapshot);
-        assert!(weak.upgrade().is_none());
-        let snapshot = Arc::new(RenderSnapshot {
-            lines: vec![row("ordinary")].into(),
-            ..RenderSnapshot::empty()
-        });
-        assert!(
-            cache
-                .at(&snapshot, 0, 2, std::path::Path::new("/two"))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn terminal_link_hit_testing_handles_wide_character_tails() {
-        let mut line = (*row("docs/界.md")).clone();
-        line.cells.insert(6, CellSnapshot::default());
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(line)].into(),
-            ..RenderSnapshot::empty()
-        };
-        let link = links::at(&snapshot, 0, 6, std::path::Path::new("/repo")).unwrap();
-        assert_eq!(link.url.as_str(), "file:///repo/docs/%E7%95%8C.md");
-        assert_eq!(link.spans, vec![(0, 0, 10)]);
-    }
-
-    #[test]
-    fn terminal_links_resolve_quoted_spaces_across_soft_wraps() {
-        let mut first = (*row("\"docs/report ")).clone();
-        first.wrapped = true;
-        let snapshot = RenderSnapshot {
-            lines: vec![Arc::new(first), row("one.md:12:3\"")].into(),
-            ..RenderSnapshot::empty()
-        };
-        let link = links::at(&snapshot, 1, 2, std::path::Path::new("/repo")).unwrap();
-        assert_eq!(link.url.as_str(), "file:///repo/docs/report%20one.md#L12:3");
-        assert_eq!(link.spans, vec![(0, 1, 13), (1, 0, 11)]);
-        let snapshot = RenderSnapshot {
-            lines: vec![row("\"other\" README.md \"next\"")].into(),
-            ..RenderSnapshot::empty()
-        };
-        assert_eq!(
-            links::at(&snapshot, 0, 10, std::path::Path::new("/repo"))
-                .unwrap()
-                .url
-                .as_str(),
-            "file:///repo/README.md"
-        );
-    }
-
-    #[test]
-    fn terminal_links_keep_locations_after_quoted_file_paths() {
-        let snapshot = RenderSnapshot {
-            lines: vec![row("\"docs/report one.md\":12:3")].into(),
-            ..RenderSnapshot::empty()
-        };
-        for column in [5, 15, 20, 23] {
-            let link = links::at(&snapshot, 0, column, std::path::Path::new("/repo")).unwrap();
-            assert_eq!(link.url.as_str(), "file:///repo/docs/report%20one.md#L12:3");
-            assert_eq!(link.spans, vec![(0, 1, 19), (0, 20, 25)]);
-            assert_eq!(
-                cagents::document_link::resolve(std::path::Path::new("/"), link.url.as_str())
-                    .unwrap(),
-                cagents::document_link::DocumentLink::Local {
-                    path: std::path::PathBuf::from("/repo/docs/report one.md"),
-                    fragment: Some("L12:3".into()),
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn terminal_link_context_hit_testing_uses_translated_cursor_in_grid_coordinates() {
-        let snapshot = Arc::new(RenderSnapshot {
-            columns: 40,
-            rows: 8,
-            lines: vec![row("README.md:3:1")].into(),
-            ..RenderSnapshot::empty()
-        });
-        let node = layout::Node::new(Size::new(400.0, 300.0)).move_to(Point::new(744.0, 45.0));
-        let translation = cosmic::iced::Vector::new(690.0, 0.0);
-        let layout = Layout::new(&node).with_virtual_offset(translation);
-        let geometry = TerminalGeometry::new(
-            layout.bounds(),
-            DEFAULT_FONT_SIZE,
-            1.0,
-            "",
-            LINE_HEIGHT_RATIO,
-            DEFAULT_PADDING,
-        );
-        let cell = geometry.cell_bounds(3, 0).unwrap();
-        // iced's scrollable supplies content coordinates to its children;
-        // virtual_offset records the camera separately for accessibility.
-        let screen = Point::new(cell.center_x() - translation.x, cell.center_y());
-        let translated = mouse::Cursor::Available(screen + translation);
-        let link = links::Cache::default()
-            .at_cursor(
-                &snapshot,
-                geometry,
-                translated,
-                std::path::Path::new("/repo"),
-            )
-            .unwrap();
-        assert_eq!(link.url.as_str(), "file:///repo/README.md#L3:1");
-        assert!(
-            links::Cache::default()
-                .at_cursor(
-                    &snapshot,
-                    geometry,
-                    mouse::Cursor::Available(screen),
-                    std::path::Path::new("/repo")
-                )
-                .is_none()
-        );
-    }
-
-    fn shape_cache_geometry(family: &str) -> TerminalGeometry {
-        TerminalGeometry::new(
-            Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: 900.0,
-                height: 400.0,
-            },
-            DEFAULT_FONT_SIZE,
-            1.0,
-            family,
-            LINE_HEIGHT_RATIO,
-            4.0,
-        )
-    }
-
-    /// The shaped buffer of every cached row.
-    fn shaped_buffers(cache: &ShapeCache) -> Vec<Arc<cosmic_text::Buffer>> {
-        cache
-            .rows
-            .iter()
-            .map(|cached| {
-                // A plain ASCII row coalesces into exactly one segment, so a
-                // reshape that failed to drop the previous one shows up here.
-                assert_eq!(
-                    cached.segments.len(),
-                    1,
-                    "a reshaped row must replace its segments, not append to them"
-                );
-                Arc::clone(&cached.segments[0].buffer)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn shaped_rows_survive_equal_content_but_not_changed_content() {
-        let geometry = shape_cache_geometry("");
-        let mut cache = ShapeCache::default();
-        let mut rows = vec![row("first row"), row("second row")];
-
-        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 80);
-        let baseline = shaped_buffers(&cache);
-        assert_eq!(baseline.len(), rows.len(), "every row shapes");
-
-        // Nothing moved, so nothing reshapes and the font system is never
-        // touched again.
-        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 80);
-        for (before, after) in baseline.iter().zip(&shaped_buffers(&cache)) {
-            assert!(
-                Arc::ptr_eq(before, after),
-                "an untouched row must keep its buffer"
-            );
-        }
-
-        // IPC reconstructs moved rows in fresh allocations. Equal content
-        // still has exactly the same glyphs and attributes.
-        rows[1] = row("second row");
-        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 80);
-        let replaced = shaped_buffers(&cache);
-        assert!(
-            Arc::ptr_eq(&baseline[0], &replaced[0]),
-            "a row nobody touched must not reshape"
-        );
-        assert!(
-            Arc::ptr_eq(&baseline[1], &replaced[1]),
-            "equal content must retain its shaped buffer"
-        );
-        assert!(Arc::ptr_eq(
-            cache.rows[1].source.as_ref().unwrap(),
-            &rows[1]
-        ));
-
-        // And a row whose content actually changed, for the same reason.
-        rows[0] = row("FIRST ROW");
-        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 80);
-        let rewritten = shaped_buffers(&cache);
-        assert!(!Arc::ptr_eq(&replaced[0], &rewritten[0]));
-        assert!(
-            Arc::ptr_eq(&replaced[1], &rewritten[1]),
-            "one rewritten row must not cost the others their buffers"
-        );
-    }
-
-    #[test]
-    fn scrolling_reuses_overlapping_rows_reconstructed_by_ipc() {
-        let geometry = shape_cache_geometry("");
-        let mut cache = ShapeCache::default();
-        cache.scroll_to(100);
-        cache.refresh(
-            &geometry,
-            DEFAULT_FONT_SIZE,
-            &[row("one"), row("two"), row("three")],
-            80,
-        );
-        let before = shaped_buffers(&cache);
-        cache.scroll_to(101);
-        cache.refresh(
-            &geometry,
-            DEFAULT_FONT_SIZE,
-            &[row("two"), row("three"), row("four")],
-            80,
-        );
-        let down = shaped_buffers(&cache);
-        assert!(Arc::ptr_eq(&before[1], &down[0]));
-        assert!(Arc::ptr_eq(&before[2], &down[1]));
-        assert!(!Arc::ptr_eq(&before[0], &down[2]));
-
-        cache.scroll_to(100);
-        // Concurrent output changed the middle row: scrolling cannot reuse it.
-        cache.refresh(
-            &geometry,
-            DEFAULT_FONT_SIZE,
-            &[row("one"), row("TWO"), row("three")],
-            80,
-        );
-        let up = shaped_buffers(&cache);
-        assert!(!Arc::ptr_eq(&down[0], &up[1]));
-        assert!(Arc::ptr_eq(&down[1], &up[2]));
-
-        cache.scroll_to(u64::MAX);
-        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &[row("new page")], 80);
-        assert_eq!(shaped_buffers(&cache).len(), 1);
-    }
-
-    #[test]
-    fn changing_line_height_reshapes_unchanged_text_to_the_new_cell_box() {
-        let bounds = Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 900.0,
-            height: 400.0,
-        };
-        let compact = TerminalGeometry::new(bounds, 16.0, 1.25, "", 1.0, 8.0);
-        let spacious = TerminalGeometry::new(bounds, 16.0, 1.25, "", 2.0, 8.0);
-        let rows = vec![row("unchanged text")];
-        let mut cache = ShapeCache::default();
-        cache.refresh(&compact, 16.0, &rows, 80);
-        assert_eq!(cache.rows[0].segments[0].buffer.metrics().line_height, 16.0);
-        cache.refresh(&spacious, 16.0, &rows, 80);
-        assert_eq!(cache.rows[0].segments[0].buffer.metrics().line_height, 32.0);
-    }
-
-    #[test]
-    fn a_shape_parameter_change_invalidates_every_cached_row() {
-        // The font size, the column limit and the family all change what a row
-        // shapes to and none of them is visible in a row's pointer, so they are
-        // compared separately and clear the cache whole.
-        let geometry = shape_cache_geometry("");
-        let rows = vec![row("first row"), row("second row")];
-        let invalidates = |geometry: &TerminalGeometry, font_size: f32, columns: usize| {
-            let mut cache = ShapeCache::default();
-            cache.refresh(&shape_cache_geometry(""), DEFAULT_FONT_SIZE, &rows, 80);
-            let before = shaped_buffers(&cache);
-            cache.refresh(geometry, font_size, &rows, columns);
-            before
-                .iter()
-                .zip(&shaped_buffers(&cache))
-                .all(|(before, after)| !Arc::ptr_eq(before, after))
-        };
-
-        assert!(
-            invalidates(&geometry, DEFAULT_FONT_SIZE + 2.0, 80),
-            "a font size change must reshape every row"
-        );
-        assert!(
-            invalidates(&geometry, DEFAULT_FONT_SIZE, 4),
-            "a column limit change must reshape every row"
-        );
-        assert!(
-            !invalidates(&geometry, DEFAULT_FONT_SIZE, 80),
-            "unchanged parameters must reshape nothing"
-        );
-
-        // A family only counts as a change when the host has one the metrics
-        // will actually keep.
-        if let Some(family) = installed_families(true)
-            .into_iter()
-            .find(|family| CellMetrics::resolve(DEFAULT_FONT_SIZE, 1.0, family).family == *family)
-        {
-            assert!(
-                invalidates(&shape_cache_geometry(family), DEFAULT_FONT_SIZE, 80),
-                "a family change must reshape every row"
-            );
-        }
-    }
-
-    /// A grid whose first row sits well inside scrollback, so that anything
-    /// confusing a viewport row for an absolute one fails here.
-    fn selection_grid(rows: &[Arc<RowSnapshot>], columns: u16) -> SelectionGrid<'_> {
-        SelectionGrid {
-            rows,
-            offset: 7,
-            columns,
-        }
-    }
-
-    fn at(row: u64, column: u16) -> SelectionCell {
-        SelectionCell { row, column }
-    }
-
-    #[test]
-    fn a_selection_covers_the_same_span_whichever_way_it_was_dragged() {
-        let rows = vec![row("first row"), row("second row"), row("third row")];
-        let grid = selection_grid(&rows, 12);
-        let dragged = |anchor, head| {
-            Selection {
-                anchor,
-                head,
-                mode: SelectionMode::Character,
-            }
-            .span(grid)
-        };
-
-        let (top, bottom) = (at(7, 4), at(9, 2));
-        assert_eq!(dragged(top, bottom), (top, bottom));
-        assert_eq!(dragged(bottom, top), (top, bottom));
-        assert_eq!(
-            selection_text(grid, dragged(bottom, top)),
-            selection_text(grid, dragged(top, bottom))
-        );
-
-        // And leftward within one row, where only the column differs.
-        let (left, right) = (at(8, 1), at(8, 4));
-        assert_eq!(dragged(right, left), (left, right));
-    }
-
-    #[test]
-    fn selected_text_trims_each_row_and_joins_them_with_newlines() {
-        let rows = vec![row("cargo check     "), row("ok              ")];
-        let grid = selection_grid(&rows, 16);
-        assert_eq!(
-            selection_text(grid, (at(7, 0), at(8, 15))),
-            "cargo check\nok"
-        );
-        // A partial first row still runs to the end of that row, and only the
-        // last row stops at the head column.
-        assert_eq!(selection_text(grid, (at(7, 6), at(8, 0))), "check\no");
-
-        // A wide cluster's trailing cell carries no text, so the glyph its
-        // first cell contributed is not repeated.
-        let wide = Arc::new(RowSnapshot {
-            wrapped: false,
-            hyperlinks: Vec::new(),
-            cells: vec![
-                CellSnapshot {
-                    text: CellText::new("日"),
-                    ..CellSnapshot::default()
-                },
-                CellSnapshot::default(),
-                CellSnapshot {
-                    text: CellText::new("x"),
-                    ..CellSnapshot::default()
-                },
-            ],
-        });
-        let rows = vec![wide];
-        assert_eq!(
-            selection_text(selection_grid(&rows, 3), (at(7, 0), at(7, 2))),
-            "日x"
-        );
-    }
-
-    #[test]
-    fn copying_cursor_addressed_output_preserves_unwritten_spaces() {
-        let rows = vec![Arc::new(RowSnapshot {
-            wrapped: false,
-            hyperlinks: Vec::new(),
-            cells: vec![
-                CellSnapshot {
-                    text: CellText::new("a"),
-                    ..CellSnapshot::default()
-                },
-                CellSnapshot::default(),
-                CellSnapshot {
-                    text: CellText::new("日"),
-                    ..CellSnapshot::default()
-                },
-                CellSnapshot::default(),
-                CellSnapshot::default(),
-                CellSnapshot {
-                    text: CellText::new("b"),
-                    ..CellSnapshot::default()
-                },
-            ],
-        })];
-        assert_eq!(
-            selection_text(selection_grid(&rows, 6), (at(7, 0), at(7, 5))),
-            "a 日 b"
-        );
-    }
-
-    #[test]
-    fn blank_terminal_rows_and_right_padding_do_not_start_selection() {
-        let rows = vec![
-            row("  prompt   "),
-            row("           "),
-            Arc::new(RowSnapshot::default()),
-        ];
-        let grid = selection_grid(&rows, 11);
-        assert_eq!(
-            grid.selection_start(at(7, 0)),
-            Some(at(7, 0)),
-            "indentation belongs to output"
-        );
-        assert_eq!(grid.selection_start(at(7, 7)), Some(at(7, 7)));
-        assert_eq!(
-            grid.selection_start(at(7, 8)),
-            None,
-            "right padding is not text"
-        );
-        assert_eq!(grid.selection_start(at(8, 0)), None);
-        assert_eq!(grid.selection_start(at(9, 0)), None);
-        assert_eq!(grid.selection_start(at(10, 0)), None);
-        assert_eq!(grid.selected_columns((at(7, 8), at(9, 10)), 7), None);
-        assert_eq!(selection_text(grid, (at(8, 0), at(9, 10))), "");
-    }
-
-    #[test]
-    fn selection_ends_at_output_but_preserves_interior_blank_lines_and_spaces() {
-        let rows = vec![
-            row("first line    "),
-            row("              "),
-            row("last   line   "),
-            row("              "),
-        ];
-        let grid = selection_grid(&rows, 14);
-        let span = (at(7, 0), at(10, 13));
-        assert_eq!(selection_text(grid, span), "first line\n\nlast   line");
-        assert_eq!(grid.selected_columns(span, 7), Some((0, 9)));
-        assert_eq!(grid.selected_columns(span, 8), None);
-        assert_eq!(grid.selected_columns(span, 9), Some((0, 10)));
-        assert_eq!(grid.selected_columns(span, 10), None);
-        assert_eq!(
-            grid.selected_columns((at(9, 4), at(9, 6)), 9),
-            Some((4, 6)),
-            "interior spaces can be selected"
-        );
-        assert_eq!(
-            selection_text(grid, (at(0, 0), at(u64::MAX, 13))),
-            "first line\n\nlast   line",
-            "capture bounds limit old scrollback selections"
-        );
-    }
-
-    #[test]
-    fn selections_cover_whole_wide_and_combining_graphemes() {
-        let rows = vec![Arc::new(RowSnapshot {
-            wrapped: false,
-            hyperlinks: Vec::new(),
-            cells: vec![
-                CellSnapshot {
-                    text: CellText::new("e\u{301}"),
-                    ..CellSnapshot::default()
-                },
-                CellSnapshot {
-                    text: CellText::new("日"),
-                    ..CellSnapshot::default()
-                },
-                CellSnapshot::default(),
-                CellSnapshot::default(),
-            ],
-        })];
-        let grid = selection_grid(&rows, 4);
-        assert_eq!(
-            grid.selection_start(at(7, 2)),
-            Some(at(7, 2)),
-            "wide tail remains a distinct gesture anchor"
-        );
-        assert_eq!(grid.selection_start(at(7, 3)), None);
-        assert_eq!(grid.selected_columns((at(7, 1), at(7, 1)), 7), Some((1, 2)));
-        assert_eq!(selection_text(grid, (at(7, 2), at(7, 2))), "日");
-        assert_eq!(selection_text(grid, (at(7, 0), at(7, 3))), "e\u{301}日");
-        let mut drag = WidgetState::default();
-        drag.begin_selection(grid, at(7, 2), Point::new(20.0, 0.0), false);
-        drag.extend_selection(at(7, 1));
-        let selection = drag.selection.unwrap();
-        assert_ne!(
-            selection.anchor, selection.head,
-            "dragging left over one wide glyph is not a click"
-        );
-        assert_eq!(selection_text(grid, selection.span(grid)), "日");
-    }
-
-    #[test]
-    fn agent_clicks_are_deferred_but_drags_never_reach_the_child() {
-        let rows = vec![row("agent output"), row("            ")];
-        let grid = selection_grid(&rows, 12);
-        let position = Point::new(30.0, 10.0);
-        let mut clicked = WidgetState::default();
-        clicked.begin_selection(grid, at(7, 2), position, true);
-        assert!(clicked.selecting);
-        assert_eq!(
-            clicked.selection_click.take(),
-            Some(position),
-            "release can forward one intact click"
-        );
-        let mut dragged = WidgetState::default();
-        dragged.begin_selection(grid, at(7, 2), position, true);
-        dragged.extend_selection(at(7, 6));
-        assert_eq!(
-            dragged.selection_click.take(),
-            None,
-            "a text drag cannot also click the application"
-        );
-        assert_eq!(
-            selection_text(grid, dragged.selection.unwrap().span(grid)),
-            "ent o"
-        );
-        let mut blank = WidgetState::default();
-        blank.begin_selection(grid, at(8, 2), position, false);
-        assert!(!blank.selecting);
-        assert!(blank.selection.is_none());
-        blank.begin_selection(grid, at(8, 2), position, true);
-        assert!(
-            blank.selection.is_none(),
-            "agent blank-space clicks do not invent a selection"
-        );
-        assert_eq!(
-            blank.selection_click.take(),
-            Some(position),
-            "blank-space clicks still reach agent controls"
-        );
-    }
-
-    #[test]
-    fn mouse_routing_preserves_generic_tuis_and_explicit_agent_mouse_input() {
-        let plain = KeyModifiers::default();
-        assert_eq!(
-            selection_routing(false, false, false, plain),
-            SelectionRouting::Local
-        );
-        assert_eq!(
-            selection_routing(false, true, false, plain),
-            SelectionRouting::Application,
-            "ordinary TUIs retain mouse reporting"
-        );
-        assert_eq!(
-            selection_routing(false, true, true, plain),
-            SelectionRouting::ClickOrSelect,
-            "confirmed idle or active agents allow local drags"
-        );
-        for agent in [false, true] {
-            assert_eq!(
-                selection_routing(
-                    false,
-                    true,
-                    agent,
-                    KeyModifiers {
-                        shift: true,
-                        ..plain
-                    }
-                ),
-                SelectionRouting::Local
-            );
-            assert_eq!(
-                selection_routing(false, true, agent, KeyModifiers { alt: true, ..plain }),
-                SelectionRouting::Application
-            );
-            assert_eq!(
-                selection_routing(
-                    false,
-                    true,
-                    agent,
-                    KeyModifiers {
-                        control: true,
-                        ..plain
-                    }
-                ),
-                SelectionRouting::Application
-            );
-        }
-        assert_eq!(
-            selection_routing(true, true, false, plain),
-            SelectionRouting::Local,
-            "retained output stays selectable after exit"
-        );
-    }
-
-    #[test]
-    fn a_double_click_takes_the_whole_token_and_a_blank_run_whole_too() {
-        let token = "src/app/chat_ui.rs:488";
-        let rows = vec![row(&format!("see {token}   next"))];
-        let grid = selection_grid(&rows, 40);
-        let clicked = |column, mode| Selection::new(at(7, column), mode).span(grid);
-
-        // A path with a line number in it is one thing the user meant to
-        // grab, not five tokens separated by punctuation.
-        let start = "see ".len() as u16;
-        let span = clicked(start + 6, SelectionMode::Word);
-        assert_eq!(span, (at(7, start), at(7, start + token.len() as u16 - 1)));
-        assert_eq!(selection_text(grid, span), token);
-
-        let blanks = start + token.len() as u16;
-        assert_eq!(
-            clicked(blanks + 1, SelectionMode::Word),
-            (at(7, blanks), at(7, blanks + 2))
-        );
-
-        // A triple click takes the row whole, however far into it it landed.
-        assert_eq!(clicked(5, SelectionMode::Line), (at(7, 0), at(7, 39)));
-    }
-
-    /// One command the widget handed its terminal, in the order it did.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Sent {
-        Scroll(ViewportScroll),
-        Report(MouseButton),
-        Key(TerminalKey),
-    }
-
-    /// Replays what `update` does with wheel, drag and frame events so that a
-    /// test can count the commands a gesture actually produces. `Widget::update`
-    /// itself needs a live renderer, which no unit test can build.
-    struct ScrollPump {
-        state: WidgetState,
-        scroll: ScrollSnapshot,
-        scroll_size: isize,
-        scroll_speed: f32,
-        sent: Vec<Sent>,
-    }
-
-    impl ScrollPump {
-        fn new(scroll: ScrollSnapshot) -> Self {
-            Self {
-                state: WidgetState::default(),
-                scroll,
-                scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
-                scroll_speed: 1.0,
-                sent: Vec::new(),
-            }
-        }
-
-        fn with_size(mut self, scroll_size: isize) -> Self {
-            self.scroll_size = scroll_size.max(1);
-            self
-        }
-
-        fn with_speed(mut self, scroll_speed: f32) -> Self {
-            self.scroll_speed = scroll_speed;
-            self
-        }
-
-        fn shifted(mut self) -> Self {
-            self.state.modifiers.shift = true;
-            self
-        }
-
-        /// One wheel event of `notches` detents.
-        fn wheel(&mut self, notches: f32) {
-            self.feed(WheelTravel::Notches(notches));
-        }
-
-        /// One trackpad event, already divided down to `rows` of the grid.
-        fn trackpad(&mut self, rows: f32) {
-            self.feed(WheelTravel::Rows(rows));
-        }
-        fn feed(&mut self, travel: WheelTravel) {
-            match self
-                .state
-                .wheel_effect(travel, self.scroll, self.scroll_size, self.scroll_speed)
-            {
-                WheelEffect::Idle => {}
-                WheelEffect::Viewport(delta) => self.owe(ViewportScroll::Lines(delta)),
-                WheelEffect::Report { button, notches } => {
-                    self.sent.extend((0..notches).map(|_| Sent::Report(button)))
-                }
-                WheelEffect::Keys { key, presses } => {
-                    self.sent.extend((0..presses).map(|_| Sent::Key(key)));
-                }
-            }
-        }
-
-        fn drag_to(&mut self, row: u64) {
-            self.owe(ViewportScroll::Row(row));
-        }
-
-        fn owe(&mut self, next: ViewportScroll) {
-            if let Some(superseded) = self.state.owe_scroll(next) {
-                self.sent.push(Sent::Scroll(superseded));
-            }
-        }
-
-        fn frame(&mut self) {
-            if let Some(owed) = self.state.take_owed_scroll() {
-                self.sent.push(Sent::Scroll(owed));
-            }
-        }
-    }
-
-    const SCROLLBACK: ScrollSnapshot = ScrollSnapshot {
-        total: 1000,
-        offset: 500,
-        len: 24,
-        alternate_screen: false,
-        mouse_tracking: false,
-        bracketed_paste: false,
-    };
-
-    #[test]
-    fn a_frame_of_wheel_events_is_one_viewport_command_but_still_one_report_per_notch() {
-        // Eight notches inside one frame move the viewport eight notches'
-        // worth of rows in one command; the seven positions in between are
-        // never presented, so applying them would buy nothing and cost eight
-        // of everything.
-        let mut pump = ScrollPump::new(SCROLLBACK);
-        for _ in 0..8 {
-            pump.wheel(1.0);
-        }
-        assert!(
-            pump.sent.is_empty(),
-            "a viewport move may not be sent before its frame"
-        );
-        pump.frame();
-        // A frame with nothing owed must stay silent, or an idle terminal
-        // would scroll itself.
-        pump.frame();
-        assert_eq!(
-            pump.sent,
-            vec![Sent::Scroll(ViewportScroll::Lines(
-                -8 * DEFAULT_ROWS_PER_WHEEL_NOTCH
-            ))]
-        );
-
-        // One detent moves two rows by default, so scrollback and an
-        // alternate-screen application both move at the same pace. A mouse
-        // report stays at one because the application counts detents itself
-        // and the protocol means exactly one report per detent.
-        let mut scrollback = ScrollPump::new(SCROLLBACK);
-        scrollback.wheel(1.0);
-        scrollback.frame();
-        assert_eq!(
-            scrollback.sent,
-            vec![Sent::Scroll(ViewportScroll::Lines(
-                -DEFAULT_ROWS_PER_WHEEL_NOTCH
-            ))]
-        );
-        let mut fast = ScrollPump::new(SCROLLBACK).with_size(4);
-        fast.wheel(1.0);
-        fast.frame();
-        assert_eq!(fast.sent, vec![Sent::Scroll(ViewportScroll::Lines(-4))]);
-        let mut accelerated = ScrollPump::new(SCROLLBACK).with_size(1).with_speed(2.0);
-        accelerated.wheel(1.0);
-        accelerated.frame();
-        assert_eq!(
-            accelerated.sent,
-            vec![Sent::Scroll(ViewportScroll::Lines(-2))]
-        );
-
-        let mut full_screen = ScrollPump::new(ScrollSnapshot {
-            alternate_screen: true,
-            ..SCROLLBACK
-        });
-        full_screen.wheel(1.0);
-        full_screen.frame();
-        assert_eq!(
-            full_screen.sent,
-            vec![Sent::Key(TerminalKey::ArrowUp); DEFAULT_ROWS_PER_WHEEL_NOTCH as usize]
-        );
-
-        let mut tracked = ScrollPump::new(ScrollSnapshot {
-            mouse_tracking: true,
-            bracketed_paste: false,
-            ..SCROLLBACK
-        });
-        tracked.wheel(1.0);
-        tracked.frame();
-        assert_eq!(tracked.sent, vec![Sent::Report(MouseButton::WheelUp)]);
-
-        // Reports are counted in detents and sent one by one: three downward
-        // detents are three downward reports, in gesture order, none of it
-        // deferred to a frame.
-        let mut reporting = ScrollPump::new(ScrollSnapshot {
-            mouse_tracking: true,
-            bracketed_paste: false,
-            ..SCROLLBACK
-        });
-        for _ in 0..3 {
-            reporting.wheel(-1.0);
-        }
-        reporting.frame();
-        assert_eq!(
-            reporting.sent,
-            vec![Sent::Report(MouseButton::WheelDown); 3]
-        );
-
-        // Shift claims the gesture for the viewport even where the child is
-        // reading the wheel, and then it coalesces like any other.
-        let mut shifted = ScrollPump::new(ScrollSnapshot {
-            mouse_tracking: true,
-            bracketed_paste: false,
-            ..SCROLLBACK
-        })
-        .shifted();
-        for _ in 0..4 {
-            shifted.wheel(1.0);
-        }
-        shifted.frame();
-        assert_eq!(
-            shifted.sent,
-            vec![Sent::Scroll(ViewportScroll::Lines(
-                -4 * DEFAULT_ROWS_PER_WHEEL_NOTCH
-            ))]
-        );
-    }
-
-    #[test]
-    fn scroll_speed_scales_rows_before_rounding_and_never_changes_mouse_reports() {
-        let mut fractional = ScrollPump::new(SCROLLBACK).with_size(4).with_speed(0.25);
-        fractional.wheel(1.0);
-        fractional.frame();
-        assert_eq!(
-            fractional.sent,
-            vec![Sent::Scroll(ViewportScroll::Lines(-1))]
-        );
-        for speed in [0.25, 4.0] {
-            let mut reporting = ScrollPump::new(ScrollSnapshot {
-                mouse_tracking: true,
-                bracketed_paste: false,
-                ..SCROLLBACK
-            })
-            .with_speed(speed);
-            reporting.trackpad(1.0);
-            reporting.wheel(1.0);
-            reporting.frame();
-            assert_eq!(reporting.sent, vec![Sent::Report(MouseButton::WheelUp); 2]);
-        }
-    }
-
-    #[test]
-    fn a_trackpad_keeps_its_fraction_and_an_absolute_target_orders_against_deltas() {
-        // Sub-row trackpad deltas accumulate instead of rounding away, so a
-        // high-resolution trackpad keeps moving, and only ever by whole rows.
-        // The notch size is not applied here: a finger reports the distance it
-        // actually travelled and the content has to stay under it.
-        let mut pump = ScrollPump::new(SCROLLBACK);
-        for _ in 0..5 {
-            pump.trackpad(0.5);
-        }
-        pump.frame();
-        assert_eq!(pump.sent, vec![Sent::Scroll(ViewportScroll::Lines(-2))]);
-        // The half row left over is carried across the frame boundary rather
-        // than discarded, so one more tick of the same size completes a row.
-        pump.trackpad(0.5);
-        pump.frame();
-        assert_eq!(pump.sent[1], Sent::Scroll(ViewportScroll::Lines(-1)));
-
-        // A scrollbar drag names an absolute row, which discards the deltas it
-        // supersedes.
-        let mut drag = ScrollPump::new(SCROLLBACK);
-        drag.wheel(3.0);
-        drag.drag_to(120);
-        drag.frame();
-        assert_eq!(drag.sent, vec![Sent::Scroll(ViewportScroll::Row(120))]);
-
-        // A delta after an absolute row cannot be folded into it, because only
-        // the terminal knows which row that one clamped to, so the two are
-        // sent in gesture order.
-        let mut mixed = ScrollPump::new(SCROLLBACK);
-        mixed.drag_to(120);
-        mixed.wheel(3.0);
-        mixed.frame();
-        assert_eq!(
-            mixed.sent,
-            vec![
-                Sent::Scroll(ViewportScroll::Row(120)),
-                Sent::Scroll(ViewportScroll::Lines(-3 * DEFAULT_ROWS_PER_WHEEL_NOTCH)),
-            ]
-        );
-    }
-}
+#[cfg(test)]
+mod tests;

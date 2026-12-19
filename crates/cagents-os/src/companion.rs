@@ -1,9 +1,10 @@
 //! Fixed executable names within an already selected matched installation.
-//! This module constructs paths only: it never searches PATH/current directory
-//! or guesses a different installation when a companion is missing.
+//! This module looks only inside that installation: it never searches
+//! PATH/current directory or guesses a different installation when a
+//! companion is missing.
 use std::{
     ffi::OsString,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -15,9 +16,17 @@ pub enum Product {
     Editor,
     /// The dictation helper the UI starts while someone dictates.
     Dictate,
-    /// The CEF browser host the UI starts for its CEF browser panes.
+    /// The CEF browser host the UI starts for its CEF browser panes. An
+    /// installation keeps it in [`BROWSER_DIRECTORY`] with the Chromium
+    /// runtime it loads; a development build leaves it beside the others.
     Browser,
 }
+
+/// The directory beside the matched executables that holds the CEF browser
+/// host and its runtime: `bin/browser/` in the portable archive and
+/// `/usr/libexec/cagents/browser/` in the Debian package. It keeps libcef,
+/// its paks and its locales out of the directory of commands.
+pub const BROWSER_DIRECTORY: &str = "browser";
 impl Product {
     pub fn file_name(self) -> OsString {
         self.file_name_with_suffix(std::env::consts::EXE_SUFFIX)
@@ -36,6 +45,9 @@ impl Product {
     }
     /// Resolve only beside the supplied absolute executable, preserving its
     /// installation even when a staged update changes another directory.
+    /// The browser host is looked for in that directory's
+    /// [`BROWSER_DIRECTORY`] first, where an installation puts it, and then
+    /// beside the executable, where a development build leaves it.
     pub fn beside(self, executable: &Path) -> io::Result<PathBuf> {
         if !executable.is_absolute() {
             return Err(io::Error::new(
@@ -52,6 +64,12 @@ impl Product {
                     "the selected executable has no parent directory",
                 )
             })?;
+        if self == Self::Browser {
+            let installed = directory.join(BROWSER_DIRECTORY).join(self.file_name());
+            if fs::symlink_metadata(&installed).is_ok() {
+                return Ok(installed);
+            }
+        }
         Ok(directory.join(self.file_name()))
     }
     pub fn beside_current(self) -> io::Result<PathBuf> {
@@ -107,6 +125,40 @@ mod tests {
             Product::Ui
                 .beside(Path::new(std::path::MAIN_SEPARATOR_STR))
                 .is_err()
+        );
+    }
+    #[test]
+    fn the_browser_host_is_found_in_its_runtime_directory_first() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(bin.join(BROWSER_DIRECTORY)).unwrap();
+        let ui = bin.join(Product::Ui.file_name());
+        // A development build leaves the host beside the UI.
+        assert_eq!(
+            Product::Browser.beside(&ui).unwrap(),
+            bin.join(Product::Browser.file_name())
+        );
+        std::fs::write(bin.join(Product::Browser.file_name()), b"development host").unwrap();
+        assert_eq!(
+            Product::Browser.beside(&ui).unwrap(),
+            bin.join(Product::Browser.file_name())
+        );
+        // An installation's host, with its runtime, wins over a stray one.
+        let installed = bin
+            .join(BROWSER_DIRECTORY)
+            .join(Product::Browser.file_name());
+        std::fs::write(&installed, b"installed host").unwrap();
+        assert_eq!(Product::Browser.beside(&ui).unwrap(), installed);
+        // Only the browser host lives there.
+        std::fs::write(
+            bin.join(BROWSER_DIRECTORY)
+                .join(Product::Daemon.file_name()),
+            b"not a companion",
+        )
+        .unwrap();
+        assert_eq!(
+            Product::Daemon.beside(&ui).unwrap(),
+            bin.join(Product::Daemon.file_name())
         );
     }
     #[cfg(unix)]

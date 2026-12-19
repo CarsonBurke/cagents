@@ -65,35 +65,19 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         .map(|member| member.session.id)
         .filter(|id| durable_consoles.contains(id))
         .collect();
-    {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        for (id, record) in &state.chats {
-            if bound_consoles.contains(id) {
-                continue;
-            }
-            if let Some(conversation) = record
-                .handle
-                .confirmed_session_id()
-                .or_else(|| record.session.launch.session_id.clone())
-            {
-                conversations.insert(*id, conversation);
-            }
-        }
-        // A terminal's agent is named by the conversation it was last seen in.
-        for (id, record) in &state.terminals {
-            if let Some(conversation) = record
-                .session
-                .resume_hint
-                .as_deref()
-                .and_then(crate::model::agent_recovery::recipe_from_hint)
-                .and_then(|recipe| {
-                    Provider::recognize_launch(&recipe)?
-                        .resume_id(&recipe.arguments)
-                        .map(str::to_owned)
-                })
-            {
-                conversations.entry(*id).or_insert(conversation);
-            }
+    for (id, conversation) in host.chat_presentation().conversation_ids(&bound_consoles) {
+        conversations.insert(id, conversation);
+    }
+    // A terminal's agent is named by the conversation it was last seen in.
+    for (id, hint) in host.presentation().resume_hints() {
+        if let Some(conversation) =
+            crate::model::agent_recovery::recipe_from_hint(&hint).and_then(|recipe| {
+                Provider::recognize_launch(&recipe)?
+                    .resume_id(&recipe.arguments)
+                    .map(str::to_owned)
+            })
+        {
+            conversations.entry(id).or_insert(conversation);
         }
     }
     let mut session = resolve(&listing, &conversations, &durable_consoles, &query.session)?;
@@ -108,12 +92,8 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         None => source(host, id, true, saved)?,
     };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
-    let rollouts = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .rollouts
-        .clone();
-    let (modified, (entries, earlier)) = source.page(&rollouts, &query, |item| {
+    let rollouts = host.rollouts();
+    let (modified, (entries, earlier)) = source.page(rollouts, &query, |item| {
         crate::chat::internal_prompt(item)
             .map(|content| crate::chat::Item {
                 content,
@@ -132,11 +112,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
 /// Capture the newest visible transcript position without listing sessions.
 pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     let source = source(host, id, true, None).ok()?;
-    let rollouts = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .rollouts
-        .clone();
+    let rollouts = host.rollouts();
     let query = Query {
         session: id.to_string(),
         before: None,
@@ -144,7 +120,7 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
         tools: true,
         full: false,
     };
-    let (_, (mut entries, _)) = source.page(&rollouts, &query, |_| None).ok()?;
+    let (_, (mut entries, _)) = source.page(rollouts, &query, |_| None).ok()?;
     entries.pop().map(|entry| entry.id)
 }
 
@@ -421,13 +397,15 @@ fn add_saved_consoles(
         consoles.push((member, session.launch.clone()));
     }
     drop(store);
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    for (member, launch) in consoles {
-        let id = member.session.id;
-        if !state.is_live(&id) {
-            listing.saved.insert(id, launch);
-            listing.sessions.push(member);
-            durable_consoles.insert(id);
+    if !consoles.is_empty() {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        for (member, launch) in consoles {
+            let id = member.session.id;
+            if !state.is_live(&id) {
+                listing.saved.insert(id, launch);
+                listing.sessions.push(member);
+                durable_consoles.insert(id);
+            }
         }
     }
     Ok(durable_consoles)
@@ -437,34 +415,18 @@ fn add_saved_consoles(
 /// though the panes still show them, each named by the conversation its
 /// agent was last seen in, as an exited chat is by its own.
 fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> Result<(), String> {
-    let exited: Vec<_> = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .terminals
-            .iter()
-            .filter(|(id, record)| {
-                record.handle.is_completed()
-                    && !state.chats.contains_key(id)
-                    // A managed agent's console is read through its binding.
-                    && crate::agent_execution::console_agent(&record.session.launch).is_none()
-            })
-            .filter_map(|(id, record)| {
-                let recipe = record
-                    .session
-                    .resume_hint
-                    .as_deref()
-                    .and_then(crate::model::agent_recovery::recipe_from_hint)?;
-                let provider = Provider::recognize_launch(&recipe)?;
-                provider.resume_id(&recipe.arguments)?;
-                Some((
-                    *id,
-                    provider,
-                    record.conversation_title().map(str::to_owned),
-                    record.current_directory().to_path_buf(),
-                ))
-            })
-            .collect()
-    };
+    let chat_ids = host.chat_presentation().chat_ids();
+    let exited: Vec<_> = host
+        .presentation()
+        .completed_non_console_terminals(&chat_ids)
+        .into_iter()
+        .filter_map(|(id, hint, title, directory)| {
+            let recipe = crate::model::agent_recovery::recipe_from_hint(&hint)?;
+            let provider = Provider::recognize_launch(&recipe)?;
+            provider.resume_id(&recipe.arguments)?;
+            Some((id, provider, title, directory))
+        })
+        .collect();
     if exited.is_empty() {
         return Ok(());
     }
@@ -533,18 +495,12 @@ pub(super) fn source(
         Chat(Launch, Option<String>),
         Terminal(crate::terminal::TerminalHandle, Option<String>),
     }
-    let found = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(record) = state.chats.get(&id) {
-            Some(Found::Chat(
-                record.session.launch.clone(),
-                record.handle.confirmed_session_id(),
-            ))
-        } else {
-            state.terminals.get(&id).map(|record| {
-                Found::Terminal(record.handle.clone(), record.session.resume_hint.clone())
-            })
-        }
+    let found = if let Some((launch, confirmed)) = host.chat_presentation().transcript_source(id) {
+        Some(Found::Chat(launch, confirmed))
+    } else {
+        host.presentation()
+            .transcript_source(id)
+            .map(|(handle, resume_hint)| Found::Terminal(handle, resume_hint))
     };
     let found = match found {
         Some(found) => found,
@@ -2102,5 +2058,155 @@ mod tests {
         println!(
             "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash:x}"
         );
+    }
+
+    #[test]
+    fn transcript_source_does_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: Some("session-lock-free".into()),
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+        let execution_instance = uuid::Uuid::new_v4();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        let session_for_worker = session.clone();
+        host.lock().unwrap().chats.insert(
+            chat_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+
+        let _guard = host.lock().unwrap();
+        let worker_host = std::sync::Arc::clone(&host);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let resolved = source(&worker_host, chat_id, false, None);
+            let conversations = worker_host
+                .chat_presentation()
+                .conversation_ids(&std::collections::HashSet::new());
+            let live_source = worker_host
+                .chat_presentation()
+                .has_live_chat_source(&session_for_worker);
+            let ceiling_handle = worker_host
+                .chat_presentation()
+                .chat_ceiling_context_for_source(&session_for_worker)
+                .is_some();
+            let mut listing = directory::Listing {
+                caller: None,
+                sessions: Vec::new(),
+                served: directory::Wanted::Channel(None),
+                saved: HashMap::new(),
+                placement: std::collections::BTreeMap::new(),
+            };
+            let exited = add_exited_terminals(&worker_host, &mut listing);
+            let non_completed = worker_host
+                .chat_presentation()
+                .non_completed_chat(chat_id)
+                .is_some();
+            let owned_handle = worker_host
+                .chat_presentation()
+                .non_completed_handle_for_process(&session_for_worker)
+                .is_some();
+            let completed_instance = worker_host
+                .chat_presentation()
+                .completed_execution_instance_for_process(&session_for_worker)
+                .is_none();
+            let session_present = worker_host.chat_presentation().session(chat_id).is_some();
+            let not_close_only = !worker_host.chat_presentation().is_close_only(chat_id);
+            let other_provider = !worker_host
+                .chat_presentation()
+                .hosts_other_live_native_provider(
+                    chat_id,
+                    &crate::daemon::holder_registry::Process { pid: 1, start: 1 },
+                );
+            let agent_id = crate::model::AgentId::new();
+            let startup_ctx =
+                std::sync::Arc::new(crate::chat::protocol::ExecutionContext::new(None));
+            worker_host.execution_startups().insert(
+                agent_id,
+                (
+                    crate::agent_execution::HostedSession::Chat(session_for_worker.clone()),
+                    startup_ctx,
+                ),
+            );
+            let startup_roundtrip = worker_host.execution_startups().contains_key(&agent_id)
+                && worker_host.execution_startups().get(&agent_id).is_some()
+                && worker_host.execution_startups().remove(&agent_id).is_some()
+                && !worker_host.execution_startups().contains_key(&agent_id);
+            let snapshot_verified = worker_host
+                .chat_presentation()
+                .non_completed_handle_for_process(&session_for_worker)
+                .is_some_and(|handle| {
+                    worker_host
+                        .chat_presentation()
+                        .verify_snapshot_attachment(&session_for_worker, &handle, uuid::Uuid::nil())
+                        .is_err()
+                });
+            let worker_handle_absent = worker_host
+                .presentation()
+                .live_worker_handle(chat_id)
+                .is_none();
+            let bindings_empty = worker_host.chat_bindings().is_empty()
+                && worker_host
+                    .chat_bindings()
+                    .take_matching(chat_id, "missing")
+                    .is_none();
+            let _ = done_tx.send((
+                resolved,
+                conversations,
+                live_source,
+                ceiling_handle,
+                exited,
+                non_completed
+                    && owned_handle
+                    && completed_instance
+                    && session_present
+                    && not_close_only
+                    && other_provider
+                    && startup_roundtrip
+                    && snapshot_verified
+                    && worker_handle_absent
+                    && bindings_empty,
+            ));
+        });
+        let (resolved, conversations, live_source, ceiling_handle, exited, chat_reads_ok) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("transcript and authority helpers must not block on HostMutex");
+        let resolved = resolved.expect("hosted chat source");
+        assert_eq!(
+            resolved.launch.session_id.as_deref(),
+            Some("session-lock-free")
+        );
+        assert_eq!(
+            conversations,
+            vec![(chat_id, "session-lock-free".to_owned())]
+        );
+        assert!(live_source);
+        assert!(ceiling_handle);
+        assert!(chat_reads_ok);
+        exited.expect("add_exited_terminals must succeed without HostMutex");
+        worker.join().unwrap();
     }
 }

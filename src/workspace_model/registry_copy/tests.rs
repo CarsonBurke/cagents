@@ -14,6 +14,7 @@ fn channel(id: ChannelId, title: &str) -> ModelChannel {
         ordinal: 1,
         checkout: None,
         internal: false,
+        agent_title: None,
     }
 }
 

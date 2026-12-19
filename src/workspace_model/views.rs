@@ -40,8 +40,19 @@ pub const REMOVAL_SOURCE_CONFLICT: &str = "workspace view removal source conflic
 pub struct Pane {
     pub id: CardId,
     pub title: String,
+    /// The person's name for the pane, which shows over every other.
     #[serde(default)]
     pub user_title: Option<String>,
+    /// The name an agent gave the pane, which shows over the pane's own
+    /// title unless the person named it. Only an agent's connection changes
+    /// it; a window carries it as the registry has it. Appended in
+    /// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_agent_names",
+        deserialize_with = "super::agent_title"
+    )]
+    pub agent_title: Option<String>,
     #[serde(default)]
     pub pending_terminal_start: bool,
     pub width_fraction: f32,
@@ -51,11 +62,21 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// The name the pane shows: the person's, else an agent's, else its own
+    /// title.
+    pub fn shown_title(&self) -> &str {
+        self.user_title
+            .as_deref()
+            .or(self.agent_title.as_deref())
+            .unwrap_or(&self.title)
+    }
+
     pub fn from_card(card: &CardState, scope: Option<PathBuf>) -> Option<Self> {
         (card.existence.is_open() && !card.kind.is_utility()).then(|| Self {
             id: card.id,
             title: card.title.clone(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: card.width_fraction,
             kind: shared_kind(&card.kind),
@@ -686,6 +707,9 @@ impl View {
                     }
                     if before.user_title != pane.user_title {
                         existing.user_title = pane.user_title.clone();
+                    }
+                    if before.agent_title != pane.agent_title {
+                        existing.agent_title = pane.agent_title.clone();
                     }
                     if before.pending_terminal_start != pane.pending_terminal_start {
                         existing.pending_terminal_start = pane.pending_terminal_start;
@@ -1336,6 +1360,7 @@ mod wire_tests {
             id: CardId::new(),
             title: "original".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: None,
@@ -1430,6 +1455,7 @@ mod wire_tests {
                 id: CardId::new(),
                 title: "pane".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
                 kind,
@@ -1541,6 +1567,7 @@ mod managed_display_tests {
             id: CardId::from_uuid(agent.id.as_uuid()),
             title: "Saved title".into(),
             user_title: Some("User title".into()),
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.6,
             kind: CardKind::Chat(native),
@@ -2056,6 +2083,7 @@ mod draft_choice_merge_tests {
             id: CardId::new(),
             title: "Claude".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.,
             kind: CardKind::Chat(crate::chat::Session {

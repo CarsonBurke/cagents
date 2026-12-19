@@ -1,17 +1,16 @@
 #!/usr/bin/python3
 """Exercise scripts/ghostty-vt-release's signature checks offline."""
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("ghostty_vt_release", str(ROOT / "scripts/ghostty-vt-release"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-release = importlib.util.module_from_spec(spec)
-loader.exec_module(release)
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+release = script_loader.load_repo_script(ROOT, "scripts/ghostty-vt-release", name="ghostty_vt_release")
 
 UPSTREAM = ROOT / "crates/ghostty-vt-sys/upstream"
 

@@ -2,8 +2,8 @@
 use super::retained_actor::journal::OutboxEntry;
 use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
 use super::{
-    CourierEntry, LocalHandle, Rejection, Store, TitleUnavailable, Update, UpdateReadiness,
-    UpgradeRestoreQueueBudget,
+    CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, Update,
+    UpdateReadiness, UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -217,7 +217,7 @@ impl Handle {
     pub fn start_remote_owned(
         spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: chat::protocol::claude::PreparedIdentity,
+        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
@@ -480,6 +480,14 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_mailbox_evidence(),
         }
     }
+    /// Whether the conversation shows the frame an agent's owner sends it as
+    /// that session's message ([`crate::agent_execution::mailbox::owner_frame`]).
+    pub fn accepts_owner_frames(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.accepts_owner_frames(),
+        }
+    }
     /// Gives a recorded mailbox prompt to `run`, as the agent takes it.
     pub fn deliver_mailbox(
         &self,
@@ -599,6 +607,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.close_if_idle_for_resume(generation, detached),
             Owner::Remote(remote) => remote.close_if_idle_for_resume(generation, detached),
+        }
+    }
+    /// As [`Self::close_if_idle_for_resume`], returning [`IdleCloseOutcome`]
+    /// so generation drift and transient unreadiness are distinguishable from
+    /// busy refusals and close nothing. The caller may take a new snapshot and
+    /// retry.
+    pub fn try_close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        match &self.0 {
+            Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
+            Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
         }
     }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
@@ -759,7 +781,7 @@ impl Handle {
             Owner::Remote(remote) => remote.state().generation,
         }
     }
-    pub fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
+    pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle(generation),
             Owner::Remote(remote) => remote.try_close_if_idle(generation),
@@ -1205,28 +1227,27 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) if local.is_completed() => local
                 .0
-                .stopped_antigravity_policy
+                .stopped_continuity
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .clone(),
+                .antigravity_policy(),
             _ => None,
         }
     }
     /// Launch-time restrictions on a local conversation's delegation, which
     /// do not change with later account settings edits or provider mode
     /// events, only when the provider restarts in a new permission mode.
-    pub fn delegation_restriction(&self) -> Option<&'static str> {
+    pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         match &self.0 {
-            Owner::Local(local) => {
-                local
-                    .0
-                    .provider_policy
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .delegation_restriction
-            }
+            Owner::Local(local) => local
+                .0
+                .provider_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .delegation_restrictions
+                .clone(),
             // Retained remote actors currently run only Claude.
-            Owner::Remote(_) => None,
+            Owner::Remote(_) => Vec::new(),
         }
     }
     /// What the leading pending request asks, in a line, read in place rather
@@ -1318,8 +1339,7 @@ impl Handle {
             Owner::Remote(remote) => remote.state().schedule.clone(),
         }
     }
-    /// See [`chat::BackgroundStops`]. A retained helper runs Claude, which
-    /// stops a subagent on its own and with its turn.
+    /// See [`chat::BackgroundStops`].
     pub fn background_stops(&self) -> chat::BackgroundStops {
         match &self.0 {
             Owner::Local(local) => local.background_stops(),
@@ -1327,8 +1347,8 @@ impl Handle {
                 let state = remote.state();
                 chat::BackgroundStops {
                     subagents: state.background_subagents.clone(),
-                    separately: true,
-                    with_turn: true,
+                    separately: state.stop_subagent,
+                    with_turn: state.interrupt_stops_background,
                     turn: state.busy,
                 }
             }

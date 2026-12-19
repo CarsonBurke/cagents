@@ -100,7 +100,7 @@ struct Rows {
 pub struct PatchModel {
     text: Arc<str>,
     origin: chat::LineOrigin,
-    theme: Option<crate::settings::EditorSyntaxTheme>,
+    theme: Option<crate::settings::SyntaxTheme>,
     /// `None` when the text is not a patch this can read: no hunk, or an
     /// excerpt of one that starts partway through. It is shown as the text
     /// it is.
@@ -223,48 +223,22 @@ impl<'a> Parser<'a> {
                 side.push((index, &source[line.text.clone()]));
             }
         }
-        let display = |side: &[(usize, &'a str)]| -> Vec<_> {
-            side.iter()
-                .map(|(_, text)| diff_view::display_line(text))
-                .collect()
+        let text = |side: &[(usize, &'a str)]| -> Vec<&'a str> {
+            side.iter().map(|&(_, text)| text).collect()
         };
-        let matches = diff_view::replacement_matches(
-            &display(&removed),
-            &display(&added),
+        let (before, after) = diff_view::replacement_changes(
+            &text(&removed),
+            &text(&added),
             &mut self.pairing_budget,
+            &mut self.intraline_budget,
             &self.uncancelled,
         )
-        .unwrap_or_default();
-        let mut matches = matches.into_iter().peekable();
-        let (mut old, mut new) = (0, 0);
-        let mut changes = Vec::with_capacity(removed.len() + added.len());
-        while old < removed.len() || new < added.len() {
-            let (next_old, next_new) = matches
-                .peek()
-                .copied()
-                .unwrap_or((removed.len(), added.len()));
-            if old == next_old && new == next_new {
-                matches.next();
-                let (before, after) = diff_view::intraline_changes(
-                    removed[old].1,
-                    added[new].1,
-                    &mut self.intraline_budget,
-                );
-                changes.push((removed[old].0, before));
-                changes.push((added[new].0, after));
-                old += 1;
-                new += 1;
-            } else if old < next_old {
-                // Adjacency is not evidence that a line replaced another.
-                let (index, text) = removed[old];
-                changes.push((index, diff_view::whole_line_change(text)));
-                old += 1;
-            } else {
-                let (index, text) = added[new];
-                changes.push((index, diff_view::whole_line_change(text)));
-                new += 1;
-            }
-        }
+        .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"));
+        let changes = removed
+            .iter()
+            .zip(before)
+            .chain(added.iter().zip(after))
+            .map(|(&(index, _), changed)| (index, changed));
         for (index, changed) in changes {
             if let Row::Line(line) = &mut self.rows[index] {
                 line.changed = changed;
@@ -439,7 +413,7 @@ impl PatchModel {
         text: Arc<str>,
         path: &Path,
         origin: chat::LineOrigin,
-        theme: Option<crate::settings::EditorSyntaxTheme>,
+        theme: Option<crate::settings::SyntaxTheme>,
     ) -> Self {
         let rows = Self::rows_of(&text, path, origin, theme);
         Self {
@@ -454,7 +428,7 @@ impl PatchModel {
         text: &str,
         path: &Path,
         origin: chat::LineOrigin,
-        theme: Option<crate::settings::EditorSyntaxTheme>,
+        theme: Option<crate::settings::SyntaxTheme>,
     ) -> Option<Rows> {
         let uncancelled = crate::repository::CancellationToken::new();
         let parser = Parser {
@@ -574,7 +548,7 @@ pub struct Options {
     pub width: f32,
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
-    pub theme: crate::settings::EditorSyntaxTheme,
+    pub theme: crate::settings::SyntaxTheme,
     /// What the two sides are, which decides the colours their lines take.
     pub sides: Sides,
 }

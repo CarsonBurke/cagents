@@ -10,6 +10,7 @@ use crate::agent::antigravity::{
     ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, ToolPermission,
     read_settings, selected_home, terminal_settings_options,
 };
+use crate::agent_execution::permission::Restriction;
 use crate::chat::{self, Launch};
 use std::{
     fs::OpenOptions,
@@ -38,6 +39,14 @@ pub static PROFILE: Profile = Profile {
     // Gemini through Antigravity sends no raw reasoning, only short
     // first-person summaries of its progress between tool calls.
     thoughts_narrate: true,
+    // What 1.5.30 lists before the skills. Its `/swarm`,
+    // `/agy-customizations` and `/antigravity-guide` are skills.
+    commands: &[
+        "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+    ],
+    // As recorded from 1.5.30: the agent reads the `SKILL.md` of every
+    // `/name` a message names, wherever it is, the first and the rest alike.
+    skill_reach: chat::SkillReach::Anywhere,
 };
 
 /// What `agy acp` takes as `agy` does, with a value.
@@ -181,19 +190,13 @@ pub(super) fn startup_following_choice(
 }
 
 fn within_original_mode(mode: &str, startup: &Startup) -> bool {
-    use crate::agent_execution::permission::{Ceiling, Tier};
+    use crate::agent_execution::permission::Ceiling;
     let original = if startup.bypass {
         chat::ANTIGRAVITY_BYPASS
     } else {
         PROFILE.mode_meaning(startup.settings.mode.as_deref().unwrap_or("default"))
     };
-    let tier = |mode| {
-        if mode == chat::ANTIGRAVITY_BYPASS {
-            Tier::Full
-        } else {
-            Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier()
-        }
-    };
+    let tier = |mode| Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier();
     tier(mode) <= tier(original)
 }
 
@@ -220,8 +223,21 @@ impl StartupPermissionPolicy {
 
 pub(super) struct PermissionSettings {
     _directory: tempfile::TempDir,
-    pub delegation_restriction: Option<&'static str>,
+    pub delegation_restrictions: Vec<Restriction>,
     pub(super) document: Arc<SettingsDocument>,
+}
+
+/// What restricts a conversation started with the bypass switch, which keeps
+/// the account's own settings rather than a pinned copy: its sandbox and
+/// permission rules still apply, so neither a child nor its own terminals
+/// may escape them. Settings that can't be read count as restricting it.
+pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<Restriction> {
+    match chat::antigravity_account_settings(&launch.recipe) {
+        Ok(settings) => {
+            crate::agent::antigravity::restrictions(arguments, &settings.unwrap_or_default(), false)
+        }
+        Err(_) => vec![Restriction::UnreadableSettings],
+    }
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
@@ -263,28 +279,8 @@ pub(super) fn pin_permission_settings(
             settings
         }
     };
-    let delegation_restriction =
-        if ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict) {
-            Some("with strict review")
-        } else if crate::agent::antigravity::names_sandbox(arguments)
-            || settings
-                .get("enableTerminalSandbox")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            Some("inside a sandbox")
-        } else if let Some(rules) = settings.get("permissions")
-            && ["ask", "deny"].into_iter().any(|kind| {
-                rules
-                    .get(kind)
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|rules| !rules.is_empty())
-            })
-        {
-            Some("with additional permission restrictions")
-        } else {
-            None
-        };
+    let delegation_restrictions =
+        crate::agent::antigravity::restrictions(arguments, &settings, true);
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -315,7 +311,7 @@ pub(super) fn pin_permission_settings(
     arguments.extend(["--cli_dir_name".into(), name]);
     Ok(PermissionSettings {
         _directory: directory,
-        delegation_restriction,
+        delegation_restrictions,
         document: Arc::new(settings),
     })
 }
@@ -515,16 +511,16 @@ mod tests {
             let mut arguments = vec!["acp".into()];
             let PermissionSettings {
                 _directory: keeper,
-                delegation_restriction,
+                delegation_restrictions,
                 ..
             } = pin_permission_settings(&launch, &mut arguments, None).unwrap();
             assert_eq!(
-                delegation_restriction,
-                Some(if ambient == "strict" {
-                    "with strict review"
+                delegation_restrictions,
+                vec![if ambient == "strict" {
+                    Restriction::StrictReview
                 } else {
-                    "with additional permission restrictions"
-                })
+                    Restriction::PermissionRules
+                }]
             );
             let local = keeper.path().join("settings.json");
             let mut pinned = original.clone();
@@ -561,6 +557,58 @@ mod tests {
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
     }
 
+    /// A conversation with permissions bypassed keeps the account's own
+    /// settings, whose sandbox and rules still bind it, so a child it
+    /// starts must not escape them; strict review no longer applies.
+    #[test]
+    fn a_bypassed_chat_is_still_restricted_by_its_account_settings() {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let launch = launch_of(
+            &[HOME_OPTION, home.path().to_str().unwrap(), BYPASS_SWITCH],
+            None,
+        );
+        let arguments: Vec<String> = vec!["acp".into(), BYPASS_SWITCH.into()];
+        let source = root.join("settings.json");
+        assert_eq!(bypass_restrictions(&launch, &arguments), Vec::new());
+        for (settings, expected) in [
+            (json!({"toolPermission": "strict"}), vec![]),
+            (
+                json!({"enableTerminalSandbox": true}),
+                vec![Restriction::Sandbox],
+            ),
+            (
+                json!({"permissions": {"deny": ["command(rm)"]}}),
+                vec![Restriction::PermissionRules],
+            ),
+            (
+                json!({"enableTerminalSandbox": true, "permissions": {"deny": ["command(rm)"]}}),
+                vec![Restriction::Sandbox, Restriction::PermissionRules],
+            ),
+        ] {
+            std::fs::write(&source, settings.to_string()).unwrap();
+            assert_eq!(
+                bypass_restrictions(&launch, &arguments),
+                expected,
+                "{settings}"
+            );
+        }
+        std::fs::write(&source, b"{").unwrap();
+        assert_eq!(
+            bypass_restrictions(&launch, &arguments),
+            vec![Restriction::UnreadableSettings]
+        );
+        std::fs::remove_file(&source).unwrap();
+        let sandboxed: Vec<String> = vec!["acp".into(), "--sandbox".into()];
+        assert_eq!(
+            bypass_restrictions(&launch, &sandboxed),
+            vec![Restriction::Sandbox]
+        );
+    }
+
     #[test]
     fn login_recovery_keeps_the_pinned_rules_when_account_settings_change() {
         let home = tempfile::tempdir().unwrap();
@@ -582,7 +630,10 @@ mod tests {
             pin_permission_settings(&launch, &mut Vec::new(), Some(original.document.as_ref()))
                 .unwrap();
         assert_eq!(recovered.document, original.document);
-        assert_eq!(recovered.delegation_restriction, Some("with strict review"));
+        assert_eq!(
+            recovered.delegation_restrictions,
+            vec![Restriction::StrictReview]
+        );
         assert_eq!(
             read_settings(&recovered._directory.path().join("settings.json"))
                 .unwrap()

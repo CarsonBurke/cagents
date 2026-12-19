@@ -9,13 +9,12 @@ import { DOWNLOAD_PATH } from "./download.js";
 const download = (label, page) =>
   `<a class="button primary compact" href="/${DOWNLOAD_PATH}"${page === "download" ? ' aria-current="page"' : ""}>${label}</a>`;
 
-// A page's install action for the visitor's system, as on the home page:
-// their download, or the download page. A phone or tablet gets a note instead.
+// A page's install action for the visitor's system: their download, named by
+// its platform, or the download page. Phones and tablets get none.
 export function installButtons() {
-  return `<p class="actions-note" data-for="mobile">cagents runs on your computer; open this page on Linux or a Mac.</p>
-            <a class="button primary" data-for="other" href="/${DOWNLOAD_PATH}">Download cagents</a>
-            <a class="button primary" data-for="linux" href="%%linux.href%%">%%linux.button%%</a>
-            <a class="button primary" data-for="mac" href="%%mac.href%%">%%mac.button%%</a>`;
+  return `<a class="button primary" data-for="other" href="/${DOWNLOAD_PATH}">${icon("download")}Download cagents</a>
+            <a class="button primary" data-for="linux" href="%%linux.href%%" aria-label="%%linux.button%%">${icon("download")}Linux</a>
+            <a class="button primary" data-for="mac" href="%%mac.href%%" aria-label="%%mac.button%%">${icon("download")}macOS</a>`;
 }
 
 // `feature` names the feature page being rendered, if it is one. Every link
@@ -30,7 +29,9 @@ export function renderLayout(html, root, { feature, page, home = false } = {}) {
       .replace("<!--features-menu-->", () => renderFeaturesMenu({ current: feature }))
       .replace("<!--features-sheet-->", () => renderFeaturesMenu({ current: feature, scope: "sheet" }))
       .replaceAll(/<!--icon:([a-z]+)-->/g, (_, name) => icon(name))
+      // Every docs page is under Docs.
+      .replaceAll('<a href="/docs/">Docs</a>', page === "docs" || page?.startsWith("doc-") ? `<a href="/docs/" aria-current="${page === "docs" ? "page" : "true"}">Docs</a>` : '<a href="/docs/">Docs</a>')
       .replace("<!--header-download-->", () => download("Download", page))
       .replace("<!--sheet-download-->", () => download("Download cagents", page)),
-  );
+  ).replaceAll("<!--install-buttons-->", installButtons);
 }

@@ -12,7 +12,7 @@
 
 use super::coordination::Coordinated;
 use super::*;
-use crate::chat::{ChangeKind, FileChange, ToolStatus};
+use crate::chat::{ChangeKind, ToolStatus};
 
 /// The surface's spacing rhythm.
 ///
@@ -40,6 +40,67 @@ pub(super) fn on_timeline_edge(content: Element<'static, Message>) -> Element<'s
         .into()
 }
 
+/// A subtle 1px hairline horizontal rule spanning its container.
+pub(super) fn hairline_divider<'a>() -> Element<'a, Message> {
+    widget::container(
+        widget::Space::new()
+            .width(Length::Fill)
+            .height(design::BORDER_WIDTH),
+    )
+    .width(Length::Fill)
+    .height(design::BORDER_WIDTH)
+    .class(cosmic::theme::Container::custom(|theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(design::hairline(theme))),
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
+/// Consistent subtle background surface for every expanded transcript row
+/// (commands, tools, thinking, deliveries, compaction summaries).
+///
+/// Transparent when closed and framed on `design::raised` with a `hairline`
+/// border and `RADIUS_M` when expanded, keeping the widget tree shape
+/// unchanged across toggles so keyboard focus on the header button is never
+/// reset.
+pub(super) fn expanded_row_container<'a>(
+    content: impl Into<Element<'a, Message>>,
+    open: bool,
+) -> Element<'a, Message> {
+    widget::container(content)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            if !open {
+                return widget::container::Style::default();
+            }
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::raised(theme))),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    radius: design::RADIUS_M.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Whether `content` is a `"Context compacted"` boundary notice rather than
+/// an ordinary tool or delivery row.
+pub(super) fn is_compaction_notice(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            summary,
+            ..
+        } if summary.trim() == "Context compacted"
+    )
+}
+
 /// The rail a turn's steps hang from, and the space between it and them.
 ///
 /// A continuous hairline down the left of the strip is what turns a list of
@@ -54,7 +115,7 @@ const THREAD_RAIL_OFFSET: f32 =
 /// The glyph that stands for what a step was doing, so a reader scanning the
 /// left edge of a strip can tell reading from running from editing without
 /// reading any text.
-fn kind_glyph(content: &ItemContent) -> Icon {
+pub(super) fn kind_glyph(content: &ItemContent) -> Icon {
     match content {
         _ if chat::is_stopped_notice(content) => Icon::Ended,
         ItemContent::Text { .. } => Icon::Reasoning,
@@ -151,6 +212,11 @@ const ALSO_WIDTH: f32 = 112.0;
 
 /// [`code_frame`] with `also` shown beside its Copy while it is hovered,
 /// and kept shown while it says what it did.
+///
+/// Renders one unified rounded `sunken` frame with an integrated top header
+/// strip (caption on the left, copy controls cleanly on the right) separated
+/// from the monospaced body by a subtle hairline — avoiding floating labels
+/// above double-bordered boxes.
 fn code_frame_with<'a>(
     body: Element<'a, Message>,
     caption: Option<String>,
@@ -170,19 +236,12 @@ fn code_frame_with<'a>(
             .width(Length::Fill)
             .into();
     };
-    let body = widget::container(body)
-        .class(design::surface(
-            Some(design::sunken),
-            [design::RADIUS_S; 4],
-            true,
-        ))
-        .width(Length::Fill)
-        .into();
-    // What the last copy said is in the header, after its caption and clear
-    // of the Copy over its end, so a long refusal gives way to both: it is
-    // laid out last and ends in an ellipsis rather than taking the Copy's
-    // room or drawing over the caption.
-    let mut header = vec![design::caption(caption).into()];
+    let mut header = vec![
+        design::caption(caption)
+            .font(design::heading_font())
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
+            .into(),
+    ];
     if copy.is_some()
         && let Some(said) = state.said()
     {
@@ -193,27 +252,31 @@ fn code_frame_with<'a>(
                 .into(),
         );
     }
-    let block = widget::column::with_children(vec![
-        widget::container(
-            widget::row::with_children(header)
-                .spacing(GAP_S)
-                .align_y(Alignment::Center),
-        )
-        .padding(
-            iced::Padding::ZERO
-                .right(24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
-        )
-        .width(Length::Fill)
-        .height(24)
-        .align_y(Alignment::Center)
-        .into(),
-        body,
-    ])
-    .spacing(GAP_XS)
+    let header_bar = widget::container(
+        widget::row::with_children(header)
+            .spacing(GAP_S)
+            .align_y(Alignment::Center),
+    )
+    .padding(
+        iced::Padding::from([0.0, GAP_M])
+            .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
+    )
+    .width(Length::Fill)
+    .height(28)
+    .align_y(Alignment::Center);
+    let framed = widget::container(
+        widget::column::with_children(vec![header_bar.into(), hairline_divider(), body])
+            .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
     .width(Length::Fill);
     match copy {
         Some(copy) => super::hover::over_pinned(
-            block,
+            framed,
             widget::container(
                 widget::row::with_children(also.into_iter().chain([small_icon(
                     state.icon(),
@@ -223,22 +286,14 @@ fn code_frame_with<'a>(
                 .spacing(GAP_XS)
                 .align_y(Alignment::Center),
             )
+            .padding(iced::Padding::from([2.0, GAP_S]))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::Start),
             telling,
         ),
-        None => block.into(),
-    }
-}
-
-fn change_verb(kind: &ChangeKind) -> &'static str {
-    match kind {
-        ChangeKind::Added => "Added",
-        ChangeKind::Deleted => "Deleted",
-        ChangeKind::Updated => "Edited",
-        ChangeKind::Renamed { .. } => "Renamed",
+        None => framed.into(),
     }
 }
 
@@ -254,28 +309,6 @@ pub(super) fn excerpt_note(part: &CopyPart, copies_whole: bool) -> &'static str 
             "Only the start and end of this output are shown. Copy includes only what is shown."
         }
     }
-}
-
-fn change_view(change: &FileChange) -> Element<'static, Message> {
-    let mut rows: Vec<Element<'_, Message>> = vec![
-        widget::row::with_children(vec![
-            design::caption(change_verb(&change.kind)).into(),
-            design::body(change.path.clone())
-                .font(iced::Font::MONOSPACE)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(GAP_S)
-        .align_y(Alignment::Center)
-        .into(),
-    ];
-    if let ChangeKind::Renamed { from } = &change.kind {
-        rows.push(design::caption(format!("from {from}")).into());
-    }
-    widget::column::with_children(rows)
-        .spacing(GAP_XS)
-        .width(Length::Fill)
-        .into()
 }
 
 /// Claude's call that starts planning, which Claude Code allows unasked.
@@ -306,7 +339,6 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let block = match part {
             CopyPart::Input => cached.tool_input.as_ref(),
-            CopyPart::Change(index) => cached.patches.get(index),
             _ => cached.tool_output.as_ref(),
         };
         let Some(block) = block else {
@@ -419,12 +451,67 @@ impl Runtime {
         self.strip_headline(turn).plain()
     }
 
+    /// Whether `item` is omitted from `TurnPart::Steps` because it is already
+    /// drawn elsewhere: either as a canonical `TurnPart::Edits` diff card or
+    /// as a failure notice.
+    pub(super) fn omitted_from_strip(&self, item: &chat::Item) -> bool {
+        if turn::is_carded_edit(item) {
+            return true;
+        }
+        match self.selected_subagent.as_deref() {
+            Some(child) => self.failure_ui.child_item(child, &item.id).is_some(),
+            None => self.failure_ui.item(&item.id).is_some(),
+        }
+    }
+
+    /// The steps of `turn` drawn in `TurnPart::Steps`, excluding succeeded file
+    /// edits (drawn in `TurnPart::Edits`) and items drawn as failure notices.
+    pub(super) fn strip_steps(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
+        let items = self.step_items();
+        turn.steps
+            .iter()
+            .copied()
+            .filter(|placed| {
+                items
+                    .get(placed.index)
+                    .is_some_and(|item| !self.omitted_from_strip(item))
+            })
+            .collect()
+    }
+
+    /// The work steps of `turn` (excluding thinking, carded edits, and failure
+    /// notices).
+    pub(super) fn strip_work(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
+        let items = self.step_items();
+        turn.work()
+            .copied()
+            .filter(|placed| {
+                items
+                    .get(placed.index)
+                    .is_some_and(|item| !self.omitted_from_strip(item))
+            })
+            .collect()
+    }
+
     /// A collapsed strip's line as it is drawn. A lone step on one file
     /// names it as its open row does, so the two never disagree.
     fn strip_headline(&self, turn: &turn::Turn) -> disclosure::Headline {
-        let mut work = turn.work();
-        let (Some(only), None) = (work.next(), work.next()) else {
-            return disclosure::Headline::Text(turn.summary.clone());
+        let work = self.strip_work(turn);
+        let [only] = work.as_slice() else {
+            // If carded edits were excluded from the strip, summarize only the
+            // remaining steps inside the strip so the header never claims an
+            // edit that is already drawn as its own diff card beneath it.
+            let has_carded = work.len() != turn.work().count();
+            let summary = if has_carded {
+                turn.summarize_work(
+                    &work,
+                    self.step_items(),
+                    &super::Presentations(self.presentation_cache()),
+                )
+            } else {
+                turn.summary.clone()
+            };
+            return disclosure::Headline::Text(summary);
         };
         let Some(item) = self.step_items().get(only.index) else {
             return disclosure::Headline::Text(turn.summary.clone());
@@ -462,7 +549,18 @@ impl Runtime {
                 verb: verb.to_owned(),
                 path: format!("{path}{}", turn.state_suffix()),
             },
-            None => disclosure::Headline::Text(turn.summary.clone()),
+            None => {
+                let summary = if work.len() != turn.work().count() {
+                    turn.summarize_work(
+                        &work,
+                        self.step_items(),
+                        &super::Presentations(self.presentation_cache()),
+                    )
+                } else {
+                    turn.summary.clone()
+                };
+                disclosure::Headline::Text(summary)
+            }
         }
     }
 
@@ -475,25 +573,39 @@ impl Runtime {
             .unwrap_or(self.tool_groups_expanded)
     }
 
-    /// Carries the reader opening or closing a group's only step, drawn as
-    /// its own row, to the group: when a second step joins it, the strip the
-    /// two share opens over the step the reader was reading, and closing
-    /// that step later folds only the step.
+    /// Carries the reader opening or closing a row of a flat turn (at most one
+    /// work step, drawn directly on the timeline without a group strip) to the
+    /// group: when a second work step joins it, the strip the steps share opens
+    /// over the row the reader was reading, and closing the last expanded row
+    /// clears that carried open choice.
     pub(super) fn follow_lone_step(&mut self, id: &str, open: bool) {
-        let items = &self.snapshot.items;
-        let Some(key) = self
-            .turns
-            .iter()
-            .find(|turn| match turn.steps.as_slice() {
-                [only] => items.get(only.index).is_some_and(|item| item.id == id),
-                _ => false,
-            })
-            .map(|turn| turn.key.clone())
-        else {
+        let found = self.turns.iter().find_map(|turn| {
+            if turn.messages || self.strip_work(turn).len() > 1 {
+                return None;
+            }
+            let visible = self.strip_steps(turn);
+            let contains = visible.iter().any(|placed| {
+                self.snapshot
+                    .items
+                    .get(placed.index)
+                    .is_some_and(|item| item.id == id)
+            });
+            if !contains {
+                return None;
+            }
+            let any_expanded = visible.iter().any(|placed| {
+                self.snapshot
+                    .items
+                    .get(placed.index)
+                    .is_some_and(|item| self.row_expanded(item))
+            });
+            Some((turn.key.clone(), any_expanded))
+        });
+        let Some((key, any_expanded)) = found else {
             return;
         };
         self.find_disclosure.manual_turn(&key);
-        if open {
+        if open || any_expanded {
             self.opened.edit().insert(key, true);
         } else {
             self.opened.edit().remove(&key);
@@ -505,41 +617,68 @@ impl Runtime {
     /// group is its closed strip instead, of the row's height and at its
     /// place, whose time counts on as the agent works; opening it opens the
     /// row, as the strip stands for that step.
-    pub(super) fn lone_step<'t>(&self, turn: &'t turn::Turn) -> Option<&'t turn::Placed> {
-        let [only] = turn.steps.as_slice() else {
+    pub(super) fn lone_step(&self, turn: &turn::Turn) -> Option<turn::Placed> {
+        // Messages one command sent together are a run of them all the same.
+        if turn.messages {
+            return None;
+        }
+        let visible = self.strip_steps(turn);
+        let [only] = visible.as_slice() else {
             return None;
         };
+        if only.slot == turn::Slot::Thinking {
+            return None;
+        }
         let open = || {
             self.step_items()
                 .get(only.index)
                 .is_some_and(|item| self.row_expanded(item))
         };
-        (!turn.thinking || open()).then_some(only)
+        (!turn.thinking || open()).then_some(*only)
     }
 
-    /// The thinking with nothing to read that follows a group drawn as its
-    /// only step's row, each drawn as a line under that row. Thinking before
-    /// the step is left out, as a closed strip leaves it.
-    pub(super) fn thoughts_after_lone_step<'t>(
+    /// Whether `TurnPart::Steps` renders its visible steps and thoughts
+    /// directly on the timeline without a collapsible outer group strip.
+    ///
+    /// Never wrap zero or one work step in a group strip: zero work steps
+    /// would have an empty header, and one work step would repeat its own icon
+    /// and headline above itself. The only single-work-step exception is
+    /// [`Self::strip_stands_for_step`], where a closed strip stands in for a
+    /// collapsed lone work step while hidden thinking counts on after it.
+    pub(super) fn flat_steps(&self, turn: &turn::Turn) -> bool {
+        if turn.messages || self.strip_stands_for_step(turn) {
+            return false;
+        }
+        self.strip_work(turn).len() <= 1 && !self.strip_steps(turn).is_empty()
+    }
+
+    /// The thinking with nothing to read shown inside a flat `TurnPart::Steps`
+    /// layout, in chronological position among its steps. Thinking before the
+    /// first step (`after == 0`) is left out, as a closed strip leaves it.
+    pub(super) fn flat_pauses<'t>(
         &self,
         turn: &'t turn::Turn,
     ) -> impl Iterator<Item = &'t turn::Pause> + 't {
-        let lone = self.lone_step(turn).is_some();
+        let flat = self.flat_steps(turn);
         turn.pauses
             .iter()
-            .filter(move |pause| lone && pause.after > 0)
+            .filter(move |pause| flat && pause.after > 0)
     }
 
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
-        turn.steps.len() == 1 && self.lone_step(turn).is_none()
+        !turn.messages
+            && !self.strip_work(turn).is_empty()
+            && self.strip_steps(turn).len() == 1
+            && self.lone_step(turn).is_none()
     }
 
-    /// Whether a group's steps are on screen: a lone step always is, as its
-    /// own row, and the steps of several when their strip is open.
+    /// Whether a group's steps are on screen: flat single-work-step and
+    /// thought-only turns always are, and multi-step or message-run groups are
+    /// when their strip is open.
     pub(super) fn steps_shown(&self, turn: &turn::Turn) -> bool {
-        self.lone_step(turn).is_some() || !self.strip_stands_for_step(turn) && self.group_open(turn)
+        self.flat_steps(turn) || !self.strip_stands_for_step(turn) && self.group_open(turn)
     }
 
     /// One group's activity: a summary line and how long the work took,
@@ -563,10 +702,10 @@ impl Runtime {
         let key = turn.key.as_str();
         let open = !self.strip_stands_for_step(turn) && self.group_open(turn);
         let elapsed = if turn.running {
-            self.source_now_ms()
-                .and_then(|now| turn.duration_label(now))
+            turn.started_at()
+                .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
         } else {
-            turn.duration_label(0)
+            turn.duration_label(0).map(disclosure::Elapsed::Static)
         };
         let toggle = Action::ToggleTurn(target, key.to_owned());
         // Messages fold into a row drawn as each of theirs is, which keeps
@@ -580,7 +719,8 @@ impl Runtime {
             None => {
                 let text = self.strip_headline(turn);
                 let name = text.plain();
-                let mut kinds = turn.work().filter_map(|step| {
+                let work = self.strip_work(turn);
+                let mut kinds = work.iter().filter_map(|step| {
                     self.step_items().get(step.index).map(|item| {
                         let cached = self.presentation_cache().get(self.cache_key(item));
                         cached
@@ -662,9 +802,10 @@ impl Runtime {
         )
     }
 
-    /// A group's only step, drawn in place of the group. A strip over one
-    /// row would repeat that row's title and icon above it, so the row
-    /// stands alone, and carries the activity indicator the strip would have.
+    /// A group's only work step, drawn directly on the timeline. A strip over
+    /// one work step would repeat that row's title and icon above it, so the
+    /// row stands flat, and carries the activity indicator the strip would have
+    /// while that step itself is running.
     pub(super) fn lone_step_view(
         &self,
         turn: &turn::Turn,
@@ -672,12 +813,18 @@ impl Runtime {
         cached: &CachedItem,
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
-        // Thinking after the step leaves it as it ended; the closing line
-        // says the agent is still at work.
-        let status = if turn.thinking {
-            turn.outcome.map(Into::into)
-        } else {
+        // Once the step itself has finished, trailing thinking or a running
+        // card must not overwrite its settled outcome with a working mark.
+        let status = if item.content.status() == Some(ToolStatus::Running) {
             self.strip_status(turn)
+        } else {
+            item.content.status().map(|status| {
+                cached
+                    .coordination
+                    .as_deref()
+                    .map_or(status, |coordinated| coordinated.status(status))
+                    .into()
+            })
         };
         self.step_row(item, cached, settings, status)
     }
@@ -693,6 +840,223 @@ impl Runtime {
         })
     }
 
+    /// Renders a `"Context compacted"` notice as a structural horizontal-rule
+    /// boundary divider rather than as another tool row. If the provider
+    /// attached a compaction summary body, clicking the centred label discloses
+    /// it in the standard expanded-row surface.
+    pub(super) fn compaction_divider_view(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        settings: markdown::Settings,
+    ) -> Element<'static, Message> {
+        let has_body = matches!(
+            &item.content,
+            ItemContent::Delivery { body, .. } if !body.trim().is_empty()
+        );
+        let open = has_body && self.row_expanded(item);
+        let label = design::description("Context compacted")
+            .width(Length::Shrink)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .class(cosmic::theme::Text::Custom(design::timeline_text));
+        let center: Element<'static, Message> = if has_body {
+            let face = widget::row::with_children(vec![
+                label.into(),
+                crate::ui_controls::passive_icon(
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    design::COMPACT_ICON_SIZE,
+                ),
+            ])
+            .spacing(GAP_XS)
+            .align_y(Alignment::Center);
+            let control = crate::interaction::a11y_target(
+                widget::button::custom(face)
+                    .name(if open {
+                        "Hide compaction summary: Context compacted"
+                    } else {
+                        "Show compaction summary: Context compacted"
+                    })
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([GAP_XS as u16, GAP_S as u16])
+                    .on_press(action(Action::Toggle(self.target, self.row_target(item)))),
+            );
+            crate::ui_controls::owned((self.row_target(item), None::<CopyPart>), control)
+        } else {
+            widget::container(label)
+                .padding([GAP_XS as u16, GAP_XS as u16])
+                .into()
+        };
+        let divider_bar = widget::container(
+            widget::row::with_children(vec![hairline_divider(), center, hairline_divider()])
+                .spacing(GAP_M)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding([GAP_XS as u16, TIMELINE_EDGE as u16])
+        .width(Length::Fill);
+        let mut rows: Vec<Element<'static, Message>> = vec![divider_bar.into()];
+        if open {
+            rows.push(expanded_row_container(
+                widget::container(super::view::message_actions(
+                    literal_content::notice_body(
+                        self,
+                        item,
+                        cached,
+                        settings,
+                        Some(Self::OUTPUT_HEIGHT),
+                    ),
+                    self.message_copy(item),
+                    Alignment::Start,
+                    self.row_copy_note_shown(item),
+                ))
+                .padding([GAP_S, GAP_M])
+                .width(Length::Fill),
+                true,
+            ));
+        }
+        widget::column::with_children(rows)
+            .spacing(GAP_S)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Renders an `ItemContent::Changes` item using the ONE canonical
+    /// `edit_card::File::view` diff card component (replacing the deleted
+    /// plain-code-block `"Patch"` renderer everywhere in the transcript).
+    pub(super) fn changes_cards_view(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+    ) -> Element<'static, Message> {
+        let ItemContent::Changes { changes, status } = &item.content else {
+            return widget::Space::new().into();
+        };
+        if changes.is_empty() {
+            return design::caption(if *status == ToolStatus::Running {
+                "The edit is still being written."
+            } else {
+                "No file changes were reported."
+            })
+            .into();
+        }
+        let target = self.target;
+        let directory = self.working_directory();
+        let source = match &self.selected_subagent {
+            Some(id) => chat::FileChangeSource::Subagent { id: id.clone() },
+            None => chat::FileChangeSource::Conversation,
+        };
+        fn change_diff(item: &chat::Item, index: usize) -> &str {
+            match &item.content {
+                ItemContent::Changes { changes, .. } => {
+                    changes.get(index).map_or("", |change| change.diff.as_str())
+                }
+                _ => "",
+            }
+        }
+        let owner = self
+            .step_items()
+            .iter()
+            .find(|candidate| candidate.id == item.id);
+        let cards: Vec<Element<'static, Message>> = changes
+            .iter()
+            .enumerate()
+            .map(|(index, change)| {
+                let preview = match owner {
+                    Some(owner) if index < cached.edits.len() => {
+                        super::edit_card::Slot::preview(&cached.edits, index, owner, change_diff)
+                            .map(std::borrow::Cow::Borrowed)
+                    }
+                    _ => cached
+                        .edits
+                        .get(index)
+                        .and_then(|slot| slot.get())
+                        .map(std::borrow::Cow::Borrowed)
+                        .or_else(|| {
+                            (change.diff.len() <= super::edit_card::INLINE_BYTES).then(|| {
+                                std::borrow::Cow::Owned(super::edit_card::Preview::read(
+                                    &change.diff,
+                                ))
+                            })
+                        }),
+                };
+                let pending = preview.is_none();
+                let kind = match &change.kind {
+                    ChangeKind::Added => super::edit_card::Change::Added,
+                    ChangeKind::Deleted => super::edit_card::Change::Deleted,
+                    ChangeKind::Updated => super::edit_card::Change::Edited,
+                    ChangeKind::Renamed { from } => super::edit_card::Change::Renamed(
+                        turn::shown_path(from, directory).into_owned(),
+                    ),
+                };
+                let styled = match owner {
+                    Some(_) if index < cached.edits.len() && kind.shows_lines() => {
+                        super::edit_card::Slot::styled(
+                            &cached.edits,
+                            index,
+                            &change.path,
+                            self.syntax_theme,
+                        )
+                    }
+                    _ => None,
+                };
+                let (counts, mut lines, hidden) = match preview {
+                    // A deleted file's card is its heading alone.
+                    Some(preview) if !kind.shows_lines() => (preview.counts, Vec::new(), 0),
+                    Some(preview) => (
+                        preview.counts,
+                        preview
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .map(|(line, shown)| {
+                                super::edit_card::CardLine::new(
+                                    shown.clone(),
+                                    styled.as_ref(),
+                                    line,
+                                )
+                            })
+                            .collect(),
+                        preview.hidden(),
+                    ),
+                    None => (None, Vec::new(), 0),
+                };
+                super::edit_card::dedent(&mut lines);
+                let file = super::edit_card::File {
+                    path: turn::shown_path(&change.path, directory).into_owned(),
+                    change: kind,
+                    counts,
+                    lines,
+                    hidden,
+                    pending,
+                    patch_too_large: change.patch_too_large,
+                };
+                let control = format!("step-edit-card.{}.{index}", item.id);
+                let id = card_control_id(target.card, &control);
+                let key = chat::FileChangeKey {
+                    source: source.clone(),
+                    path: change.path.clone(),
+                };
+                file.view(
+                    Some(action(Action::OpenEdit(
+                        target,
+                        key,
+                        item.id.clone(),
+                        control,
+                    ))),
+                    id,
+                )
+            })
+            .collect();
+        widget::column::with_children(cards)
+            .spacing(GAP_S)
+            .width(Length::Fill)
+            .into()
+    }
+
     fn step_row(
         &self,
         item: &chat::Item,
@@ -700,6 +1064,9 @@ impl Runtime {
         settings: markdown::Settings,
         status: Option<disclosure::Status>,
     ) -> Element<'static, Message> {
+        if is_compaction_notice(&item.content) {
+            return self.compaction_divider_view(item, cached, settings);
+        }
         // Where the turn was stopped: a marker with nothing to disclose and
         // no time of its own.
         if let Some(label) = self.stopped_turn_caption(item) {
@@ -716,6 +1083,7 @@ impl Runtime {
         let open = self.row_expanded(item);
         let mut rows = vec![self.step_button(item, cached, open, status)];
         if open {
+            rows.push(hairline_divider());
             rows.push(
                 widget::container(super::view::message_actions(
                     self.step_detail(item, cached, settings),
@@ -723,15 +1091,15 @@ impl Runtime {
                     Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
-                .padding(iced::Padding::from([0.0, GAP_S]).bottom(GAP_S))
+                .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(GAP_M))
                 .width(Length::Fill)
                 .into(),
             );
         }
-        widget::column::with_children(rows)
-            .spacing(GAP_XS)
-            .width(Length::Fill)
-            .into()
+        expanded_row_container(
+            widget::column::with_children(rows).width(Length::Fill),
+            open,
+        )
     }
 
     /// The header occupies the whole row; copy and time-stamp controls remain
@@ -755,17 +1123,12 @@ impl Runtime {
         item: &chat::Item,
         title: Option<&tool_title::Title>,
     ) -> Option<(&'static str, String)> {
-        if !turn::names_path(&item.content, title) {
-            return None;
-        }
-        let (verb, label) = turn::step_title(&item.content, title);
-        let directory = match &item.content {
-            ItemContent::Command {
-                working_directory, ..
-            } if !working_directory.is_empty() => std::path::Path::new(working_directory.as_str()),
-            _ => self.session.launch.recipe.working_directory.as_path(),
-        };
-        Some((verb, turn::shown_path(&label, directory).into_owned()))
+        chat::step_title::named_file(
+            &item.content,
+            title,
+            self.session.launch.recipe.working_directory.as_path(),
+            crate::ui_controls::home_folder(),
+        )
     }
 
     /// How a shell command's row tells what it did, with the paths it
@@ -776,66 +1139,12 @@ impl Runtime {
         item: &chat::Item,
         reading: &chat::command_reading::Reading,
     ) -> turn::Said {
-        let ItemContent::Command {
-            working_directory,
-            status,
-            ..
-        } = &item.content
-        else {
-            return turn::command_said(reading, ToolStatus::Succeeded, &str::to_owned, None);
-        };
-        let conversation = self.session.launch.recipe.working_directory.as_path();
-        let ran_in = if working_directory.is_empty() {
-            conversation.to_path_buf()
-        } else {
-            conversation.join(working_directory)
-        };
-        let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let at = |path: &str| match path.strip_prefix("~/") {
-            Some(rest) => home().map(|home| home.join(rest)),
-            None if path == "~" => home(),
-            None => Some(ran_in.join(path)),
-        };
-        let directory = match reading.directory.as_deref() {
-            Some(directory) => at(directory),
-            None => Some(ran_in.clone()),
-        };
-        let shown = |path: &str| match directory.as_ref().map(|directory| {
-            if path.starts_with('~') {
-                at(path)
-            } else {
-                Some(directory.join(path))
-            }
-        }) {
-            Some(Some(full)) => {
-                let full = full.to_string_lossy();
-                turn::shown_path(&full, conversation).into_owned()
-            }
-            _ => path.to_owned(),
-        };
-        // Where a leading `cd` went somewhere other than where the command
-        // would have run anyway, the row says so, as the `cd` did.
-        let moved = match (&reading.directory, &directory) {
-            (None, _) => None,
-            (Some(_), Some(directory)) => {
-                let directory = directory.to_string_lossy();
-                turn::command_directory(&directory, &ran_in)
-                    .map(|_| turn::shown_path(&directory, conversation).into_owned())
-            }
-            (Some(written), None) => Some(written.clone()),
-        };
-        let mut said = turn::command_said(reading, *status, &shown, moved.as_deref());
-        // What ran names its files as written; where it ran in the
-        // conversation's own directory, that much of each path says nothing.
-        // Elsewhere, a path made relative would read as relative to there.
-        if !said.path
-            && moved.is_none()
-            && turn::command_directory(&ran_in.to_string_lossy(), conversation).is_none()
-            && let Some(label) = turn::relative_command(&said.label, conversation)
-        {
-            said.label = label;
-        }
-        said
+        chat::step_title::said_command(
+            &item.content,
+            reading,
+            self.session.launch.recipe.working_directory.as_path(),
+            crate::ui_controls::home_folder(),
+        )
     }
 
     /// The summary line's toggle, without the actions placed beside it.
@@ -897,7 +1206,7 @@ impl Runtime {
         } else {
             format!("{verb} {said}")
         };
-        let elapsed = disclosure::item_duration(item, self.source_now_ms());
+        let elapsed = disclosure::item_elapsed(item, &self.shared_source_clock);
         let mut name = label.clone();
         if let Some(description) = turn::command_description(&item.content) {
             name.push_str(&format!(" · {description}"));
@@ -967,15 +1276,80 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        // What a coordinating step said and collected reads as messages,
-        // ahead of the command and output they were printed in.
-        if let Some(coordinated) = cached.coordination.as_deref() {
-            if coordinated.is_card() {
-                rows.extend(self.row_detail(item, cached, coordinated, settings));
-            } else {
-                rows.extend(self.arrived(item, cached, coordinated, "From", settings));
+        // What a coordinating step collected reads as messages, ahead of the
+        // command and output they were printed in. A card draws its steps'
+        // details itself, under their rows.
+        if let Some(coordinated) = cached
+            .coordination
+            .as_deref()
+            .filter(|coordinated| !coordinated.is_card())
+        {
+            for step in coordinated.steps() {
+                rows.extend(self.arrived(item, cached, step, "From", settings));
             }
         }
+        rows.extend(self.raw_detail(item, cached, settings));
+        // Commands, output and tool inputs keep their own copy controls;
+        // the expanded step adds whole-message actions beneath this detail.
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Cheap emptiness predicate matching [`Self::raw_detail`] for command and
+    /// tool items so folded call sections do not build view elements just to
+    /// test whether they are non-empty.
+    pub(super) fn has_raw_detail(&self, item: &chat::Item, cached: &CachedItem) -> bool {
+        match &item.content {
+            ItemContent::Command { .. } => true,
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => {
+                let entered =
+                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
+                if entered {
+                    return true;
+                }
+                let plan = cached
+                    .coordination
+                    .as_deref()
+                    .and_then(Coordinated::only)
+                    .and_then(|step| match &step.reading.kind {
+                        chat::coordination::Kind::Plan(plan) => Some(plan),
+                        _ => None,
+                    });
+                if let Some(plan) = plan {
+                    return plan.answer.is_none()
+                        && item.content.status() != Some(ToolStatus::Succeeded)
+                        && !output.is_empty();
+                }
+                let repeated = super::tool_title::asks_the_reader(name)
+                    && super::tool_title::output_repeats_questions(input, output);
+                let has_input = !chat::readable::is_empty(input) && !repeated;
+                let has_output = !cached
+                    .coordination
+                    .as_deref()
+                    .is_some_and(Coordinated::output_is_agent_states);
+                has_input || has_output
+            }
+            _ => false,
+        }
+    }
+
+    /// What a step ran and what came back, as its provider recorded them:
+    /// the command or the tool's input, and its output. A coordination card
+    /// keeps these folded beneath what its steps said, which they repeat.
+    pub(super) fn raw_detail(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        settings: markdown::Settings,
+    ) -> Vec<Element<'static, Message>> {
+        let mut rows: Vec<Element<'static, Message>> = Vec::new();
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -998,25 +1372,52 @@ impl Runtime {
             }
             ItemContent::Command {
                 working_directory,
+                label,
+                command,
                 output,
+                status,
+                action,
                 ..
             } => {
                 // The provider's own account of what the command is for: the
                 // closed row names the command, so this is where it is read.
                 if let Some(description) = turn::command_description(&item.content) {
-                    rows.push(design::body(description.to_owned()).into());
+                    rows.push(
+                        design::body(description.to_owned())
+                            .class(cosmic::theme::Text::Custom(design::timeline_text))
+                            .into(),
+                    );
                 }
-                rows.push(self.tool_code_surface(
-                    item,
-                    cached,
-                    CopyPart::Input,
-                    &turn::command_caption(
-                        working_directory,
-                        &self.session.launch.recipe.working_directory,
-                    ),
-                    Some(Self::OUTPUT_HEIGHT),
-                ));
-                if output.is_empty() {
+                // A command not yet known, as while the model writes it, has
+                // nothing to show in its box.
+                if !command.trim().is_empty() {
+                    rows.push(self.tool_code_surface(
+                        item,
+                        cached,
+                        CopyPart::Input,
+                        &turn::command_caption(
+                            working_directory,
+                            &self.session.launch.recipe.working_directory,
+                        ),
+                        Some(Self::OUTPUT_HEIGHT),
+                    ));
+                }
+                // Nothing has run while the model is still writing the call.
+                let unwritten = *status == ToolStatus::Running
+                    && command.trim().is_empty()
+                    && label.trim().is_empty();
+                if unwritten && output.is_empty() {
+                    rows.push(
+                        design::caption(match action {
+                            chat::CommandAction::Run => "Waiting for the command.",
+                            chat::CommandAction::Read => "Waiting for the file to read.",
+                            chat::CommandAction::Search | chat::CommandAction::List => {
+                                "Waiting for the pattern."
+                            }
+                        })
+                        .into(),
+                    );
+                } else if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {
                     rows.push(self.tool_code_surface(
@@ -1029,29 +1430,8 @@ impl Runtime {
                     rows.extend(self.excerpt_note(item, CopyPart::Output));
                 }
             }
-            ItemContent::Changes { changes, status } => {
-                if changes.is_empty() {
-                    rows.push(
-                        design::caption(if *status == ToolStatus::Running {
-                            "The edit is still being written."
-                        } else {
-                            "No file changes were reported."
-                        })
-                        .into(),
-                    );
-                }
-                for (index, change) in changes.iter().enumerate() {
-                    rows.push(change_view(change));
-                    if !change.diff.is_empty() {
-                        rows.push(self.tool_code_surface(
-                            item,
-                            cached,
-                            CopyPart::Change(index),
-                            "Patch",
-                            Some(Self::OUTPUT_HEIGHT),
-                        ));
-                    }
-                }
+            ItemContent::Changes { .. } => {
+                rows.push(self.changes_cards_view(item, cached));
             }
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
@@ -1069,12 +1449,13 @@ impl Runtime {
                 // A plan's detail is the plan and how it was answered; its
                 // call carries the same plan as JSON, and its result, until
                 // answered, only Claude's words for a failure.
-                let plan =
-                    cached.coordination.as_deref().and_then(|coordinated| {
-                        match &coordinated.reading.kind {
-                            chat::coordination::Kind::Plan(plan) => Some(plan),
-                            _ => None,
-                        }
+                let plan = cached
+                    .coordination
+                    .as_deref()
+                    .and_then(Coordinated::only)
+                    .and_then(|step| match &step.reading.kind {
+                        chat::coordination::Kind::Plan(plan) => Some(plan),
+                        _ => None,
                     });
                 // Entering plan mode is said by the row; its result is the
                 // model's instructions for planning, which say nothing the
@@ -1111,7 +1492,7 @@ impl Runtime {
                     || cached
                         .coordination
                         .as_deref()
-                        .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
+                        .is_some_and(Coordinated::output_is_agent_states)
                 {
                     // The agents' own rows say how each one is; the provider's
                     // map of their states is not for a reader.
@@ -1168,12 +1549,7 @@ impl Runtime {
                 }
             }
         }
-        // Commands, output and tool inputs keep their own copy controls;
-        // the expanded step adds whole-message actions beneath this detail.
-        widget::column::with_children(rows)
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .into()
+        rows
     }
 }
 

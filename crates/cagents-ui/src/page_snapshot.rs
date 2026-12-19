@@ -2,7 +2,7 @@
 //! by a CEF host of its own, and the image is kept in this instance's cache
 //! for the conversation's card to show.
 //!
-//! The page is the agent's, so it never runs in this process, Servo or not.
+//! The page is the agent's, so it never runs in the UI process.
 //! The snapshot host is `cagents-browser` started with
 //! [`wire::SNAPSHOT_ROLE`]: Chromium's sandbox is on, it has no network, no
 //! display and no profile on disk, and it draws one page at a time (see

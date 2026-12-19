@@ -31,6 +31,10 @@ there. The forge is the fixture's one, which answers the device too; its
 pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
 
+With --merged N the conversation also merged N more pull requests, #100
+onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
+long-running conversation's becomes.
+
 With --author-pushed, octocat has since pushed to #47 from elsewhere: its
 head is a commit this repository has not fetched. Run it again with the flag
 while the app shows the conversation to see #47 move under the rework.
@@ -232,7 +236,56 @@ def pull_requests(oids, author_pushed=False):
     ]
 
 
-def frames(project, oids):
+MERGED_TITLES = [
+    "Trim the cache warmup", "Name the locale header constant", "Retry reads on a reset connection",
+    "Log cache evictions at debug", "Share the clock between workers", "Bound the archive page size",
+    "Drop the unused locale table", "Measure retry latency", "Split the cache module",
+    "Document the retry budget", "Cap concurrent fetches", "Keep the default locale in config",
+    "Rename the eviction policy", "Test the page boundaries", "Read the budget from settings",
+    "Fold the duplicate key helpers", "Warm the cache per locale", "Report misses by route",
+    "Guard against empty pages", "Tidy the retry errors",
+]
+
+
+def merged_pull_requests(oids, count):
+    """`count` more merged pull requests, #100 onwards, for a long Work list."""
+    pulls = []
+    for index in range(count):
+        number = 100 + index
+        title = MERGED_TITLES[index % len(MERGED_TITLES)]
+        pulls.append({
+            "id": f"PR_fixture{number}", "number": number, "title": title, "body": "", "state": "MERGED",
+            "isDraft": False, "headRefName": f"chore/tidy-{number}", "headRefOid": f"{number:040d}",
+            "baseRefName": "main", "baseRefOid": oids["base"],
+            "headRepositoryOwner": {"login": "octo-org"}, "headRepository": {"name": "fixture-app"},
+            "author": {"login": "fixture"}, "createdAt": f"2026-11-1{index % 7}T12:00:00Z",
+            "updatedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
+            "mergedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
+            "closedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
+            "url": f"{REMOTE}/pull/{number}", "labels": [], "mergeable": "UNKNOWN",
+            "mergeStateStatus": "UNKNOWN", "reviewDecision": "APPROVED", "statusCheckRollup": [],
+            "additions": 3 + index * 7 % 40, "deletions": 1 + index * 3 % 17, "changedFiles": 1 + index % 5,
+        })
+    return pulls
+
+
+def merge_frames(count):
+    """The turn's `gh pr merge` calls for [`merged_pull_requests`]."""
+    lines = []
+    for index in range(count):
+        number = 100 + index
+        call = f"work-merge-{number}-@TURN@"
+        lines.append({"type": "assistant", "uuid": f"{call}-call", "message": {
+            "id": f"{call}-call", "role": "assistant", "content": [{
+                "type": "tool_use", "id": call, "name": "Bash",
+                "input": {"command": f"gh pr merge {number} --squash", "description": "Merge it"}}]}})
+        lines.append({"type": "user", "uuid": f"{call}-result", "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": call, "is_error": False,
+            "content": f"✓ Squashed and merged pull request octo-org/fixture-app#{number}"}]}})
+    return lines
+
+
+def frames(project, oids, merged=0):
     template = (HERE / "conversation-work" / "frames.jsonl").read_text()
     replacements = {"@PROJECT@": str(project), "@RETRY_BASE@": oids["retry_base"][:7],
                     "@RETRY_HEAD@": oids["retry"][:7],
@@ -251,7 +304,11 @@ def frames(project, oids):
             if isinstance(value, dict):
                 return {key: substitute(item) for key, item in value.items()}
             return value
-        lines.append(json.dumps(substitute(json.loads(line)), ensure_ascii=False, separators=(",", ":")))
+        frame = json.loads(line)
+        lines.append(json.dumps(substitute(frame), ensure_ascii=False, separators=(",", ":")))
+        if frame.get("uuid") == "work-legacy-merge-@TURN@-result":
+            lines.extend(json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
+                         for extra in merge_frames(merged))
     return "\n".join(lines) + "\n"
 
 
@@ -267,12 +324,19 @@ def main():
     arguments = sys.argv[1:]
     author_pushed = "--author-pushed" in arguments
     arguments = [argument for argument in arguments if argument != "--author-pushed"]
+    merged = 0
+    if "--merged" in arguments:
+        at = arguments.index("--merged")
+        if at + 1 >= len(arguments) or not arguments[at + 1].isdigit() or not 0 < int(arguments[at + 1]) <= 60:
+            fail("--merged takes a count from 1 to 60")
+        merged = int(arguments[at + 1])
+        del arguments[at:at + 2]
     device = None
     # A name fixture-ssh.sh resolves, so never `..` or a path.
     if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
-        fail(f"takes only --device NAME and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+        fail(f"takes only --device NAME, --merged N and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -283,7 +347,9 @@ def main():
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
     if device is None:
         home = fixture / "home"
-        project = fixture / "project"
+        # As the app stores it: through the link to home/project, which it
+        # shows as ~/project.
+        project = (fixture / "project").resolve()
     else:
         # The device's own home, as fixture-ssh.sh gives its daemon.
         home = fixture / "devices" / device / "home"
@@ -304,10 +370,11 @@ def main():
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
     (config / "fixture-forge").touch()
-    write(config / "fixture-forge-prs.json", json.dumps(pull_requests(oids, author_pushed), indent=1) + "\n")
+    seeds = pull_requests(oids, author_pushed) + merged_pull_requests(oids, merged)
+    write(config / "fixture-forge-prs.json", json.dumps(seeds, indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
-    write(claude / "fixture-frames.jsonl", frames(project, oids))
+    write(claude / "fixture-frames.jsonl", frames(project, oids, merged))
     print(json.dumps({"project": str(project),
                       "worktrees": sorted(str(path) for path in (project / ".worktrees").iterdir())}))
 

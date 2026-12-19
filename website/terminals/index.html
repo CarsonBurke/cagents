@@ -35,10 +35,10 @@
             waiting for you or have news you haven't read, so you can leave
             several running and come back to the one that's ready.
           </p>
-          <ul class="checklist">
-            <li><span><strong>Status from the agent itself.</strong> Claude Code, Codex and Oh My Pi each report their state. Where an agent can't, the status says unknown rather than guessing from output.</span></li>
-            <li><span><strong>Per pane.</strong> Opening one terminal marks only that one read, not every session in the worktree.</span></li>
-            <li><span><strong>Safe to close.</strong> Closing a terminal with a running agent or job asks first. An idle shell just closes.</span></li>
+          <ul class="points">
+            <li><h3>Reported by the agent</h3><p>Claude Code, Codex and Oh My Pi report their own state. When an agent can't, the status says unknown instead of guessing from its output.</p></li>
+            <li><h3>Read marks per terminal</h3><p>Opening a terminal marks only that terminal read, not every session in its worktree.</p></li>
+            <li><h3>Asks before stopping work</h3><p>Closing a terminal that's running an agent or a job asks first. An idle shell closes straight away.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -70,7 +70,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="outlive-title">
+      <section class="section" aria-labelledby="outlive-title">
         <header class="section-head">
           <h2 id="outlive-title">Sessions outlive the window</h2>
           <p class="section-lede">
@@ -79,14 +79,14 @@
             sessions are still there.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Hidden terminals keep running.</strong> A terminal you've scrolled away from keeps working without drawing.</span></li>
-          <li><span><strong>Finished output stays readable.</strong> Search, scroll, select and copy a finished terminal's output, up to 8 MiB of it.</span></li>
-          <li><span><strong>Back after a restart.</strong> Turn on Resume sessions when this computer starts, and stopped chats and agents pick up again.</span></li>
+        <ul class="points">
+          <li><h3>Out of view, still running</h3><p>A terminal you've scrolled away from keeps running and isn't drawn until you come back.</p></li>
+          <li><h3>Output kept after exit</h3><p>Search, scroll, select and copy up to 8&nbsp;MiB of a finished terminal's output.</p></li>
+          <li><h3>Back after a reboot</h3><p>Turn on <em>Resume sessions when this computer starts</em>, and stopped chats and agents pick up where they were.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="terminal-title">
+      <section class="section" aria-labelledby="terminal-title">
         <header class="section-head">
           <h2 id="terminal-title">A terminal you'd use anyway</h2>
           <p class="section-lede">
@@ -95,11 +95,11 @@
             window.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Search the scrollback.</strong> <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command F">⌘F</kbd></span> finds text anywhere in the terminal's history.</span></li>
-          <li><span><strong>Links and paths open.</strong> <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+click</span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command">⌘</kbd>-click</span> a URL to open it, or a compiler's <code>path:line:column</code> to go to that line.</span></li>
-          <li><span><strong>Pastes that can't surprise you.</strong> A multi-line paste into a shell asks before it runs.</span></li>
-          <li><span><strong>Yours to set up.</strong> Font, line spacing, padding, cursor, scrollback and colour themes are all in Settings.</span></li>
+        <ul class="points">
+          <li><h3>Scrollback search</h3><p><span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command F">⌘F</kbd></span> finds text anywhere in the terminal's history.</p></li>
+          <li><h3>Clickable links and paths</h3><p><span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+click</span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command">⌘</kbd>-click</span> a URL to open it, or a compiler's <code>path:line:column</code> to go to that line.</p></li>
+          <li><h3>Multi-line paste check</h3><p>Pasting several lines into a shell asks before anything runs.</p></li>
+          <li><h3>Your font and colours</h3><p>Set the font, line spacing, padding, cursor, scrollback and colour theme in Settings.</p></li>
         </ul>
       </section>
 

@@ -33,6 +33,26 @@ pub(super) struct State {
     paragraph: std::cell::OnceCell<ParagraphBuffer>,
     flow: Option<flow_layout::Handle>,
     flow_ready: Option<Arc<flow_layout::Prepared>>,
+    /// When the reader first saw this text without its layout, the column
+    /// redraw frame it was last seen on while waiting, and whether it has
+    /// waited [`FLOW_PLACEHOLDER_DELAY`] continuously since and says it is
+    /// loading.
+    flow_waiting: Option<iced::time::Instant>,
+    flow_seen_frame: Option<u64>,
+    flow_placeholder: bool,
+    /// The column redraw frame on which this widget was last seen in the
+    /// viewport (short or long prose), used to split nearby rows into above
+    /// and below the viewport.
+    last_visible_frame: Option<u64>,
+    /// The previous layout for this logical block (UI-thread paragraph or
+    /// prior Flow snapshot), drawn in its place until the new Flow layout
+    /// arrives across growth, non-prefix streamed edits, or resize.
+    stand_in: Option<StandIn>,
+    /// Mirrors the active Flow `Prepared` snapshot so dropping this `State`
+    /// mid-relayout (e.g. `scroll::Anchor::layout` pass 1 -> pass 2 on resize)
+    /// can hand it to the re-mounted widget without implementing `Drop` on
+    /// `State` itself.
+    relayout_stand_in: RelayoutStandIn,
     flow_projection: std::cell::RefCell<
         Option<(
             std::sync::Weak<flow_layout::Prepared>,
@@ -53,6 +73,17 @@ pub(super) struct State {
     pressed: bool,
 }
 
+#[derive(Default)]
+struct RelayoutStandIn(Option<(Target, u64, usize, Arc<flow_layout::Prepared>)>);
+
+impl Drop for RelayoutStandIn {
+    fn drop(&mut self) {
+        if let Some((target, identity, start, prepared)) = self.0.take() {
+            flow_layout::stash_relayout_stand_in(target, identity, start, prepared);
+        }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -70,6 +101,12 @@ impl Default for State {
             paragraph: std::cell::OnceCell::new(),
             flow: None,
             flow_ready: None,
+            flow_waiting: None,
+            flow_seen_frame: None,
+            flow_placeholder: false,
+            last_visible_frame: None,
+            stand_in: None,
+            relayout_stand_in: RelayoutStandIn::default(),
             flow_projection: std::cell::RefCell::new(None),
             #[cfg(test)]
             paragraph_builds: std::cell::Cell::new(0),
@@ -80,6 +117,73 @@ impl Default for State {
             link: None,
             pressed: false,
         }
+    }
+}
+
+/// Previous layout drawn in place of a pending Flow layout until it arrives.
+enum StandIn {
+    /// A paragraph shaped on the UI thread, with the spans and inline content
+    /// it was shaped from, which its decorations are drawn from.
+    Paragraph {
+        paragraph: ParagraphBuffer,
+        spans: Arc<[Span<'static, markdown::Uri>]>,
+        inlines: Option<Arc<markdown::Inlines>>,
+    },
+    /// A previously prepared Flow layout for the same logical block, kept
+    /// across non-prefix streamed edits (such as closing `**bold**`) and
+    /// resizes until the new Flow layout arrives.
+    Flow(Arc<flow_layout::Prepared>),
+}
+
+/// How long long text the reader sees stays blank while it is shaped before
+/// it says it is loading. Shaping usually finishes well within this, and a
+/// label replaced by the text a few frames later reads as a flicker.
+const FLOW_PLACEHOLDER_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl State {
+    /// Keeps `relayout_stand_in` aligned with the currently active Flow
+    /// snapshot (`flow_ready` or `StandIn::Flow`) without outliving it.
+    fn sync_relayout_stand_in(&mut self) {
+        let prepared = self.flow_ready.as_ref().or(match &self.stand_in {
+            Some(StandIn::Flow(prepared)) => Some(prepared),
+            _ => None,
+        });
+        self.relayout_stand_in.0 = match (self.target, &self.logical, prepared) {
+            (Some(target), Some(logical), Some(prepared)) => {
+                Some((target, logical.identity, logical.start, prepared.clone()))
+            }
+            _ => None,
+        };
+    }
+
+    /// What long text without its layout says in its place, if anything.
+    fn flow_label(&self, failed: bool) -> Option<&'static str> {
+        if failed {
+            Some("Text could not be displayed")
+        } else {
+            self.flow_placeholder.then_some("Loading…")
+        }
+    }
+}
+
+/// Starts shaping the long text whose widget state this is, for a row
+/// mounted around the transcript's viewport but outside it, so that its
+/// layout is usually ready by the time it scrolls into view.
+///
+/// A transcript column passes every widget state in such rows here
+/// ([`virtualized::observed_column`]); the requests it queues go out after
+/// those of the rows the reader sees.
+pub(super) fn prepare_nearby(state: &mut dyn std::any::Any) {
+    let Some(state) = state.downcast_mut::<State>() else {
+        return;
+    };
+    let active_frame = state.target.and_then(flow_layout::active_redraw_frame);
+    if active_frame.is_some() && state.last_visible_frame == active_frame {
+        flow_layout::note_nearby_visible();
+        return;
+    }
+    if let Some(flow) = &state.flow {
+        flow_layout::queue_nearby_entry(flow);
     }
 }
 
@@ -295,8 +399,8 @@ impl State {
             })
             .and_then(|position| {
                 let span = self.span_at(position)?;
-                let tip = self.inlines.as_ref()?.tip(span)?.clone();
-                Some((span, position, tip))
+                let (spans, tip) = self.inlines.as_ref()?.tip_span_range(span)?;
+                Some((spans, position, tip.clone()))
             });
         // The same pull request, however often its message was laid out
         // again since, as a streamed answer is.
@@ -306,7 +410,7 @@ impl State {
         };
         let anchor = hovered
             .as_ref()
-            .map(|(span, position, _)| self.anchor(*span, *position, line));
+            .map(|(spans, position, _)| self.anchor(spans.clone(), *position, line));
         let mut shown = false;
         if let Some(link) = &mut self.link {
             if let (true, Some((.., tip)), Some(anchor)) = (same, &hovered, anchor) {
@@ -341,21 +445,51 @@ impl State {
         shown
     }
 
-    /// The bounds of the part of a link at `position` in `span`, in the
-    /// text's frame: the run of its line under the pointer.
-    fn anchor(&self, span: usize, position: Point, line: f32) -> Rectangle {
-        let line = Rectangle::new(
-            Point::new(position.x, position.y - line / 2.0),
+    /// The bounds of the hovered link on the visual line under `position`, in
+    /// the text's frame: spans the full visual line height and every span of
+    /// the link (its leading glyph and its text) on that line, so a hover
+    /// card anchors cleanly outside the line without jittering or covering
+    /// its text.
+    fn anchor(&self, spans: std::ops::Range<usize>, position: Point, line: f32) -> Rectangle {
+        let fallback = Rectangle::new(
+            Point::new(position.x, (position.y - line / 2.0).max(0.0)),
             Size::new(1.0, line),
         );
         if self.flow.is_some() {
-            return line;
+            return self
+                .flow_ready
+                .as_ref()
+                .and_then(|ready| ready.link_bounds(spans, position))
+                .unwrap_or(fallback);
         }
-        self.paragraph()
-            .span_bounds(span)
-            .into_iter()
+        let paragraph = self.paragraph();
+        for run in paragraph.buffer().layout_runs() {
+            if position.y < run.line_top || position.y >= run.line_top + run.line_height {
+                continue;
+            }
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for glyph in run.glyphs {
+                if spans.contains(&glyph.metadata) {
+                    left = left.min(glyph.x.min(glyph.x + glyph.w));
+                    right = right.max(glyph.x.max(glyph.x + glyph.w));
+                }
+            }
+            if left.is_finite() && right.is_finite() {
+                return Rectangle::new(
+                    Point::new(left, run.line_top),
+                    Size::new((right - left).max(1.0), run.line_height),
+                );
+            }
+            return Rectangle::new(
+                Point::new(position.x, run.line_top),
+                Size::new(1.0, run.line_height),
+            );
+        }
+        spans
+            .flat_map(|span| paragraph.span_bounds(span))
             .find(|bounds| bounds.y <= position.y && position.y < bounds.y + bounds.height)
-            .unwrap_or(line)
+            .unwrap_or(fallback)
     }
 
     fn validate_selection(&mut self, plain: &str) {
@@ -882,6 +1016,81 @@ impl Selectable {
     fn hit(&self, state: &State, position: Point) -> usize {
         state.hit(position)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_prepared(
+        &self,
+        state: &State,
+        prepared: &Arc<flow_layout::Prepared>,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        defaults: &renderer::Style,
+        layout: Layout<'_>,
+        viewport: &Rectangle,
+        matches: &[std::ops::Range<usize>],
+        selection: std::ops::Range<usize>,
+        clip_to_bounds: bool,
+    ) {
+        let clip = if clip_to_bounds
+            && (prepared.bounds.width > layout.bounds().width + 0.5
+                || prepared.bounds.height > layout.bounds().height + 0.5)
+        {
+            layout.bounds().intersection(viewport).unwrap_or(*viewport)
+        } else {
+            *viewport
+        };
+        let top = (clip.y - layout.bounds().y).max(0.0);
+        // LayoutGlyph exposes placed advances rather than exact ink
+        // outlines. Keep four ems of raster overscan on either edge;
+        // native font/edge fixtures qualify the supported fonts.
+        let overscan = self.size.0 * 4.0;
+        let left = clip.x - layout.bounds().x - overscan;
+        let right = clip.x + clip.width - layout.bounds().x + overscan;
+        let bottom = top + clip.height + self.size.0 * 1.3;
+        let key = (
+            Arc::downgrade(prepared),
+            [
+                top.to_bits(),
+                bottom.to_bits(),
+                left.to_bits(),
+                right.to_bits(),
+            ],
+        );
+        let mut cached = state.flow_projection.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|(owner, bounds, _)| !owner.ptr_eq(&key.0) || *bounds != key.1)
+        {
+            *cached = prepared
+                .projection_rect(top, bottom, left, right)
+                .map(|projection| (key.0, key.1, projection));
+        }
+        if let Some((_, _, projection)) = cached.as_ref() {
+            let paint = |renderer: &mut cosmic::Renderer| {
+                flow_layout::paint(
+                    renderer,
+                    projection,
+                    &prepared.spans,
+                    prepared.inlines.as_deref(),
+                    state
+                        .shape
+                        .map_or(f32::INFINITY, |shape| shape.bounds.width),
+                    matches,
+                    selection,
+                    self.size,
+                    layout.position(),
+                    theme,
+                    defaults,
+                    &clip,
+                );
+            };
+            if clip != *viewport {
+                renderer.with_layer(clip, paint);
+            } else {
+                paint(renderer);
+            }
+        }
+    }
 }
 
 /// Paint byte-range backgrounds against the existing shaped glyph runs. This
@@ -940,6 +1149,127 @@ pub(super) fn whole_formulas<'a>(
         }
     }
     std::borrow::Cow::Owned(widened)
+}
+/// Paints a paragraph shaped on the UI thread from `spans`: its inline
+/// surfaces, Find `matches` and `selection` washes, decorations, pull request
+/// glyphs and formulas, then its glyphs.
+#[allow(clippy::too_many_arguments)]
+fn paint_shaped(
+    renderer: &mut cosmic::Renderer,
+    theme: &cosmic::Theme,
+    defaults: &renderer::Style,
+    position: Point,
+    viewport: &Rectangle,
+    paragraph: &ParagraphBuffer,
+    spans: &[Span<'static, markdown::Uri>],
+    inlines: Option<&markdown::Inlines>,
+    matches: &[std::ops::Range<usize>],
+    selection: std::ops::Range<usize>,
+    size: iced::Pixels,
+    shape: Option<Shape>,
+) {
+    let translation = position - Point::ORIGIN;
+    // Preserve inline code surfaces, emphasis, links and strike-throughs
+    // without allocating a second rich-text widget or shaped buffer.
+    for (index, span) in spans.iter().enumerate() {
+        if span.highlight.is_none() {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            if let Some(highlight) = span.highlight {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            bounds.position()
+                                - iced::Vector::new(span.padding.left, span.padding.top),
+                            bounds.size() + Size::new(span.padding.x(), span.padding.y()),
+                        ) + translation,
+                        border: highlight.border,
+                        ..Default::default()
+                    },
+                    highlight.background,
+                );
+            }
+        }
+    }
+    let formulas = formula_bytes(spans, inlines);
+    paint_ranges(
+        renderer,
+        paragraph,
+        &whole_formulas(matches, &formulas),
+        translation,
+        design::accent_wash(theme),
+    );
+    if !selection.is_empty() {
+        paint_ranges(
+            renderer,
+            paragraph,
+            &whole_formulas(&[selection], &formulas),
+            translation,
+            design::selection_wash(theme),
+        );
+    }
+    // Decorations remain visible over opaque selection/Find backgrounds.
+    for (index, span) in spans.iter().enumerate() {
+        if !span.underline && !span.strikethrough {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            let size = span.size.unwrap_or(size);
+            let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
+            let baseline = size.0 + (line_height - size.0) / 2.0;
+            for (draw, shift) in [
+                (span.underline, size.0 * 0.08),
+                (span.strikethrough, size.0 / 2.0),
+            ] {
+                if draw {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                bounds.position()
+                                    + translation
+                                    + iced::Vector::new(0.0, baseline - shift),
+                                Size::new(bounds.width, 1.0),
+                            ),
+                            ..Default::default()
+                        },
+                        span.color.unwrap_or(defaults.text_color),
+                    );
+                }
+            }
+        }
+    }
+    for (index, glyph) in inlines.iter().flat_map(|inlines| inlines.glyphs.iter()) {
+        let Some(span) = spans.get(*index) else {
+            continue;
+        };
+        // A label wider than the line can be split even inside its
+        // glyph's room; the glyph goes once, where the label starts.
+        if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
+            pull_request_links::draw_glyph(
+                renderer,
+                *glyph,
+                bounds + translation,
+                span.size.unwrap_or(size).0,
+                theme,
+                *viewport,
+            );
+        }
+    }
+    if let Some(inlines) = inlines {
+        draw_formulas(
+            renderer,
+            paragraph.buffer(),
+            spans,
+            inlines,
+            translation,
+            shape.map_or(f32::INFINITY, |shape| shape.bounds.width),
+            size,
+            defaults.text_color,
+            *viewport,
+        );
+    }
+    renderer.fill_paragraph(paragraph, position, defaults.text_color, *viewport);
 }
 
 /// Draws the formulas `inlines` places among the spans laid out in
@@ -1044,6 +1374,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 .logical
                 .as_ref()
                 .map(|logical| (logical.identity, logical.start));
+        let same_block = same_target && state.logical.is_some() && same_logical;
         let mut flow = self.flow.clone();
         if same_target
             && same_logical
@@ -1061,8 +1392,34 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         state.target = Some(self.target);
         state.logical = self.logical.clone();
         if !same_flow {
-            state.flow_ready = None;
-            state.flow_projection.borrow_mut().take();
+            let previous_ready = state.flow_ready.take();
+            state.flow_waiting = None;
+            state.flow_seen_frame = None;
+            state.flow_placeholder = false;
+            // Text that grew long enough to be laid out off the UI thread, or
+            // was rewritten in place (such as streamed markdown closing
+            // `**bold**`), shows its previous layout until its new layout
+            // arrives; text of another block or transcript never stands in.
+            state.stand_in =
+                if self.flow.is_some() && same_block {
+                    previous_ready
+                        .map(StandIn::Flow)
+                        .or_else(|| {
+                            state.paragraph.take().zip(state.spans.clone()).map(
+                                |(paragraph, spans)| StandIn::Paragraph {
+                                    paragraph,
+                                    spans,
+                                    inlines: state.inlines.clone(),
+                                },
+                            )
+                        })
+                        .or_else(|| state.stand_in.take())
+                } else {
+                    None
+                };
+            if !matches!(state.stand_in, Some(StandIn::Flow(_))) {
+                state.flow_projection.borrow_mut().take();
+            }
         }
         state.flow = flow;
         if state
@@ -1101,19 +1458,75 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             let mut flow = flow.borrow_mut();
             flow.configure(shape.bounds.width, self.size, self.font);
             flow.bind_target(self.target);
+            let previous_ready = state.flow_ready.take();
             state.flow_ready = flow.prepared();
             if let Some(ready) = &state.flow_ready {
+                if let Some(started) = state.flow_waiting.take() {
+                    let still_in_view = state.flow_seen_frame.is_none_or(|seen| {
+                        flow_layout::current_redraw_frame(self.target)
+                            .is_none_or(|frame| seen == frame)
+                    });
+                    if still_in_view {
+                        crate::ui_trace::sample(
+                            crate::ui_trace::Phase::Draw,
+                            "long text wait",
+                            iced::time::Instant::now().saturating_duration_since(started),
+                        );
+                    }
+                }
+                state.stand_in = None;
+                state.flow_seen_frame = None;
+                state.flow_placeholder = false;
                 state.plain = ready.plain.clone();
                 state.inlines = ready.inlines.clone();
                 state.spans = Some(ready.spans.clone());
+            } else if let Some(previous) = previous_ready {
+                // Width or typography changed on an already-ready Flow block:
+                // keep the previous Flow layout standing in until the re-laid
+                // layout arrives instead of flashing blank.
+                state.stand_in = Some(StandIn::Flow(previous));
+            } else if state.stand_in.is_none()
+                && let Some(logical) = &state.logical
+                && let Some(recovered) = flow_layout::take_relayout_stand_in(
+                    self.target,
+                    logical.identity,
+                    logical.start,
+                )
+            {
+                // A multi-pass anchored relayout (e.g. window resize) briefly
+                // evicted this row on pass 1 and re-mounted it on pass 2: keep
+                // its prior Flow layout standing in until the new width shapes.
+                state.stand_in = Some(StandIn::Flow(recovered));
             }
             state.validate_selection(&state.plain.clone());
-            return layout::Node::new(limits.resolve(
-                Length::Shrink,
-                Length::Shrink,
-                flow.bounds(state.plain.len()),
-            ));
+            if flow.failed() {
+                state.stand_in = None;
+            }
+            if state.flow_ready.is_none() && !matches!(state.stand_in, Some(StandIn::Flow(_))) {
+                state.flow_projection.borrow_mut().take();
+            }
+            // Text standing in for a pending layout rewraps to the current
+            // width when it is a UI-thread paragraph, and takes the room it is
+            // drawn in, so the message grows once, when the layout arrives,
+            // rather than first jumping to an estimate of it.
+            if let Some(StandIn::Paragraph { paragraph, .. }) = &mut state.stand_in {
+                match paragraph.compare(shape.text(())) {
+                    iced::advanced::text::Difference::None => {}
+                    iced::advanced::text::Difference::Bounds => {
+                        paragraph.resize(shape.bounds);
+                    }
+                    iced::advanced::text::Difference::Shape => state.stand_in = None,
+                }
+            }
+            let bounds = match &state.stand_in {
+                Some(StandIn::Paragraph { paragraph, .. }) => paragraph.min_bounds(),
+                Some(StandIn::Flow(prepared)) => prepared.bounds,
+                None => flow.bounds(state.plain.len()),
+            };
+            state.sync_relayout_stand_in();
+            return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
+        state.relayout_stand_in.0 = None;
         if state
             .spans
             .as_ref()
@@ -1181,60 +1594,83 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         let state = tree.state.downcast_ref::<State>();
         if let Some(flow) = &state.flow {
             if let Some(ready) = &state.flow_ready {
-                let top = (viewport.y - layout.bounds().y).max(0.0);
-                // LayoutGlyph exposes placed advances rather than exact ink
-                // outlines. Keep four ems of raster overscan on either edge;
-                // native font/edge fixtures qualify the supported fonts.
-                let overscan = self.size.0 * 4.0;
-                let left = viewport.x - layout.bounds().x - overscan;
-                let right = viewport.x + viewport.width - layout.bounds().x + overscan;
-                let bottom = top + viewport.height + self.size.0 * 1.3;
-                let key = (
-                    Arc::downgrade(ready),
-                    [
-                        top.to_bits(),
-                        bottom.to_bits(),
-                        left.to_bits(),
-                        right.to_bits(),
-                    ],
+                let matches = if self.find_enabled {
+                    flow.borrow_mut()
+                        .find_highlights_for(self.target, &ready.plain)
+                } else {
+                    super::find_navigation::Marks::default()
+                };
+                self.draw_prepared(
+                    state,
+                    ready,
+                    renderer,
+                    theme,
+                    defaults,
+                    layout,
+                    viewport,
+                    &matches,
+                    state.anchor.min(state.end)..state.anchor.max(state.end),
+                    false,
                 );
-                let mut cached = state.flow_projection.borrow_mut();
-                if cached
-                    .as_ref()
-                    .is_none_or(|(owner, bounds, _)| !owner.ptr_eq(&key.0) || *bounds != key.1)
-                {
-                    *cached = ready
-                        .projection_rect(top, bottom, left, right)
-                        .map(|projection| (key.0, key.1, projection));
-                }
-                if let Some((_, _, projection)) = cached.as_ref() {
-                    flow_layout::paint(
+            } else if let Some(stand_in) = &state.stand_in {
+                let _stand_in =
+                    crate::ui_trace::part(crate::ui_trace::Phase::Draw, "long text stand-in");
+                // Keep showing the previous layout (UI-thread paragraph or
+                // prior Flow snapshot) until the new Flow layout arrives.
+                match stand_in {
+                    StandIn::Paragraph {
+                        paragraph,
+                        spans,
+                        inlines,
+                    } => paint_shaped(
                         renderer,
-                        projection,
-                        &ready.spans,
-                        ready.inlines.as_deref(),
-                        state
-                            .shape
-                            .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                        &if self.find_enabled {
-                            flow.borrow_mut()
-                                .find_highlights_for(self.target, &ready.plain)
-                        } else {
-                            super::find_navigation::Marks::default()
-                        },
-                        state.anchor.min(state.end)..state.anchor.max(state.end),
-                        self.size,
-                        layout.position(),
                         theme,
                         defaults,
+                        layout.position(),
                         viewport,
-                    );
+                        paragraph,
+                        spans,
+                        inlines.as_deref(),
+                        &[],
+                        0..0,
+                        self.size,
+                        state.shape,
+                    ),
+                    StandIn::Flow(prepared) => {
+                        let selection = if Arc::ptr_eq(&state.plain, &prepared.plain) {
+                            state.anchor.min(state.end)..state.anchor.max(state.end)
+                        } else {
+                            0..0
+                        };
+                        self.draw_prepared(
+                            state,
+                            prepared,
+                            renderer,
+                            theme,
+                            defaults,
+                            layout,
+                            viewport,
+                            &[],
+                            selection,
+                            true,
+                        );
+                    }
                 }
             } else if let Some(shape) = state.shape {
-                let label = if flow.borrow().failed() {
-                    "Text could not be displayed"
+                let failed = flow.borrow().failed();
+                let label = state.flow_label(failed);
+                // Counts, under `CAGENTS_UI_TRACE`, blank grace-period frames
+                // separately from "Loading…" placeholder and failure frames.
+                let trace_label = if failed {
+                    "long text failed"
+                } else if label.is_some() {
+                    "long text loading"
                 } else {
-                    "Loading…"
+                    "long text blank"
+                };
+                let _waiting = crate::ui_trace::part(crate::ui_trace::Phase::Draw, trace_label);
+                let Some(label) = label else {
+                    return;
                 };
                 renderer.fill_text(
                     shape.text(label.to_owned()),
@@ -1246,115 +1682,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
-        let translation = layout.position() - Point::ORIGIN;
-        // Preserve inline code surfaces, emphasis, links and strike-throughs
-        // without allocating a second rich-text widget or shaped buffer.
-        for (index, span) in self.spans.iter().enumerate() {
-            if span.highlight.is_none() {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                if let Some(highlight) = span.highlight {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                bounds.position()
-                                    - iced::Vector::new(span.padding.left, span.padding.top),
-                                bounds.size() + Size::new(span.padding.x(), span.padding.y()),
-                            ) + translation,
-                            border: highlight.border,
-                            ..Default::default()
-                        },
-                        highlight.background,
-                    );
-                }
-            }
-        }
-        let formulas = formula_bytes(&self.spans, self.inlines.as_deref());
-        paint_ranges(
+        paint_shaped(
             renderer,
+            theme,
+            defaults,
+            layout.position(),
+            viewport,
             paragraph,
-            &whole_formulas(&self.matches, &formulas),
-            translation,
-            design::accent_wash(theme),
+            &self.spans,
+            self.inlines.as_deref(),
+            &self.matches,
+            state.anchor.min(state.end)..state.anchor.max(state.end),
+            self.size,
+            state.shape,
         );
-        let selection = state.anchor.min(state.end)..state.anchor.max(state.end);
-        if !selection.is_empty() {
-            paint_ranges(
-                renderer,
-                paragraph,
-                &whole_formulas(&[selection], &formulas),
-                translation,
-                design::selection_wash(theme),
-            );
-        }
-        // Decorations remain visible over opaque selection/Find backgrounds.
-        for (index, span) in self.spans.iter().enumerate() {
-            if !span.underline && !span.strikethrough {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                let size = span.size.unwrap_or(self.size);
-                let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
-                let baseline = size.0 + (line_height - size.0) / 2.0;
-                for (draw, shift) in [
-                    (span.underline, size.0 * 0.08),
-                    (span.strikethrough, size.0 / 2.0),
-                ] {
-                    if draw {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(
-                                    bounds.position()
-                                        + translation
-                                        + iced::Vector::new(0.0, baseline - shift),
-                                    Size::new(bounds.width, 1.0),
-                                ),
-                                ..Default::default()
-                            },
-                            span.color.unwrap_or(defaults.text_color),
-                        );
-                    }
-                }
-            }
-        }
-        for (index, glyph) in self
-            .inlines
-            .iter()
-            .flat_map(|inlines| inlines.glyphs.iter())
-        {
-            let Some(span) = self.spans.get(*index) else {
-                continue;
-            };
-            // A label wider than the line can be split even inside its
-            // glyph's room; the glyph goes once, where the label starts.
-            if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
-                pull_request_links::draw_glyph(
-                    renderer,
-                    *glyph,
-                    bounds + translation,
-                    span.size.unwrap_or(self.size).0,
-                    theme,
-                    *viewport,
-                );
-            }
-        }
-        if let Some(inlines) = self.inlines.as_deref() {
-            draw_formulas(
-                renderer,
-                paragraph.buffer(),
-                &self.spans,
-                inlines,
-                translation,
-                state
-                    .shape
-                    .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                self.size,
-                defaults.text_color,
-                *viewport,
-            );
-        }
-        renderer.fill_paragraph(paragraph, layout.position(), defaults.text_color, *viewport);
     }
     fn update(
         &mut self,
@@ -1372,34 +1713,60 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             shell.invalidate_layout();
             shell.request_redraw();
         }
-        if matches!(
-            event,
-            Event::Window(iced::window::Event::RedrawRequested(_))
-        ) && layout.bounds().intersection(viewport).is_some()
-            && let Some(flow) = &state.flow
-            && let Some(request) = flow.borrow_mut().request()
-        {
-            shell.publish(action(Action::FlowRequest(self.target, request)));
-        }
-        if matches!(
-            event,
-            Event::Window(iced::window::Event::RedrawRequested(_))
-        ) && let Some(flow) = &state.flow
-        {
-            flow.borrow_mut().set_find_visible(
-                self.find_enabled && layout.bounds().intersection(viewport).is_some(),
-            );
-        }
-        if self.find_enabled
-            && matches!(
-                event,
-                Event::Window(iced::window::Event::RedrawRequested(_))
-            )
-            && layout.bounds().intersection(viewport).is_some()
-            && let Some(flow) = &state.flow
-            && let Some(id) = flow.borrow_mut().find_request_id(self.target)
-        {
-            shell.publish(action(Action::FindHighlight(self.target, id)));
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let in_view = layout.bounds().intersection(viewport).is_some();
+            let active_frame = flow_layout::active_redraw_frame(self.target);
+            if in_view {
+                state.last_visible_frame = active_frame;
+                if active_frame.is_some() {
+                    flow_layout::note_scroll(self.target, viewport.y);
+                }
+            } else if active_frame.is_none() {
+                state.last_visible_frame = None;
+            }
+            if let Some(flow) = &state.flow {
+                if in_view {
+                    let failed = flow.borrow().failed();
+                    if let Some(request) = flow.borrow_mut().request() {
+                        shell.publish(action(Action::FlowRequest(self.target, request)));
+                    }
+                    if state.flow_ready.is_none() && state.stand_in.is_none() && !failed {
+                        let continuous = match (state.flow_seen_frame, active_frame) {
+                            (Some(prev), Some(current)) => {
+                                current == prev || current == prev.wrapping_add(1)
+                            }
+                            (None, Some(_)) => false,
+                            (_, None) => true,
+                        };
+                        if !continuous {
+                            state.flow_waiting = None;
+                            state.flow_placeholder = false;
+                        }
+                        state.flow_seen_frame = active_frame;
+                        let due = *state.flow_waiting.get_or_insert(*now) + FLOW_PLACEHOLDER_DELAY;
+                        state.flow_placeholder = *now >= due;
+                        if !state.flow_placeholder {
+                            shell.request_redraw_at(due);
+                        }
+                    } else {
+                        state.flow_waiting = None;
+                        state.flow_seen_frame = None;
+                        state.flow_placeholder = false;
+                    }
+                } else {
+                    state.flow_waiting = None;
+                    state.flow_seen_frame = None;
+                    state.flow_placeholder = false;
+                }
+                flow.borrow_mut()
+                    .set_find_visible(self.find_enabled && in_view);
+                if self.find_enabled
+                    && in_view
+                    && let Some(id) = flow.borrow_mut().find_request_id(self.target)
+                {
+                    shell.publish(action(Action::FindHighlight(self.target, id)));
+                }
+            }
         }
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -1606,1246 +1973,6 @@ pub(super) fn inline_code_answer_spans(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::text_selection::visit_range_bounds;
-    use unicode_segmentation::UnicodeSegmentation;
-
-    #[test]
-    fn selection_and_find_preserve_markdown_strikes_and_span_underlines() {
-        use iced::advanced::renderer::{Headless, Renderer};
-
-        let cached = CachedItem::new(
-            &ItemContent::Text {
-                text: "~~x       x~~".to_owned(),
-                thinking: false,
-                phase: chat::Phase::Final,
-            },
-            crate::settings::EditorSyntaxTheme::Auto,
-        );
-        let markdown::Item::Paragraph(text) = &cached.markdown.items()[0] else {
-            panic!("fixture must render as an ordinary Markdown paragraph");
-        };
-        let authored = text.spans(markdown::Style::from(iced::Theme::Light));
-        assert!(authored.iter().all(|span| span.strikethrough));
-        for underline in [false, true] {
-            // Integer decoration positions isolate an opaque foreground pixel
-            // inside whitespace, where text glyphs cannot hide a lost stroke.
-            let (size, line_height, stroke_y) = if underline {
-                (25.0_f32, 31.0_f32, 26)
-            } else {
-                (20.0_f32, 24.0_f32, 12)
-            };
-            for mode in 0..3 {
-                let mut renderer = crate::app::tests::headless_renderer();
-                let spans: Arc<[_]> = authored
-                    .iter()
-                    .cloned()
-                    .map(|mut span| {
-                        span.color = Some(iced::Color::BLACK);
-                        span.underline = underline;
-                        span.strikethrough = !underline;
-                        span.line_height =
-                            Some(iced::widget::text::LineHeight::Absolute(line_height.into()));
-                        span
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                let plain: Arc<str> = spans
-                    .iter()
-                    .map(|span| span.text.as_ref())
-                    .collect::<String>()
-                    .into();
-                let mut selectable = Selectable {
-                    inlines: None,
-                    find_enabled: true,
-                    plain: plain.clone(),
-                    spans,
-                    matches: vec![].into(),
-                    size: size.into(),
-                    font: iced::Font::default(),
-                    target: Target {
-                        card: CardId::new(),
-                        generation: 0,
-                    },
-                    logical: None,
-                    flow: None,
-                    _flow_ready: None,
-                };
-                let mut tree =
-                    Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
-                let node = selectable.layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0)),
-                );
-                let state = tree.state.downcast_mut::<State>();
-                let x = state
-                    .paragraph()
-                    .buffer()
-                    .layout_runs()
-                    .find_map(|run| {
-                        run.glyphs
-                            .iter()
-                            .find(|glyph| run.text[glyph.start..glyph.end].trim().is_empty())
-                            .map(|glyph| (glyph.x + glyph.w * 0.5) as usize)
-                    })
-                    .expect("fixture must contain a shaped whitespace region");
-                match mode {
-                    1 => {
-                        state.anchor = 0;
-                        state.end = plain.len();
-                    }
-                    2 => selectable.matches = vec![0..plain.len()].into(),
-                    _ => {}
-                }
-                let viewport = Rectangle::with_size(Size::new(400.0, 100.0));
-                renderer.reset(viewport);
-                selectable.draw(
-                    &tree,
-                    &mut renderer,
-                    &cosmic::theme::active(),
-                    &renderer::Style::default(),
-                    Layout::new(&node),
-                    mouse::Cursor::Unavailable,
-                    &viewport,
-                );
-                let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
-                assert_eq!(
-                    &pixels[(stroke_y * 400 + x) * 4..][..4],
-                    &[0, 0, 0, 255],
-                    "decoration disappears over highlight: underline={underline}, mode={mode}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn selection_paints_every_selected_glyph_across_bidirectional_visual_runs() {
-        assert_bidirectional_paint(false);
-    }
-
-    #[test]
-    fn find_paints_every_matching_glyph_across_bidirectional_visual_runs() {
-        assert_bidirectional_paint(true);
-    }
-
-    #[test]
-    fn selection_and_find_paint_only_the_hit_testable_part_of_a_ligature() {
-        use iced::advanced::renderer::{Headless, Renderer};
-
-        for (source, expected, rtl) in [("office affinity", "f", false), ("لا", "ل", true)] {
-            for find in [false, true] {
-                let mut renderer = crate::app::tests::headless_renderer();
-                let mut selectable = Selectable {
-                    inlines: None,
-                    find_enabled: true,
-                    plain: source.into(),
-                    spans: vec![Span::new(source)].into(),
-                    matches: vec![].into(),
-                    size: 32.0.into(),
-                    font: iced::Font::with_name("DejaVu Sans"),
-                    target: Target {
-                        card: CardId::new(),
-                        generation: 0,
-                    },
-                    logical: None,
-                    flow: None,
-                    _flow_ready: None,
-                };
-                let mut tree =
-                    Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
-                let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0));
-                let node = selectable.layout(&mut tree, &renderer, &limits);
-                let state = tree.state.downcast_mut::<State>();
-                let (start, end, x, y, width, count) = state
-                    .paragraph()
-                    .buffer()
-                    .layout_runs()
-                    .find_map(|run| {
-                        run.glyphs.iter().find_map(|glyph| {
-                            let cluster = &run.text[glyph.start..glyph.end];
-                            let count = cluster.graphemes(true).count();
-                            (count > 1).then(|| {
-                                (
-                                    glyph.start,
-                                    glyph.start + cluster.graphemes(true).next().unwrap().len(),
-                                    glyph.x,
-                                    run.line_top,
-                                    glyph.w / count as f32,
-                                    count,
-                                )
-                            })
-                        })
-                    })
-                    .expect("fixture font must shape a real multi-grapheme ligature");
-                assert_eq!(
-                    state.hit(Point::new(
-                        x + width * if rtl { 0.25 } else { 0.75 },
-                        y + 1.0
-                    )),
-                    end,
-                    "the first ligature component must expose its own caret endpoint"
-                );
-                assert_eq!(&source[start..end], expected);
-                if find {
-                    selectable.matches = vec![start..end].into();
-                } else {
-                    state.anchor = start;
-                    state.end = end;
-                }
-                let viewport = Rectangle::with_size(Size::new(400.0, 100.0));
-                renderer.reset(viewport);
-                selectable.draw(
-                    &tree,
-                    &mut renderer,
-                    &cosmic::theme::active(),
-                    &renderer::Style::default(),
-                    Layout::new(&node),
-                    mouse::Cursor::Unavailable,
-                    &viewport,
-                );
-                let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
-                let color = if find {
-                    design::accent_wash(&cosmic::theme::active())
-                } else {
-                    design::selection_wash(&cosmic::theme::active())
-                }
-                .into_rgba8();
-                for part in 0..count {
-                    let px = (x + width * (part as f32 + 0.5)) as usize;
-                    let py = (y + 1.0) as usize;
-                    let painted = pixels[(py * 400 + px) * 4..][..4]
-                        .iter()
-                        .zip(color)
-                        .all(|(actual, expected)| actual.abs_diff(expected) <= 1);
-                    assert_eq!(painted, part == 0, "ligature component {part}, find={find}");
-                }
-            }
-        }
-    }
-
-    fn assert_bidirectional_paint(find: bool) {
-        use iced::advanced::renderer::{Headless, Renderer};
-
-        let mut renderer = crate::app::tests::headless_renderer();
-        let source = "hello שלום world";
-        let mut selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            plain: source.into(),
-            spans: vec![Span::new(source)].into(),
-            matches: vec![].into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-        };
-        let mut tree =
-            Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
-        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0));
-        selectable.layout(&mut tree, &renderer, &limits);
-        // A logical selection cuts the RTL word and continues into LTR text.
-        // Its selected glyphs are separated by an unselected visual glyph.
-        let start = "hello ש".len();
-        let state = tree.state.downcast_mut::<State>();
-        if find {
-            selectable.matches = vec![start..source.len()].into();
-        } else {
-            state.anchor = start;
-            state.end = source.len();
-        }
-        let node = selectable.layout(&mut tree, &renderer, &limits);
-        let state = tree.state.downcast_ref::<State>();
-        let probes: Vec<_> = state
-            .paragraph()
-            .buffer()
-            .layout_runs()
-            .flat_map(|run| {
-                run.glyphs.iter().map(move |glyph| {
-                    (
-                        glyph.start,
-                        (glyph.x + glyph.w * 0.5) as usize,
-                        (run.line_top + 1.0) as usize,
-                    )
-                })
-            })
-            .collect();
-        let viewport = Rectangle::with_size(Size::new(400.0, 100.0));
-        renderer.reset(viewport);
-        selectable.draw(
-            &tree,
-            &mut renderer,
-            &cosmic::theme::active(),
-            &renderer::Style::default(),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &viewport,
-        );
-        let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
-        let selected = if find {
-            design::accent_wash(&cosmic::theme::active())
-        } else {
-            design::selection_wash(&cosmic::theme::active())
-        }
-        .into_rgba8();
-        for (byte, x, y) in probes {
-            let pixel = &pixels[(y * 400 + x) * 4..][..4];
-            let painted = pixel
-                .iter()
-                .zip(selected)
-                .all(|(actual, expected)| actual.abs_diff(expected) <= 1);
-            assert_eq!(
-                painted,
-                byte >= start,
-                "selection paint disagrees at source byte {byte}, pixel ({x}, {y}): {pixel:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn prose_exposes_full_text_and_stable_accessible_identity() {
-        let mut element = text(
-            vec![Span::new("α first\nβ second")].into(),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            None,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &crate::app::tests::headless_renderer(),
-            &layout::Limits::new(Size::ZERO, Size::new(80.0, 40.0)),
-        );
-        assert!(node.size().width > 0.0 && node.size().width <= 80.0);
-        assert!(node.size().height > 0.0 && node.size().height <= 40.0);
-        let scrolled = Layout::with_offset(iced::Vector::new(12.0, 50.0), &node)
-            .with_virtual_offset(iced::Vector::new(0.0, 37.0));
-        let first = element
-            .as_widget()
-            .a11y_nodes(scrolled, &tree, mouse::Cursor::Unavailable);
-        let second = element
-            .as_widget()
-            .a11y_nodes(scrolled, &tree, mouse::Cursor::Unavailable);
-        assert_eq!(first.root()[0].id(), second.root()[0].id());
-        let bounds = first.root()[0].node().bounds().unwrap();
-        assert_eq!(
-            (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
-            (
-                12.0,
-                13.0,
-                12.0 + node.size().width as f64,
-                13.0 + node.size().height as f64
-            )
-        );
-        assert_eq!(first.root()[0].node().value(), Some("α first\nβ second"));
-        assert_eq!(
-            first.root()[0].node().role(),
-            iced_accessibility::accesskit::Role::Label
-        );
-    }
-
-    #[test]
-    fn shaped_hit_testing_keeps_multiline_offsets_and_outside_drag_direction() {
-        let spans: Arc<[Span<'static, markdown::Uri>]> =
-            vec![Span::new("α first\nβ second")].into();
-        let selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-            plain: "α first\nβ second".into(),
-            spans: spans.clone(),
-            matches: vec![].into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-        };
-        let state = State {
-            plain: selectable.plain.clone(),
-            spans: Some(spans),
-            shape: Some(Shape {
-                bounds: Size::new(300.0, 200.0),
-                size: selectable.size,
-                font: selectable.font,
-            }),
-            ..Default::default()
-        };
-        let second = state
-            .paragraph()
-            .buffer()
-            .layout_runs()
-            .find(|run| run.line_i == 1)
-            .unwrap();
-        assert_eq!(
-            selectable.hit(&state, Point::new(-20.0, second.line_top + 2.0)),
-            "α first\n".len()
-        );
-        assert_eq!(selectable.hit(&state, Point::new(80.0, -20.0)), 0);
-        assert_eq!(
-            selectable.hit(&state, Point::new(0.0, 400.0)),
-            selectable.plain.len()
-        );
-    }
-
-    #[test]
-    fn direct_paint_and_logical_navigation_use_bounded_unicode_glyph_geometry() {
-        let renderer = crate::app::tests::headless_renderer();
-        let source = "Latin fi e\u{301} αβ العربية text";
-        let identity = 0x1234;
-        let mut element = logical_text(
-            vec![Span::new(source.to_owned())].into(),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            None,
-            Logical::new(identity, 100),
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(150.0, f32::INFINITY)),
-        );
-        let state = tree.state.downcast_ref::<State>();
-        for (byte, ch) in source.char_indices().filter(|(_, ch)| !ch.is_whitespace()) {
-            let mut painted = Vec::new();
-            visit_range_bounds(state.paragraph(), &[byte..byte + ch.len_utf8()], |bounds| {
-                painted.push(bounds)
-            });
-            assert!(
-                !painted.is_empty(),
-                "every selected grapheme paints its existing cluster"
-            );
-            for bounds in painted {
-                assert!(bounds.x >= -0.5 && bounds.x + bounds.width <= 150.5);
-                assert!(bounds.y >= -0.5 && bounds.y + bounds.height <= node.size().height + 0.5);
-            }
-            assert!(state.logical_byte_bounds(identity, 100 + byte).is_some());
-        }
-        assert!(state.logical_byte_bounds(identity, 99).is_none());
-        assert!(state.logical_byte_bounds(identity + 1, 100).is_none());
-        assert_eq!(
-            state.paragraph_builds.get(),
-            1,
-            "paint/navigation reuse the same paragraph"
-        );
-    }
-
-    #[test]
-    fn a_republished_paragraph_keeps_its_shape_until_its_spans_change() {
-        let renderer = crate::app::tests::headless_renderer();
-        let target = Target {
-            card: CardId::new(),
-            generation: 0,
-        };
-        let linked =
-            |color: Option<iced::Color>, link: &str| -> Arc<[Span<'static, markdown::Uri>]> {
-                vec![
-                    Span::new("A settled paragraph of a streaming answer. ".repeat(8))
-                        .color_maybe(color),
-                    Span::new("linked").link(markdown::Uri::from(link)),
-                ]
-                .into()
-            };
-        let spans = |color: Option<iced::Color>| linked(color, "source.rs");
-        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, f32::INFINITY));
-        let mut element = text(
-            spans(None),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            target,
-            None,
-        );
-        let mut tree = Tree::new(&element);
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(tree.state.downcast_ref::<State>().paragraph_builds.get(), 1);
-
-        // The next publication parses the same block into a new allocation.
-        let republished = spans(None);
-        let mut element = text(
-            republished.clone(),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            target,
-            None,
-        );
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let state = tree.state.downcast_ref::<State>();
-        assert_eq!(
-            state.paragraph_builds.get(),
-            1,
-            "equal spans keep the shaped paragraph"
-        );
-        assert!(
-            state
-                .spans
-                .as_ref()
-                .is_some_and(|spans| Arc::ptr_eq(spans, &republished)),
-            "links and highlights are read from the spans now drawn"
-        );
-        let wide = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits)
-            .size();
-
-        // A link is not shaped: a new destination keeps the paragraph, and
-        // the link read from the spans is the new one.
-        let mut element = text(
-            linked(None, "moved.rs"),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            target,
-            None,
-        );
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let state = tree.state.downcast_ref::<State>();
-        assert_eq!(
-            state.paragraph_builds.get(),
-            1,
-            "a new link keeps the shape"
-        );
-        assert_eq!(
-            state
-                .spans
-                .as_ref()
-                .and_then(|spans| spans[1].link.as_ref())
-                .map(|link| &**link),
-            Some("moved.rs")
-        );
-
-        // A kept paragraph still follows the width it is laid out at.
-        let mut element = text(
-            spans(None),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            target,
-            None,
-        );
-        let narrow = element
-            .as_widget_mut()
-            .layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(200.0, f32::INFINITY)),
-            )
-            .size();
-        assert_eq!(
-            tree.state.downcast_ref::<State>().paragraph_builds.get(),
-            1,
-            "a narrower width rewraps the kept paragraph without shaping it again"
-        );
-        assert!(
-            narrow.height > wide.height && narrow.width <= 200.0,
-            "the kept paragraph wraps to the narrower width: {wide:?} then {narrow:?}"
-        );
-
-        let mut element = text(
-            spans(Some(iced::Color::from_rgb(1.0, 0.0, 0.0))),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            target,
-            None,
-        );
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(
-            tree.state.downcast_ref::<State>().paragraph_builds.get(),
-            2,
-            "a span that shapes differently is shaped again"
-        );
-    }
-
-    #[test]
-    fn selection_reuses_the_paragraph_used_for_drawing_and_hit_testing() {
-        let renderer = crate::app::tests::headless_renderer();
-        let mut element = text(
-            vec![Span::new("linked α prose ".repeat(100)).link(markdown::Uri::from("source.rs"))]
-                .into(),
-            design::TEXT_TRANSCRIPT.into(),
-            iced::Font::default(),
-            Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            Some("prose"),
-        );
-        let mut tree = Tree::new(&element);
-        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, f32::INFINITY));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let state = tree.state.downcast_ref::<State>();
-        let buffer = state.paragraph().buffer() as *const _ as usize;
-        assert_eq!(state.paragraph_builds.get(), 1);
-        assert!(
-            tree.children.is_empty(),
-            "no second rich-text paragraph tree"
-        );
-        for end in [1, 20, 100, 300] {
-            let state = tree.state.downcast_mut::<State>();
-            state.anchor = 0;
-            state.end = end;
-            element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let state = tree.state.downcast_ref::<State>();
-            assert_eq!(
-                state.paragraph_builds.get(),
-                1,
-                "selection does not construct another paragraph"
-            );
-            assert_eq!(
-                buffer,
-                state.paragraph().buffer() as *const _ as usize,
-                "selection changes paint bounds instead of reshaping spans"
-            );
-        }
-    }
-
-    #[test]
-    fn long_tokens_wrap_with_accessible_glyphs_and_matching_hit_geometry() {
-        let renderer = crate::app::tests::headless_renderer();
-        let source = "w".repeat(3000);
-        let spans: Arc<[Span<'static, markdown::Uri>]> =
-            vec![Span::new(source.clone()).link(markdown::Uri::from("https://example.com"))].into();
-        let mut selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            plain: source.clone().into(),
-            spans,
-            matches: vec![].into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-        };
-        let mut tree =
-            Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
-        let node = selectable.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(240.0, f32::INFINITY)),
-        );
-        let state = tree.state.downcast_ref::<State>();
-        let runs: Vec<_> = state.paragraph().buffer().layout_runs().collect();
-        assert!(
-            runs.len() > 20,
-            "a long token must wrap to many visible lines"
-        );
-        for run in &runs {
-            for glyph in run.glyphs {
-                assert!(
-                    glyph.x >= -0.01 && glyph.x + glyph.w <= 240.01,
-                    "a token glyph is outside the reading column"
-                );
-            }
-        }
-        let last = runs.last().unwrap();
-        let last_glyph = last.glyphs.last().unwrap();
-        let position = Point::new(last_glyph.x + last_glyph.w * 0.5, last.line_top + 2.0);
-        assert!(
-            state.hit(position) > source.len() - 32,
-            "the tail remains hit-testable"
-        );
-        for fraction in [0.25, 0.75] {
-            let point = Point::new(last_glyph.x + last_glyph.w * fraction, position.y);
-            assert_eq!(state.link(point).as_deref(), Some("https://example.com"));
-        }
-        assert_eq!(
-            state.link(Point::new(last_glyph.x + last_glyph.w + 2.0, position.y)),
-            None
-        );
-        assert!(
-            (node.size().height - state.paragraph().min_bounds().height).abs() < 0.1,
-            "draw and hit-test paragraphs must have the same wrapped height"
-        );
-        assert_eq!(state.plain.as_ref(), source);
-    }
-
-    #[test]
-    fn link_hit_uses_glyph_metadata_across_wrapping_and_bidi_boundaries() {
-        let spans: Arc<[Span<'static, markdown::Uri>]> = vec![
-            Span::new("linked ".repeat(12)).link(markdown::Uri::from("first")),
-            Span::new(" plain "),
-            Span::new("שלום".to_owned()).link(markdown::Uri::from("rtl")),
-        ]
-        .into();
-        let state = State {
-            plain: spans
-                .iter()
-                .map(|span| span.text.as_ref())
-                .collect::<String>()
-                .into(),
-            spans: Some(spans.clone()),
-            shape: Some(Shape {
-                bounds: Size::new(110.0, f32::INFINITY),
-                size: design::TEXT_TRANSCRIPT.into(),
-                font: iced::Font::default(),
-            }),
-            ..Default::default()
-        };
-        let mut checked = [false; 3];
-        let mut bottom = 0.0_f32;
-        for run in state.paragraph().buffer().layout_runs() {
-            bottom = bottom.max(run.line_top + run.line_height);
-            for glyph in run.glyphs {
-                checked[glyph.metadata] = true;
-                for fraction in [0.25, 0.75] {
-                    let point = Point::new(
-                        glyph.x + glyph.w * fraction,
-                        run.line_top + run.line_height * 0.5,
-                    );
-                    assert_eq!(state.link(point), spans[glyph.metadata].link);
-                }
-            }
-            assert_eq!(state.link(Point::new(-2.0, run.line_top + 2.0)), None);
-            assert_eq!(state.link(Point::new(112.0, run.line_top + 2.0)), None);
-        }
-        assert_eq!(checked, [true; 3]);
-        assert_eq!(state.link(Point::new(10.0, bottom + 2.0)), None);
-    }
-
-    #[test]
-    fn a_streamed_shrink_invalidates_selection_before_keyboard_copy() {
-        let mut state = State {
-            anchor: 3,
-            end: 40,
-            dragging: true,
-            ..Default::default()
-        };
-        state.validate_selection("new");
-        assert_eq!((state.anchor, state.end, state.dragging), (0, 0, false));
-    }
-
-    #[test]
-    fn selection_preserves_links_fonts_and_unicode_across_span_boundaries() {
-        let spans: Arc<[Span<'static, markdown::Uri>]> = vec![
-            Span::new("before α").font(iced::Font::MONOSPACE),
-            Span::new("β linked").link(markdown::Uri::from("src/app.rs:42")),
-        ]
-        .into();
-        let selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-            plain: "before αβ linked".into(),
-            spans,
-            matches: vec![].into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-        };
-        let state = State {
-            anchor: "before ".len(),
-            end: "before αβ".len(),
-            ..State::default()
-        };
-        let selected = selectable.selected_spans(&state);
-        assert_eq!(
-            selected
-                .iter()
-                .map(|span| span.text.as_ref())
-                .collect::<String>(),
-            selectable.plain.as_ref()
-        );
-        assert_eq!(
-            selected
-                .iter()
-                .filter(|span| span.highlight.is_some())
-                .map(|span| span.text.as_ref())
-                .collect::<String>(),
-            "αβ"
-        );
-        assert!(
-            selected
-                .iter()
-                .any(|span| span.link.as_deref() == Some("src/app.rs:42"))
-        );
-        assert_eq!(selected[0].font, Some(iced::Font::MONOSPACE));
-    }
-
-    #[test]
-    fn unicode_find_highlights_original_text_across_syntax_spans() {
-        let selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-            plain: "Straße CAFÉ".into(),
-            spans: vec![Span::new("Stra"), Span::new("ße"), Span::new(" CAFÉ")].into(),
-            matches: super::super::find::ranges("Straße CAFÉ", "STRASSE").into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-        };
-        assert_eq!(
-            selectable
-                .selected_spans(&State::default())
-                .iter()
-                .filter(|span| span.highlight.is_some())
-                .map(|span| span.text.as_ref())
-                .collect::<String>(),
-            "Straße"
-        );
-    }
-
-    #[test]
-    fn find_marks_only_the_matching_text() {
-        let selectable = Selectable {
-            inlines: None,
-            find_enabled: true,
-            logical: None,
-            flow: None,
-            _flow_ready: None,
-            plain: "one needle two".into(),
-            spans: vec![Span::new("one needle two")].into(),
-            matches: vec![4..10].into(),
-            size: design::TEXT_TRANSCRIPT.into(),
-            font: iced::Font::default(),
-            target: Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-        };
-        let spans = selectable.selected_spans(&State::default());
-        assert_eq!(
-            spans
-                .iter()
-                .filter(|span| span.highlight.is_some())
-                .map(|span| span.text.as_ref())
-                .collect::<String>(),
-            "needle"
-        );
-    }
-
-    fn shaped(spans: Arc<[Span<'static, markdown::Uri>]>, width: f32) -> State {
-        State {
-            plain: spans
-                .iter()
-                .map(|span| span.text.as_ref())
-                .collect::<String>()
-                .into(),
-            spans: Some(spans),
-            shape: Some(Shape {
-                bounds: Size::new(width, f32::INFINITY),
-                size: design::TEXT_TRANSCRIPT.into(),
-                font: iced::Font::default(),
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn inline_code_is_smaller_but_keeps_the_prose_line_pitch_and_baseline() {
-        let spans = inline_code_answer_spans(&cosmic::Theme::dark());
-        let size = design::TEXT_TRANSCRIPT;
-        let pitch = iced::widget::text::LineHeight::default()
-            .to_absolute(size.into())
-            .0;
-        let code = |index: usize| spans[index].highlight.is_some();
-        // From one long line to a pane narrow enough that code fills lines.
-        for width in [700.0, 260.0, 150.0] {
-            let state = shaped(spans.clone(), width);
-            let paragraph = state.paragraph();
-            let mut shared_baseline = None;
-            let (mut mixed, mut code_only, mut lines) = (0, 0, 0);
-            for (line, run) in paragraph.buffer().layout_runs().enumerate() {
-                lines += 1;
-                assert_eq!(run.line_height, pitch, "line {line} at {width}");
-                assert!(
-                    (run.line_top - line as f32 * pitch).abs() < 0.01,
-                    "line {line} at {width} starts off the prose pitch"
-                );
-                for glyph in run.glyphs {
-                    let expected = if code(glyph.metadata) {
-                        size * design::INLINE_CODE_RELATIVE_SIZE
-                    } else {
-                        size
-                    };
-                    assert_eq!(glyph.font_size, expected);
-                }
-                let coded = run
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| code(glyph.metadata))
-                    .count();
-                if coded == run.glyphs.len() {
-                    code_only += 1;
-                } else if coded > 0 {
-                    mixed += 1;
-                }
-                // Prose lines, lines with code among the prose and lines of
-                // nothing but the smaller code share one baseline.
-                let baseline = run.line_y - run.line_top;
-                let shared = *shared_baseline.get_or_insert(baseline);
-                assert!(
-                    (baseline - shared).abs() < 0.01,
-                    "line {line} at {width}: baseline {baseline} against {shared}"
-                );
-            }
-            // Each code span lays out room at both ends, inside its glyph
-            // boxes, so the chip keeps clear of the letters beside it.
-            let room = design::inline_code_inline_padding(size);
-            for (index, span) in spans.iter().enumerate().filter(|(index, _)| code(*index)) {
-                let glyphs = paragraph
-                    .buffer()
-                    .layout_runs()
-                    .flat_map(|run| run.glyphs.iter())
-                    .filter(|glyph| glyph.metadata == index)
-                    .collect::<Vec<_>>();
-                let first = glyphs.first().expect("shaped code");
-                assert!((first.x_offset * first.font_size - room).abs() < 0.01);
-                // Monospace letters share one advance; the edges add the room.
-                // A space the span wraps at is not laid out, so count glyphs.
-                let advance = glyphs[1].w;
-                let span_width = glyphs.iter().map(|glyph| glyph.w).sum::<f32>();
-                let letters = glyphs.len() as f32;
-                assert!(
-                    (span_width - (letters * advance + 2.0 * room)).abs() < 0.01,
-                    "{:?} at {width}",
-                    span.text
-                );
-            }
-            assert!(mixed > 0, "{width} has lines with code beside prose");
-            if width < 200.0 {
-                assert!(code_only > 0, "{width} has lines of nothing but code");
-            }
-            assert!((paragraph.min_height() - lines as f32 * pitch).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn inline_code_chip_reaches_the_frame_inside_its_line_on_both_themes() {
-        use iced::advanced::renderer::{Headless, Renderer};
-        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
-            let spans = inline_code_answer_spans(&theme);
-            let base = design::base(&theme);
-            let chip = design::code_chip(&theme);
-            let distinct = |a: [u8; 4], b: [u8; 4]| {
-                a.iter()
-                    .zip(b)
-                    .take(3)
-                    .map(|(a, b)| a.abs_diff(b))
-                    .max()
-                    .unwrap()
-            };
-            assert!(
-                distinct(chip.into_rgba8(), base.into_rgba8()) >= 16,
-                "the chip must be visible on the surface, dark={}",
-                theme.theme_type.is_dark()
-            );
-            let mut renderer = crate::app::tests::headless_renderer();
-            let mut selectable = Selectable {
-                inlines: None,
-                find_enabled: false,
-                plain: spans
-                    .iter()
-                    .map(|span| span.text.as_ref())
-                    .collect::<String>()
-                    .into(),
-                spans: spans.clone(),
-                matches: vec![].into(),
-                size: design::TEXT_TRANSCRIPT.into(),
-                font: iced::Font::default(),
-                target: Target {
-                    card: CardId::new(),
-                    generation: 0,
-                },
-                logical: None,
-                flow: None,
-                _flow_ready: None,
-            };
-            let mut tree =
-                Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
-            let (width, height) = (700_u32, 80_u32);
-            let node = selectable.layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width as f32, height as f32)),
-            );
-            // The second code span starts inside the first line, so the
-            // chip's side is in the frame rather than left of it.
-            let state = tree.state.downcast_ref::<State>();
-            let (left, top, line_height) = state
-                .paragraph()
-                .buffer()
-                .layout_runs()
-                .find_map(|run| {
-                    run.glyphs
-                        .iter()
-                        .find(|glyph| {
-                            glyph.metadata > 0 && spans[glyph.metadata].highlight.is_some()
-                        })
-                        .map(|glyph| (glyph.x, run.line_top, run.line_height))
-                })
-                .expect("a second code span");
-            let viewport = Rectangle::with_size(Size::new(width as f32, height as f32));
-            renderer.reset(viewport);
-            selectable.draw(
-                &tree,
-                &mut renderer,
-                &theme,
-                &renderer::Style::default(),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &viewport,
-            );
-            let pixels = renderer.screenshot(Size::new(width, height), 1.0, base);
-            let at = |x: f32, y: f32| -> [u8; 4] {
-                let index = (y as usize * width as usize + x as usize) * 4;
-                pixels[index..index + 4].try_into().unwrap()
-            };
-            // In the room before the first letter, halfway down: the chip.
-            let x = left + design::inline_code_inline_padding(design::TEXT_TRANSCRIPT) / 2.0;
-            assert!(
-                distinct(at(x, top + line_height * 0.6), chip.into_rgba8()) <= 2,
-                "the chip is painted beside its code"
-            );
-            // The space before the code stays the surface.
-            assert!(
-                distinct(at(left - 1.0, top + line_height * 0.6), base.into_rgba8()) <= 2,
-                "the chip stays within its code's room"
-            );
-            // The top of the line box stays the surface, so the chip on
-            // the line above never meets this one.
-            assert!(
-                distinct(at(x, top + 1.0), base.into_rgba8()) <= 2,
-                "the chip is inset from the top of its line"
-            );
-        }
-    }
-}
-
+mod flow_tests;
 #[cfg(test)]
-mod flow_tests {
-    use super::*;
-    #[test]
-    fn huge_flow_layout_defers_shaping_and_requests_only_when_native_visible() {
-        let renderer = crate::app::tests::headless_renderer();
-        let spans: Arc<[Span<'static, markdown::Uri>]> =
-            vec![Span::new("word ".repeat(210_000))].into();
-        let cache = flow_layout::Cache::default();
-        let flow = cache.entry(99, spans.clone());
-        let target = Target {
-            card: CardId::new(),
-            generation: 0,
-        };
-        let mut element = flow_text(
-            spans,
-            iced::Pixels(16.0),
-            iced::Font::DEFAULT,
-            target,
-            None,
-            Logical::new(99, 0),
-            flow,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY)),
-        );
-        assert_eq!(tree.state.downcast_ref::<State>().paragraph_builds.get(), 0);
-        assert!(tree.children.is_empty());
-        let mut messages = Vec::new();
-        let event = Event::Window(iced::window::Event::RedrawRequested(
-            iced::time::Instant::now(),
-        ));
-        let hidden = Rectangle::new(Point::new(1000.0, 0.0), Size::new(100.0, 400.0));
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &hidden,
-        );
-        assert!(messages.is_empty());
-        let visible = Rectangle::with_size(Size::new(720.0, 400.0));
-        for _ in 0..2 {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &visible,
-            );
-        }
-        assert_eq!(
-            messages.len(),
-            1,
-            "one pending request per source/font/width generation"
-        );
-        assert!(
-            matches!(messages[0], Message::ChatUi(Action::FlowRequest(found, _)) if found == target)
-        );
-        assert_eq!(tree.state.downcast_ref::<State>().paragraph_builds.get(), 0);
-    }
-
-    #[test]
-    fn measured_shrink_keeps_mounted_flow_until_parent_refresh_and_offscreen_evicts() {
-        use std::cell::{Cell, RefCell};
-        use std::rc::Rc;
-        use virtualized::{Row, Viewport, column};
-
-        let renderer = crate::app::tests::headless_renderer();
-        let target = Target {
-            card: CardId::new(),
-            generation: 1,
-        };
-        let cache = flow_layout::Cache::default();
-        let owner = Rc::new(RefCell::new(std::rc::Weak::new()));
-        let spans: Arc<[iced::widget::text::Span<'static, markdown::Uri>]> =
-            vec![iced::widget::text::Span::new(
-                "geometry source ".repeat(256),
-            )]
-            .into();
-        let window = Rc::new(Cell::new(Some(Viewport {
-            top: 9_600.0,
-            height: 400.0,
-            bottom: false,
-        })));
-        let reader = |height: f32| {
-            let cache = cache.clone();
-            let owner = owner.clone();
-            let spans = spans.clone();
-            column(
-                vec![Row::new(
-                    7,
-                    u64::from(height.to_bits()),
-                    10_000.0,
-                    None,
-                    move || {
-                        let flow = cache.entry(7, spans.clone());
-                        *owner.borrow_mut() = Rc::downgrade(&flow);
-                        widget::container(flow_source(
-                            iced::Pixels(14.0),
-                            iced::Font::default(),
-                            target,
-                            None,
-                            Logical::new(7, 0),
-                            flow,
-                        ))
-                        .height(height)
-                        .into()
-                    },
-                )],
-                window.clone(),
-            )
-        };
-        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
-        let mut element = reader(10_000.0);
-        let mut tree = Tree::new(&element);
-        let initial = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(initial.size().height, 10_000.0);
-        let original = owner.borrow().clone();
-        assert!(
-            original.upgrade().is_some(),
-            "the actual mounted Flow owns its geometry"
-        );
-
-        // Model an asynchronous measurement replacing a larger estimate while
-        // the parent still observes its old end window. The real native tree
-        // and weak Flow cache must keep the same owner through this layout.
-        element = reader(1_000.0);
-        tree.diff(element.as_widget_mut());
-        let shrunk = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(shrunk.size().height, 1_000.0);
-        assert!(
-            original.upgrade().is_some(),
-            "own measurement must not evict ready Flow before its parent refreshes"
-        );
-        assert_eq!(tree.children.len(), 1);
-
-        window.set(Some(Viewport {
-            top: 600.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(
-            original.upgrade().is_some(),
-            "the refreshed intersecting viewport reuses its existing owner"
-        );
-
-        // A later authoritative viewport really is past this whole column.
-        // It must release both the native tree and the row's element, rather
-        // than clamp every local viewport into its own content and pin it.
-        window.set(Some(Viewport {
-            top: 10_000.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(tree.children.is_empty());
-        assert!(
-            original.upgrade().is_none(),
-            "genuinely offscreen Flow must retire"
-        );
-
-        window.set(Some(Viewport {
-            top: 0.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(
-            owner.borrow().upgrade().is_some(),
-            "normal reentry rebuilds the evicted owner"
-        );
-        assert!(original.upgrade().is_none());
-    }
-}
+mod tests;

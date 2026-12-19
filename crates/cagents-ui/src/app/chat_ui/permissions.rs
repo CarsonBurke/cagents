@@ -133,70 +133,101 @@ impl Runtime {
         }
         controls
     }
-    /// The conversation's permissions popover. `permission_reviewer` says
-    /// whether the Permission reviewer answers its approvals, as the
-    /// transcript's prompts say.
+    /// The conversation's permissions popover. `prompt_answering` says
+    /// which automation answers its approvals, as the transcript's prompts
+    /// say.
     pub(super) fn permissions_view<'a>(
         &'a self,
         enabled: bool,
         width: f32,
-        permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+        prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
+        let blocked_count = snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+            .count()
+            + snapshot.permission_denials.len();
         let mut content = vec![
-            widget::row::with_children(vec![
-                design::body("Permissions").width(Length::Fill).into(),
-                crate::ui_controls::icon_button(Icon::Close, "Close permissions")
-                    .compact()
-                    .id(card_control_id(target.card, "chat-permission-close"))
-                    .on_press(
-                        self.picker_close(
-                            super::PERMISSION_PICKER_CONTROL,
-                            Action::PermissionPicker(target, false),
+            widget::container(
+                widget::row::with_children(vec![
+                    design::heading("Permissions").width(Length::Fill).into(),
+                    crate::ui_controls::icon_button(Icon::Close, "Close permissions")
+                        .compact()
+                        .id(card_control_id(target.card, "chat-permission-close"))
+                        .on_press(
+                            self.picker_close(
+                                super::PERMISSION_PICKER_CONTROL,
+                                Action::PermissionPicker(target, false),
+                            )
+                            .dismiss(),
                         )
-                        .dismiss(),
-                    )
-                    .tone(crate::design::Tone::Themed(crate::design::muted_icon_color))
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
+                        .tone(crate::design::Tone::Themed(crate::design::muted_icon_color))
+                        .into(),
+                ])
+                .align_y(Alignment::Center),
+            )
+            .padding(iced::Padding {
+                top: space::XXS,
+                right: space::XXS,
+                bottom: 0.0,
+                left: design::POPOVER_ROW_INSET_X,
+            })
             .into(),
         ];
         if let Some(error) = self.reported_errors().next() {
             content.push(
-                design::caption(error)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text))
-                    .into(),
+                widget::container(
+                    design::caption(error)
+                        .class(cosmic::theme::Text::Custom(design::destructive_text)),
+                )
+                .padding([0.0, design::POPOVER_ROW_INSET_X])
+                .into(),
             );
         }
         if self.commands.awaiting_permissions() {
-            content.push(design::caption("Waiting for provider confirmation…").into());
+            content.push(
+                widget::container(design::caption("Waiting for provider confirmation…"))
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .into(),
+            );
         }
         if self.session.launch.provider == Provider::Claude && !self.is_draft() {
-            // Each page tab stays pressable, and so a stop in the page's
-            // keyboard order (see `permission_controls`).
-            content.push(crate::ui_controls::nested_view_tabs(
+            // Name the first page for what it actually holds (`Mode`, plus a
+            // count pill when approvals or blocks need attention) so opening
+            // permissions never shows a `Blocked` tab over `Permission mode`.
+            let mode_count = (blocked_count > 0).then(|| Cow::Owned(blocked_count.to_string()));
+            content.push(crate::ui_controls::segmented_full_width(
                 [
-                    (Page::Blocked, "Blocked", "Actions the provider blocked"),
-                    (Page::Rules, "Rules", "Tool rules for this conversation"),
+                    (
+                        Page::Blocked,
+                        "Mode",
+                        "Permission mode and blocked actions",
+                        mode_count,
+                    ),
+                    (
+                        Page::Rules,
+                        "Rules",
+                        "Tool rules for this conversation",
+                        None,
+                    ),
                     (
                         Page::Environment,
                         "Auto context",
                         "Context for Auto's safety review",
+                        None,
                     ),
                 ]
                 .into_iter()
-                .map(|(page, label, description)| {
+                .map(|(page, label, description, count)| {
                     let selected = self.permissions_form.page == page;
-                    crate::ui_controls::ViewTab {
-                        label: label.into(),
-                        description: description.into(),
-                        count: None,
-                        selected,
-                        id: Some(page_control_id(target.card, page)),
-                        on_press: Some(action(Action::PermissionPage(target, page))),
-                    }
+                    crate::ui_controls::Segment::new(label, selected)
+                        .count_maybe(count)
+                        .tooltip(description)
+                        .id(page_control_id(target.card, page))
+                        .on_press(action(Action::PermissionPage(target, page)))
                 })
                 .collect(),
                 width < COMPACT_TABS,
@@ -219,9 +250,9 @@ impl Runtime {
                 None,
                 enabled,
                 view::RequestSurface::Permissions,
-                permission_reviewer
+                prompt_answering
                     .as_ref()
-                    .map(|review| (review.prompt(&request.id), review.error.clone())),
+                    .map(|review| review.note(&request.id)),
             ));
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
@@ -307,42 +338,43 @@ impl Runtime {
             content.push(design::caption("Review retry adds the exact action to your draft. Send it to authorize a retry. Deny rules and hard safety blocks still apply.").into());
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
-            content.push(design::caption("Permission mode").into());
-            for mode in &snapshot.capabilities.permission_modes {
-                content.push(
-                    widget::button::custom(
-                        widget::column::with_children(vec![
-                            design::body(chat::permission_mode::label(
-                                self.session.launch.provider,
-                                mode,
-                            ))
-                            .into(),
-                            design::caption(chat::permission_mode::description(
-                                self.session.launch.provider,
-                                mode,
-                            ))
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .into(),
-                        ])
-                        .spacing(step::GAP_XS),
-                    )
-                    .id(card_control_id(
-                        target.card,
-                        &format!("chat-permission-mode-{mode}"),
-                    ))
-                    .width(Length::Fill)
-                    .class(crate::ui_controls::control_style(
-                        self.chosen_permission_mode() == Some(mode.as_str()),
-                        None,
-                    ))
-                    .on_press_maybe(
-                        (enabled
-                            && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
-                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                    )
+            content.push(
+                widget::container(design::popover_section_label("Permission mode"))
+                    .padding(iced::Padding {
+                        top: space::XXS,
+                        right: design::POPOVER_ROW_INSET_X,
+                        bottom: 0.0,
+                        left: design::POPOVER_ROW_INSET_X,
+                    })
                     .into(),
-                );
-            }
+            );
+            let chosen = self.chosen_permission_mode();
+            let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
+                let current = chosen == Some(mode.as_str());
+                crate::ui_controls::option_row(chat::permission_mode::label(
+                    self.session.launch.provider,
+                    mode,
+                ))
+                .description(chat::permission_mode::description(
+                    self.session.launch.provider,
+                    mode,
+                ))
+                .id(card_control_id(
+                    target.card,
+                    &format!("chat-permission-mode-{mode}"),
+                ))
+                .selected(current)
+                .on_press_maybe(
+                    (enabled
+                        && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
+                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                )
+                .into()
+            });
+            content.push(crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(modes.collect::<Vec<_>>())
+                    .spacing(design::POPOVER_ROW_GAP),
+            ));
         }
         permissions_surface(content, width, target.card)
     }
@@ -370,21 +402,12 @@ impl Runtime {
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
+        // Read again whenever the picker opens and whenever the window is
+        // returned to while it is open, as after editing a settings file.
         let mut content = vec![
-            widget::row::with_children(vec![
-                design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, "Refresh settings")
-                    .on_press_maybe(
-                        enabled.then(|| action(Action::Command(target, Command::RefreshPermissions))),
-                    )
-                    .disabled_reason(UNAVAILABLE)
-                    .into(),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .into(),
+            design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
+                .width(Length::Fill)
+                .into(),
         ];
         let Some(settings) = &self.snapshot.permissions else {
             content.push(design::caption("Permission settings have not loaded.").into());
@@ -392,28 +415,19 @@ impl Runtime {
         };
         if form.page == Page::Rules {
             content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
-            content.push(
-                widget::row::with_children(
-                    [
-                        chat::PermissionBehavior::Allow,
-                        chat::PermissionBehavior::Ask,
-                        chat::PermissionBehavior::Deny,
-                    ]
-                    .into_iter()
-                    .map(|behavior| {
-                        widget::button::custom(design::caption(behavior.as_str()))
-                            .class(crate::ui_controls::control_style(
-                                form.behavior == behavior,
-                                None,
-                            ))
-                            .on_press(action(Action::PermissionBehavior(target, behavior)))
-                            .into()
-                    })
-                    .collect::<Vec<_>>(),
-                )
-                .spacing(step::GAP_XS)
-                .into(),
-            );
+            content.push(crate::ui_controls::segmented_compact(
+                [
+                    chat::PermissionBehavior::Allow,
+                    chat::PermissionBehavior::Ask,
+                    chat::PermissionBehavior::Deny,
+                ]
+                .into_iter()
+                .map(|behavior| {
+                    crate::ui_controls::Segment::new(behavior.as_str(), form.behavior == behavior)
+                        .on_press(action(Action::PermissionBehavior(target, behavior)))
+                })
+                .collect(),
+            ));
             content.push(
                 crate::ui_controls::field::text(
                     "e.g. Bash(npm test) or WebFetch(domain:example.com)",
@@ -554,19 +568,63 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// Whether this conversation's permission settings are read from its
+    /// provider: a running Claude conversation's are.
+    pub(super) fn reads_permission_settings(&self) -> bool {
+        self.session.launch.provider == Provider::Claude && !self.is_draft()
+    }
+}
+
+impl Cagents {
+    /// Reads again the permission settings each open picker shows, as when
+    /// the window is returned to: they may have been changed in a settings
+    /// file meanwhile, which Claude reports only when asked.
+    pub(in crate::app) fn reread_open_permission_settings(&mut self) -> Task<Message> {
+        let targets: Vec<Target> = self
+            .cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(runtime.target),
+                _ => None,
+            })
+            .collect();
+        Task::batch(
+            targets
+                .into_iter()
+                .map(|target| self.reread_permission_settings(target)),
+        )
+    }
+
+    /// Reads again the permission settings `target`'s picker shows, if it is
+    /// open where it can be seen, as when its chat is shown again.
+    pub(in crate::app) fn reread_permission_settings(&mut self, target: Target) -> Task<Message> {
+        let shown = self.chat_runtime(target).is_some_and(|runtime| {
+            runtime.permission_picker && runtime.is_visible() && runtime.reads_permission_settings()
+        });
+        if shown {
+            self.chat_send(target, Command::RefreshPermissions, false)
+        } else {
+            Task::none()
+        }
+    }
+}
+
 fn permissions_surface(
     content: Vec<Element<'_, Message>>,
     width: f32,
     card: CardId,
 ) -> Element<'_, Message> {
     widget::container(crate::ui_controls::popover_scroll(
-        widget::column::with_children(content).spacing(step::GAP_M),
+        widget::column::with_children(content).spacing(design::POPOVER_SECTION_GAP),
         card_control_id(card, "chat-permissions-scroll"),
         440.0,
-        space::XS + step::GAP_S,
+        space::XXS,
     ))
     .id(card_control_id(card, "chat-permissions-surface"))
-    .width(crate::ui_controls::scrolling_width(width.clamp(1.0, 520.0)))
+    .width(crate::ui_controls::scrolling_width(
+        width.clamp(1.0, design::PERMISSIONS_POPOVER_WIDTH),
+    ))
     .into()
 }
 

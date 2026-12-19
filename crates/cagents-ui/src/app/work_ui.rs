@@ -18,7 +18,7 @@ impl Cagents {
         });
         // The checkouts come from the window's own project model, and the
         // candidates from reads of their own.
-        if !self.refresh_ui.focused || !visible || self.work_ui.shows_other() {
+        if !self.refresh_ui.watching() || !visible || self.work_ui.shows_other() {
             return Subscription::none();
         }
         let watch = Subscription::run_with(self.work_ui.pane(), watch_board).map(Message::WorkUi);
@@ -46,6 +46,9 @@ impl Cagents {
         if reopened || !self.work_ui.shows_worktrees() {
             self.worktrees_ui.fold_filter();
         }
+        if reopened || !self.work_ui.shows_agents() {
+            self.agents_ui.fold_filter();
+        }
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
@@ -59,16 +62,21 @@ impl Cagents {
         self.fold_worktrees_filter(false);
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
-        let candidates = if shown != self.work_ui.layout() && self.work_ui.shows_other() {
+        let layout_changed = shown != self.work_ui.layout();
+        let follow_up = if layout_changed && self.work_ui.shows_agents() {
+            self.agents_shown()
+        } else if layout_changed
+            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+        {
             self.candidates_shown()
         } else {
             Task::none()
         };
         let Some(effect) = effect else {
-            return candidates;
+            return follow_up;
         };
         let effect = self.work_effect(effect);
-        Task::batch([candidates, effect])
+        Task::batch([follow_up, effect])
     }
 
     fn work_effect(&mut self, effect: Effect) -> Task<Message> {
@@ -79,18 +87,12 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            Effect::Refresh(operation) => control(
-                transport::Purpose::Read,
-                work_client::refresh_work_board,
-                move |result| Action::Refreshed(operation, result),
-            ),
             Effect::Pin {
                 ticket,
                 project,
                 item,
                 column,
-            } => control(
-                transport::Purpose::Mutation,
+            } => mutation(
                 move |client| {
                     let revision = work_client::pin_work_card(client, project, item, column)?;
                     Ok(BoardVersion {
@@ -164,9 +166,8 @@ impl Cagents {
     }
 }
 
-/// Runs one blocking daemon request off the UI thread.
-fn control<T: Send + 'static>(
-    purpose: transport::Purpose,
+/// Runs one blocking daemon mutation off the UI thread.
+fn mutation<T: Send + 'static>(
     request: impl FnOnce(&mut crate::control::ControlClient) -> Result<T, crate::control::ControlError>
     + Send
     + 'static,
@@ -176,14 +177,11 @@ fn control<T: Send + 'static>(
     let scoped = context.is_scoped();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let mut client = context.connect(true, purpose)?;
+            let mut client = context.connect(true, transport::Purpose::Mutation)?;
             request(&mut client).map_err(|error| {
                 super::request_failure::message(
                     error,
-                    match purpose {
-                        transport::Purpose::Read => super::request_failure::Activity::ViewWork,
-                        transport::Purpose::Mutation => super::request_failure::Activity::PinWork,
-                    },
+                    super::request_failure::Activity::PinWork,
                     scoped,
                 )
             })
@@ -350,5 +348,57 @@ mod tests {
             Some(VisibilityClass::Visible)
         );
         assert_eq!(subscriptions(&app), 0);
+    }
+
+    #[test]
+    fn work_polling_tracks_occlusion_when_reported_and_falls_back_to_focus_otherwise() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        let work = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Work".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Work,
+        };
+        Arc::make_mut(&mut app.durable).cards.push(work);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1200.0);
+        app.workspace.native_scroll(0.0, 1200.0);
+
+        // No occlusion signal yet: falls back to focus.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
+        assert_eq!(subscriptions(&app), 2);
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+        assert_eq!(subscriptions(&app), 0);
+
+        // Platform reports unoccluded: stays watching even while unfocused.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+            main, false,
+        ))));
+        assert!(!app.refresh_ui.focused);
+        assert_eq!(
+            subscriptions(&app),
+            2,
+            "visible unfocused window keeps watching Work"
+        );
+
+        // Occluding stops watching even if focus is still true.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(main, true))));
+        assert_eq!(subscriptions(&app), 0, "occluded window detaches Work");
+
+        // Unoccluding resumes watching without requiring focus.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+            main, false,
+        ))));
+        assert_eq!(
+            subscriptions(&app),
+            2,
+            "uncovered window resumes watching Work"
+        );
     }
 }

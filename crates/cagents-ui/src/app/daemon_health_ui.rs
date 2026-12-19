@@ -141,7 +141,7 @@ impl Cagents {
                 }
                 if self.daemon_health_ui.confirmation {
                     // An Enter held on Restart does not cancel what failed.
-                    self.held_key.forget();
+                    self.input_focus.held_key.forget();
                     self.daemon_health_ui.focus = 0;
                     self.focus_daemon_health_if_exposed()
                 } else {
@@ -172,16 +172,16 @@ impl Cagents {
     }
 
     fn daemon_health_is_covered(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.browser_import.open() {
             return true;
         }
         self.automation_approval_open()
-            || self.transient_work_close.is_some()
+            || self.dialogs.transient_work_close.is_some()
             || self.automation_ui.draft_dialog_open()
             || self.device_ui.open
             || self.chat_ui.image_dialog.is_some()
-            || self.terminal_paste.is_some()
+            || self.terminal_ui.paste.is_some()
             || self.session_recovery.open()
     }
 
@@ -235,7 +235,7 @@ impl Cagents {
         // Close that visible cover even when its field captured Escape.
         if self.device_ui.open
             && !self.automation_approval_open()
-            && self.transient_work_close.is_none()
+            && self.dialogs.transient_work_close.is_none()
             && !self.automation_ui.draft_dialog_open()
         {
             return is_escape_press(event).then(|| self.update_device(device_ui::Action::Close));
@@ -274,7 +274,7 @@ impl Cagents {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
-            && self.held_key.admits(
+            && self.input_focus.held_key.admits(
                 event,
                 held_key::Surface::DaemonHealth(self.daemon_health_ui.generation),
             )

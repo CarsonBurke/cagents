@@ -230,24 +230,14 @@ impl Cagents {
         self.sync_worktree_operation_rows();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
-                match origin {
-                    Some(origin) => service.create_worktree_journaled_for_pr(
-                        store.as_ref(),
-                        &request,
-                        &origin.consent,
-                        generation,
-                        &token,
-                        &sender,
-                    ),
-                    None => service.create_worktree_journaled(
-                        store.as_ref(),
-                        &request,
-                        generation,
-                        &token,
-                        &sender,
-                    ),
-                }
+                pull_request_review::checkout::create_with_progress(
+                    store.as_ref(),
+                    &request,
+                    origin.as_ref().map(|origin| &origin.consent),
+                    generation,
+                    &token,
+                    &sender,
+                )
             })
             .await
             .map_err(|error| {
@@ -256,7 +246,7 @@ impl Cagents {
             Message::WorktreeOperationFinished {
                 operation: id,
                 generation,
-                result,
+                result: result.map(Box::new),
             }
         })
     }
@@ -347,6 +337,10 @@ impl Cagents {
             .request
             .as_ref()
             .map(|request| request.repository.clone());
+        let setup_intent = operation
+            .request
+            .as_ref()
+            .and_then(|request| request.setup_intent.clone());
         let outcome = match result {
             Ok(report) => {
                 operation.created_worktree = match &report.outcome {
@@ -370,15 +364,20 @@ impl Cagents {
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
+            let setup = setup_intent
+                .as_ref()
+                .map(|intent| self.prepare_worktree_setup_task(worktree.path.clone(), intent))
+                .unwrap_or_else(Task::none);
             if let Some(origin) = origin {
                 return Task::batch([
                     close,
                     cosmic::task::message(Message::PrWorktreeCreated {
-                        origin,
+                        origin: Box::new(origin),
                         repository,
                         worktree,
                         warnings,
                     }),
+                    setup,
                 ]);
             }
             return Task::batch([
@@ -389,6 +388,7 @@ impl Cagents {
                     worktree,
                     warnings,
                 }),
+                setup,
             ]);
         }
         close

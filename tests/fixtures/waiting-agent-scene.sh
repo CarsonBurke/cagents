@@ -163,10 +163,10 @@ cp "$frames/launch.jsonl" "$config/fixture-frames.jsonl"
 : >"$config/fixture-reply.md"
 # The agent starts in the fixture's project, which a fresh fixture has not
 # opened yet; opening it again changes nothing.
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Check the retry limits.' >/dev/null ||
+    --repository "$fixture/home/project" --prompt 'Check the retry limits.' >/dev/null ||
     log "spawn failed"
 # Wait for the launch reply before sending the first scripted follow-up.
 composer=

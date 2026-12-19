@@ -1,0 +1,1361 @@
+use super::*;
+
+impl RepositoryRuntime {
+    /// The state of one comparison, or `None` when it has never been asked for.
+    pub(super) fn diff_state(&self, basis: &DiffBasis) -> Option<&DiffState> {
+        self.diffs
+            .iter()
+            .find(|(candidate, _)| candidate == basis)
+            .map(|(_, state)| state)
+    }
+
+    pub(super) fn set_diff_state(&mut self, basis: DiffBasis, mut state: DiffState) {
+        if let DiffState::Ready(_, layout) = &mut state {
+            layout.set_row_height(self.diff_typography().line_height);
+        }
+        self.diff_layout_revision = self.diff_layout_revision.wrapping_add(1);
+        let restores_current = basis == self.diff_basis && matches!(&state, DiffState::Ready(_, _));
+        // The rows on screen before a rebuild, which a rebuild must not move:
+        // display rows and pixel offsets both change meaning with the model.
+        // They may be a stale comparison kept on screen while this one loaded.
+        let mut rebuilt = None;
+        if restores_current
+            && let Some(DiffState::Ready(
+                RenderedDiff::Text {
+                    model: previous, ..
+                },
+                previous_layout,
+            )) = self.displayed_diff_state()
+            && let DiffState::Ready(RenderedDiff::Text { model, .. }, layout) = &mut state
+        {
+            // What the reader unfolded survives whatever the viewport awaits.
+            layout.carry_reveals(model, (previous, previous_layout));
+            // A pending anchor is logical and is applied below as it stands.
+            if self.pending_diff_anchor.is_none() {
+                let mut anchor = self.current_diff_viewport();
+                if let Some(diff_layout::Anchor::Row { row, fraction }) = anchor.row {
+                    anchor.row = Some(diff_layout::Anchor::Row {
+                        row: corresponding_row(
+                            (previous, self.diff_mode),
+                            row,
+                            (model, self.diff_mode),
+                        ),
+                        fraction,
+                    });
+                }
+                rebuilt = Some(anchor);
+            }
+        }
+        if let DiffState::Ready(RenderedDiff::Text { model, .. }, layout) = &mut state {
+            layout.set_folding(model, self.diff_hide_unchanged);
+        }
+        if restores_current {
+            self.stale_diff = None;
+        }
+        match self
+            .diffs
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == basis)
+        {
+            Some(entry) => entry.1 = state,
+            None => {
+                self.diffs.push((basis, state));
+                self.prune_committed_diffs();
+            }
+        }
+        if let Some(mut anchor) = rebuilt {
+            anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
+            self.apply_diff_viewport(anchor);
+        } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
+            anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
+            self.apply_diff_viewport(anchor);
+            // Leading threads may not be measured yet; retain their logical
+            // anchor until the first annotation projection or actual scroll.
+            // A first visit resolves itself, and is only held while it sits
+            // at the top, above which file-level threads may still appear.
+            if !anchor.first_change {
+                self.pending_diff_anchor = Some(anchor);
+            }
+        }
+        if restores_current && self.source_surface == SourceSurface::Diff {
+            self.settle_pending_diff_source();
+        }
+    }
+
+    /// Drops the committed comparisons added longest ago, beyond the cap.
+    ///
+    /// Never the one on screen, and never a working basis. Dropping a loading
+    /// slot cancels its worker; the completion fence also prevents an already
+    /// queued answer from recreating that abandoned slot.
+    pub(super) fn prune_committed_diffs(&mut self) {
+        let committed = is_committed_choice;
+        let mut excess = self
+            .diffs
+            .iter()
+            .filter(|(basis, _)| committed(basis))
+            .count()
+            .saturating_sub(MAX_RETAINED_COMMITTED_DIFFS);
+        if excess == 0 {
+            return;
+        }
+        let current = self.diff_basis.clone();
+        // `retain` visits in insertion order, so the oldest go first.
+        self.diffs.retain(|(basis, _)| {
+            if excess == 0 || *basis == current || !committed(basis) {
+                return true;
+            }
+            excess -= 1;
+            false
+        });
+    }
+
+    /// Names the chosen Branch or Last commit comparison again after `HEAD`
+    /// moved, off the update thread. Both were resolved against the old
+    /// `HEAD` and would otherwise keep showing it: a commit made since would
+    /// be missing from the branch, and Last commit would name the one
+    /// before. A commit opened from History, or a pull request, names its
+    /// own commits and stays as it is.
+    ///
+    /// Each comparison names the commit it was taken at, so this compares
+    /// that with the `HEAD` the installed list last read rather than
+    /// remembering moves: one skipped while a save or a choice was in
+    /// progress is caught on the next read.
+    pub(super) fn refresh_head_basis(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let previous = self.diff_basis.clone();
+        let Some(Some(head)) = self.list_head.clone() else {
+            return Task::none();
+        };
+        let named = match &previous {
+            DiffBasis::MergeBaseToHead { head, .. }
+            | DiffBasis::CommitToParent { oid: head, .. } => head.as_str(),
+            _ => return Task::none(),
+        };
+        let opened_directly = self
+            .committed_selection
+            .as_ref()
+            .is_some_and(|(basis, _)| *basis == previous);
+        if named == head
+            || opened_directly
+            || self.basis_resolution.is_some()
+            || self.is_saving()
+            || self.head_refresh.as_ref().is_some_and(|attempt| {
+                attempt.head == head && (attempt.running || attempt.basis == previous)
+            })
+        {
+            return Task::none();
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Task::none();
+        };
+        let identity = self.current_identity(card, selected.path.clone());
+        // Running, or failed for this `HEAD` and this comparison: either
+        // way not asked again until one of them changes.
+        self.head_refresh = Some(HeadRefresh {
+            head,
+            basis: previous.clone(),
+            running: true,
+        });
+        let worktree = identity.worktree.clone();
+        let host = self.host.clone();
+        let resolve: Box<dyn FnOnce() -> Result<ResolvedBasis, String> + Send> = match &previous {
+            // The base the reader chose, or the default one, stays the base.
+            DiffBasis::MergeBaseToHead { base_ref, .. } => {
+                let base_ref = base_ref.clone();
+                Box::new(move || host.resolved_branch_basis(&worktree, base_ref))
+            }
+            DiffBasis::CommitToParent { .. } => {
+                Box::new(move || host.resolve_basis(&worktree, CommittedChoice::LastCommit))
+            }
+            _ => return Task::none(),
+        };
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(resolve)
+                .await
+                .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
+            RepositoryAction::DiffBasisRefreshed {
+                identity,
+                previous,
+                result,
+            }
+        })
+    }
+
+    /// Whether the selected comparison is wanted now. Diff renders whichever
+    /// comparison is selected. Edit marks an editable buffer's uncommitted
+    /// lines against the working-tree comparison, however the pane appeared:
+    /// from source control, the file tree, a link or a restored workspace.
+    /// Markdown's Preview counts as Edit, so the comparison keeps loading and
+    /// is there when the reader switches back.
+    pub(super) fn wants_current_diff(&self) -> bool {
+        match self.source_surface {
+            SourceSurface::Diff => self.basis_resolution.is_none(),
+            SourceSurface::Editor => self.editable_working_tree(),
+        }
+    }
+
+    /// Only a comparison read on screen earns a worker. Completed comparisons
+    /// remain cached, but navigating away cancels unfinished work rather than
+    /// merely discarding its expensive result later.
+    pub(super) fn ensure_current_diff(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let wanted = self.wants_current_diff();
+        self.diffs.retain(|(basis, state)| {
+            !matches!(state, DiffState::Loading { .. }) || (wanted && *basis == self.diff_basis)
+        });
+        if !wanted || self.diff_state(&self.diff_basis).is_some() {
+            return Task::none();
+        }
+        // A comparison retained for a presentation change is rebuilt from
+        // the live buffer. Git compares the file on disk instead, so its rows
+        // could replace the retained ones before the buffer's arrive. A buffer
+        // the live comparison could not cover still asks Git.
+        if self
+            .retained_diff()
+            .is_some_and(|retained| retained.restyle)
+            && self.wanted_working_diff().is_some()
+            && self.working_diff.error.is_none()
+        {
+            return Task::none();
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Task::none();
+        };
+        let Some(subject) = self.subject_file() else {
+            return Task::none();
+        };
+        if !self.file_has_basis(&subject, &self.diff_basis) {
+            return Task::none();
+        }
+        let old_path = self.comparison_old_path();
+        // The result is matched to the row. Git reads the file the buffer is.
+        let identity = self.current_identity(card, selected.path.clone());
+        self.request_diff(identity, self.diff_basis.clone(), old_path)
+    }
+
+    pub(super) fn request_diff(
+        &mut self,
+        identity: AsyncIdentity,
+        basis: DiffBasis,
+        old_path: Option<PathBuf>,
+    ) -> Task<RepositoryAction> {
+        if self.mutation_refresh_pending && !basis.is_immutable() {
+            return Task::none();
+        }
+        self.next_diff_request = self.next_diff_request.wrapping_add(1).max(1);
+        let request = self.next_diff_request;
+        let cancellation = CancellationToken::new();
+        let pathspec = self
+            .diff_pathspec()
+            .unwrap_or_else(|| identity.path.clone());
+        self.set_diff_state(
+            basis.clone(),
+            DiffState::Loading {
+                request,
+                cancellation: cancellation.clone(),
+            },
+        );
+        diff_task(
+            self.host.clone(),
+            self.git.clone(),
+            identity,
+            basis,
+            request,
+            old_path,
+            pathspec,
+            self.syntax_theme,
+            self.editor_font,
+            cancellation,
+        )
+    }
+
+    /// The rename or copy source the old side of the visible comparison reads.
+    pub fn comparison_old_path(&self) -> Option<PathBuf> {
+        if let Some((basis, old_path)) = &self.committed_selection
+            && *basis == self.diff_basis
+        {
+            return old_path.clone();
+        }
+        self.subject_file()?.previous_path(&self.diff_basis)
+    }
+
+    pub(super) fn open_committed_file(
+        &mut self,
+        card: CardId,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        basis: DiffBasis,
+    ) -> Task<RepositoryAction> {
+        if self.blocks_navigation() || self.directory_only || !basis.is_immutable() {
+            return Task::none();
+        }
+        let path = path.as_path().to_path_buf();
+        let old_path = old_path.map(|path| path.as_path().to_path_buf());
+        let retained = self
+            .retained_viewports
+            .iter()
+            .position(|(candidate, _)| *candidate == path)
+            .and_then(|index| self.retained_viewports.remove(index))
+            .map(|(_, anchors)| anchors);
+        self.retain_viewports();
+        self.retain_current_file_history();
+        self.push_lsp_close();
+        self.viewports = retained.unwrap_or_default();
+        self.preview_scroll_seen.set(None);
+        self.selected = Some(RepositoryFile {
+            path: path.clone(),
+            ..RepositoryFile::default()
+        });
+        self.document = DocumentState::None;
+        self.document_watch = None;
+        self.document_reading = false;
+        self.document_reload_pending = false;
+        self.diffs.clear();
+        self.basis_resolution = None;
+        self.source_surface = SourceSurface::Diff;
+        self.diff_basis = basis.clone();
+        self.committed_selection = Some((basis.clone(), old_path.clone()));
+        self.apply_diff_viewport(
+            self.viewports.diff[self.diff_mode_index()].unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
+        );
+        let identity = self.next_identity(card, path);
+        self.request_diff(identity, basis, old_path)
+    }
+
+    pub(super) fn open_file(&mut self, card: CardId, path: PathBuf) -> Task<RepositoryAction> {
+        let file = match self.file(&path).cloned() {
+            Some(file) => file,
+            None if (self.standalone
+                || self.directory_only
+                || self.descriptor.selected_file.is_some())
+                && crate::repository::RepoPath::parse(&path).is_ok() =>
+            {
+                RepositoryFile {
+                    path: path.clone(),
+                    staged_old_path: None,
+                    unstaged_old_path: None,
+                    staged: false,
+                    unstaged: false,
+                    status: None,
+                    directory: false,
+                    index_oid: None,
+                }
+            }
+            None => return Task::none(),
+        };
+        self.open_file_entry(card, file)
+    }
+
+    pub(super) fn retain_current_file_history(&mut self) {
+        // A clean buffer left while a Reload reads it is still the buffer
+        // its first read attested.
+        let (document, attested) = match &mut self.document {
+            DocumentState::Editable(document) => (document, self.original_read_attested),
+            DocumentState::Loading {
+                predecessor: Some(document),
+            } => (document, self.kept_read_attested),
+            _ => return,
+        };
+        if !attested
+            || document.dirty
+            || document.conflict
+            || document.active_save.is_some()
+            || !document.device_unconfirmed.is_empty()
+            || document.error.is_some()
+            || document.durability_warning().is_some()
+            || document
+                .local_history_revision
+                .or(document.device_revision)
+                .is_none()
+            || (!document.history.can_undo() && !document.history.can_redo())
+        {
+            return;
+        }
+        self.file_histories.insert(
+            document.path.clone(),
+            document.disk_revision(),
+            FileHistory {
+                history: std::mem::take(&mut document.history),
+                reload_undo: document.reload_undo,
+                line_layout: document.history_line_layout(),
+            },
+        );
+    }
+
+    pub(super) fn open_file_entry(
+        &mut self,
+        card: CardId,
+        file: RepositoryFile,
+    ) -> Task<RepositoryAction> {
+        if let Err(error) = self.protect_editor_worktree(&self.descriptor.worktree.clone()) {
+            self.fail_file_open(card, file.path, &error);
+            return Task::none();
+        }
+        let path = file.path.clone();
+        let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
+        // The file actions are the file's: another file's may have no More to
+        // hold them, which would keep it open unseen until one does.
+        if !reopening {
+            self.toolbar_overflow_open = false;
+        }
+        // Reading the open file again keeps the reader's place in it, the
+        // way a change on disk does.
+        let place = reopening
+            .then(|| self.navigation())
+            .flatten()
+            .and_then(|navigation| navigation.editor)
+            .map(|editor| (path.clone(), editor));
+        self.pending_fragment = None;
+        self.pending_editor_navigation = place;
+        self.pending_line = None;
+        self.pending_editor_focus = None;
+        if self.descriptor.selected_file.is_some() {
+            self.descriptor.selected_file = Some(file.path.clone());
+        }
+        // Take the destination before retaining the departing file, which may
+        // evict the oldest anchor when the cache is full.
+        let retained = self
+            .retained_viewports
+            .iter()
+            .position(|(retained, _)| *retained == path)
+            .and_then(|index| self.retained_viewports.remove(index))
+            .map(|(_, anchors)| anchors);
+        self.retain_viewports();
+        if !reopening {
+            self.viewports = retained.unwrap_or_default();
+            self.file_histories.touch(&path);
+            self.retain_current_file_history();
+        }
+        self.preview_scroll_seen.set(None);
+        // Every Reload of an open buffer keeps it on screen while the file
+        // is read, and takes the read as an edit of it, so the caret,
+        // selection, view and history stay with their text. Only one that
+        // holds edits also survives a read that cannot replace it.
+        let retain_buffer = reopening
+            && matches!(
+                &self.document,
+                DocumentState::Editable(_)
+                    | DocumentState::Loading {
+                        predecessor: Some(_)
+                    }
+            );
+        if retain_buffer {
+            // The kept buffer already shows the reader's place.
+            self.pending_editor_navigation = None;
+        }
+        self.kept_read_attested = match &self.document {
+            DocumentState::Editable(_) => retain_buffer && self.original_read_attested,
+            // Read again while being read: the first read's attestation.
+            _ => retain_buffer && self.kept_read_attested,
+        };
+        // A retained Reload proposes replacement; its Find state still belongs
+        // to the predecessor if the disk read fails. Close only the protocol.
+        if retain_buffer {
+            self.push_lsp_close_notification();
+        } else {
+            self.push_lsp_close();
+        }
+        self.committed_selection = None;
+        self.selected = Some(file.clone());
+        self.original_read_attested = false;
+        self.reload_input = retain_buffer.then_some(self.last_editor_input);
+        let predecessor = match std::mem::replace(&mut self.document, DocumentState::None) {
+            DocumentState::Loading {
+                predecessor: Some(document),
+            } if retain_buffer => Some(document),
+            DocumentState::Editable(mut document) if retain_buffer => {
+                // Its old-generation callback can never be admitted after
+                // Reload. Retain finished previews, not a permanently busy slot.
+                if let Some(cancel) = document.diagram_cancel.take() {
+                    cancel.0.cancel();
+                }
+                document.diagram_pending = None;
+                Some(document)
+            }
+            _ => None,
+        };
+        let retained_source = predecessor.as_ref().map(|document| document.source.clone());
+        let kept = predecessor.is_some();
+        // A kept buffer keeps the comparison it shows until Git answers again.
+        if kept {
+            self.retain_displayed_diff();
+        }
+        self.reading_shown = false;
+        self.document = DocumentState::Loading { predecessor };
+        self.disk_comparison = None;
+        self.diffs.clear();
+        self.expect_git_comparison();
+        self.basis_resolution = None;
+        self.apply_diff_viewport(
+            self.viewports.diff[self.diff_mode_index()].unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
+        );
+        self.diff_basis = if file.unstaged {
+            DiffBasis::IndexToWorktree
+        } else {
+            DiffBasis::HeadToIndex
+        };
+        self.source_surface = SourceSurface::Editor;
+        // A Reload keeps the reader in the mode they read the file in.
+        if !retain_buffer {
+            self.markdown_mode = MarkdownMode::Edit;
+        }
+        self.document_tone = pdf_tone(&cosmic::theme::active());
+        let identity = self.next_identity(card, path);
+        // A watch is on this computer's files; a device's are not here.
+        let watch = self.host.is_local().then(DocumentWatch::new);
+        self.document_watch = watch.clone();
+        self.document_reading = true;
+        self.document_reload_pending = false;
+        let reading_due = if kept {
+            let identity = identity.clone();
+            cosmic::task::future(async move {
+                tokio::time::sleep(READING_LABEL_DELAY).await;
+                RepositoryAction::ReadingDue { identity }
+            })
+        } else {
+            Task::none()
+        };
+        let read = file_task(
+            self.host.clone(),
+            identity,
+            self.document_tone,
+            self.original_editor_root.clone(),
+            retained_source,
+            watch,
+            false,
+        );
+        Task::batch([read, reading_due])
+    }
+
+    /// A refused explicit read is a failure of that file, even when acquiring
+    /// its directory lease failed before the read could start. Replace the
+    /// departing pixels and fence their callbacks without releasing its lease.
+    pub(super) fn fail_file_open(&mut self, card: CardId, path: PathBuf, error: &std::io::Error) {
+        let absolute = self.descriptor.worktree.join(&path);
+        let message = local_file_error_detail(&absolute, error);
+        self.files = FileListState::Failed(message.clone());
+        // A refresh must never abandon a dirty buffer, recovery, or an
+        // outstanding save merely because its directory became unavailable.
+        if self.blocks_navigation() {
+            return;
+        }
+        // A refused destination owns no document watch. A queued event from
+        // the departed buffer must not reopen it without the protection that
+        // just failed (nor reuse its cleared original-root attestation).
+        self.document_watch = None;
+        self.document_reading = false;
+        self.document_reload_pending = false;
+        self.push_lsp_close();
+        self.pending_fragment = None;
+        self.pending_editor_navigation = None;
+        self.pending_line = None;
+        self.pending_editor_focus = None;
+        self.restored_navigation = None;
+        self.committed_selection = None;
+        self.original_editor_root = None;
+        self.original_read_attested = false;
+        self.file_histories.clear();
+        self.selected = Some(RepositoryFile {
+            path: path.clone(),
+            ..RepositoryFile::default()
+        });
+        if self.descriptor.selected_file.is_some() {
+            self.descriptor.selected_file = Some(path.clone());
+        }
+        self.document = DocumentState::Failed {
+            path: absolute,
+            message,
+        };
+        self.diffs.clear();
+        self.stale_diff = None;
+        self.basis_resolution = None;
+        self.source_surface = SourceSurface::Editor;
+        self.markdown_mode = MarkdownMode::Edit;
+        self.preview_scroll_seen.set(None);
+        self.diff_scroll_seen.set(None);
+        self.next_identity(card, path);
+        self.file_list_generation = self.file_list_generation.wrapping_add(1).max(1);
+        self.file_list_loading = false;
+        self.file_list_started = None;
+        self.file_list_refresh_queued = false;
+        self.background_file_refresh = false;
+        self.file_list_digest = None;
+        self.file_list_read = None;
+    }
+
+    pub(super) fn diff_mode_index(&self) -> usize {
+        match self.diff_mode {
+            DiffMode::Inline => 0,
+            DiffMode::Split => 1,
+        }
+    }
+
+    pub(super) fn live_diff_viewport(&self) -> ListViewport {
+        let fallback_height = {
+            let observed = self.diff_viewport_height.get();
+            if observed.is_finite() && observed > 0.0 {
+                observed
+            } else {
+                self.diff_viewport.height
+            }
+        };
+        self.diff_scroll_seen.get().map_or(
+            ListViewport {
+                offset: self.diff_viewport.offset,
+                height: fallback_height,
+            },
+            |seen| ListViewport {
+                offset: seen.offset,
+                height: if seen.height.is_finite() && seen.height > 0.0 {
+                    seen.height
+                } else {
+                    fallback_height
+                },
+            },
+        )
+    }
+
+    pub(super) fn live_diff_horizontal(&self) -> f32 {
+        self.diff_scroll_seen
+            .get()
+            .map_or(self.diff_horizontal, |seen| seen.horizontal)
+    }
+
+    pub(super) fn current_diff_viewport(&self) -> DiffViewportAnchor {
+        if let Some(anchor) = self.pending_diff_anchor {
+            return anchor;
+        }
+        let mode = self.diff_mode;
+        let offset = self.live_diff_viewport().offset;
+        DiffViewportAnchor {
+            offset,
+            row: self.diff_layout().map(|layout| {
+                layout
+                    .folded(mode)
+                    .to_model(layout.rows(mode).anchor(offset))
+            }),
+            horizontal: self.live_diff_horizontal(),
+            change: self.diff_change,
+            first_change: false,
+        }
+    }
+
+    pub(super) fn capture_diff_viewport(&mut self) {
+        let index = self.diff_mode_index();
+        self.viewports.diff[index] = Some(self.current_diff_viewport());
+    }
+
+    pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
+        self.diff_viewport.height = self.live_diff_viewport().height;
+        self.diff_scroll_seen.set(None);
+        if anchor.first_change {
+            self.diff_horizontal = anchor.horizontal;
+            self.diff_change = 0;
+            let offset = self.first_change_offset();
+            // Until the comparison has rows, the first change has no place;
+            // at the top, file-level threads measured later belong above it.
+            self.pending_diff_anchor = offset.is_none_or(|offset| offset == 0.0).then_some(anchor);
+            self.diff_viewport.offset = offset.unwrap_or(0.0);
+            return;
+        }
+        let awaiting_geometry = anchor.row.is_some()
+            && self.diff_rows().is_none_or(|rows| {
+                matches!(anchor.row, Some(diff_layout::Anchor::Leading(_)))
+                    && rows.leading_height() == 0.0
+            });
+        self.pending_diff_anchor = awaiting_geometry.then_some(anchor);
+        let mode = self.diff_mode;
+        self.diff_viewport.offset =
+            anchor
+                .row
+                .zip(self.diff_layout())
+                .map_or(anchor.offset, |(anchor, layout)| {
+                    let offset = layout
+                        .rows(mode)
+                        .restore(layout.folded(mode).to_display(anchor));
+                    self.reachable_diff_offset(layout.rows(mode), offset)
+                });
+        self.diff_horizontal = anchor.horizontal;
+        self.diff_change = anchor.change;
+    }
+
+    /// Where a first visit to the current comparison starts: its first
+    /// change, below its [`diff_layout::FOLD_CONTEXT`] rows of context and
+    /// the row before them, which is the fold when one precedes the context,
+    /// so the reader sees what was folded away. A change that close to the
+    /// top starts at the top, which keeps any file-level review threads above
+    /// the first row in view. `None` while the comparison is still loading.
+    pub(super) fn first_change_offset(&self) -> Option<f32> {
+        let (model, layout) = match self.diff_state(&self.diff_basis)? {
+            DiffState::Ready(RenderedDiff::Text { model, .. }, layout) => (model, layout),
+            DiffState::Ready(..) => return Some(0.0),
+            DiffState::Loading { .. } => return None,
+        };
+        let Some(&first) = model.change_starts(self.diff_mode).first() else {
+            return Some(0.0);
+        };
+        let row = layout
+            .folded(self.diff_mode)
+            .display(first)
+            .saturating_sub(diff_layout::FOLD_CONTEXT + 1);
+        let rows = layout.rows(self.diff_mode);
+        Some(if row == 0 {
+            0.0
+        } else {
+            self.reachable_diff_offset(rows, rows.offset(row))
+        })
+    }
+
+    pub(super) fn reset_diff_viewports(&mut self) {
+        self.pending_diff_source = None;
+        self.viewports.diff = [None; 2];
+        self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
+    }
+
+    /// The editable buffer's scroll position, retained while a surface that
+    /// does not mount it is on screen.
+    pub(super) fn capture_native_viewport(&mut self) {
+        if !self.editable_surface_visible() {
+            return;
+        }
+        if let DocumentState::Editable(document) = &self.document {
+            let position = document.content.scroll_position();
+            self.viewports.editor_moved |= position != self.viewports.editor;
+            self.viewports.editor = position;
+        }
+    }
+
+    pub(super) fn restore_native_viewport(&mut self) {
+        if !self.editable_surface_visible() {
+            return;
+        }
+        let position = self.viewports.editor;
+        if let DocumentState::Editable(document) = &mut self.document {
+            document.content.restore_scroll_position(position);
+        }
+    }
+
+    /// The editor line `source` (one-based) starts on. The native buffer
+    /// also breaks lines at a bare CR, which the comparison's rows do not.
+    pub(super) fn editor_line_for_source(&self, source: u32) -> usize {
+        let line = source.saturating_sub(1) as usize;
+        let DocumentState::Editable(document) = &self.document else {
+            return line;
+        };
+        if document.content.text_snapshot().protocol_compatible_lines() {
+            return line;
+        }
+        document.content.source_line_ranges().get(line).map_or_else(
+            || document.content.line_count().saturating_sub(1),
+            |range| range.start,
+        )
+    }
+
+    /// The one-based source line holding editor line `line`.
+    pub(super) fn source_for_editor_line(&self, line: usize) -> u32 {
+        let source = |line: usize| u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
+        let DocumentState::Editable(document) = &self.document else {
+            return source(line);
+        };
+        if document.content.text_snapshot().protocol_compatible_lines() {
+            return source(line);
+        }
+        let ranges = document.content.source_line_ranges();
+        source(
+            ranges
+                .partition_point(|range| range.end <= line)
+                .min(ranges.len().saturating_sub(1)),
+        )
+    }
+
+    pub(super) fn editor_line_height(&self) -> f32 {
+        self.editor_font_size * self.line_height
+    }
+
+    pub(super) fn align_editor_to_diff(&mut self) {
+        if self.source_surface != SourceSurface::Diff {
+            return;
+        }
+        // Rows have not yet placed the line Diff was entered from: return
+        // to exactly that line.
+        let source = self.pending_diff_source.take().or_else(|| {
+            let Some(diff_layout::Anchor::Row { row, fraction }) = self.current_diff_viewport().row
+            else {
+                return None;
+            };
+            let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
+            Some(SourceLineAnchor {
+                line,
+                fraction,
+                horizontal: self.live_diff_horizontal(),
+            })
+        });
+        if let Some(source) = source {
+            self.viewports.editor = text_editor::ScrollPosition {
+                line: self.editor_line_for_source(source.line),
+                vertical: source.fraction as f32 * self.editor_line_height(),
+                horizontal: source.horizontal,
+            };
+            self.viewports.editor_moved = false;
+        }
+    }
+
+    /// Entering Diff from the editor shows the line the reader was on.
+    ///
+    /// An editor nobody has moved since it was placed says nothing about
+    /// where to read: a freshly opened file keeps the first change, and a
+    /// return from Diff keeps the comparison where it was left.
+    pub(super) fn align_diff_to_editor(&mut self) {
+        if !self.editable_surface_visible() || !self.viewports.editor_moved {
+            return;
+        }
+        let position = self.viewports.editor;
+        self.pending_diff_source = Some(SourceLineAnchor {
+            line: self.source_for_editor_line(position.line),
+            fraction: f64::from((position.vertical / self.editor_line_height()).clamp(0.0, 1.0)),
+            horizontal: position.horizontal,
+        });
+        self.settle_pending_diff_source();
+    }
+
+    /// Places the pending source line, and lets it go once the rows it was
+    /// placed in describe the current buffer. A working comparison behind
+    /// the buffer keeps it until the rebuild for the current revision.
+    pub(super) fn settle_pending_diff_source(&mut self) {
+        let current = self.diff_basis != DiffBasis::IndexToWorktree
+            || !matches!(self.document, DocumentState::Editable(_))
+            || self.working_model_current();
+        if self.place_pending_diff_source() && current {
+            self.pending_diff_source = None;
+        }
+    }
+
+    /// Scrolls the comparison to the pending source line, unfolding it if
+    /// it is hidden. False while there are no rows to place it in.
+    pub(super) fn place_pending_diff_source(&mut self) -> bool {
+        let Some(source) = self.pending_diff_source else {
+            return false;
+        };
+        let Some(row) = self
+            .diff_model()
+            .and_then(|model| model.row_at_new_line(self.diff_mode, source.line))
+        else {
+            return false;
+        };
+        self.reveal_diff_row(row);
+        // A deleted row shown above the line starts at its top; only the
+        // line itself carries the editor's offset within it.
+        let fraction = if self
+            .diff_model()
+            .is_some_and(|model| diff_row_lines(model, self.diff_mode, row).1 == Some(source.line))
+        {
+            source.fraction
+        } else {
+            Default::default()
+        };
+        // The other layout's saved place predates this line; switching
+        // layouts now keeps the line on screen.
+        self.viewports.diff = [None; 2];
+        self.apply_diff_viewport(DiffViewportAnchor {
+            row: Some(diff_layout::Anchor::Row { row, fraction }),
+            horizontal: source.horizontal,
+            first_change: false,
+            ..self.current_diff_viewport()
+        });
+        true
+    }
+
+    pub(super) fn capture_preview_viewport(&mut self) {
+        if self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview
+            && let Some(offset) = self.preview_scroll_seen.get()
+        {
+            self.viewports.preview = offset;
+        }
+    }
+
+    /// Maps the top visible editor source line to the corresponding rendered
+    /// Markdown preview block and fraction within it, returning a scroll task
+    /// when a matching block exists (#7819).
+    pub(super) fn align_preview_to_editor(&self, card: CardId) -> Option<Task<RepositoryAction>> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.markdown || document.markdown_item_lines.is_empty() {
+            return None;
+        }
+        let source_line = self.source_for_editor_line(self.viewports.editor.line);
+        let (index, fraction) =
+            preview_block_for_source_line(&document.markdown_item_lines, source_line)?;
+        Some(crate::markdown_links::scroll_to_item_fraction(
+            self.preview_scroll_id.clone(),
+            crate::markdown_links::heading_id(card, index),
+            fraction,
+        ))
+    }
+
+    /// Aligns the editor viewport (and moves an off-screen caret on screen) to
+    /// the top visible rendered Markdown preview block when returning from a
+    /// laid-out, scrolled Preview (#7819). Returns `true` when aligned.
+    pub(super) fn align_editor_to_preview(&mut self) -> bool {
+        let Some(scroll_y) = self.preview_scroll_seen.get() else {
+            return false;
+        };
+        let source_line = {
+            let DocumentState::Editable(document) = &self.document else {
+                return false;
+            };
+            if !document.markdown || document.markdown_item_lines.is_empty() {
+                return false;
+            }
+            let bounds = self.preview_block_bounds.borrow();
+            let Some((index, fraction)) = preview_block_at_offset(&bounds, scroll_y) else {
+                return false;
+            };
+            source_line_for_preview_block(&document.markdown_item_lines, index, fraction)
+        };
+        let Some(source_line) = source_line else {
+            return false;
+        };
+        let editor_line = self.editor_line_for_source(source_line);
+        self.viewports.editor = text_editor::ScrollPosition {
+            line: editor_line,
+            vertical: 0.0,
+            horizontal: 0.0,
+        };
+        self.viewports.editor_moved = false;
+        self.move_cursor_to(LspPosition::new(source_line.saturating_sub(1), 0));
+        true
+    }
+
+    /// Ensures the editor caret is not stranded above the visible viewport
+    /// after switching into Edit mode (#7819).
+    pub(super) fn ensure_caret_on_screen(&mut self) {
+        let top_line = self.viewports.editor.line;
+        let caret_above = match &self.document {
+            DocumentState::Editable(document) => document.content.cursor().position.line < top_line,
+            _ => false,
+        };
+        if caret_above {
+            let source_line = self.source_for_editor_line(top_line);
+            self.move_cursor_to(LspPosition::new(source_line.saturating_sub(1), 0));
+        }
+    }
+
+    pub(super) fn set_surface_mode(&mut self, surface: SourceSurface, mode: MarkdownMode) {
+        let was_preview = self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview;
+        let will_be_preview = surface == SourceSurface::Editor && mode == MarkdownMode::Preview;
+        if was_preview {
+            self.capture_preview_viewport();
+        }
+        if was_preview != will_be_preview {
+            self.preview_scroll_seen.set(None);
+            if !will_be_preview {
+                self.preview_block_bounds.borrow_mut().clear();
+            }
+        }
+        let was_diff = self.source_surface == SourceSurface::Diff;
+        let will_be_diff = surface == SourceSurface::Diff;
+        if was_diff {
+            self.diff_viewport = self.live_diff_viewport();
+            self.diff_horizontal = self.live_diff_horizontal();
+        }
+        if was_diff != will_be_diff {
+            self.diff_viewport.height = self.live_diff_viewport().height;
+            self.diff_scroll_seen.set(None);
+        }
+        self.source_surface = surface;
+        self.markdown_mode = mode;
+    }
+
+    pub(super) fn set_source_surface(&mut self, surface: SourceSurface) {
+        self.set_surface_mode(surface, self.markdown_mode);
+    }
+
+    pub(super) fn retain_viewports(&mut self) {
+        if self.selected.is_none() {
+            return;
+        }
+        self.capture_native_viewport();
+        self.capture_preview_viewport();
+        self.capture_diff_viewport();
+        let path = self.selected.as_ref().expect("selected file").path.clone();
+        if let Some(index) = self
+            .retained_viewports
+            .iter()
+            .position(|(retained, _)| *retained == path)
+        {
+            self.retained_viewports.remove(index);
+        }
+        if self.retained_viewports.len() == MAX_RETAINED_FILE_VIEWPORTS {
+            self.retained_viewports.pop_front();
+        }
+        self.retained_viewports.push_back((path, self.viewports));
+    }
+
+    /// Run after the new surface has been mounted. Restoring virtual diff
+    /// rows also requires the runtime offset, set before building that surface.
+    pub(super) fn restore_visible_scroll(&self) -> Task<RepositoryAction> {
+        let (id, x, y) = match self.source_surface {
+            SourceSurface::Diff if self.diff_model().is_some() => (
+                &self.diff_scroll_id,
+                self.live_diff_horizontal(),
+                self.live_diff_viewport().offset,
+            ),
+            SourceSurface::Editor
+                if self.markdown_mode == MarkdownMode::Preview
+                    && matches!(&self.document, DocumentState::Editable(_)) =>
+            {
+                (
+                    &self.preview_scroll_id,
+                    0.0,
+                    self.preview_scroll_seen
+                        .get()
+                        .unwrap_or(self.viewports.preview),
+                )
+            }
+            _ => return Task::none(),
+        };
+        iced::widget::scrollable::scroll_to(
+            id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: Some(x),
+                y: Some(y),
+            },
+        )
+    }
+
+    pub(super) fn file(&self, path: &Path) -> Option<&RepositoryFile> {
+        match &self.files {
+            FileListState::Ready(files) => files.iter().find(|file| file.path == path),
+            _ => None,
+        }
+    }
+
+    pub(super) fn rejects_reload_replacement(
+        &self,
+        result: &Result<LoadedFile, FileIoError>,
+    ) -> bool {
+        self.reload_holds_edits()
+            && !matches!(
+                result,
+                Ok(LoadedFile {
+                    content: FileContent::Editable { .. },
+                    ..
+                })
+            )
+    }
+
+    pub(super) fn next_identity(&mut self, card: CardId, path: PathBuf) -> AsyncIdentity {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        AsyncIdentity {
+            card,
+            worktree: self.descriptor.worktree.clone(),
+            path,
+            generation: self.generation,
+        }
+    }
+
+    pub(super) fn current_identity(&self, card: CardId, path: PathBuf) -> AsyncIdentity {
+        AsyncIdentity {
+            card,
+            worktree: self.descriptor.worktree.clone(),
+            path,
+            generation: self.generation,
+        }
+    }
+
+    pub(super) fn accepts(&self, identity: &AsyncIdentity) -> bool {
+        identity.worktree == self.descriptor.worktree && identity.generation == self.generation
+    }
+
+    pub fn accepts_file_list(&self, identity: &AsyncIdentity) -> bool {
+        identity.worktree == self.descriptor.worktree
+            && identity.generation == self.file_list_generation
+    }
+
+    pub(super) fn accepts_selected(&self, identity: &AsyncIdentity) -> bool {
+        self.accepts(identity)
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|file| file.path == identity.path)
+    }
+
+    pub(super) fn diff_model(&self) -> Option<&DiffModel> {
+        match self.displayed_diff_state() {
+            Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(super) fn diff_layout(&self) -> Option<&DiffLayout> {
+        match self.displayed_diff_state() {
+            Some(DiffState::Ready(_, layout)) => Some(layout),
+            _ => None,
+        }
+    }
+
+    /// The retained comparison, while it belongs to the selected file and
+    /// basis.
+    pub(super) fn retained_diff(&self) -> Option<&RetainedDiff> {
+        self.stale_diff.as_ref().filter(|retained| {
+            retained.basis == self.diff_basis
+                && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|file| file.path == retained.path)
+        })
+    }
+
+    pub(super) fn displayed_diff_state(&self) -> Option<&DiffState> {
+        let current = self.diff_state(&self.diff_basis);
+        if matches!(current, Some(DiffState::Ready(..))) {
+            return current;
+        }
+        self.retained_diff()
+            .map(|retained| &retained.state)
+            .or(current)
+    }
+
+    pub(super) fn diff_rows(&self) -> Option<&RowOffsets> {
+        self.diff_layout().map(|layout| layout.rows(self.diff_mode))
+    }
+
+    /// Installs measured review blocks for the active comparison. The caller
+    /// fences document/request identity before applying asynchronous layout
+    /// measurements. Heights exclude the code row itself; `leading` precedes
+    /// the first row and holds discussions without a live line anchor.
+    pub fn set_diff_annotation_heights(
+        &mut self,
+        mode: DiffMode,
+        leading: f32,
+        measurements: &[(usize, f32)],
+    ) -> Task<RepositoryAction> {
+        let anchor = self.current_diff_viewport();
+        let Some((_, DiffState::Ready(_, layout))) = self
+            .diffs
+            .iter_mut()
+            .find(|(basis, _)| *basis == self.diff_basis)
+        else {
+            return Task::none();
+        };
+        let changed = layout.rows_mut(mode).annotate(leading, measurements);
+        if mode != self.diff_mode || (!changed && self.pending_diff_anchor.is_none()) {
+            return Task::none();
+        }
+        self.apply_diff_viewport(anchor);
+        self.pending_diff_anchor = None;
+        self.capture_diff_viewport();
+        self.restore_visible_scroll()
+    }
+
+    pub(super) fn change_count(&self) -> usize {
+        self.diff_model()
+            .map_or(0, |model| model.change_starts(self.diff_mode).len())
+    }
+
+    pub(super) fn change_target(&self, next: bool) -> Option<usize> {
+        let (model, layout) = (self.diff_model()?, self.diff_layout()?);
+        let rows = layout.rows(self.diff_mode);
+        let starts = model.change_starts(self.diff_mode);
+        let offset = self.live_diff_viewport().offset;
+        // A short folded comparison may clamp multiple changes to the same
+        // reachable scroll offset. Keep explicit stepping exact there.
+        if self
+            .current_change_offset()
+            .is_some_and(|current| (current - offset).abs() < 0.5)
+        {
+            return if next {
+                (self.diff_change + 1 < starts.len()).then_some(self.diff_change + 1)
+            } else {
+                self.diff_change.checked_sub(1)
+            };
+        }
+        let position = |row: &usize| rows.offset(layout.folded(self.diff_mode).display(*row));
+        if next {
+            let target = starts.partition_point(|row| position(row) <= offset + 0.5);
+            (target < starts.len()).then_some(target)
+        } else {
+            starts
+                .partition_point(|row| position(row) < offset - 0.5)
+                .checked_sub(1)
+        }
+    }
+
+    pub(super) fn navigate_change(&mut self, next: bool) -> bool {
+        let Some(target) = self.change_target(next) else {
+            return false;
+        };
+        self.diff_change = target;
+        true
+    }
+
+    /// The offset that puts the current change at the top of the viewport.
+    /// Changes are never folded, so the change's own row is always drawn.
+    pub(super) fn current_change_offset(&self) -> Option<f32> {
+        let row = *self
+            .diff_model()?
+            .change_starts(self.diff_mode)
+            .get(self.diff_change)?;
+        let layout = self.diff_layout()?;
+        let rows = layout.rows(self.diff_mode);
+        Some(self.reachable_diff_offset(
+            rows,
+            rows.offset(layout.folded(self.diff_mode).display(row)),
+        ))
+    }
+
+    /// `offset` limited to what the scrollable can actually reach. Folding
+    /// makes comparisons short, so a change near the end is often less than
+    /// a viewport from the bottom. The scrollable clamps a jump there on its
+    /// own, but virtualization reads this runtime offset: left unclamped, it
+    /// mounts rows below the ones on screen and the viewport draws blank.
+    pub(super) fn reachable_diff_offset(&self, rows: &RowOffsets, offset: f32) -> f32 {
+        let height = self.live_diff_viewport().height;
+        if !(height.is_finite() && height > 0.0) {
+            return offset;
+        }
+        // The column ends with the horizontal thumb's rail.
+        let content = rows.total_height() + crate::design::SCROLLBAR_GUTTER;
+        offset.min((content - height).max(0.0))
+    }
+
+    pub(super) fn realize_current_change(&mut self) {
+        // An explicit step supersedes whatever position was still waiting for
+        // geometry; measuring review threads later must not undo it.
+        self.pending_diff_anchor = None;
+        // Persist live viewport height and horizontal scroll before clearing
+        // `diff_scroll_seen` so `scroll_to_change` (which keeps X unchanged)
+        // and `reachable_diff_offset` retain accurate geometry.
+        self.diff_viewport.height = self.live_diff_viewport().height;
+        self.diff_horizontal = self.live_diff_horizontal();
+        if let Some(offset) = self.current_change_offset() {
+            self.diff_viewport.offset = offset;
+            self.diff_scroll_seen.set(None);
+        }
+    }
+
+    pub(super) fn scroll_to_change(&self) -> Task<RepositoryAction> {
+        let Some(offset) = self.current_change_offset() else {
+            return Task::none();
+        };
+        iced::widget::scrollable::scroll_to(
+            self.diff_scroll_id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(offset),
+            },
+        )
+    }
+
+    /// Opens just enough of the fold hiding model `row` to show it.
+    pub(super) fn reveal_diff_row(&mut self, row: usize) {
+        let (basis, mode) = (self.diff_basis.clone(), self.diff_mode);
+        let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self
+            .diffs
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == basis)
+        else {
+            return;
+        };
+        if layout.reveal_row(model, mode, row) {
+            self.diff_layout_revision = self.diff_layout_revision.wrapping_add(1);
+        }
+    }
+
+    /// Reveals rows of fold `fold` while keeping the rows on screen where
+    /// they are: the viewport is anchored in model rows across the change.
+    pub(super) fn expand_diff_fold(
+        &mut self,
+        fold: usize,
+        expansion: FoldExpansion,
+    ) -> Task<RepositoryAction> {
+        // The reader is acting on what is on screen, not on a position that
+        // was still waiting to be placed.
+        self.pending_diff_anchor = None;
+        let anchor = self.current_diff_viewport();
+        let basis = self.diff_basis.clone();
+        let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self
+            .diffs
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == basis)
+        else {
+            return Task::none();
+        };
+        if !layout.expand(model, fold, expansion) {
+            return Task::none();
+        }
+        // Display rows moved: annotation measurements taken against the old
+        // rows no longer name the rows they measured.
+        self.diff_layout_revision = self.diff_layout_revision.wrapping_add(1);
+        self.apply_diff_viewport(anchor);
+        self.capture_diff_viewport();
+        self.restore_visible_scroll()
+    }
+}
+
+/// Maps a 1-based source line to `(item_index, fraction_within_item)` in the
+/// parsed top-level Markdown item ranges (#7819).
+pub(super) fn preview_block_for_source_line(
+    item_lines: &[std::ops::RangeInclusive<u32>],
+    source_line: u32,
+) -> Option<(usize, f32)> {
+    if item_lines.is_empty() {
+        return None;
+    }
+    for (index, range) in item_lines.iter().enumerate() {
+        let start = *range.start();
+        let end = *range.end();
+        if source_line < start {
+            // Blank line or gap right above this block: land at the block's top.
+            return Some((index, 0.0));
+        }
+        if source_line <= end {
+            let span = end.saturating_sub(start).saturating_add(1);
+            let fraction = if span <= 1 {
+                0.0
+            } else {
+                (source_line - start) as f32 / span as f32
+            };
+            return Some((index, fraction.clamp(0.0, 1.0)));
+        }
+    }
+    // Past the last block (e.g. trailing blank lines): show the last block.
+    Some((item_lines.len() - 1, 0.0))
+}
+
+/// Finds the top visible preview block and vertical fraction within it for a
+/// scrollable content offset `scroll_y` (#7819).
+pub(super) fn preview_block_at_offset(
+    bounds: &[(f32, f32)],
+    scroll_y: f32,
+) -> Option<(usize, f32)> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let index = bounds
+        .iter()
+        .position(|&(top, height)| top + height > scroll_y)
+        .unwrap_or(bounds.len() - 1);
+    let (top, height) = bounds[index];
+    let fraction = if height > 0.0 {
+        ((scroll_y - top) / height).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some((index, fraction))
+}
+
+/// Maps `(block_index, fraction_within_block)` back to a 1-based source line
+/// (#7819).
+pub(super) fn source_line_for_preview_block(
+    item_lines: &[std::ops::RangeInclusive<u32>],
+    block_index: usize,
+    fraction: f32,
+) -> Option<u32> {
+    let range = item_lines.get(block_index)?;
+    let start = *range.start();
+    let span = range.end().saturating_sub(start);
+    let offset = (span as f32 * fraction.clamp(0.0, 1.0)).round() as u32;
+    Some(start.saturating_add(offset))
+}

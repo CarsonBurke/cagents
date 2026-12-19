@@ -1,0 +1,2596 @@
+use super::*;
+use crate::model::{HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
+use handoff::{Carried, Checkpoint, Phase, Store, Terminal};
+
+#[test]
+fn unreadable_process_has_one_wire_layout_on_all_platforms() {
+    let process = UnreadableProcess {
+        pid: 7,
+        start: Some(70),
+        boot: BootId::new("boot"),
+        name: Some("agent".into()),
+        cgroup: Some("/scope".into()),
+    };
+    let wire = b"\x07\x01\x46\x04boot\x01\x05agent\x01\x06/scope";
+    assert_eq!(postcard::to_allocvec(&process).unwrap(), wire);
+    assert_eq!(
+        postcard::from_bytes::<UnreadableProcess>(wire).unwrap(),
+        process
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "ui"))]
+#[test]
+fn a_macos_device_window_can_read_the_local_update_reservation() {
+    const CHILD: &str = "CAGENTS_TEST_REMOTE_WINDOW_RESERVATION";
+    if std::env::var_os(CHILD).is_none() {
+        let root = crate::test_fixture::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "upgrade::tests::a_macos_device_window_can_read_the_local_update_reservation",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+
+    let dirs = crate::instance::project_dirs().unwrap();
+    let directory = dirs.data_local_dir().join("daemon-upgrade");
+    let store = Store::open(&directory).unwrap();
+    store
+        .create_installed_activation(b"local reservation")
+        .unwrap();
+    let config = crate::device::configuration_path().unwrap();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+    assert_eq!(
+        crate::fs_safety::Root::open(&directory).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let observed = Store::observe_existing().unwrap().unwrap();
+    assert_eq!(
+        observed.installed_activation().unwrap().as_deref(),
+        Some(b"local reservation".as_slice())
+    );
+}
+
+fn retained_claude_checkpoint(directory: &Path) -> Checkpoint {
+    let mut checkpoint = checkpoint(directory);
+    checkpoint.terminals.clear();
+    let source = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: LaunchRecipe {
+                program: "claude".into(),
+                arguments: vec!["--model".into(), "fixture-haiku".into()],
+                working_directory: directory.into(),
+                environment: [(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    directory.join("account").to_string_lossy().into_owned(),
+                )]
+                .into(),
+                unset_environment: ["ANTHROPIC_API_KEY".into()].into(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(checkpoint.proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+    };
+    checkpoint.chats.push(handoff::Chat {
+        launch: source.launch.clone(),
+        source,
+        previous_sources: Vec::new(),
+    });
+    checkpoint
+}
+
+/// #3095: abandoning says which conversations only the checkpoint
+/// identifies, and the next daemon reads them from the archive.
+#[test]
+fn abandoning_names_conversations_only_the_checkpoint_identifies() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("upgrade")).unwrap();
+    let mut checkpoint = retained_claude_checkpoint(directory.path());
+    let thread = uuid::Uuid::new_v4().to_string();
+    checkpoint.chats[0].launch.session_id = Some(thread.clone());
+    let unnamed = checkpoint.chats[0].source.clone();
+    // Its descriptor already carries its ID.
+    let mut named = checkpoint.chats[0].clone();
+    named.source.id = TerminalId::new();
+    named.source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    named.launch.session_id = named.source.launch.session_id.clone();
+    // Its provider never named it.
+    let mut nameless = checkpoint.chats[0].clone();
+    nameless.source.id = TerminalId::new();
+    nameless.launch.session_id = None;
+    checkpoint.chats.extend([named, nameless]);
+    store.save(&checkpoint).unwrap();
+    assert_eq!(
+        store.checkpoint_only_identities(),
+        Some(vec![handoff::CheckpointIdentity {
+            id: unnamed.id,
+            provider: crate::agent::Provider::Claude,
+            conversation: thread,
+            working_directory: directory.path().into(),
+        }])
+    );
+    store.archive().unwrap();
+    assert_eq!(store.checkpoint_only_identities(), None);
+    assert_eq!(
+        store
+            .abandoned_checkpoints()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .chats
+            .len(),
+        3,
+        "the daemon reads the archive it saves identities from"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claimed_update_abandonment_keeps_prior_archives_and_retries_only_its_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let checkpoint = |session| {
+        handoff::Checkpoint::new(
+            HostSessionProof {
+                host_session_id: HostSessionId::new(session),
+                boot_id: BootId::new("same-boot"),
+                host_incarnation: HostIncarnation::new(session),
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let prior = checkpoint("prior-source");
+    store.save(&prior).unwrap();
+    let prior_path = store.archive().unwrap();
+    let prior_bytes = fs::read(&prior_path).unwrap();
+
+    let mut current = checkpoint("current-source");
+    current.phase = Phase::Restoring;
+    store.save(&current).unwrap();
+    let current_bytes = fs::read(&store.path).unwrap();
+    let job = uuid::Uuid::new_v4().to_string();
+    let archive = store.archive_claimed_update(&job, &current.proof).unwrap();
+    assert_ne!(archive, prior_path);
+    assert_eq!(fs::read(&archive).unwrap(), current_bytes);
+    assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
+    assert!(store.load().unwrap().is_none());
+    assert_eq!(
+        store.archive_claimed_update(&job, &current.proof).unwrap(),
+        archive
+    );
+    assert!(store.archive_claimed_update(&job, &prior.proof).is_err());
+    assert!(
+        store
+            .archive_claimed_update(&uuid::Uuid::new_v4().to_string(), &current.proof)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .abandoned_checkpoints()
+            .unwrap()
+            .map(|checkpoint| checkpoint.unwrap().proof)
+            .collect::<Vec<_>>(),
+        vec![prior.proof, current.proof],
+    );
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn issued_retained_source_matches_only_recorded_raw_or_confirmed_alias() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = retained_claude_checkpoint(directory.path());
+    let mut saved = handoff::ChatSource {
+        source: checkpoint.chats[0].source.clone(),
+        launch: checkpoint.chats[0].launch.clone(),
+    };
+    saved.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let raw = saved.source.clone();
+    let mut confirmed = raw.clone();
+    confirmed.launch.session_id = saved.launch.session_id.clone();
+    assert!(handoff::issued_chat_source_matches(&saved, &raw));
+    assert!(handoff::issued_chat_source_matches(&saved, &confirmed));
+    let known_only = handoff::ChatSource {
+        source: confirmed.clone(),
+        launch: saved.launch.clone(),
+    };
+    assert!(
+        !handoff::issued_chat_source_matches(&known_only, &raw),
+        "a known issued identity cannot manufacture a pre-ID alias"
+    );
+    for mutation in 0..8 {
+        let mut claimed = confirmed.clone();
+        match mutation {
+            0 => claimed.launch.session_id = Some(uuid::Uuid::new_v4().to_string()),
+            1 => claimed.native_continuity = crate::chat::NativeContinuity::ReconnectOnly,
+            2 => {
+                claimed
+                    .launch
+                    .recipe
+                    .environment
+                    .insert("CLAUDE_CONFIG_DIR".into(), "/other-account".into());
+            }
+            3 => claimed.launch.recipe.working_directory = "/other-project".into(),
+            4 => claimed.launch.recipe.arguments.push("--other-model".into()),
+            5 => claimed.proof.as_mut().unwrap().host_incarnation = "other-daemon".into(),
+            6 => claimed.id = TerminalId::new(),
+            _ => {
+                claimed.owned_codex_listener = Some(crate::chat::OwnedCodexListener {
+                    socket: "/other-listener".into(),
+                    allocator: claimed.proof.clone().unwrap(),
+                })
+            }
+        }
+        assert!(
+            !handoff::issued_chat_source_matches(&saved, &claimed),
+            "mutation {mutation}"
+        );
+    }
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn issued_generic_source_preserves_only_actual_pre_id_and_confirmed_aliases() {
+    let directory = tempfile::tempdir().unwrap();
+    for provider in [crate::agent::Provider::Codex, crate::agent::Provider::Omp] {
+        let checkpoint = retained_claude_checkpoint(directory.path());
+        let mut source = checkpoint.chats[0].source.clone();
+        source.launch.provider = provider;
+        source.launch.recipe.program = provider.executable().into();
+        source.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+        let mut effective = source.launch.clone();
+        effective.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let saved = handoff::ChatSource {
+            source: source.clone(),
+            launch: effective.clone(),
+        };
+        let mut confirmed = source.clone();
+        confirmed.launch.session_id = effective.session_id.clone();
+        assert!(handoff::issued_chat_source_matches(&saved, &source));
+        assert!(handoff::issued_chat_source_matches(&saved, &confirmed));
+        let known_only = handoff::ChatSource {
+            source: confirmed.clone(),
+            launch: effective,
+        };
+        assert!(handoff::issued_chat_source_matches(&known_only, &confirmed));
+        assert!(
+            !handoff::issued_chat_source_matches(&known_only, &source),
+            "{provider:?}: a known source cannot manufacture a pre-ID alias"
+        );
+        confirmed.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(
+            !handoff::issued_chat_source_matches(&saved, &confirmed),
+            "{provider:?}: neither recorded alias authorizes another conversation"
+        );
+    }
+}
+
+#[test]
+fn retained_claude_pre_id_checkpoint_requires_actor_aware_reader_and_exact_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let checkpoint = retained_claude_checkpoint(directory.path());
+    checkpoint.validate().unwrap();
+    store.save(&checkpoint).unwrap();
+    let restored = store.load().unwrap().unwrap();
+    restored.validate().unwrap();
+    assert_eq!(restored.chats[0].source, checkpoint.chats[0].source);
+    assert_eq!(restored.chats[0].launch, checkpoint.chats[0].launch);
+    assert!(restored.chats[0].launch.terminal_recipe().is_none());
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 5);
+    saved["version"] = 4.into();
+    fs::write(&store.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(
+        store.load().is_err(),
+        "old readers must not relaunch an unnamed retained actor"
+    );
+
+    for mutation in 0..6 {
+        let mut changed = checkpoint.clone();
+        let launch = &mut changed.chats[0].launch;
+        match mutation {
+            0 => launch.recipe.program = "another-claude".into(),
+            1 => launch.recipe.arguments.push("--different-option".into()),
+            2 => launch.recipe.working_directory = "/another-project".into(),
+            3 => {
+                launch
+                    .recipe
+                    .environment
+                    .insert("CLAUDE_CONFIG_DIR".into(), "/other-account".into());
+            }
+            4 => launch.recipe.unset_environment.clear(),
+            _ => launch.provider = crate::agent::Provider::Codex,
+        }
+        assert!(
+            changed.validate().is_err(),
+            "effective launch mutation {mutation}"
+        );
+    }
+}
+
+#[test]
+fn retained_claude_pre_id_checkpoint_rejects_invalid_owner_and_recipe_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = retained_claude_checkpoint(directory.path());
+    for mutation in 0..8 {
+        let mut changed = checkpoint.clone();
+        let chat = &mut changed.chats[0];
+        match mutation {
+            0 => {
+                chat.source.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 1 }
+            }
+            1 => {
+                chat.source.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 3 }
+            }
+            2 => chat.source.native_continuity = crate::chat::NativeContinuity::ReconnectOnly,
+            3 => chat.source.proof = None,
+            4 => {
+                chat.source.proof.as_mut().unwrap().host_incarnation =
+                    crate::model::HostIncarnation::new("")
+            }
+            5 => chat.source.launch.provider = crate::agent::Provider::Codex,
+            6 => chat.source.launch.recipe.program = "bash".into(),
+            _ => chat.source.proof.as_mut().unwrap().boot_id = "wrong-boot".into(),
+        }
+        chat.launch = chat.source.launch.clone();
+        assert!(
+            changed.validate().is_err(),
+            "owner/recipe mutation {mutation}"
+        );
+    }
+    let mut duplicate = checkpoint.clone();
+    duplicate.chats.push(duplicate.chats[0].clone());
+    assert!(
+        duplicate.validate().is_err(),
+        "one pane cannot describe two retained owners"
+    );
+}
+
+#[test]
+fn upgrades_relaunch_agents_unless_settings_say_otherwise() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    assert_eq!(relaunch_agents_by_default(&settings), Ok(true));
+    // Other preferences, including tables, are none of the CLI's business.
+    std::fs::write(
+        &settings,
+        "schema_version = 3\nshow_status_bar = false\n\n[keyboard_shortcuts]\nnew_terminal = \"Ctrl+T\"\n",
+    )
+    .unwrap();
+    assert_eq!(relaunch_agents_by_default(&settings), Ok(true));
+    std::fs::write(&settings, "relaunch_agents_on_upgrade = false\n").unwrap();
+    assert_eq!(relaunch_agents_by_default(&settings), Ok(false));
+    // A file that may be saying no is never read as yes.
+    std::fs::write(&settings, "relaunch_agents_on_upgrade = \"no\"\n").unwrap();
+    assert!(relaunch_agents_by_default(&settings).is_err());
+    std::fs::write(&settings, "relaunch_agents_on_upgrade = false\n[").unwrap();
+    assert!(relaunch_agents_by_default(&settings).is_err());
+    assert!(relaunch_agents_by_default(directory.path()).is_err());
+}
+
+fn checkpoint(directory: &Path) -> Checkpoint {
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("upgrade-source"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    };
+    let recipe = LaunchRecipe::shell(directory.to_owned()).unwrap();
+    let source = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        transcript_path: Some(directory.join("terminal.log")),
+        resume_hint: None,
+        continuity: TerminalContinuity::DetachedSameBoot {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        },
+    };
+    Checkpoint::new(
+        proof,
+        vec![Terminal {
+            source,
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            recipe,
+            options: crate::terminal_ipc::TerminalSpawnOptions::default(),
+        }],
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn full_checkpoint_byte_validation_requires_recipes_options_and_valid_ownership() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = checkpoint(directory.path());
+    let mut full = serde_json::to_value(&checkpoint).unwrap();
+    full["version"] = serde_json::json!(5);
+    let validate = |value: &serde_json::Value| {
+        handoff::validate_checkpoint_bytes(&serde_json::to_vec(value).unwrap())
+    };
+    validate(&full).unwrap();
+    for field in ["recipe", "options"] {
+        let mut incomplete = full.clone();
+        incomplete["terminals"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            validate(&incomplete).is_err(),
+            "missing {field} must refuse a receipt"
+        );
+    }
+    let mut carried = full.clone();
+    carried["terminals"] = serde_json::json!([]);
+    carried["carried"] = serde_json::json!([{
+        "source": full["terminals"][0]["source"],
+        "options": full["terminals"][0]["options"],
+    }]);
+    validate(&carried).unwrap();
+    carried["carried"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("options");
+    assert!(validate(&carried).is_err());
+    let mut foreign = full.clone();
+    foreign["proof"]["host_incarnation"] = serde_json::json!("foreign");
+    assert!(validate(&foreign).is_err());
+    let mut future = full.clone();
+    future["version"] = serde_json::json!(6);
+    assert!(validate(&future).is_err());
+    let mut unsafe_recipe = full;
+    unsafe_recipe["terminals"][0]["recipe"]["arguments"] = serde_json::json!(["-c", "replay"]);
+    assert!(validate(&unsafe_recipe).is_err());
+}
+
+#[test]
+fn full_checkpoint_byte_validation_rejects_status_only_payload_and_byte_overflow() {
+    let status = br#"{"version":5,"proof":{"host_session_id":"host","boot_id":"boot","host_incarnation":"daemon"},"phase":"Prepared","payload":{"unknown":"read only"}}"#;
+    assert!(handoff::validate_checkpoint_bytes(status).is_err());
+    assert!(
+        handoff::validate_checkpoint_bytes(&vec![b' '; 8 * 1024 * 1024 + 1])
+            .unwrap_err()
+            .contains("8 MiB")
+    );
+}
+
+#[test]
+fn safe_recovery_accepts_shell_and_exact_agent_but_never_arbitrary_commands() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    checkpoint.validate().unwrap();
+    let source = &mut checkpoint.terminals[0].source;
+    source.launch.arguments = vec!["-c".into(), "touch already-ran".into()];
+    assert!(recovery_recipe(source).is_err());
+    source.launch.program = "claude".into();
+    source.launch.arguments = vec![
+        "--resume".into(),
+        "12345678-1234-4234-8234-123456789abc".into(),
+    ];
+    assert_eq!(
+        exact_conversation(&recovery_recipe(source).unwrap())
+            .unwrap()
+            .1,
+        uuid::Uuid::parse_str("12345678-1234-4234-8234-123456789abc").unwrap()
+    );
+    // A recognised agent without exact identity reopens its picker, never
+    // the newest conversation its latest-session shortcut would pick.
+    source.launch.arguments = vec!["--continue".into()];
+    assert_eq!(
+        recovery_plan(source).unwrap(),
+        (
+            LaunchRecipe {
+                arguments: vec!["--resume".into()],
+                ..source.launch.clone()
+            },
+            RecoveryKind::Picker
+        )
+    );
+    source.launch.arguments = vec!["repeat this prompt".into()];
+    assert!(recovery_recipe(source).is_err());
+}
+
+#[test]
+fn shell_recovery_keeps_selected_provider_homes_without_accepting_other_overrides() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let source = &mut checkpoint.terminals[0].source;
+    source.launch.environment.insert(
+        "CODEX_HOME".into(),
+        directory.path().join("codex").display().to_string(),
+    );
+    source.launch.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        directory.path().join("claude").display().to_string(),
+    );
+    assert_eq!(recovery_plan(source).unwrap().1, RecoveryKind::Shell);
+    source
+        .launch
+        .environment
+        .insert("PATH".into(), "/another/bin".into());
+    assert!(recovery_plan(source).is_err());
+}
+
+#[test]
+fn agent_without_exact_identity_reopens_its_picker_from_the_best_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let source = &mut checkpoint.terminals[0].source;
+    let shell = source.launch.clone();
+    let claude = |arguments: &[&str]| LaunchRecipe {
+        program: "claude".into(),
+        arguments: arguments
+            .iter()
+            .map(|argument| (*argument).into())
+            .collect(),
+        ..shell.clone()
+    };
+    // An agent observed inside the shell reopens as that agent.
+    source.resume_hint =
+        crate::model::agent_recovery::observed_hint_from_launch(&claude(&["--model", "sonnet"]));
+    let (recipe, kind) = recovery_plan(source).unwrap();
+    assert_eq!(kind, RecoveryKind::Picker);
+    assert_eq!(recipe, claude(&["--model", "sonnet", "--resume"]));
+    // An observation the picker cannot carry falls back to the terminal's
+    // own agent command, and to its shell when that is all it ran.
+    source.resume_hint =
+        crate::model::agent_recovery::observed_hint_from_launch(&claude(&["--unknown"]));
+    assert_eq!(
+        recovery_plan(source).unwrap(),
+        (shell.clone(), RecoveryKind::Shell)
+    );
+    source.launch = claude(&["--bare"]);
+    assert_eq!(
+        recovery_plan(source).unwrap(),
+        (claude(&["--bare", "--resume"]), RecoveryKind::Picker)
+    );
+    // Recognition-only evidence still withholds a stale exact selector
+    // from the terminal's original launch.
+    source.launch = claude(&["--resume", "12345678-1234-4234-8234-123456789abc"]);
+    assert_eq!(
+        recovery_plan(source).unwrap(),
+        (claude(&["--resume"]), RecoveryKind::Picker)
+    );
+    // An authoritative exact hint wins over the picker.
+    source.resume_hint = crate::model::agent_recovery::hint_from_launch(&source.launch);
+    assert_eq!(
+        recovery_plan(source).unwrap(),
+        (source.launch.clone(), RecoveryKind::Exact)
+    );
+}
+
+#[test]
+fn relaunch_acceptance_is_explicit_source_bound_and_never_replays_a_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let terminal = &mut checkpoint.terminals[0];
+    terminal.source.launch.program = "claude".into();
+    terminal.source.launch.arguments = Vec::new();
+    terminal.recipe = terminal.source.launch.clone();
+    assert!(checkpoint.validate().is_err());
+    let terminal = &mut checkpoint.terminals[0];
+    terminal
+        .relaunches
+        .push(crate::terminal_ipc::UpgradeRelaunch {
+            source: terminal.source.clone(),
+            recipe: terminal.recipe.clone(),
+        });
+    checkpoint.validate().unwrap();
+    let mut forged = checkpoint.clone();
+    forged.terminals[0].relaunches[0].source.id = TerminalId::new();
+    assert!(forged.validate().is_err());
+    let mut prompt = checkpoint.clone();
+    prompt.terminals[0].relaunches[0].recipe.arguments = vec!["run this again".into()];
+    assert!(prompt.validate().is_err());
+    let mut duplicate = checkpoint.clone();
+    let accepted = duplicate.terminals[0].relaunches[0].clone();
+    duplicate.terminals[0].relaunches.push(accepted);
+    assert!(duplicate.validate().is_err());
+    let mut picker = checkpoint.clone();
+    picker.terminals[0].relaunches[0].recipe.arguments = vec!["--resume".into()];
+    picker.terminals[0].recipe = picker.terminals[0].relaunches[0].recipe.clone();
+    picker.validate().unwrap();
+    let mut exact = picker.clone();
+    exact.terminals[0].relaunches[0]
+        .recipe
+        .arguments
+        .push("12345678-1234-4234-8234-123456789abc".into());
+    exact.terminals[0].recipe = exact.terminals[0].relaunches[0].recipe.clone();
+    assert!(exact.validate().is_err());
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn detached_browser_helpers_do_not_own_inherited_terminal_markers() {
+    use std::os::unix::fs::{FileTypeExt, symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let process = directory.path().join("42");
+    fs::create_dir_all(process.join("fd")).unwrap();
+    // A double-forked crash handler need not be its own session leader.
+    fs::write(process.join("stat"), "42 (helper) S 1 41 41 0").unwrap();
+    fs::write(process.join("cmdline"), b"browser-helper\0").unwrap();
+    for fd in ["0", "1", "2"] {
+        symlink("/dev/null", process.join("fd").join(fd)).unwrap();
+    }
+    for marker in ["CAGENTS_TERMINAL_ID", "CAGENTS_RECOVERY_ORIGIN"] {
+        fs::write(process.join("environ"), format!("{marker}={}\0", source.id)).unwrap();
+        for executable in [
+            "agent-browser-linux-x64",
+            "agent-browser-linux-arm64",
+            "agent-browser-linux-musl-x64",
+            "agent-browser-linux-musl-arm64",
+            "chrome_crashpad_handler",
+            "chrome_crashpad_handler (deleted)",
+        ] {
+            symlink(Path::new("/tools").join(executable), process.join("exe")).unwrap();
+            assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+            fs::remove_file(process.join("exe")).unwrap();
+        }
+    }
+
+    // Unknown detached writers, including providers and custom wrappers,
+    // retain protection. argv alone must not grant the helper exception.
+    fs::write(process.join("cmdline"), b"agent-browser-linux-x64\0").unwrap();
+    for executable in ["codex", "claude", "omp", "custom-agent"] {
+        symlink(Path::new("/tools").join(executable), process.join("exe")).unwrap();
+        assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+        fs::remove_file(process.join("exe")).unwrap();
+    }
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+    symlink("/tools/chrome_crashpad_handler", process.join("exe")).unwrap();
+
+    // A diagnostic pipe is normal for detached crash handlers.
+    let stderr = process.join("fd/2");
+    fs::remove_file(&stderr).unwrap();
+    let path = std::ffi::CString::new(stderr.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: path is a live, NUL-terminated name inside the fixture.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+
+    fs::write(process.join("stat"), "42 (helper) S 1 41 41 34816").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+    fs::write(process.join("stat"), "42 (helper) S 1 41 41 0").unwrap();
+    // A non-null character device on any descriptor prevents the exemption.
+    let device = process.join("fd/7");
+    symlink("/dev/zero", &device).unwrap();
+    assert!(fs::metadata(&device).unwrap().file_type().is_char_device());
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+    fs::remove_file(device).unwrap();
+    fs::remove_file(process.join("fd/0")).unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+    symlink("/dev/null", process.join("fd/0")).unwrap();
+}
+
+/// A synthetic `/proc/<pid>/stat`. PIDs above `i32::MAX` keep the real
+/// user-manager session check, which asks the kernel, from matching one.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn process_stat(pid: u32, state: &str, parent: u32, session: u32, start: u64) -> String {
+    let mut fields = vec!["0".to_owned(); 20];
+    fields[stat_field::STATE] = state.into();
+    fields[stat_field::PARENT] = parent.to_string();
+    fields[stat_field::SESSION] = session.to_string();
+    fields[stat_field::START] = start.to_string();
+    format!("{pid} (process) {}", fields.join(" "))
+}
+
+/// A process whose environment the kernel won't show this user, as it
+/// won't for ssh-agent or an SSH login's sshd-session.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn protected_process(root: &Path, pid: u32, name: &str, session: u32, start: u64) {
+    use std::os::unix::fs::PermissionsExt;
+    let process = root.join(pid.to_string());
+    // A PID that named another process names this one now.
+    if process.exists() {
+        fs::remove_dir_all(&process).unwrap();
+    }
+    fs::create_dir_all(&process).unwrap();
+    fs::write(
+        process.join("stat"),
+        process_stat(pid, "S", 1, session, start),
+    )
+    .unwrap();
+    fs::write(process.join("comm"), format!("{name}\n")).unwrap();
+    fs::write(process.join("cmdline"), format!("{name}\0")).unwrap();
+    fs::write(process.join("environ"), b"PATH=/bin\0").unwrap();
+    fs::set_permissions(process.join("environ"), fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read(process.join("environ")).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied,
+        "the test must exercise an unreadable environment"
+    );
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn readable_process(root: &Path, pid: u32, state: &str, environment: &str, start: u64) {
+    let process = root.join(pid.to_string());
+    fs::create_dir_all(&process).unwrap();
+    fs::write(
+        process.join("stat"),
+        process_stat(pid, state, 1, pid, start),
+    )
+    .unwrap();
+    fs::write(process.join("comm"), "fish\n").unwrap();
+    fs::write(process.join("cmdline"), b"fish\0").unwrap();
+    fs::write(process.join("environ"), environment).unwrap();
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn transcript_readers_are_not_conversation_survivors() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+    let id = "12345678-1234-4234-8234-123456789abc";
+    source.launch.program = "claude".into();
+    source.launch.arguments = vec!["--resume".into(), id.into()];
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    let scan = || {
+        surviving_process(&source, u32::MAX, directory.path(), &[])
+            .unwrap()
+            .map(|found| found.link)
+    };
+
+    for (executable, argv, expected) in [
+        (
+            "/usr/bin/tail",
+            format!("tail\0-f\0/tmp/{id}.jsonl\0"),
+            None,
+        ),
+        (
+            "/usr/bin/watch",
+            format!("watch\0--exec\0cat\0/tmp/{id}.jsonl\0"),
+            None,
+        ),
+        ("/usr/bin/cat", format!("claude\0--resume\0{id}\0"), None),
+        ("/usr/bin/claude", format!("claude\0--model\0{id}\0"), None),
+        (
+            "/usr/bin/claude",
+            format!("claude\0--resume\0--\0--resume\0{id}\0"),
+            None,
+        ),
+        (
+            "/usr/bin/claude",
+            format!("claude\0--print\0--resume={id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        (
+            "/home/user/.local/share/claude/versions/2.1.317 (deleted)",
+            format!("claude\0--session-id\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        (
+            "/usr/bin/node",
+            format!("node\0/pkg/@anthropic-ai/claude-code/cli.js\0-r\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+    ] {
+        symlink(executable, process.join("exe")).unwrap();
+        fs::write(process.join("cmdline"), &argv).unwrap();
+        assert_eq!(scan(), expected, "{executable} {argv:?}");
+        fs::remove_file(process.join("exe")).unwrap();
+    }
+
+    fs::write(process.join("cmdline"), format!("claude\0--resume\0{id}\0")).unwrap();
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &[]),
+        Err(ScanError::Incomplete(_))
+    ));
+    fs::write(
+        process.join("environ"),
+        format!("CAGENTS_RECOVERY_ORIGIN={}\0", source.id),
+    )
+    .unwrap();
+    assert_eq!(scan(), Some(SurvivorLink::Lineage));
+    fs::write(
+        process.join("cmdline"),
+        format!("tail\0-f\0/tmp/{id}.jsonl\0"),
+    )
+    .unwrap();
+    assert_eq!(scan(), Some(SurvivorLink::Lineage));
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn packaged_providers_are_conversation_survivors_only_with_their_own_selector() {
+    use std::os::unix::fs::symlink;
+
+    const CLAUDE_IMAGE: &str =
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-claude-code-2.1.317/bin/.claude-wrapped";
+    const OMP_IMAGE: &str =
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-omp-19.3.0/bin/.omp-wrapped (deleted)";
+    const OMP_SCRIPT: &str =
+        "/home/user/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js";
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let other = "12345678-1234-4234-8234-123456789def";
+    let session = format!("/home/user/.omp/sessions/project/2026-11-28_{id}.jsonl");
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    for (program, executable, argv, owns) in [
+        (
+            "claude",
+            CLAUDE_IMAGE,
+            vec!["/run/current-system/sw/bin/claude", "--resume", id],
+            true,
+        ),
+        (
+            "claude",
+            CLAUDE_IMAGE,
+            vec!["claude", "--resume", other],
+            false,
+        ),
+        (
+            "claude",
+            "/tmp/bin/.claude-wrapped",
+            vec!["claude", "--resume", id],
+            false,
+        ),
+        (
+            "claude",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-transcript-reader-1.0/bin/.claude-wrapped",
+            vec!["claude", "--resume", id],
+            false,
+        ),
+        (
+            "omp",
+            OMP_IMAGE,
+            vec!["/run/current-system/sw/bin/omp", "--session", &session],
+            true,
+        ),
+        ("omp", OMP_IMAGE, vec!["omp", "--model", id], false),
+        ("omp", "/tmp/bin/.omp-wrapped", vec!["omp", "-r", id], false),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", OMP_SCRIPT, "--session", &session],
+            true,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", "run", OMP_SCRIPT, "-r", id],
+            true,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", OMP_SCRIPT, "--resume", other],
+            false,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", OMP_SCRIPT, "--", "--resume", id],
+            false,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", "run", "/tmp/dist/cli.js", "--session", &session],
+            false,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec![
+                "bun",
+                "/tmp/node_modules/@oh-my-pi/pi-coding-agent-reader/dist/cli.js",
+                "--session",
+                &session,
+            ],
+            false,
+        ),
+        (
+            "omp",
+            "/usr/bin/bun",
+            vec!["bun", "/tmp/reader.js", OMP_SCRIPT, "--resume", id],
+            false,
+        ),
+        (
+            "omp",
+            "/usr/bin/node",
+            vec!["bun", OMP_SCRIPT, "--resume", id],
+            false,
+        ),
+        ("omp", "/usr/bin/tail", vec!["tail", "-f", &session], false),
+    ] {
+        source.launch.program = program.into();
+        source.launch.arguments = vec!["--resume".into(), id.into()];
+        symlink(executable, process.join("exe")).unwrap();
+        fs::write(process.join("cmdline"), argv.join("\0") + "\0").unwrap();
+        let found = surviving_process(&source, u32::MAX, directory.path(), &[]).unwrap();
+        assert_eq!(
+            found.map(|survivor| (survivor.pid, survivor.link)),
+            owns.then_some((pid, SurvivorLink::Conversation)),
+            "{executable} {argv:?}"
+        );
+        fs::remove_file(process.join("exe")).unwrap();
+    }
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn codex_survivors_require_an_exact_resume_positional() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let other = "12345678-1234-4234-8234-123456789def";
+    source.launch.program = "codex".into();
+    source.launch.arguments = vec!["resume".into(), id.into()];
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    for (executable, arguments, owns) in [
+        ("/usr/bin/codex", vec!["resume", id], true),
+        (
+            "/usr/bin/codex",
+            vec![
+                "--config",
+                "key=value",
+                "resume",
+                "--model",
+                "MODEL",
+                id,
+                "continue",
+            ],
+            true,
+        ),
+        (
+            "/usr/bin/codex-x86_64-unknown-linux-musl",
+            vec!["resume", "--model=MODEL", id],
+            true,
+        ),
+        (
+            "/usr/bin/codex",
+            vec![
+                "resume", "--image", "one.png", "two.png", "--model", "MODEL", id,
+            ],
+            true,
+        ),
+        (
+            "/usr/bin/codex",
+            vec!["resume", "--image=one.png", id],
+            true,
+        ),
+        ("/usr/bin/codex", vec!["resume", "--", id], true),
+        ("/usr/bin/codex", vec!["resume", id, "--", "--last"], true),
+        (
+            "/usr/bin/codex",
+            vec![
+                "e",
+                "resume",
+                "--model",
+                "MODEL",
+                "--image",
+                "prompt.png",
+                id,
+            ],
+            true,
+        ),
+        (
+            "/usr/bin/node",
+            vec!["/pkg/codex.js", "resume", "-m", "MODEL", id],
+            true,
+        ),
+        ("/usr/bin/cat", vec!["resume", id], false),
+        ("/usr/bin/codex-app-server", vec!["resume", id], false),
+        ("/usr/bin/codex", vec!["app-server", "resume", id], false),
+        ("/usr/bin/codex", vec!["--", "resume", id], false),
+        ("/usr/bin/codex", vec!["exec", "--", "resume", id], false),
+        ("/usr/bin/codex", vec!["--model", "resume", id], false),
+        ("/usr/bin/codex", vec!["resume", "--model", id], false),
+        (
+            "/usr/bin/codex",
+            vec!["resume", "--image", "one.png", id, "--model", "MODEL"],
+            false,
+        ),
+        ("/usr/bin/codex", vec!["resume", other, id], false),
+        ("/usr/bin/codex", vec!["resume", "--last", id], false),
+        ("/usr/bin/codex", vec!["resume", id, "--last"], false),
+        (
+            "/usr/bin/codex",
+            vec!["exec", "resume", "--last", id],
+            false,
+        ),
+    ] {
+        symlink(executable, process.join("exe")).unwrap();
+        let mut argv = String::from("codex\0");
+        for argument in arguments {
+            argv.push_str(argument);
+            argv.push('\0');
+        }
+        fs::write(process.join("cmdline"), &argv).unwrap();
+        assert_eq!(
+            surviving_process(&source, u32::MAX, directory.path(), &[])
+                .unwrap()
+                .map(|found| found.link),
+            owns.then_some(SurvivorLink::Conversation),
+            "{executable} {argv:?}"
+        );
+        fs::remove_file(process.join("exe")).unwrap();
+    }
+}
+
+/// A saved agent terminal whose conversation another pane resumed: that
+/// pane's writer keeps Retry from starting a second one, but is not this
+/// terminal's survivor, so it doesn't keep this pane from closing. Only a
+/// writer carrying this terminal's own lineage, or no terminal at all, does.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_writer_another_terminal_started_keeps_retry_but_not_close() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+    let id = "12345678-1234-4234-8234-123456789abc";
+    source.launch.program = "claude".into();
+    source.launch.arguments = vec!["--resume".into(), id.into()];
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    symlink("/usr/bin/claude", process.join("exe")).unwrap();
+    fs::write(process.join("cmdline"), format!("claude\0--resume\0{id}\0")).unwrap();
+    let another = crate::model::TerminalId::new();
+    let links = |environment: String| {
+        fs::write(process.join("environ"), environment).unwrap();
+        let link = |found: Result<Option<SurvivingProcess>, ScanError>| {
+            found.unwrap().map(|survivor| survivor.link)
+        };
+        (
+            link(surviving_process(&source, u32::MAX, directory.path(), &[])),
+            link(surviving_process_of_terminal(
+                &source,
+                [another, source.id],
+                None,
+                u32::MAX,
+                directory.path(),
+                &[],
+            )),
+        )
+    };
+    // The pane that resumed the conversation started this writer.
+    assert_eq!(
+        links(format!(
+            "PATH=/bin\0CAGENTS_TERMINAL_ID={another}\0CAGENTS_RECOVERY_ORIGIN={another}\0"
+        )),
+        (Some(SurvivorLink::Conversation), None)
+    );
+    // A terminal the daemon no longer hosts keeps no pane that could
+    // claim the writer, and neither does a terminal ID nothing lists.
+    let gone = crate::model::TerminalId::new();
+    assert_eq!(
+        links(format!("PATH=/bin\0CAGENTS_TERMINAL_ID={gone}\0")).1,
+        Some(SurvivorLink::Conversation)
+    );
+    // An older writer of this terminal carries only its terminal ID.
+    assert_eq!(
+        links(format!(
+            "CAGENTS_TERMINAL_ID={}\0CAGENTS_TERMINAL_ID={another}\0",
+            source.id
+        ))
+        .1,
+        Some(SurvivorLink::Conversation)
+    );
+    // Started outside Cagents, it may be what this terminal left behind.
+    assert_eq!(
+        links("PATH=/bin\0".into()),
+        (
+            Some(SurvivorLink::Conversation),
+            Some(SurvivorLink::Conversation)
+        )
+    );
+    // An empty marker names no terminal.
+    assert_eq!(
+        links("PATH=/bin\0CAGENTS_TERMINAL_ID=\0".into()).1,
+        Some(SurvivorLink::Conversation)
+    );
+    // Another terminal's recovery origin without its ID names no
+    // terminal the daemon lists.
+    assert_eq!(
+        links(format!("PATH=/bin\0CAGENTS_RECOVERY_ORIGIN={another}\0")).1,
+        Some(SurvivorLink::Conversation)
+    );
+    // A replacement of this terminal carries its recovery origin.
+    assert_eq!(
+        links(format!(
+            "CAGENTS_TERMINAL_ID={another}\0CAGENTS_RECOVERY_ORIGIN={}\0",
+            source.id
+        )),
+        (
+            Some(SurvivorLink::Conversation),
+            Some(SurvivorLink::Conversation)
+        )
+    );
+    // An unreadable environment can't show where it was started.
+    fs::remove_file(process.join("environ")).unwrap();
+    fs::create_dir(process.join("environ")).unwrap();
+    assert_eq!(
+        surviving_process_of_terminal(&source, [another], None, u32::MAX, directory.path(), &[])
+            .unwrap()
+            .map(|survivor| survivor.link),
+        Some(SurvivorLink::Conversation)
+    );
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_adopted_native_provider_keeps_retry_but_not_close() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+    let id = "12345678-1234-4234-8234-123456789abc";
+    source.launch.program = "claude".into();
+    source.launch.arguments = vec!["--resume".into(), id.into()];
+    let pid = 4242;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    symlink("/usr/bin/claude", process.join("exe")).unwrap();
+    fs::write(process.join("cmdline"), format!("claude\0--resume={id}\0")).unwrap();
+
+    let hosted = |actual, start| actual == pid && start == 100;
+    let close = |hosted| {
+        surviving_process_of_terminal(&source, [], hosted, u32::MAX, directory.path(), &[])
+            .unwrap()
+            .map(|survivor| survivor.link)
+    };
+    assert_eq!(close(Some(&hosted)), None);
+    assert_eq!(close(None), Some(SurvivorLink::Conversation));
+    assert_eq!(
+        surviving_process(&source, u32::MAX, directory.path(), &[])
+            .unwrap()
+            .map(|survivor| survivor.link),
+        Some(SurvivorLink::Conversation)
+    );
+    fs::write(
+        process.join("environ"),
+        format!("CAGENTS_RECOVERY_ORIGIN={}\0", source.id),
+    )
+    .unwrap();
+    assert_eq!(close(Some(&hosted)), Some(SurvivorLink::Lineage));
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 101);
+    fs::write(process.join("cmdline"), format!("claude\0--resume={id}\0")).unwrap();
+    assert_eq!(close(Some(&hosted)), Some(SurvivorLink::Conversation));
+}
+
+/// #2365: an unreadable process can't be ruled out, but the refusal names
+/// every one of them so a person knows what is in the way.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn unreadable_processes_are_named_rather_than_left_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let agent = u32::MAX - 2;
+    let sftp = u32::MAX - 1;
+    protected_process(directory.path(), agent, "ssh-agent", agent, 100);
+    protected_process(directory.path(), sftp, "sshd-session", sftp, 200);
+
+    let error = surviving_process(&source, u32::MAX, directory.path(), &[]).unwrap_err();
+    let ScanError::Unreadable(processes) = &error else {
+        panic!("{error:?}");
+    };
+    let named: Vec<_> = processes
+        .iter()
+        .map(|process| (process.pid, process.name.as_deref()))
+        .collect();
+    assert_eq!(
+        named,
+        [(agent, Some("ssh-agent")), (sftp, Some("sshd-session"))]
+    );
+    let message = ensure_no_surviving_process(&source, u32::MAX, directory.path()).unwrap_err();
+    for expected in [
+        format!("ssh-agent ({agent})"),
+        format!("sshd-session ({sftp})"),
+    ] {
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    // A live survivor is the answer even beside a process that can't be read.
+    readable_process(
+        directory.path(),
+        u32::MAX - 3,
+        "S",
+        &format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+        300,
+    );
+    let survivor = surviving_process(&source, u32::MAX, directory.path(), &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(survivor.pid, u32::MAX - 3);
+    fs::remove_dir_all(directory.path().join((u32::MAX - 3).to_string())).unwrap();
+
+    // An unfinished read is not narrowed to the unreadable processes it saw.
+    let blank = directory.path().join((u32::MAX - 4).to_string());
+    fs::create_dir(&blank).unwrap();
+    fs::write(blank.join("stat"), process_stat(u32::MAX - 4, "R", 1, 1, 1)).unwrap();
+    fs::write(blank.join("cmdline"), b"").unwrap();
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &[]),
+        Err(ScanError::Incomplete(_))
+    ));
+}
+
+/// Leaving a process running covers that one process: not another one that
+/// takes its PID later, and not one whose start couldn't be read.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_process_left_running_is_passed_over_only_while_it_is_the_same_process() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let pid = u32::MAX - 1;
+    protected_process(directory.path(), pid, "ssh-agent", pid, 100);
+    let Err(ScanError::Unreadable(seen)) =
+        surviving_process(&source, u32::MAX, directory.path(), &[])
+    else {
+        panic!("the process must be unreadable");
+    };
+    assert_eq!(
+        surviving_process(&source, u32::MAX, directory.path(), &seen),
+        Ok(None)
+    );
+
+    // PID and start ticks can recur across reboots.
+    assert_eq!(seen[0].boot, crate::daemon::read_boot_id().unwrap());
+    let mut previous_boot = seen.clone();
+    previous_boot[0].boot = BootId::new("previous-boot");
+    assert_eq!(
+        surviving_process(&source, u32::MAX, directory.path(), &previous_boot),
+        Err(ScanError::Unreadable(seen.clone()))
+    );
+
+    // The PID now names a later process.
+    protected_process(directory.path(), pid, "ssh-agent", pid, 101);
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &seen),
+        Err(ScanError::Unreadable(processes)) if processes.len() == 1
+    ));
+
+    // Another unreadable process is still named.
+    protected_process(directory.path(), pid, "ssh-agent", pid, 100);
+    protected_process(directory.path(), pid - 1, "gpg-agent", pid - 1, 50);
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &seen),
+        Err(ScanError::Unreadable(processes))
+            if processes.len() == 1 && processes[0].pid == pid - 1
+    ));
+    fs::remove_dir_all(directory.path().join((pid - 1).to_string())).unwrap();
+
+    // Without a start time a PID alone identifies nothing.
+    fs::write(
+        directory.path().join(pid.to_string()).join("stat"),
+        format!("{pid} (ssh-agent) S 1 {pid} {pid} 0"),
+    )
+    .unwrap();
+    let Err(ScanError::Unreadable(unstarted)) =
+        surviving_process(&source, u32::MAX, directory.path(), &[])
+    else {
+        panic!("the process must be unreadable");
+    };
+    assert!(surviving_process(&source, u32::MAX, directory.path(), &unstarted).is_err());
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_unreadable_process_reusing_a_snapshotted_pid_cannot_inherit_its_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = checkpoint(root).terminals.remove(0).source;
+    let pid = u32::MAX - 1;
+    protected_process(root, pid, "ssh-agent", pid, 100);
+    let table = ProcessTable::read(root).unwrap();
+    let scan = Scan::new(
+        SurvivorEvidence::new(&source),
+        &source,
+        root,
+        &table,
+        BootId::new("current-boot"),
+    );
+    assert!(matches!(
+        scan.inspect(pid),
+        Ok(Inspected::Unreadable { process, .. }) if process.start == Some(100)
+    ));
+
+    protected_process(root, pid, "ssh-agent", pid, 200);
+    assert!(matches!(scan.inspect(pid), Err(error) if error.contains("identity changed")));
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_unreadable_process_reusing_a_snapshotted_pid_cannot_inherit_its_session_exclusion() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = checkpoint(root).terminals.remove(0).source;
+    let pid = u32::MAX - 1;
+    let leader = pid - 1;
+    readable_process(root, leader, "S", "PATH=/bin\0", 50);
+    protected_process(root, pid, "ssh-agent", leader, 100);
+    let table = ProcessTable::read(root).unwrap();
+    let scan = Scan::new(
+        SurvivorEvidence::new(&source),
+        &source,
+        root,
+        &table,
+        BootId::new("current-boot"),
+    );
+    assert!(matches!(scan.inspect(pid), Ok(Inspected::Unrelated)));
+
+    protected_process(root, pid, "ssh-agent", pid, 200);
+    assert!(matches!(scan.inspect(pid), Err(error) if error.contains("identity changed")));
+}
+
+/// #2365: what the lineage's records prove rules an unreadable process out,
+/// and nothing short of that does.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_lineage_record_rules_out_only_what_it_proves() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let pid = u32::MAX - 1;
+    protected_process(directory.path(), pid, "sshd-session", pid, 100);
+    let uid = crate::daemon::current_uid();
+    let set_cgroup = |cgroup: &str| {
+        fs::write(
+            directory.path().join(pid.to_string()).join("cgroup"),
+            format!("0::{cgroup}\n"),
+        )
+        .unwrap();
+    };
+    let login = format!("/user.slice/user-{uid}.slice/session-4.scope");
+    set_cgroup(&login);
+    let ruled_out = |birth: Option<LineageBirth>, namespace: Option<&str>| match scan_for_survivor(
+        SurvivorEvidence::new(&source),
+        &source,
+        u32::MAX,
+        directory.path(),
+        &[],
+        || birth,
+        namespace.map(str::to_owned),
+    ) {
+        Ok(None) => true,
+        Err(ScanError::Unreadable(processes)) if processes.len() == 1 => false,
+        other => panic!("{other:?}"),
+    };
+    let born = |since, contained_in: Option<&str>| {
+        Some(LineageBirth::Born {
+            since,
+            contained_in: contained_in.map(str::to_owned),
+            audit_sessions: None,
+        })
+    };
+    assert!(!ruled_out(None, Some("ns")), "no records to go by");
+    assert!(ruled_out(Some(LineageBirth::Unborn), None));
+    assert!(
+        ruled_out(born(101, None), None),
+        "started before the lineage"
+    );
+    assert!(
+        !ruled_out(born(100, None), None),
+        "the same tick isn't before"
+    );
+    assert!(
+        ruled_out(born(50, Some("ns")), Some("ns")),
+        "outside the user manager"
+    );
+    assert!(
+        !ruled_out(born(50, Some("ns")), Some("other")),
+        "another view"
+    );
+    assert!(!ruled_out(born(50, Some("ns")), None));
+    assert!(
+        !ruled_out(born(50, None), Some("ns")),
+        "a launch was outside"
+    );
+    set_cgroup(&format!(
+        "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/ssh-agent.service"
+    ));
+    assert!(
+        !ruled_out(born(50, Some("ns")), Some("ns")),
+        "reachable from the lineage"
+    );
+    set_cgroup("ssh-agent.service");
+    assert!(
+        !ruled_out(born(50, Some("ns")), Some("ns")),
+        "not a path from the root"
+    );
+    fs::remove_file(directory.path().join(pid.to_string()).join("cgroup")).unwrap();
+    assert!(
+        !ruled_out(born(50, Some("ns")), Some("ns")),
+        "no cgroup to read"
+    );
+    assert!(ruled_out(born(101, Some("ns")), Some("ns")));
+}
+
+/// #7017: an unrelated SSH login can start after the terminal on a
+/// system with no user manager. Its worker keeps the root monitor's
+/// POSIX and audit sessions even when its environment is unreadable.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_unreadable_ssh_login_is_ruled_out_without_a_user_manager() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = checkpoint(root).terminals.remove(0).source;
+    let monitor = u32::MAX - 2;
+    let worker = u32::MAX - 1;
+    let monitor_path = root.join(monitor.to_string());
+    let worker_path = root.join(worker.to_string());
+    fs::create_dir(&monitor_path).unwrap();
+    fs::write(
+        monitor_path.join("stat"),
+        process_stat(monitor, "S", 1, monitor, 80),
+    )
+    .unwrap();
+    fs::write(monitor_path.join("comm"), "sshd-session\n").unwrap();
+    protected_process(root, worker, "sshd-session", monitor, 100);
+    let set_worker = |parent, session| {
+        fs::write(
+            worker_path.join("stat"),
+            process_stat(worker, "S", parent, session, 100),
+        )
+        .unwrap();
+    };
+    set_worker(monitor, monitor);
+    let root_status = "Uid:\t0\t0\t0\t0\n";
+    fs::write(monitor_path.join("status"), root_status).unwrap();
+    fs::write(monitor_path.join("sessionid"), "12").unwrap();
+    fs::write(worker_path.join("sessionid"), "12").unwrap();
+    let ruled_out = |audit_sessions: Option<&[u32]>| match scan_for_survivor(
+        SurvivorEvidence::new(&source),
+        &source,
+        u32::MAX,
+        root,
+        &[],
+        || {
+            Some(LineageBirth::Born {
+                since: 50,
+                contained_in: None,
+                audit_sessions: audit_sessions.map(|sessions| sessions.iter().copied().collect()),
+            })
+        },
+        None,
+    ) {
+        Ok(None) => true,
+        Err(ScanError::Unreadable(processes)) if processes.len() == 1 => {
+            assert_eq!(processes[0].pid, worker);
+            false
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(ruled_out(Some(&[3, 7])), "another SSH login");
+    assert!(
+        !ruled_out(Some(&[3, 12])),
+        "a login the lineage launched in"
+    );
+    assert!(!ruled_out(None), "a launch had no audit session");
+    assert!(!ruled_out(Some(&[])), "an empty audit record");
+    assert!(
+        !ruled_out(Some(&[3, u32::MAX])),
+        "an unknown recorded audit session"
+    );
+
+    set_worker(monitor, worker);
+    assert!(!ruled_out(Some(&[3])), "a command in its own POSIX session");
+    set_worker(1, monitor);
+    assert!(!ruled_out(Some(&[3])), "a reparented descendant");
+    set_worker(monitor, monitor);
+    fs::write(monitor_path.join("status"), "Uid:\t1000\t0\t0\t0\n").unwrap();
+    assert!(!ruled_out(Some(&[3])), "a parent with a non-root UID");
+    fs::write(monitor_path.join("status"), root_status).unwrap();
+    fs::write(worker_path.join("comm"), "ssh-agent\n").unwrap();
+    assert!(!ruled_out(Some(&[3])), "another process in that login");
+    fs::write(worker_path.join("comm"), "sshd-session\n").unwrap();
+    fs::write(worker_path.join("sessionid"), "13").unwrap();
+    assert!(
+        !ruled_out(Some(&[3])),
+        "a different audit session from the monitor"
+    );
+    fs::write(worker_path.join("sessionid"), u32::MAX.to_string()).unwrap();
+    assert!(!ruled_out(Some(&[3])), "no audit session");
+    fs::remove_file(worker_path.join("sessionid")).unwrap();
+    assert!(!ruled_out(Some(&[3])), "a kernel without audit sessions");
+}
+
+/// An `ssh-agent -D` started in another shell is in that shell's session.
+/// Nothing this terminal started can be, so a readable, unmarked leader rules
+/// it out. Every way that inference could be wrong keeps it unreadable.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_unreadable_process_in_an_unmarked_session_is_ruled_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let leader = u32::MAX - 2;
+    let agent = u32::MAX - 1;
+    let other = "CAGENTS_TERMINAL_ID=other-terminal\0";
+    let unreadable = |directory: &Path| {
+        matches!(
+            surviving_process(&source, u32::MAX, directory, &[]),
+            Err(ScanError::Unreadable(processes))
+                if processes.iter().map(|process| process.pid).eq([agent])
+        )
+    };
+    protected_process(directory.path(), agent, "ssh-agent", leader, 200);
+    assert!(unreadable(directory.path()), "no leader to read");
+
+    readable_process(directory.path(), leader, "S", other, 100);
+    assert_eq!(
+        surviving_process(&source, u32::MAX, directory.path(), &[]),
+        Ok(None)
+    );
+
+    // The leader is this terminal's (and is itself a survivor), or its
+    // evidence is a moment of exec, or a zombie, or a later process.
+    readable_process(
+        directory.path(),
+        leader,
+        "S",
+        &format!("CAGENTS_RECOVERY_ORIGIN={}\0", source.id),
+        100,
+    );
+    assert_eq!(
+        surviving_process(&source, u32::MAX, directory.path(), &[])
+            .unwrap()
+            .map(|survivor| survivor.pid),
+        Some(leader)
+    );
+    for (state, start) in [("Z", 100), ("S", 300)] {
+        readable_process(directory.path(), leader, state, other, start);
+        assert!(unreadable(directory.path()), "{state} {start}");
+    }
+    // The blank leader can't be ruled out itself either.
+    readable_process(directory.path(), leader, "S", "", 100);
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &[]),
+        Err(ScanError::Incomplete(_))
+    ));
+
+    // A process at the session's PID that doesn't lead it isn't its leader.
+    readable_process(directory.path(), leader, "S", other, 100);
+    fs::write(
+        directory.path().join(leader.to_string()).join("stat"),
+        process_stat(leader, "S", 1, 1, 100),
+    )
+    .unwrap();
+    assert!(unreadable(directory.path()));
+
+    // A leader whose own environment can't be read rules nothing out, as
+    // for an SSH login's sshd-session under its root-owned monitor.
+    protected_process(directory.path(), leader, "sshd-session", leader, 100);
+    assert!(matches!(
+        surviving_process(&source, u32::MAX, directory.path(), &[]),
+        Err(ScanError::Unreadable(processes))
+            if processes.iter().any(|process| process.pid == agent)
+    ));
+}
+
+/// A zombie shows no arguments for as long as its parent leaves it, and it
+/// has stopped running, so it mustn't block every Close and Retry.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_zombie_does_not_fail_a_process_scan_but_a_lasting_blank_process_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let process = directory.path().join("42");
+    fs::create_dir(&process).unwrap();
+    fs::write(process.join("cmdline"), b"").unwrap();
+
+    fs::write(process.join("stat"), "42 (sleep) Z 1 41 41 0").unwrap();
+    assert_eq!(
+        ensure_no_surviving_process(&source, u32::MAX, directory.path()),
+        Ok(())
+    );
+
+    fs::write(process.join("stat"), "42 (sleep) R 1 41 41 0").unwrap();
+    let error = ensure_no_surviving_process(&source, u32::MAX, directory.path()).unwrap_err();
+    assert!(
+        error.contains("cannot inspect process invocation (42)"),
+        "{error}"
+    );
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_process_scan_gets_past_a_moment_of_exec_but_not_a_lasting_unknown() {
+    let mut scans = 0;
+    let finished = settle(|| {
+        scans += 1;
+        if scans < 3 {
+            Err("cannot inspect process invocation (42)".to_owned())
+        } else {
+            Ok(None::<u32>)
+        }
+    });
+    assert_eq!(finished, Ok(None));
+    assert_eq!(scans, 3);
+
+    let mut scans = 0;
+    let unknown = settle::<(), _>(|| {
+        scans += 1;
+        Err("cannot inspect process invocation (42)".to_owned())
+    });
+    assert!(unknown.is_err(), "unknown is not absent");
+    assert_eq!(scans, 4);
+
+    let mut scans = 0;
+    let found = settle(|| {
+        scans += 1;
+        Ok::<_, String>(Some(42))
+    });
+    assert_eq!(found, Ok(Some(42)));
+    assert_eq!(scans, 1, "a finished scan isn't repeated");
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn systemd_unit_finds_each_spelling_of_the_named_unit() {
+    let launch = |arguments: &[&str]| {
+        let mut launch = LaunchRecipe::shell("/tmp".into()).unwrap();
+        launch.program = "/usr/bin/systemd-run".into();
+        launch.arguments = arguments
+            .iter()
+            .map(|argument| (*argument).into())
+            .collect();
+        launch
+    };
+    for arguments in [
+        &["--user", "--scope", "--unit=named", "claude"][..],
+        &["--user", "--scope", "--unit", "named", "claude"],
+        &["--user", "--scope", "-u", "named", "claude"],
+        &["--user", "--scope", "-unamed", "claude"],
+    ] {
+        assert_eq!(
+            systemd_unit(&launch(arguments)),
+            Some("named"),
+            "{arguments:?}"
+        );
+    }
+    // `--user` is not `-u`, and nothing after `--` is an option.
+    assert_eq!(
+        systemd_unit(&launch(&["--user", "--scope", "claude"])),
+        None
+    );
+    assert_eq!(
+        systemd_unit(&launch(&["--user", "--", "-u", "named"])),
+        None
+    );
+    let mut other = launch(&["--unit=named"]);
+    other.program = "env".into();
+    assert_eq!(systemd_unit(&other), None);
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn in_systemd_unit_matches_a_whole_unit_at_any_depth() {
+    let base = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+    for (cgroup, unit, expected) in [
+        (format!("{base}/named.scope\n"), "named", true),
+        (format!("{base}/named.scope\n"), "named.scope", true),
+        (format!("{base}/named.service\n"), "named.service", true),
+        (format!("{base}/named.scope/inner\n"), "named", true),
+        (format!("{base}/named-2.scope\n"), "named", false),
+        (format!("{base}/other.scope\n"), "named", false),
+        // A slice is not the unit the launch named.
+        (format!("{base}\n"), "app", false),
+        // Only the unified hierarchy is read.
+        ("1:name=systemd:/named.scope\n".to_owned(), "named", false),
+    ] {
+        assert_eq!(in_systemd_unit(&cgroup, unit), expected, "{cgroup} {unit}");
+    }
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn recovery_distinguishes_exec_evidence_from_published_empty_environments() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let process = directory.path().join("42");
+    fs::create_dir(&process).unwrap();
+    fs::write(process.join("stat"), b"42 (exec) D 1").unwrap();
+    fs::write(process.join("cmdline"), b"").unwrap();
+    fs::write(process.join("environ"), b"TERM_PROGRAM=cagents\0").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+
+    fs::write(process.join("cmdline"), b"/bin/sleep\0").unwrap();
+    fs::write(process.join("environ"), b"").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+
+    let mut fields = ["0"; 49];
+    fields[0] = "S";
+    fields[1] = "1";
+    fields[47] = "4096"; // stat fields 50/51: env_start and env_end.
+    fields[48] = "4096";
+    fs::write(
+        process.join("stat"),
+        format!("42 (empty environment) {}", fields.join(" ")),
+    )
+    .unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+
+    fields[48] = "8192";
+    fs::write(
+        process.join("stat"),
+        format!("42 (unread environment) {}", fields.join(" ")),
+    )
+    .unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+
+    fields[47] = "0";
+    fields[48] = "0";
+    fs::write(
+        process.join("stat"),
+        format!("42 (unpublished environment) {}", fields.join(" ")),
+    )
+    .unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+
+    fs::write(process.join("environ"), b"PATH=/bin\0").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn exiting_namespace_init_does_not_hide_a_surviving_descendant() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let parent = directory.path().join("42");
+    fs::create_dir(&parent).unwrap();
+    let mut fields = ["0"; 20];
+    fields[0] = "S";
+    fields[1] = "1";
+    fields[6] = "4";
+    fields[17] = "1";
+    fields[19] = "123";
+    let stat = |fields: &[&str]| format!("42 (namespace init) {}", fields.join(" "));
+    fs::write(parent.join("stat"), stat(&fields)).unwrap();
+    fs::write(parent.join("cmdline"), b"").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+
+    let child = directory.path().join("43");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("stat"), "43 (writer) S 42").unwrap();
+    fs::write(child.join("cmdline"), b"/bin/fish\0").unwrap();
+    fs::write(
+        child.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+    )
+    .unwrap();
+    assert!(
+        ensure_no_surviving_process(&source, u32::MAX, directory.path())
+            .unwrap_err()
+            .contains("live process (43)")
+    );
+    fs::remove_dir_all(child).unwrap();
+    fields[17] = "2";
+    fs::write(parent.join("stat"), stat(&fields)).unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+    fields[17] = "1";
+    fields[6] = "0";
+    fs::write(parent.join("stat"), stat(&fields)).unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn recovery_ignores_unrelated_terminals_even_after_their_daemon_disappears() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let shell = directory.path().join("42");
+    let daemon = directory.path().join("43");
+    fs::create_dir(&shell).unwrap();
+    fs::create_dir_all(daemon.join("fd")).unwrap();
+    fs::write(shell.join("stat"), "42 (fish) S 43").unwrap();
+    fs::write(shell.join("cmdline"), b"fish\0").unwrap();
+    fs::write(
+        shell.join("environ"),
+        b"TERM_PROGRAM=cagents\0CAGENTS_TERMINAL_ID=other-terminal\0",
+    )
+    .unwrap();
+    fs::write(daemon.join("stat"), "43 (cagentsd) S 1").unwrap();
+    fs::write(daemon.join("cmdline"), b"cagentsd\0").unwrap();
+    fs::write(daemon.join("environ"), b"PATH=/bin\0").unwrap();
+    symlink(
+        directory.path().join("other-instance/cagentsd.lock"),
+        daemon.join("fd/7"),
+    )
+    .unwrap();
+    for name in ["cagentsd", "cagentsd (deleted)"] {
+        symlink(Path::new("/build/bin").join(name), daemon.join("exe")).unwrap();
+        assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+        fs::remove_file(daemon.join("exe")).unwrap();
+    }
+    symlink("/build/bin/cagentsd-helper (deleted)", daemon.join("exe")).unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+    fs::write(shell.join("environ"), b"TERM_PROGRAM=cagents\0").unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_ok());
+    // Exact terminal evidence still blocks duplication.
+    fs::remove_file(daemon.join("exe")).unwrap();
+    symlink("/build/bin/cagentsd (deleted)", daemon.join("exe")).unwrap();
+    fs::write(
+        shell.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+    )
+    .unwrap();
+    assert!(ensure_no_surviving_process(&source, u32::MAX, directory.path()).is_err());
+}
+
+#[test]
+#[cfg(feature = "host")]
+fn antigravity_upgrade_keeps_the_issued_account_and_refuses_a_different_home() {
+    use crate::account::Account;
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let provider = Provider::Antigravity;
+    let home = directory.path().join("selected account");
+    let account = Account::managed(provider, uuid::Uuid::new_v4(), home.clone());
+    let mut source = crate::chat::fresh_session(
+        provider,
+        TerminalId::new(),
+        directory.path().to_path_buf(),
+        &account,
+    )
+    .unwrap();
+    source.proof = Some(checkpoint(directory.path()).proof);
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let mut effective = source.launch.clone();
+    effective.recipe = effective.terminal_recipe().unwrap();
+    assert_eq!(handoff::restored_chat(&source, &effective).unwrap(), source);
+    assert_eq!(
+        crate::agent::antigravity::selected_home(&effective.recipe.arguments),
+        Ok(Some(home.as_path())),
+    );
+    Account::system(provider)
+        .bind_home(&mut effective.recipe)
+        .unwrap();
+    assert!(handoff::restored_chat(&source, &effective).is_err());
+}
+
+#[test]
+#[cfg(feature = "host")]
+fn legacy_codex_migration_separates_issued_and_effective_recipes_and_refuses_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = checkpoint(directory.path());
+    let mut source = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: LaunchRecipe {
+                program: "codex".into(),
+                arguments: vec![
+                    "--remote".into(),
+                    "unix://".into(),
+                    "--model".into(),
+                    "fixture-luna".into(),
+                ],
+                working_directory: directory.path().into(),
+                environment: [("CODEX_HOME".into(), "/fixture/managed-account".into())].into(),
+                unset_environment: ["OPENAI_API_KEY".into()].into(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(checkpoint.proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    assert!(source.claim_owned_codex_listener(directory.path(), &checkpoint.proof));
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let mut effective = source.launch.clone();
+    effective.recipe = effective.terminal_recipe().unwrap();
+    assert_ne!(effective.recipe, source.launch.recipe);
+    let restored = handoff::restored_chat(&source, &effective).unwrap();
+    assert_eq!(restored, source);
+    let store = Store::open(directory.path()).unwrap();
+    let mut replacement = restored.clone();
+    replacement.proof.as_mut().unwrap().host_incarnation = "second-daemon".into();
+    store
+        .record_recovered(&[handoff::RecoveredChat {
+            evidence: handoff::Chat {
+                source: source.clone(),
+                launch: effective.clone(),
+                previous_sources: Vec::new(),
+            },
+            replacement: replacement.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let mut third = replacement.clone();
+    third.proof.as_mut().unwrap().host_incarnation = "third-daemon".into();
+    assert!(store.recovered_sources(&source, &third).unwrap().is_some());
+    assert!(
+        store
+            .recovered_sources(&replacement, &third)
+            .unwrap()
+            .is_some()
+    );
+    let mut unrelated = third.clone();
+    unrelated
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/another-account".into());
+    assert!(
+        store
+            .recovered_sources(&source, &unrelated)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store.load().unwrap().is_none(),
+        "completed evidence cannot be replayed as an execution checkpoint"
+    );
+    assert_eq!(
+        fs::metadata(directory.path().join("daemon-upgrade.recovered.json"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    store.retire_recovered(source.id).unwrap();
+    assert!(store.recovered_sources(&source, &third).unwrap().is_none());
+    for mutation in 0..6 {
+        let mut changed = effective.clone();
+        match mutation {
+            0 => changed.recipe.program = "another-codex".into(),
+            1 => changed.recipe.working_directory = "/another-project".into(),
+            2 => {
+                changed
+                    .recipe
+                    .environment
+                    .insert("CODEX_HOME".into(), "/another-account".into());
+            }
+            3 => {
+                changed.recipe.unset_environment.clear();
+            }
+            4 => changed.recipe.arguments.push("--different-option".into()),
+            _ => changed.provider = crate::agent::Provider::Claude,
+        }
+        assert!(
+            handoff::restored_chat(&source, &changed).is_err(),
+            "mutation {mutation}"
+        );
+    }
+    let mut changed = source.clone();
+    changed.owned_codex_listener.as_mut().unwrap().socket = "/another-listener".into();
+    assert!(handoff::restored_chat(&changed, &effective).is_err());
+}
+
+#[test]
+fn native_upgrade_capacity_round_trips_supported_inventory_without_evidence_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    checkpoint.terminals.clear();
+    let maximum = crate::native_chat_capacity::MAX_LIMIT as usize;
+    for _ in 0..maximum {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: vec!["--resume".into(), thread.clone()],
+                    working_directory: directory.path().into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(thread),
+                draft_model: None,
+            },
+            proof: Some(checkpoint.proof.clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        checkpoint.chats.push(handoff::Chat {
+            launch: source.launch.clone(),
+            source,
+            previous_sources: Vec::new(),
+        });
+    }
+    for count in [129, maximum] {
+        let mut inventory = checkpoint.clone();
+        inventory.chats.truncate(count);
+        store.save(&inventory).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.chats.len(), count);
+        assert_eq!(loaded.chats[0].source, inventory.chats[0].source);
+        assert_eq!(
+            loaded.chats[count - 1].source,
+            inventory.chats[count - 1].source
+        );
+        let recovered = inventory
+            .chats
+            .iter()
+            .map(|chat| handoff::RecoveredChat {
+                evidence: chat.clone(),
+                replacement: chat.source.clone(),
+                aliases: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        store.record_recovered(&recovered).unwrap();
+        let unattached = inventory
+            .chats
+            .iter()
+            .map(|chat| handoff::UnattachedChat::new(chat.clone(), "holder unavailable".into()))
+            .collect::<Vec<_>>();
+        store.record_unattached(&unattached, &[]).unwrap();
+        assert_eq!(store.unattached().unwrap().len(), count);
+        assert_eq!(
+            store.unattached().unwrap()[0].id,
+            inventory.chats[0].source.id
+        );
+    }
+    let before = fs::read(&store.path).unwrap();
+    let mut overflow = checkpoint.clone();
+    overflow.chats.push(checkpoint.chats[0].clone());
+    assert!(
+        store
+            .save(&overflow)
+            .unwrap_err()
+            .contains("session limits")
+    );
+    assert_eq!(fs::read(&store.path).unwrap(), before);
+    // Byte overflow must refuse even a count-supported checkpoint atomically.
+    checkpoint.chats[0]
+        .source
+        .launch
+        .recipe
+        .environment
+        .insert("PAYLOAD".into(), "x".repeat(8 * 1024 * 1024));
+    checkpoint.chats[0].launch = checkpoint.chats[0].source.launch.clone();
+    assert!(store.save(&checkpoint).unwrap_err().contains("8 MiB"));
+    assert_eq!(fs::read(&store.path).unwrap(), before);
+    let recovered_file = directory.path().join("daemon-upgrade.recovered.json");
+    let previous = fs::read(&recovered_file).unwrap();
+    let oversized = handoff::RecoveredChat {
+        evidence: checkpoint.chats[0].clone(),
+        replacement: checkpoint.chats[0].source.clone(),
+        aliases: Vec::new(),
+    };
+    assert!(
+        store
+            .record_recovered(&[oversized])
+            .unwrap_err()
+            .contains("8 MiB")
+    );
+    assert_eq!(fs::read(&recovered_file).unwrap(), previous);
+}
+
+#[test]
+fn retained_native_checkpoint_requires_a_holder_aware_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    checkpoint.terminals.clear();
+    let mut source = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: LaunchRecipe {
+                program: "codex".into(),
+                arguments: vec!["--remote".into(), "unix://".into()],
+                working_directory: directory.path().into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(checkpoint.proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    assert!(source.claim_owned_codex_listener(directory.path(), &checkpoint.proof));
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    source.native_continuity = crate::chat::NativeContinuity::Durable {
+        provider_version: "0.157.1".into(),
+    };
+    checkpoint.chats.push(handoff::Chat {
+        launch: source.launch.clone(),
+        source,
+        previous_sources: Vec::new(),
+    });
+    store.save(&checkpoint).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 3);
+    store.load().unwrap().unwrap().validate().unwrap();
+    saved["version"] = serde_json::json!(2);
+    fs::write(&store.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(
+        store.load().is_err(),
+        "durable ownership cannot masquerade as recipe-only recovery"
+    );
+}
+
+#[test]
+fn durable_handoff_preserves_source_and_requires_confirmed_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    store.save(&checkpoint).unwrap();
+    let prepared = store.load().unwrap().unwrap();
+    assert!(prepared.require_ready().is_err());
+    assert_eq!(prepared.terminals[0].source, checkpoint.terminals[0].source);
+    assert_eq!(fs::metadata(&store.path).unwrap().mode() & 0o777, 0o600);
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    store.load().unwrap().unwrap().require_ready().unwrap();
+    checkpoint.phase = Phase::Restoring;
+    store.save(&checkpoint).unwrap();
+    assert!(store.load().unwrap().unwrap().require_ready().is_err());
+    // A second load cannot convert an uncertain partial restore into replay.
+    assert!(store.load().unwrap().unwrap().require_ready().is_err());
+}
+
+#[test]
+fn ready_restore_uses_only_the_acknowledged_checkpoint_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    let captured = store.checkpoint_status().unwrap().unwrap();
+    let restored = store
+        .load_for_restore(Some(&captured.digest))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.proof, checkpoint.proof);
+    assert_eq!(restored.phase, Phase::Ready);
+
+    // A different valid Ready checkpoint from the same daemon still has
+    // no authority under the acknowledged capture.
+    checkpoint.terminals.clear();
+    store.save(&checkpoint).unwrap();
+    let changed = fs::read(&store.path).unwrap();
+    assert_eq!(
+        store.load_for_restore(Some(&captured.digest)).unwrap_err(),
+        "The acknowledged Ready checkpoint changed before restoration"
+    );
+    assert_eq!(fs::read(&store.path).unwrap(), changed);
+    assert!(store.load().unwrap().unwrap().terminals.is_empty());
+
+    fs::remove_file(&store.path).unwrap();
+    assert_eq!(
+        store.load_for_restore(Some(&captured.digest)).unwrap_err(),
+        "The acknowledged Ready checkpoint disappeared before restoration"
+    );
+    assert!(store.load().unwrap().is_none());
+}
+
+#[test]
+fn checkpoint_rejects_forged_sources_and_duplicate_exact_writers() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let mut forged = checkpoint.terminals[0].clone();
+    forged.source.id = TerminalId::new();
+    forged.source.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: forged.recipe.clone(),
+        last_exit: None,
+    };
+    checkpoint.terminals.push(forged);
+    assert!(checkpoint.validate().is_err());
+    checkpoint.terminals.pop();
+    let terminal = &mut checkpoint.terminals[0];
+    terminal.source.launch.program = "claude".into();
+    terminal.source.launch.arguments = vec![
+        "--resume".into(),
+        "12345678-1234-4234-8234-123456789abc".into(),
+    ];
+    terminal.recipe = recovery_recipe(&terminal.source).unwrap();
+    let mut duplicate = terminal.clone();
+    duplicate.source.id = TerminalId::new();
+    checkpoint.terminals.push(duplicate);
+    assert!(checkpoint.validate().is_err());
+}
+
+fn carry(terminal: Terminal) -> Carried {
+    Carried {
+        source: terminal.source,
+        previous_sources: terminal.previous_sources,
+        relaunches: terminal.relaunches,
+        options: terminal.options,
+    }
+}
+
+#[test]
+fn only_a_checkpoint_that_carries_terminals_needs_the_newer_format() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let written = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap()
+    };
+    // A daemon from before carrying can still replay what does not carry.
+    let mut checkpoint = checkpoint(directory.path());
+    store.save(&checkpoint).unwrap();
+    assert_eq!(written()["version"], 1);
+    assert!(written().get("carried").is_none());
+    store.load().unwrap().unwrap().validate().unwrap();
+
+    let terminal = checkpoint.terminals.pop().unwrap();
+    checkpoint.carried.push(carry(terminal));
+    store.save(&checkpoint).unwrap();
+    assert_eq!(written()["version"], 2);
+    let loaded = store.load().unwrap().unwrap();
+    loaded.validate().unwrap();
+    assert_eq!(loaded.carried[0].source, checkpoint.carried[0].source);
+    // Carried terminals never pass as an older format that ignores them.
+    let mut mislabelled = written();
+    mislabelled["version"] = 1.into();
+    fs::write(&store.path, serde_json::to_vec(&mislabelled).unwrap()).unwrap();
+    assert!(store.load().is_err());
+}
+
+#[test]
+fn retained_chat_accepts_only_its_exact_carried_console() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut saved = retained_claude_checkpoint(directory.path());
+    let mut console = carry(checkpoint(directory.path()).terminals.remove(0));
+    console.source.id = saved.chats[0].source.id;
+    let mut issued = console.source.clone();
+    issued.continuity = TerminalContinuity::Live {
+        host_session_id: saved.proof.host_session_id.clone(),
+        boot_id: saved.proof.boot_id.clone(),
+        host_incarnation: saved.proof.host_incarnation.clone(),
+    };
+    saved.chats[0].source.terminal = Some(Box::new(issued));
+    saved.carried.push(console);
+    saved
+        .validate()
+        .expect("one retained execution may carry its exact console");
+    for mutation in 0..9 {
+        let mut forged = saved.clone();
+        match mutation {
+            0 => forged.carried[0]
+                .source
+                .launch
+                .arguments
+                .push("--other".into()),
+            1 => forged.carried[0].source.transcript_path = None,
+            2 => forged.carried[0].source.recovery_origin = Some(TerminalId::new()),
+            3 => forged.carried[0].source.resume_hint = Some("unissued".into()),
+            4 => forged.chats[0].source.terminal.as_mut().unwrap().id = TerminalId::new(),
+            5 => {
+                forged.chats[0].source.terminal.as_mut().unwrap().continuity =
+                    TerminalContinuity::RelaunchAvailable {
+                        recipe: forged.carried[0].source.launch.clone(),
+                        last_exit: None,
+                    }
+            }
+            6 => {
+                forged.chats[0].source.native_continuity =
+                    crate::chat::NativeContinuity::ReconnectOnly
+            }
+            7 => forged.chats[0].source.terminal = None,
+            8 => forged.carried.push(forged.carried[0].clone()),
+            _ => unreachable!(),
+        }
+        assert!(
+            forged.validate().is_err(),
+            "accepted forged console mutation {mutation}"
+        );
+    }
+    for provider in [
+        crate::agent::Provider::Claude,
+        crate::agent::Provider::Codex,
+    ] {
+        let mut known = saved.clone();
+        let source = &mut known.chats[0].source;
+        if provider == crate::agent::Provider::Codex {
+            source.launch.provider = provider;
+            source.launch.recipe.program = "codex".into();
+            source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+            assert!(source.claim_owned_codex_listener(directory.path(), &known.proof));
+            source.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+        }
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        known.chats[0].launch = known.chats[0].source.launch.clone();
+        known
+            .validate()
+            .expect("a retained confirmed thread may carry its exact console");
+        let recipe = known.chats[0].launch.terminal_recipe().unwrap();
+        // A paired console does not excuse a second execution elsewhere
+        // that writes this same thread, even when the console has no hint.
+        let mut duplicate = known.clone();
+        let mut writer = checkpoint(directory.path()).terminals.remove(0);
+        writer.source.launch = recipe.clone();
+        writer.recipe = recipe.clone();
+        duplicate.terminals.push(writer);
+        assert!(duplicate.validate().is_err());
+        // The console's own exact observed thread is the same execution,
+        // not a second provider writer.
+        let hint = crate::model::agent_recovery::hint_from_launch(&recipe);
+        known.carried[0].source.resume_hint = hint.clone();
+        known.chats[0].source.terminal.as_mut().unwrap().resume_hint = hint;
+        known
+            .validate()
+            .expect("the paired execution may share its observed thread");
+    }
+}
+
+#[test]
+fn carried_terminals_keep_one_identity_one_writer_and_a_consistent_lineage() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let relaunched = checkpoint.terminals[0].clone();
+
+    // One terminal cannot be both relaunched and carried.
+    checkpoint.carried.push(carry(relaunched.clone()));
+    assert!(checkpoint.validate().is_err());
+
+    // A terminal carried once before launched exactly as its source did;
+    // one relaunched before launched the source's safe recipe.
+    let mut carried = carry(relaunched.clone());
+    carried.source.id = TerminalId::new();
+    let mut earlier = carried.source.clone();
+    earlier.continuity = TerminalContinuity::DetachedSameBoot {
+        host_session_id: HostSessionId::new("earlier-daemon"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("earlier"),
+    };
+    carried.previous_sources.push(earlier);
+    checkpoint.carried[0] = carried.clone();
+    checkpoint.validate().unwrap();
+    let mut forged = checkpoint.clone();
+    forged.carried[0].previous_sources[0].launch.arguments = vec!["-c".into(), "rm".into()];
+    assert!(forged.validate().is_err());
+    let mut foreign = checkpoint.clone();
+    foreign.carried[0].source.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: carried.source.launch.clone(),
+        last_exit: None,
+    };
+    assert!(foreign.validate().is_err());
+
+    // A carried agent still writes its conversation, so nothing restarts
+    // another writer of it.
+    let exact = LaunchRecipe {
+        program: "claude".into(),
+        arguments: vec![
+            "--resume".into(),
+            "12345678-1234-4234-8234-123456789abc".into(),
+        ],
+        ..relaunched.recipe.clone()
+    };
+    let mut writers = checkpoint.clone();
+    writers.carried[0].previous_sources.clear();
+    writers.carried[0].source.launch = exact.clone();
+    writers.validate().unwrap();
+    let mut observed = checkpoint.clone();
+    observed.carried[0].previous_sources.clear();
+    observed.carried[0].source.resume_hint = crate::model::agent_recovery::hint_from_launch(&exact);
+    observed.validate().unwrap();
+    observed.terminals[0].source.launch = exact.clone();
+    observed.terminals[0].recipe = recovery_recipe(&observed.terminals[0].source).unwrap();
+    assert!(observed.validate().is_err());
+    writers.terminals[0].source.launch = exact.clone();
+    writers.terminals[0].recipe = recovery_recipe(&writers.terminals[0].source).unwrap();
+    assert!(writers.validate().is_err());
+}
+
+#[test]
+fn unattached_conversations_are_recorded_exactly_bounded_and_retired() {
+    use handoff::{Chat, UnattachedChat};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    assert!(store.unattached().unwrap().is_empty());
+    store.retire_unattached(TerminalId::new()).unwrap();
+    let unattached = |reason: &str| {
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Codex,
+                recipe: LaunchRecipe {
+                    program: "codex".into(),
+                    arguments: vec!["resume".into()],
+                    working_directory: directory.path().into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            },
+        };
+        UnattachedChat::new(
+            Chat {
+                launch: source.launch.clone(),
+                source,
+                previous_sources: Vec::new(),
+            },
+            reason.into(),
+        )
+    };
+    let first = unattached("no rollout found for thread id");
+    let second = unattached(&"é".repeat(4096));
+    assert_eq!(second.summary.reason.len(), 4096, "reasons are bounded");
+    store
+        .record_unattached(&[first.clone(), second.clone()], &[])
+        .unwrap();
+    assert_eq!(
+        fs::metadata(store.unattached_path()).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        store.unattached().unwrap(),
+        vec![first.summary.clone(), second.summary.clone()]
+    );
+    assert_eq!(
+        first.summary.conversation, first.evidence.launch.session_id,
+        "the confirmed conversation is named"
+    );
+    // A later restore of the same conversation replaces its entry.
+    let mut again = first.clone();
+    again.summary.reason = "The durable native holder is unavailable".into();
+    store
+        .record_unattached(std::slice::from_ref(&again), &[])
+        .unwrap();
+    assert_eq!(
+        store.unattached().unwrap(),
+        vec![second.summary.clone(), again.summary.clone()]
+    );
+    // Readers need only the summary, whatever evidence a newer daemon keeps.
+    let exact = fs::read(store.unattached_path()).unwrap();
+    let mut report: serde_json::Value = serde_json::from_slice(&exact).unwrap();
+    report["conversations"][0]["evidence"] = serde_json::json!({ "future": [1, 2] });
+    fs::write(
+        store.unattached_path(),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.unattached().unwrap()[0], second.summary);
+    // The daemon never rewrites evidence it cannot read exactly.
+    assert!(store.retire_unattached(second.summary.id).is_err());
+    fs::write(store.unattached_path(), exact).unwrap();
+    store.retire_unattached(second.summary.id).unwrap();
+    assert_eq!(store.unattached().unwrap(), vec![again.summary.clone()]);
+    // The record stays bounded, giving way oldest first.
+    let many = (0..crate::native_chat_capacity::MAX_LIMIT + 2)
+        .map(|_| unattached("unavailable"))
+        .collect::<Vec<_>>();
+    store.record_unattached(&many, &[]).unwrap();
+    let listed = store.unattached().unwrap();
+    assert_eq!(
+        listed.len(),
+        crate::native_chat_capacity::MAX_LIMIT as usize
+    );
+    assert_eq!(listed[0], many[2].summary);
+    // Resolution and new refusals land in one replacement.
+    let resolved = many[2..]
+        .iter()
+        .map(|entry| entry.summary.id)
+        .collect::<Vec<_>>();
+    store
+        .record_unattached(std::slice::from_ref(&second), &resolved)
+        .unwrap();
+    assert_eq!(store.unattached().unwrap(), vec![second.summary.clone()]);
+    store.record_unattached(&[], &[second.summary.id]).unwrap();
+    assert!(
+        !store.unattached_path().exists(),
+        "nothing left needs attention"
+    );
+    // Byte overflow preserves all prior evidence and refuses the replacement.
+    let bulky = |reason: &str| {
+        let mut entry = unattached(reason);
+        entry.evidence.launch.recipe.environment =
+            [("PAYLOAD".into(), "x".repeat(3 * 1024 * 1024))].into();
+        entry
+    };
+    let (old, newer, newest) = (bulky("old"), bulky("newer"), bulky("newest"));
+    store
+        .record_unattached(&[old.clone(), newer.clone()], &[])
+        .unwrap();
+    let before = fs::read(store.unattached_path()).unwrap();
+    let error = store
+        .record_unattached(std::slice::from_ref(&newest), &[])
+        .unwrap_err();
+    assert!(error.contains("8 MiB"), "{error}");
+    assert_eq!(fs::read(store.unattached_path()).unwrap(), before);
+    store
+        .record_unattached(&[], &[newer.summary.id, old.summary.id])
+        .unwrap();
+    assert!(!store.unattached_path().exists());
+    // Unreadable evidence is an error, never an empty report.
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(store.unattached_path())
+        .unwrap()
+        .write_all(br#"{"version":2,"conversations":[]}"#)
+        .unwrap();
+    let error = store.unattached().unwrap_err();
+    assert!(error.contains("Unsupported"), "{error}");
+    // Recording never waits on, or overwrites, evidence it cannot read.
+    store.record_unattached(&[], &[first.summary.id]).unwrap();
+    assert!(
+        store.unattached().is_err(),
+        "resolving alone never sets evidence aside"
+    );
+    store
+        .record_unattached(std::slice::from_ref(&first), &[])
+        .unwrap();
+    assert_eq!(store.unattached().unwrap(), vec![first.summary.clone()]);
+    let aside = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".unreadable.json"))
+        .collect::<Vec<_>>();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(
+        fs::read(&aside[0]).unwrap(),
+        br#"{"version":2,"conversations":[]}"#
+    );
+}
+
+#[test]
+fn abandoning_preserves_checkpoint_and_never_replaces_prior_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let first = checkpoint(directory.path());
+    store.save(&first).unwrap();
+    let archive = store.archive().unwrap();
+    let evidence = fs::read(&archive).unwrap();
+    assert!(store.load().unwrap().is_none());
+    let second = checkpoint(directory.path());
+    store.save(&second).unwrap();
+    assert!(store.archive().is_err());
+    assert_eq!(fs::read(&archive).unwrap(), evidence);
+    assert_eq!(
+        store.load().unwrap().unwrap().terminals[0].source.id,
+        second.terminals[0].source.id
+    );
+}

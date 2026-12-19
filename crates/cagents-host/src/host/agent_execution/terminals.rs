@@ -20,16 +20,23 @@
 //!   boundaries: a request there is the person's own decision, speaks for
 //!   them, or decides whether a request for their decision reaches them.
 //!
-//! Launching or sending input to a terminal grants access to execution
-//! outside the caller's provider controls, so it requires Full. Opening or
-//! closing a browser pane requires Full too, and a lineage acts only on the
-//! browser panes it or an agent it delegated to opened: see
-//! [`crate::browser_agent`]. A linked computer's session is held to the
-//! lineage rule whatever its approvals, since it runs on another computer.
-//! Hosted peers must authenticate before doing anything that needs a caller.
+//! Starting a terminal, typing into one the agent started, and opening,
+//! closing or driving its browser panes are the agent's own work, which it
+//! could do outside cagents with `tmux` or a browser of its own: its provider
+//! already approved, or asked the person about, the `cagents` command that
+//! requests it. They are refused only to a session a sandbox confines, or may
+//! confine, since the terminal or browser runs outside it: see
+//! [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox).
+//! Typing into its own session or a delegated agent's could answer their
+//! permission prompts, so that requires Full, as approving a child's request
+//! does. A lineage acts only on the browser panes it or an agent it delegated
+//! to opened: see [`crate::browser_agent`]. A linked computer's session is
+//! held to the lineage rule and to Full for this work whatever its approvals,
+//! since it runs on another computer. Hosted peers must authenticate before
+//! doing anything that needs a caller.
 use super::registry;
 use crate::{
-    agent_execution::{Authority, Lineage, Origin},
+    agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
     host::state::{ClientId, SharedHost},
     model::{TerminalId, TerminalSession},
     terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
@@ -44,8 +51,9 @@ enum Access<'a> {
     /// clicking at it would.
     Input(TerminalId),
     Spawn(&'a TerminalSession),
-    /// Moves a pane to another channel. The handler authorizes the pane it
-    /// reads, at the view revision it moves it at, with [`authorize_move`].
+    /// Moves or names a pane, or names a channel. The handler authorizes the
+    /// pane it reads, at the view revision it changes it at, with
+    /// [`authorize_pane`].
     Place,
     /// About agent browser panes. The handler authorizes the pane it reads
     /// against the lineages the caller controls.
@@ -94,6 +102,9 @@ pub(in crate::host) enum Guardrail {
     /// from the session that started it and records the person as having
     /// done so.
     AgentTakeover,
+    /// The name the person gave a pane or channel, which shows over any an
+    /// agent gives it.
+    Names,
 }
 
 impl Guardrail {
@@ -138,6 +149,10 @@ impl Guardrail {
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
                 "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
+            ),
+            Self::Names => (
+                "Only the person gives or changes their own name for a pane or channel",
+                "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
@@ -221,7 +236,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
             Access::Control(session.id)
         }
         R::Spawn { session, .. } => Access::Spawn(session),
-        R::MovePane { .. } => Access::Place,
+        R::MovePane { .. } | R::Rename { .. } => Access::Place,
         R::Browser(request) => Access::Browser(request),
         R::DeviceOperation { operation } => device_operation(operation),
         R::Agent { authority, .. }
@@ -254,8 +269,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
         R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
-        // The reviewer answers for the person; no agent may steer it.
-        R::PermissionReviewer { .. } => Access::Person(G::Permissions),
+        // Retired: the automations that answer prompts are managed as
+        // automations.
+        R::RetiredPermissionReviewer => Access::Person(G::Permissions),
         R::WatchNotifications { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification
@@ -306,7 +322,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
 }
 
 /// An edit to the shared workspace. Arranging, naming and closing panes,
-/// channels and projects is anyone's with Full approvals. Writing what a pane
+/// channels and projects is anyone's with Full approvals, but an agent names
+/// them as itself: the person's own names stay theirs. Writing what a pane
 /// shows is the window's: a pane's session descriptor is what the window
 /// starts or resumes, as the person, so a planted or changed one could start
 /// a conversation in a mode the person never chose.
@@ -318,7 +335,11 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
             Change::Update { before, pane }
                 if !crate::workspace_model::views::updates_source(before, pane) =>
             {
-                Access::Shared
+                if before.user_title == pane.user_title {
+                    Access::Shared
+                } else {
+                    Access::Person(Guardrail::Names)
+                }
             }
             Change::Insert { .. }
             | Change::InsertIfEmpty { .. }
@@ -335,7 +356,7 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
         | E::CreateChannel { .. }
         | E::ResetNavigation { .. }
         | E::ReorderNavigation { .. }
-        | E::RetitleChannel { .. }
+        | E::AgentRetitleChannel { .. }
         | E::SuggestChannelTitle { .. }
         | E::DeleteChannel { .. }
         | E::AgentsChanged
@@ -346,6 +367,50 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
         | E::ReorderProjects { .. }
         | E::SeedProjectOrder { .. }
         | E::RetireUnnamedChannel { .. } => Access::Shared,
+        E::RetitleChannel { .. } => Access::Person(Guardrail::Names),
+    }
+}
+
+/// `edit` with each name kept where whoever sent it gives names: a channel
+/// an agent creates under a name takes it as the agent's, and a pane an
+/// agent didn't name keeps the agent's name it has. A window publishes the
+/// agent names it last heard, which may be older than the registry's.
+/// Admission has already refused an agent's change to a person's name.
+pub(in crate::host) fn attribute_names(
+    host: &SharedHost,
+    client_id: ClientId,
+    edit: crate::workspace_model::ModelEdit,
+) -> crate::workspace_model::ModelEdit {
+    use crate::model::ChannelTitleSource;
+    use crate::workspace_model::{ModelEdit as E, views::Change};
+    let agent = connection_authority(host, client_id).is_ok_and(|(lineage, _)| lineage.is_some());
+    match edit {
+        E::CreateChannel {
+            id,
+            repository,
+            title,
+            title_source: ChannelTitleSource::Manual,
+            checkout,
+        } if agent && !title.is_empty() => E::CreateChannel {
+            id,
+            repository,
+            title,
+            title_source: ChannelTitleSource::Agent,
+            checkout,
+        },
+        mut edit => {
+            if !agent
+                && let E::ChangeView {
+                    change:
+                        Change::Update { before, pane }
+                        | Change::UpdateTerminalSource { before, pane, .. },
+                    ..
+                } = &mut edit
+            {
+                pane.agent_title.clone_from(&before.agent_title);
+            }
+            edit
+        }
     }
 }
 
@@ -445,23 +510,29 @@ pub(in crate::host) fn authenticate(
     authority: &Authority,
 ) -> Result<(), ProtocolError> {
     if authority.token().is_none() {
-        let requires_authority = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .client_requires_session_authority(client_id);
+        let requires_authority = host.client_standing().requires_session_authority(client_id);
         return require_external_peer(requires_authority);
     }
     // A peer capability acts only on the connection whose proof it answered.
     if super::super::device_trust::is_peer_capability(authority)
         && !host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peers
+            .peers()
             .issued_to(authority.token().unwrap_or_default(), client_id)
     {
         return Err(denied(
             "This device capability was issued to another connection",
         ));
+    }
+    // The person typing in a shell they opened presents that shell's own
+    // capability, which leaves their connection theirs.
+    let shell = host.client_standing().person_shell(client_id);
+    if let Some(shell) = shell
+        && super::caller(host, authority)
+            .map_err(denied)?
+            .1
+            .is_some_and(|session| session == shell)
+    {
+        return Ok(());
     }
     let lineage = match super::origin(host, authority).map_err(denied)? {
         Origin::Child { parent } => parent,
@@ -471,19 +542,9 @@ pub(in crate::host) fn authenticate(
             ));
         }
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    match state.agent_clients.get(&client_id) {
-        Some(bound) if *bound != lineage => Err(denied(
-            "This connection already acts for another agent session",
-        )),
-        _ => {
-            state.agent_clients.insert(client_id, lineage);
-            state
-                .agent_client_authorities
-                .insert(client_id, authority.clone());
-            Ok(())
-        }
-    }
+    host.client_standing()
+        .bind_agent(client_id, lineage, authority.clone())
+        .map_err(denied)
 }
 
 fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> {
@@ -499,14 +560,13 @@ fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> 
 fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standing, ProtocolError> {
     // A linked computer's connection whose capability lapsed or was revoked
     // is closing; until it has, it may do nothing, not even prove itself.
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.peers.ended(client_id) {
+    if host.peers().ended(client_id) {
         return Err(denied(super::super::device_trust::ended()));
     }
-    Ok((
-        state.agent_clients.get(&client_id).copied(),
-        state.client_requires_session_authority(client_id),
-    ))
+    if host.peers().relays(client_id) {
+        return Err(denied(RELAY_REFUSAL));
+    }
+    Ok(host.client_standing().standing(client_id))
 }
 
 pub(in crate::host) fn admit_user(
@@ -521,6 +581,11 @@ pub(in crate::host) fn admit_user(
     }
     require_external_peer(requires_authority)
 }
+
+/// What a connection that relays a linked computer's mail is told of
+/// anything else.
+const RELAY_REFUSAL: &str =
+    "This connection relays a linked computer's mail and may do nothing else";
 
 /// Refuses requests outside the connection's authority.
 pub(in crate::host) fn admit(
@@ -635,8 +700,15 @@ fn admit_access(
         Access::Person(guardrail) => Err(denied(guardrail.refusal())),
         Access::Spawn(session) => {
             fresh(host, session)?;
-            require_full_terminal_access(host, client_id, || {
-                "This agent can't start a terminal because its approvals are limited. Use `cagents agent spawn` for a task within its permission mode.".into()
+            require_own_work(host, client_id, |sandbox| {
+                format!(
+                    "This session runs {sandbox}, and a terminal cagents starts would run outside it, so it can't start one. Use `cagents agent spawn` for a task within its permission mode, or ask the person to start the terminal."
+                )
+            })?
+            // What the terminal runs, such as a provider CLI, is the caller's
+            // child.
+            .map_or(Ok(()), |ceiling| {
+                ceiling.terminal_child(&session.launch).map_err(denied)
             })
         }
         Access::Place | Access::AccountReset => Ok(()),
@@ -645,13 +717,19 @@ fn admit_access(
             match request {
                 Request::List => Ok(()),
                 Request::Open { .. } | Request::Close { .. } => {
-                    require_full_terminal_access(host, client_id, || {
-                        "This agent can't open or close browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox. Ask the person to open the page".into()
+                    require_own_work(host, client_id, |sandbox| {
+                        format!(
+                            "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't open or close browser panes. Ask the person to open the page"
+                        )
                     })
+                    .map(drop)
                 }
-                Request::Endpoint => require_full_terminal_access(host, client_id, || {
-                    "This agent can't drive browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox".into()
-                }),
+                Request::Endpoint => require_own_work(host, client_id, |sandbox| {
+                    format!(
+                        "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't drive browser panes"
+                    )
+                })
+                .map(drop),
                 Request::Relay => Err(denied(
                     "Only the person's window relays its browser to the daemon",
                 )),
@@ -755,11 +833,8 @@ fn acts_for(host: &SharedHost, authority: &Authority, lineage: Lineage) -> bool 
 
 /// The authority the agent connection `client_id` authenticated with.
 fn recorded_authority(host: &SharedHost, client_id: ClientId) -> Result<Authority, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
+    host.client_standing()
+        .authority(client_id)
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))
 }
 
@@ -772,11 +847,8 @@ pub(in crate::host) fn reset_actor(
         return Ok(None);
     };
     let authority = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
+        .client_standing()
+        .authority(client_id)
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
     let (origin, session) = super::caller(host, &authority).map_err(denied)?;
     if origin != (Origin::Child { parent: lineage }) {
@@ -788,8 +860,7 @@ pub(in crate::host) fn reset_actor(
     }))
 }
 
-/// A terminal can execute any program it receives from a launch or from
-/// input. Use the caller's current ceiling for both, including plain shells.
+/// Admits what needs the caller's Full approvals as they are now.
 fn require_full_terminal_access(
     host: &SharedHost,
     client_id: ClientId,
@@ -803,10 +874,49 @@ fn require_full_terminal_access(
     }
 }
 
-/// Whether `authority`'s session still has the Full approvals driving a
-/// browser pane needs, as minting its endpoint required.
+/// Admits the caller's own work, which runs outside its provider's sandbox:
+/// starting a terminal, typing into one it started, and opening, closing or
+/// driving its browser panes. Its provider approved the command that asks,
+/// so only a sandbox, which the terminal or browser would escape, refuses
+/// it, with `refusal` naming that sandbox. A linked computer's session needs
+/// Full, as before, since it runs on another computer.
+fn require_own_work(
+    host: &SharedHost,
+    client_id: ClientId,
+    refusal: impl FnOnce(&str) -> String,
+) -> Result<Option<Ceiling>, ProtocolError> {
+    let authority = recorded_authority(host, client_id)?;
+    if super::super::device_trust::is_peer_capability(&authority) {
+        require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into())?;
+        return super::caller_ceiling(host, &authority).map_err(denied);
+    }
+    let ceiling = own_work_ceiling(host, &authority).map_err(denied)?;
+    match ceiling.as_ref().and_then(Ceiling::sandbox) {
+        None => Ok(ceiling),
+        Some(sandbox) => Err(denied(refusal(&sandbox))),
+    }
+}
+
+/// What a linked computer's session without Full approvals is told of its
+/// own work here.
+const PEER_OWN_WORK: &str = "A linked computer's session needs Full approvals to start terminals, type into them or use browser panes on this computer";
+
+/// The ceiling of `authority`'s live session, whose [`Ceiling::sandbox`]
+/// keeps it from its own work; `None` for a person's own connection.
+fn own_work_ceiling(host: &SharedHost, authority: &Authority) -> Result<Option<Ceiling>, String> {
+    super::caller(host, authority)?;
+    super::caller_ceiling(host, authority)
+}
+
+/// Whether `authority`'s session may still drive browser panes, as minting
+/// its endpoint required: no sandbox confines it, or, on a linked computer,
+/// it has Full approvals.
 pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authority) -> bool {
-    full_access(host, authority).unwrap_or(false)
+    if super::super::device_trust::is_peer_capability(authority) {
+        return full_access(host, authority).unwrap_or(false);
+    }
+    own_work_ceiling(host, authority)
+        .is_ok_and(|ceiling| ceiling.and_then(|ceiling| ceiling.sandbox()).is_none())
 }
 
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
@@ -814,49 +924,77 @@ fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String>
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
+/// Admits typing into a terminal the caller's lineage controls. One it
+/// started is its own work. Its own session, and a delegated agent's, may
+/// show their permission prompts, which only an agent with Full approvals
+/// answers in the person's place.
 fn typing_into(
     host: &SharedHost,
     client_id: ClientId,
     terminal: TerminalId,
     control: Control,
 ) -> Result<(), ProtocolError> {
-    require_full_terminal_access(host, client_id, || {
-        let (target, instead) = match control {
-            Control::Delegated { agent, console } => {
+    // What the person's own shell runs acts as the person, so an agent that
+    // typed a command there, even one running in that shell, would act as
+    // them.
+    let launch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal)
+        .map(|record| record.execution_launch().clone());
+    if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
+        return Err(denied(format!(
+            "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
+        )));
+    }
+    let target = || {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .terminals
+            .get(&terminal)
+            .map(|record| record.execution_launch())
+            .and_then(|launch| {
+                if crate::agent_execution::console_agent(launch).is_some() {
+                    Some("its own console".to_owned())
+                } else {
+                    crate::agent::Provider::launched(launch)
+                        .map(|(provider, _)| format!("{}'s terminal {terminal}", provider.label()))
+                }
+            })
+            .unwrap_or_else(|| format!("terminal {terminal}"))
+    };
+    match control {
+        Control::Started => require_own_work(host, client_id, |sandbox| {
+            format!(
+                "This session runs {sandbox}, and {} runs outside it, so it can't type there. A person can type there in cagents.",
+                target()
+            )
+        })
+        .map(drop),
+        Control::Own => require_full_terminal_access(host, client_id, || {
+            format!(
+                "This agent can't type into {} because its approvals are limited, and that could answer its own permission prompts. A person can type there in cagents.",
+                target()
+            )
+        }),
+        Control::Delegated { agent, console } => {
+            require_full_terminal_access(host, client_id, || {
                 let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
                 let surface = if console { "console" } else { "session" };
-                (
-                    format!("{name}'s {surface}"),
-                    "Use `cagents agent message` instead.",
+                format!(
+                    "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
                 )
-            }
-            Control::Own => {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                let target = state
-                    .terminals
-                    .get(&terminal)
-                    .map(|record| record.execution_launch())
-                    .and_then(|launch| {
-                        if crate::agent_execution::console_agent(launch).is_some() {
-                            Some("its own console".to_owned())
-                        } else {
-                            crate::agent::Provider::launched(launch).map(|(provider, _)| {
-                                format!("{}'s terminal {terminal}", provider.label())
-                            })
-                        }
-                    })
-                    .unwrap_or_else(|| format!("terminal {terminal}"));
-                (target, "A person can type there in cagents.")
-            }
-        };
-        format!("This agent can't type into {target} because its approvals are limited. {instead}")
-    })
+            })
+        }
+    }
 }
 
 /// What an agent's request to move a pane is about.
 pub(in crate::host) enum Mover {
-    /// A person's connection, which may move any pane.
-    Person,
+    /// A person's connection, which may move any pane. Typed in a shell
+    /// they opened, its own pane is the one showing `shell`.
+    Person { shell: Option<TerminalId> },
     /// A connection acting for an agent session, whose live session is
     /// `session`: its own pane is the one showing it. With Full `reach` it
     /// moves other sessions' panes too.
@@ -867,6 +1005,16 @@ pub(in crate::host) enum Mover {
     },
 }
 
+impl Mover {
+    /// The session whose pane is the caller's own, when it has one.
+    pub(in crate::host) fn own_session(&self) -> Option<TerminalId> {
+        match self {
+            Self::Person { shell } => *shell,
+            Self::Agent { session, .. } => Some(*session),
+        }
+    }
+}
+
 /// Who a connection moves panes for. An agent connection whose issuing
 /// session is no longer live moves nothing.
 pub(in crate::host) fn mover(
@@ -874,17 +1022,21 @@ pub(in crate::host) fn mover(
     client_id: ClientId,
 ) -> Result<Mover, ProtocolError> {
     match agent_session(host, client_id)? {
-        None => Ok(Mover::Person),
+        None => Ok(Mover::Person {
+            shell: host.client_standing().person_shell(client_id),
+        }),
         Some((lineage, Some(session))) => Ok(Mover::Agent {
             lineage,
             session,
             reach: reach(host, client_id)?,
         }),
-        Some((_, None)) => Err(denied(
-            "Only a live agent session can move its pane; ask the person to move it",
-        )),
+        Some((_, None)) => Err(denied(NO_LIVE_SESSION)),
     }
 }
+
+/// Why [`mover`] refuses an agent whose session no longer runs.
+pub(in crate::host) const NO_LIVE_SESSION: &str =
+    "Only a live agent session can move its pane; ask the person to move it";
 
 /// The lineage an agent connection acts for and the live session its
 /// authority was issued to, if it still runs; `None` for a person's
@@ -931,57 +1083,106 @@ pub(in crate::host) fn controlled_lineages(
     Ok(controlled)
 }
 
-/// Refuses moving `pane` for an agent that may not: one whose approvals are
-/// limited moves only the panes of sessions it controls (its own session, a
-/// terminal it started, or the session or console of an agent it delegated
-/// to, as for terminal control), and one with Full approvals any pane but a
-/// browser pane. A browser pane is the agent's to move only while it
-/// controls it, as `cagents browser close` would close it, whatever its
-/// approvals: those rules are the browser's own. Any other pane that shows
-/// no session, such as an editor, moves only for a Full agent.
+/// What an agent asks to do to a pane, which [`authorize_pane`] admits by
+/// the same rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum PaneAct {
+    Move,
+    Rename,
+}
+
+impl PaneAct {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Rename => "rename",
+        }
+    }
+
+    fn request(self) -> &'static str {
+        match self {
+            Self::Move => "MovePane",
+            Self::Rename => "Rename",
+        }
+    }
+}
+
+/// Refuses moving `pane` for an agent that may not, as [`authorize_pane`]
+/// decides.
 pub(in crate::host) fn authorize_move(
     host: &SharedHost,
     mover: &Mover,
     pane: &crate::workspace_model::views::Pane,
 ) -> Result<(), ProtocolError> {
+    authorize_pane(host, mover, pane, PaneAct::Move)
+}
+
+/// Refuses `act` on `pane` for an agent that may not: one whose approvals
+/// are limited acts only on the panes of sessions it controls (its own
+/// session, a terminal it started, or the session or console of an agent it
+/// delegated to, as for terminal control), and one with Full approvals on
+/// any pane but a browser pane. A browser pane is the agent's only while it
+/// controls it, as `cagents browser close` would close it, whatever its
+/// approvals: those rules are the browser's own. Any other pane that shows
+/// no session, such as an editor, is a Full agent's only.
+pub(in crate::host) fn authorize_pane(
+    host: &SharedHost,
+    mover: &Mover,
+    pane: &crate::workspace_model::views::Pane,
+    act: PaneAct,
+) -> Result<(), ProtocolError> {
     let Mover::Agent { lineage, reach, .. } = mover else {
         return Ok(());
     };
+    if controls_pane(host, *lineage, pane)? {
+        return Ok(());
+    }
+    if *reach == Reach::Full && matches!(pane.kind, crate::model::CardKind::Browser(_)) {
+        return Err(match act {
+            PaneAct::Move => foreign_browser(pane.id),
+            PaneAct::Rename => foreign_browser_rename(pane.id),
+        });
+    }
     let session = match &pane.kind {
         crate::model::CardKind::Chat(session) => Some(session.id),
         crate::model::CardKind::Terminal(session) => Some(session.id),
         _ => None,
     };
-    let controlled = match (session, &pane.kind) {
-        (Some(terminal), _) => controls(host, *lineage, terminal)
-            .map_err(internal)?
-            .is_some(),
-        (None, crate::model::CardKind::Browser(browser)) => {
-            let controlled = controls_browser(host, *lineage, pane.id, browser.id)?;
-            if !controlled && *reach == Reach::Full {
-                return Err(foreign_browser(pane.id));
-            }
-            controlled
-        }
-        (None, _) => false,
-    };
-    if controlled {
-        return Ok(());
-    }
+    let verb = act.verb();
     match reach {
         Reach::Full => {
-            attribute(*lineage, "MovePane", session);
+            attribute(*lineage, act.request(), session);
             Ok(())
         }
         Reach::Limited => Err(denied(format!(
-            "Pane {} belongs to another session, and this agent can't move it because its approvals are limited: it moves only its own pane and those of the terminals and agents it started. Message that session with `cagents send`, or ask the person to move it",
+            "Pane {} belongs to another session, and this agent can't {verb} it because its approvals are limited: it {verb}s only its own pane and those of the terminals and agents it started. Message that session with `cagents send`, or ask the person to {verb} it",
             pane.id
         ))),
         Reach::Peer => Err(denied(format!(
-            "Pane {} belongs to another session. An agent moves only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to move it",
+            "Pane {} belongs to another session. An agent {verb}s only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to {verb} it",
             pane.id
         ))),
     }
+}
+
+/// Whether `lineage` controls the session or browser `pane` shows, as
+/// [`authorize_pane`] admits it whatever the agent's approvals.
+pub(in crate::host) fn controls_pane(
+    host: &SharedHost,
+    lineage: Lineage,
+    pane: &crate::workspace_model::views::Pane,
+) -> Result<bool, ProtocolError> {
+    let session = match &pane.kind {
+        crate::model::CardKind::Chat(session) => session.id,
+        crate::model::CardKind::Terminal(session) => session.id,
+        crate::model::CardKind::Browser(browser) => {
+            return controls_browser(host, lineage, pane.id, browser.id);
+        }
+        _ => return Ok(false),
+    };
+    Ok(controls(host, lineage, session)
+        .map_err(internal)?
+        .is_some())
 }
 
 /// Whether `lineage` controls the browser `pane` shows. One the person took
@@ -1022,8 +1223,14 @@ fn foreign_browser(pane: crate::model::CardId) -> ProtocolError {
     ))
 }
 
-/// A Full agent's workspace edit that would move or close a browser pane
-/// keeps to the browser's rules, as [`authorize_move`] does: the pane it
+fn foreign_browser_rename(pane: crate::model::CardId) -> ProtocolError {
+    denied(format!(
+        "Pane {pane} is a browser pane that belongs to another session or the person, so this agent can't rename it; ask the person to rename it"
+    ))
+}
+
+/// A Full agent's workspace edit that would move, close or name a browser
+/// pane keeps to the browser's rules, as [`authorize_pane`] does: the pane it
 /// names, or every pane of the channel or project it closes.
 fn keeps_browser_panes(
     host: &SharedHost,
@@ -1049,7 +1256,17 @@ fn keeps_browser_panes(
         Scope(Scope),
         Project(std::path::PathBuf),
     }
+    let mut act = PaneAct::Move;
     let closes = match edit {
+        E::ChangeView {
+            scope,
+            change:
+                Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
+            ..
+        } if before.agent_title != pane.agent_title => {
+            act = PaneAct::Rename;
+            Closes::Pane(scope, pane.id)
+        }
         E::ChangeView {
             scope,
             change: Change::Transfer { id, .. } | Change::Remove { id } | Change::Move { id, .. },
@@ -1090,7 +1307,10 @@ fn keeps_browser_panes(
         if let crate::model::CardKind::Browser(browser) = &pane.kind
             && !controls_browser(host, lineage, pane.id, browser.id)?
         {
-            return Err(foreign_browser(pane.id));
+            return Err(match act {
+                PaneAct::Move => foreign_browser(pane.id),
+                PaneAct::Rename => foreign_browser_rename(pane.id),
+            });
         }
     }
     Ok(())
@@ -1108,12 +1328,9 @@ fn own_peer_request(host: &SharedHost, client_id: ClientId, request: &ClientRequ
     else {
         return false;
     };
-    authority.token().is_some_and(|token| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peers
-            .issued_to(token, client_id)
-    })
+    authority
+        .token()
+        .is_some_and(|token| host.peers().issued_to(token, client_id))
 }
 
 /// Whether `request` presents a peer capability issued to another
@@ -1136,11 +1353,7 @@ fn carries_foreign_peer_capability(
 }
 
 pub(in crate::host) fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_clients
-        .get(&client_id)
-        .copied()
+    host.client_standing().acting_for(client_id)
 }
 
 /// An agent may start only a new terminal. One that names a predecessor or an
@@ -1179,8 +1392,10 @@ pub(in crate::host) fn used_terminal_id(terminal: TerminalId) -> ProtocolError {
 
 /// Why a lineage may change a terminal.
 enum Control {
-    /// It is the lineage's own session, or a terminal it started.
+    /// It is the lineage's own session.
     Own,
+    /// It is a terminal the lineage started.
+    Started,
     /// It is the session, or the console, of an agent the lineage delegated to.
     Delegated {
         agent: Box<crate::agent_execution::Agent>,
@@ -1213,8 +1428,11 @@ fn lineage_control(
     target: Lineage,
     terminal: Option<TerminalId>,
 ) -> Result<Option<Control>, String> {
-    if target == lineage || registry.terminal_owner(target)? == Some(lineage) {
+    if target == lineage {
         return Ok(Some(Control::Own));
+    }
+    if registry.terminal_owner(target)? == Some(lineage) {
+        return Ok(Some(Control::Started));
     }
     for agent in registry.agents(Some(&Origin::Child { parent: lineage }))? {
         let sessions = agent

@@ -593,9 +593,21 @@ impl Renderer {
         columns: &[markdown::Column],
         rows: &[markdown::Row],
     ) -> Element<'static, Message> {
-        // Stable column widths let independently mounted rows agree without
-        // shaping every hidden cell to discover its natural width.
-        let width = 240.0;
+        // Columns are sized from their text, measured with the document, so
+        // independently mounted rows agree without shaping every hidden cell,
+        // and fitted to the table's width as it is laid out.
+        let padding = [settings.spacing.0 / 2.0, settings.spacing.0];
+        let measured = self.document.columns(&self.path[self.root_path..]);
+        let unmeasured;
+        let measures = if measured.len() == columns.len() {
+            measured
+        } else {
+            // Not expected; columns then want about the width they all had
+            // before they were measured.
+            unmeasured = vec![prose_document::Measure { line: 30, word: 12 }; columns.len()];
+            &unmeasured
+        };
+        let widths = table_layout::Columns::new(measures, settings.text_size.0, 2.0 * padding[1]);
         let alignments: Arc<[_]> = columns.iter().map(alignment).collect::<Vec<_>>().into();
         let style = {
             use std::hash::Hash;
@@ -603,6 +615,9 @@ impl Renderer {
             for alignment in alignments.iter() {
                 std::mem::discriminant(alignment).hash(&mut style);
             }
+            // A streamed row can widen a column and narrow the others, which
+            // changes how every row wraps, so its measured height with them.
+            measures.hash(&mut style);
             style
         };
         let descriptors = (0..=rows.len())
@@ -615,6 +630,7 @@ impl Renderer {
                 let descendants = renderer.descendants(false);
                 let estimate = renderer.stats().estimate(settings) + settings.spacing.0;
                 let alignments = alignments.clone();
+                let widths = widths.clone();
                 let mut descriptor =
                     virtualized::Row::new(key, revision, estimate, None, move || {
                         let descriptors = alignments
@@ -631,20 +647,23 @@ impl Renderer {
                                 let descendants = renderer.descendants(true);
                                 let mut revision = renderer.node_revision(&style);
                                 column.hash(&mut revision);
+                                let widths = widths.clone();
                                 let mut descriptor = virtualized::Row::new(
                                     key,
                                     revision.finish(),
-                                    width,
+                                    widths.width(column),
                                     None,
                                     move || {
-                                        widget::container(selection::wrap(
-                                            renderer.items_at(settings),
-                                            selection::Kind::Cell { row, column },
-                                        ))
-                                        .width(width)
-                                        .align_x(alignment)
-                                        .padding([settings.spacing.0 / 2.0, settings.spacing.0])
-                                        .into()
+                                        widths.cell(
+                                            column,
+                                            widget::container(selection::wrap(
+                                                renderer.items_at(settings),
+                                                selection::Kind::Cell { row, column },
+                                            ))
+                                            .width(Length::Fill)
+                                            .align_x(alignment)
+                                            .padding(padding),
+                                        )
                                     },
                                 );
                                 descriptor.descendants = descendants;
@@ -658,9 +677,8 @@ impl Renderer {
                 descriptor
             })
             .collect();
-        let table = widget::container(virtualized::column(descriptors, Default::default()))
-            .width(width * columns.len().max(1) as f32);
-        scroll::block(
+        let table = widths.body(virtualized::column(descriptors, Default::default()));
+        let table = scroll::block(
             iced::widget::scrollable(selection::wrap(
                 table,
                 selection::Kind::Table {
@@ -681,7 +699,8 @@ impl Renderer {
             self.reader_context.clone(),
             selection::logical_identity(&self.item, &self.path),
             false,
-        )
+        );
+        widths.fitted(table)
     }
 
     /// A fenced block on the sunken surface commands and outputs use, drawn
@@ -1092,7 +1111,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let renderer = renderer_for_test(
             &cached,
@@ -1123,7 +1142,7 @@ mod tests {
     #[test]
     fn a_streamed_append_keys_anew_only_the_block_it_grew() {
         use std::hash::Hasher;
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let target = Target {
             card: CardId::new(),
             generation: 0,
@@ -1195,7 +1214,7 @@ mod tests {
         );
         assert_ne!(keys(&presented_anew)[0], after[0]);
 
-        cached.rehighlight(crate::settings::EditorSyntaxTheme::SolarizedDark);
+        cached.rehighlight(crate::settings::SyntaxTheme::SolarizedDark);
         let recoloured = keys(&cached);
         assert_ne!(recoloured[1], after[1], "a recoloured fence is drawn again");
         assert_eq!(recoloured[0], after[0], "text without a fence is kept");
@@ -1226,7 +1245,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let target = Target {
             card: CardId::new(),
@@ -1374,7 +1393,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let target = Target {
             card: CardId::new(),
@@ -1502,7 +1521,7 @@ mod tests {
 
     #[test]
     fn prepared_palette_maps_are_shared_across_views_in_both_appearances() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let body = (0..200)
             .map(|index| format!("```rust\nlet value = {index};\n```\n\n"))
             .collect::<String>();
@@ -1785,7 +1804,7 @@ mod tests {
                     thinking: false,
                     phase: chat::Phase::Final,
                 },
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
             );
             assert_eq!(
                 cached.markdown.items().len(),
@@ -2196,7 +2215,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let mut element = view(
             &cached,
@@ -2327,7 +2346,7 @@ mod tests {
                     thinking: false,
                     phase: chat::Phase::Final,
                 },
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
             );
             assert!(matches!(
                 cached.markdown.items(),
@@ -2426,7 +2445,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let item = markdown::Item::CodeBlock {
             language: None,

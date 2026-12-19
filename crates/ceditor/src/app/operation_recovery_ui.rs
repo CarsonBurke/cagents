@@ -1,55 +1,36 @@
 use super::*;
+use cagents_ui_kit::operation_recovery;
 
 impl Editor {
-    fn retain_operation_recovery(
-        &mut self,
-        scope: Option<PathBuf>,
-        authority: cagents::recovery_authority::RecoveryAuthority,
-    ) {
-        self.operation_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(scope, authority);
+    pub(super) fn note_operation_recovery_close_blocked(&self) -> bool {
+        operation_recovery::note_close_blocked_shared(&self.operation_recovery)
     }
-    pub(super) fn operation_recovery_pending(&self) -> bool {
-        self.operation_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_pending()
-    }
-    pub(super) fn prepare_editor_save(&mut self, card: CardId) -> bool {
-        let mut paths = BTreeSet::new();
+
+    fn recovery_checkout_census(&self) -> Result<Vec<PathBuf>, String> {
+        let mut census = operation_recovery::CheckoutCensus::default();
         for tab in &self.tabs {
-            paths.insert(tab.runtime.descriptor.worktree.clone());
-            if let Some(root) = tab.runtime.retained_editor_root() {
-                paths.insert(root.path().to_owned());
-            }
-            for project in &tab.sidebar.projects {
-                paths.insert(project.repository.clone());
-                for worktree in &project.worktrees {
-                    paths.insert(worktree.path.clone());
-                }
-            }
+            census.add_repository(&tab.runtime);
+            census.add_projects(&tab.sidebar.projects);
         }
-        if paths.len() > 256 {
-            self.notice = Some(
-                "Too many known checkout roots to safely place file recovery; no save was started."
-                    .into(),
-            );
-            return false;
-        }
+        census.finish()
+    }
+
+    pub(super) fn prepare_editor_save(&mut self, card: CardId) -> bool {
+        let paths = match self.recovery_checkout_census() {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.notice = Some(error);
+                return false;
+            }
+        };
         let window = self.operation_recovery.clone();
         self.tab_mut(card).is_some_and(|tab| {
-            tab.runtime
-                .configure_save_recovery(window, paths.into_iter().collect())
+            operation_recovery::prepare_repository_save(&window, &mut tab.runtime, || Ok(paths))
+                .unwrap_or(false)
         })
     }
+
     pub(super) fn retain_repository_operation(&mut self, action: &RepositoryAction) {
-        if let Some(authority) = action.recovery_authority() {
-            self.retain_operation_recovery(
-                action.recovery_scope().map(Path::to_owned),
-                authority.clone(),
-            );
-        }
+        operation_recovery::retain_repository_action(&self.operation_recovery, action);
     }
 }

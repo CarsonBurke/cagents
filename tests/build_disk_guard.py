@@ -280,12 +280,17 @@ class BuildDiskGuard(unittest.TestCase):
 
     def stand_in_pruner(self, status=0, then=""):
         """Record the invocation, then stamp the schedule on completion,
-        as the real pruner does when its run was not cut short."""
+        as the real pruner does when its run was not cut short. A report of
+        what takes the space, which a refusal asks for, goes in calls.usage."""
         guard = self.alone()
         calls = self.root / "calls"
         pruner = guard.with_name("prune-build-dirs")
         pruner.write_text(
             "#!/bin/sh\n"
+            'case " $* " in *" --usage "*)\n'
+            f'    printf "%s\\n" "$*" >> {calls}.usage\n'
+            '    echo "     99 GiB  /stand-in/cev: native-evidence tasks"; exit 0 ;;\n'
+            "esac\n"
             f'printf "%s\\n" "$*" >> {calls}\n'
             f"{then}"
             "while [ $# -gt 0 ]; do\n"
@@ -333,15 +338,58 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         (background,) = [line for line in lines if "--output" in line]
         self.assertNotIn("--budget", background)
-        self.assertIn("--orphan-hours 0 --evidence-hours 1", background)
+        self.assertIn("--orphan-hours 0 --evidence-hours 1 --evidence-task-days 3", background)
         (call,) = [line for line in lines if "--output" not in line]
         self.assertIn("--apply --max-idle 7", call)
-        self.assertIn("--orphan-hours 0 --evidence-hours 1 --budget 300 --wait", call)
+        self.assertIn("--orphan-hours 0 --evidence-hours 1 --evidence-task-days 3 --budget 300 --wait", call)
         self.assertIn(f"--stamp {self.root}/pruner.scheduled", call)
         self.assertIn(f"--keep {self.root}", call)
         self.assertIn(f"--root {checkout.resolve()} --keep-checkout {checkout.resolve()}", call)
         for invocation in lines:
             self.assertIn(f"--managed-log {self.root}/pruner.tsv", invocation)
+
+    def test_a_refusal_says_what_fills_the_disk(self):
+        guard, calls = self.stand_in_pruner()
+        checkout = self.root / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        (self.root / "pruner.log").write_text(
+            "removed 3 build directories, reclaimed 2 native-evidence tasks and 0 crates' stale "
+            "incremental state in the rest (9.0 GiB); kept 4 in use or recently written\n")
+        result = subprocess.run(
+            [str(guard), str(self.root)], cwd=checkout,
+            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": str(10**9)},
+            capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("says nothing about whether the sources compile", result.stderr)
+        self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", result.stderr)
+        self.assertIn("the last background reclaim removed 3 build directories, reclaimed 2", result.stderr)
+        (usage,) = self.recorded_calls(Path(f"{calls}.usage"))
+        self.assertEqual(usage, f"--usage {self.root} --keep-checkout {checkout.resolve()} --budget 15")
+        # It is no reclaim: the build's and the background run stay the only ones.
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 2)
+        # The next refusal soon after reads the same report, made once.
+        again = subprocess.run(
+            [str(guard), str(self.root)], cwd=checkout,
+            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": str(10**9)},
+            capture_output=True, text=True, timeout=HANG_GUARD)
+        self.reap()
+        self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", again.stderr)
+        self.assertEqual(len(self.recorded_calls(Path(f"{calls}.usage"))), 1)
+
+    def test_a_refusal_says_what_fills_the_disk_with_nowhere_to_keep_the_report(self):
+        guard, calls = self.stand_in_pruner()
+        # A state directory that cannot be written, as on a file system out
+        # of metadata space.
+        self.env["CAGENTS_BUILD_PRUNE_STATE"] = str(self.root / "missing/pruner")
+        result = subprocess.run(
+            [str(guard), str(self.root)],
+            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": str(10**9)},
+            capture_output=True, text=True, timeout=HANG_GUARD)
+        self.reap()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", result.stderr)
+        self.assertEqual(len(self.recorded_calls(Path(f"{calls}.usage"))), 1)
 
     def test_under_pressure_the_schedule_starts_nothing_more(self):
         guard, calls = self.stand_in_pruner()

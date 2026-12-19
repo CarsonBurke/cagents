@@ -9,7 +9,7 @@
 #
 #   export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/agent-pages
 #   export CAGENTS_EVIDENCE_REMOTE=fw16          # from a cagents session
-#   scripts/native-evidence build after . --cef
+#   scripts/native-evidence build after . --integrated
 #   scripts/native-evidence start after --width 1600 --height 900
 #   tests/fixtures/agent-browser-scene.sh live          # or live /clipboard
 #   tests/fixtures/agent-browser-scene.sh agent cy /check 8
@@ -33,6 +33,8 @@
 # the page's own screenshot to drive-NAME.png here. It also has the page open
 # a confirm() dialog, which the agent answers; with DIALOG_HOLD=SECONDS the
 # dialog stays open that long and is shot as dialog-NAME meanwhile.
+# `files [NAME]`, after `live`, has agent NAME (dee by default) work with
+# local files: see the case below.
 # `clipboard [X,Y]`, after `live /clipboard`, takes the page over from bea,
 # clicks the page's first field (at X,Y in the window if given) and, as
 # the person, with the keyboard, cuts the text of the frame that runs no
@@ -67,16 +69,24 @@
 # `agent-pdf [X,Y X,Y X,Y X,Y]`, after `live` in a 1600x1000 window, takes bea's
 # page over and opens the PDF by its link, at X,Y if given, shooting
 # agent-pdf, then goes back and opens the PDF only a signed-in browser is
-# sent, shooting agent-pdf-signed-in: the app's own viewer should show the
-# first, and say the second couldn't be loaded, as the app fetches it
-# without bea's cookie, offering to open it in the system browser. Last it
-# opens the PDF by a redirect, and on the server's other name, shooting
+# sent, shooting agent-pdf-signed-in: the app's own viewer should show both,
+# fetching the signed-in PDF inside the host with bea's profile cookies. Last
+# it opens the PDF by a redirect, and on the server's other name, shooting
 # agent-pdf-redirected and agent-pdf-elsewhere: the viewer should show both.
 # `person-pdf`, after `serve` in a fresh 1600x1000 window with no project
 # open, opens a browser pane of the person's at /doc.pdf, selects the PDF's
 # line by dragging across it and copies it, shooting pdf-selected, then
 # pastes it into the field of /selection, shooting pdf-pasted: the field
 # should show the PDF's line.
+# `downloads`, after `serve` in a fresh 1600x1000 window with no project
+# open, opens a browser pane of the person's, signs it in at /set and opens
+# /downloads. It downloads the report and, while it arrives, the table by
+# its redirect, whose page then starts its notes by itself, and the archive
+# only a signed-in browser is sent, shooting downloads-progress with the
+# notes waiting to be allowed. It allows them, waits for everything to be
+# saved in Downloads and shoots downloads-saved, then opens the table and
+# shows it in its folder, and prints the files in the fixture's Downloads
+# folder and the addresses the app handed the desktop.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -187,7 +197,7 @@ start_agent() {
     # with the authority the daemon gave its session.
     in_fixture 'printf "%s\n" "$1" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' "$command"
     evidence cli --json agent spawn --provider claude --surface terminal \
-        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
+        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Open $path" >/dev/null
     opened() { [ "$(panes_of "$name" "$url")" -ge "$count" ]; }
     await opened || {
@@ -218,17 +228,17 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q HANDBACK=%q\n" \
-                "$5" "$6" "$7" "$8" "$2" "$9" "${10}"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q HANDBACK=%q FILES=%q\n" \
+                "$5" "$6" "$7" "$8" "$2" "$9" "${10}" "${11}"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 10
+            shift 11
             [ "$#" -eq 0 ] || printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" "${FILES:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
-        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
+        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
     if [ "${DIALOG_HOLD:-0}" != 0 ]; then
         dialog_open() { in_fixture '[ -e "$pages/drive-$1.dialog" ]' "$name" >/dev/null 2>&1; }
@@ -398,15 +408,16 @@ person_types_across_reload() {
 open_channel() {
     local project channel shown=false
     serve
-    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)
+    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)
     evidence cli project open "$project" >/dev/null
     channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
         jq -er '.data.channel.id')
     in_fixture 'printf "%s\n" "$1" >"$pages/channel"' "$channel"
     # A pane loads only in a channel the window shows, so show this one
-    # by its sidebar row before an agent opens pages in it.
+    # by its sidebar row before an agent opens pages in it. The row's
+    # accessible name begins "Open channel", then the title.
     for _ in $(seq 15); do
-        evidence drive click 'Agent pages' >/dev/null 2>&1 && { shown=true; break; }
+        evidence drive click 'Open channel Agent pages' >/dev/null 2>&1 && { shown=true; break; }
         sleep 2
     done
     [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; return 1; }
@@ -616,6 +627,49 @@ person-pdf)
     sleep 1
     evidence shot pdf-pasted >/dev/null
     ;;
+downloads)
+    # The empty workspace's browser button, then past the first browser
+    # pane's offer to import logins, in a 1600x1000 window.
+    evidence drive click 821,568 >/dev/null
+    sleep 3
+    evidence drive click Skip >/dev/null
+    sleep 1
+    address() {
+        evidence drive click 800,59 >/dev/null
+        keys ctrl+a
+        evidence drive type "$1" >/dev/null
+        keys Return
+        sleep 4
+    }
+    address "$(page /set)"
+    address "$(page /downloads)"
+    # The page's links, as the page lays them out beside the Projects sidebar.
+    # Start the private archive and table first, then the slow report last so
+    # the three-row strip shows progress, the allow prompt, and a saved row.
+    evidence drive click "${ARCHIVE_POINT:-350,368}" >/dev/null
+    sleep 2
+    evidence drive click "${TABLE_POINT:-350,292}" >/dev/null
+    evidence drive wait 'The page wants to download another file' --timeout 10 >/dev/null
+    evidence drive click "${REPORT_POINT:-350,215}" >/dev/null
+    sleep 4
+    evidence shot downloads-progress >/dev/null
+    evidence drive click Allow >/dev/null
+    # The report takes 20 seconds to arrive.
+    for _ in $(seq 45); do
+        in_fixture 'test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-report.zip" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-notes.txt" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-table.csv" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/private.zip"' && break
+        sleep 1
+    done
+    sleep 2
+    evidence shot downloads-saved >/dev/null
+    # The rows list the newest first: the report, the notes, the table.
+    evidence drive click 'Show in folder' >/dev/null
+    sleep 1
+    in_fixture 'ls -l "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads" 2>&1
+        cat "$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls" 2>/dev/null || :'
+    ;;
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
@@ -635,6 +689,24 @@ drive)
     [ "$#" -eq 4 ] || { echo "usage: $0 drive NAME PATH TEXT" >&2; exit 2; }
     drive_agent "$2" "$3" "$4"
     ;;
+files)
+    # Agent NAME writes a report into its working directory and opens it
+    # with `cagents browser open ./report.html`, attaches a file from
+    # outside that directory to the report's field, and downloads the
+    # report's table, then shows in the page what it was given and where
+    # the download was saved. The window is shot as files-NAME.
+    # The window is shot even when the agent couldn't finish, to show why.
+    status=0
+    FILES=1 drive_agent "${2:-dee}" / - || status=$?
+    # Show the agent's own tabs, its pane beside its terminal.
+    evidence drive click "${2:-dee} · Browser" >/dev/null 2>&1 ||
+        evidence drive click "${FILES_TAB:-1060,22}" >/dev/null
+    # Away from the tab, whose tooltip would cover the pane's address.
+    evidence drive click 560,600 >/dev/null
+    sleep "${FILES_SETTLE:-1}"
+    evidence shot "files-${2:-dee}" >/dev/null
+    exit "$status"
+    ;;
 url)
     page "${2:?usage: $0 url PATH}"
     ;;
@@ -645,7 +717,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | selection | menus | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | downloads | clipboard [X,Y] | selection | menus | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

@@ -54,8 +54,10 @@ its widgets.
 
 `Renderer::draw` remembers what it last prepared its layers for: the physical
 size, the scale factor, the layer `Stack::revision`
-(vendor/iced-graphics/README.cagents.md), and how many times the text atlas,
-which every window's renderer shares, had been trimmed. When a window presents
+(vendor/iced-graphics/README.cagents.md), how many times the text atlas,
+which every window's renderer shares, had been trimmed, and how many background
+raster-image uploads had landed in this renderer's image cache before the frame
+prepared (`image::Cache::completed_uploads`). When a window presents
 the same layers again for the same target, as it does for a frame that only
 turns spinners, the renderer neither merges nor prepares them, except for the
 image layers holding a spinning SVG, prepared again at their own index, and
@@ -68,9 +70,19 @@ layers a frame left unused. Another window's trim lets its next prepare evict
 glyphs this window's layers draw, so it makes this window prepare in full on
 its next frame. Meshes are projected onto the multisampled targets every
 window shares, so a window prepares in full too once another has grown them.
+A finished background raster upload (> 2 MiB) increments the renderer's upload
+count, so a retained present that previously skipped the uploading image
+prepares again and draws it (#3518).
 
-`layer_revision` in `crates/iced-contracts` covers the revision; native
-traces of a window with spinners over long transcripts cover the rest.
+`layer_revision` in `crates/iced-contracts` covers the revision, and
+`large_raster_upload_notifies_and_renders_on_retained_present` in
+`vendor/iced-wgpu` covers the background upload path:
+
+```sh
+scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features image image::cache::tests
+```
+
+Native traces of a window with spinners over long transcripts cover the rest.
 iced_tiny_skia is not vendored, so the software fallback ignores `spin` and
 draws every frame in full.
 
@@ -123,3 +135,22 @@ To see it in the app, start a native-evidence session with `WGPU_BACKEND=gl`.
 The scissor before the pass ends can go once wgpu resolves the whole
 attachment on OpenGL; the scissored blend and the growing targets are worth
 keeping until the pinned renderer does the same.
+
+## An opaque window presents an opaque surface (#7928)
+
+The pinned compositor chose one alpha mode for every surface and preferred
+`PostMultiplied`, so on Metal every window's `CAMetalLayer` was non-opaque
+and WindowServer blended the whole window with what lay behind it on every
+frame, even though cagents' macOS windows are opaque. A surface now records
+its own alpha mode (`window::Surface`): `Opaque` when the platform reports
+that the window is opaque and the adapter supports it, the compositor's
+choice otherwise. Only macOS reports it, from the `NSWindow`'s `isOpaque`,
+which winit clears only for a window created transparent; Wayland and X11
+surfaces keep blending, which their rounded corners and shadows need. The
+mode is chosen when the surface is created: nothing in cagents calls winit's
+`set_transparent`, and a window made transparent later would need its surface
+recreated. An opaque layer ignores alpha, so cagents clears its macOS windows
+to the theme's background rather than libcosmic's transparent one
+(`cagents_ui_kit::window_system::style`); a transparent clear would show black
+wherever nothing is drawn over it. Remove this when the pinned compositor
+chooses alpha per window.

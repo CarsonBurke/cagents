@@ -212,7 +212,7 @@ impl Cagents {
         generation: u64,
         result: Result<Box<LoadedRepository>, String>,
     ) -> Handled {
-        if self.repository_generations.get(&project_id) != Some(&generation) {
+        if self.repository_load.generations.get(&project_id) != Some(&generation) {
             return ControlFlow::Break(Task::none());
         }
         let result = result.and_then(|loaded| {
@@ -290,7 +290,8 @@ impl Cagents {
                     // Background reads still see the project as closed.
                     self.project_ui.closed.remove(repository);
                 } else if self.project_ui.closed.contains(repository) {
-                    self.repository_generations.remove(&project_id);
+                    self.teardown_project_runtime(project_id);
+                    self.sync_review_request_tracking();
                     return ControlFlow::Break(Task::none());
                 }
                 self.forget_shared_checkout(repository);
@@ -371,7 +372,8 @@ impl Cagents {
                     // back, open; and the row's reloading or failed
                     // state is that newer load's to settle.
                     let superseded = self
-                        .repository_generations
+                        .repository_load
+                        .generations
                         .get(&existing.id)
                         .is_some_and(|&latest| latest > generation);
                     let listed = if superseded {
@@ -432,13 +434,7 @@ impl Cagents {
                         );
                         task = self.defer_repository_reconciliation(repository);
                     }
-                    self.repository_generations.remove(&project_id);
-                    if let Some(previous) = self.repository_pr_cancellations.remove(&project_id) {
-                        previous.cancel();
-                    }
-                    self.github_availability.remove(&project_id);
-                    self.review_repositories.remove(&project_id);
-                    self.review_watches.remove(&project_id);
+                    self.teardown_project_runtime(project_id);
                     self.sync_review_request_tracking();
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
@@ -450,7 +446,8 @@ impl Cagents {
                     // and the new row may already hold the pane just
                     // opened.
                     self.refresh_sidebar_channels();
-                    self.refresh_sidebar_worktree_panes();
+                    let folder_owners = self.refresh_sidebar_worktree_panes();
+                    task = Task::batch([task, folder_owners]);
                     if open_cards {
                         // The picker can resolve to a project already in this
                         // window. Finish the explicit reopen against that row;
@@ -539,7 +536,8 @@ impl Cagents {
                     &loaded.github,
                     loaded.review_binding.clone(),
                 );
-                self.github_availability
+                self.repository_load
+                    .github_availability
                     .insert(project_id, loaded.github.clone());
                 let avatar = self.project_ui.project_avatar_task(
                     &mut sidebar_project,
@@ -559,6 +557,7 @@ impl Cagents {
                 self.show_listed_pull_requests(project_id, &loaded.github);
                 self.order_sidebar_projects();
                 self.sync_worktree_operation_rows();
+                self.seed_loaded_worktree_paths(&loaded.canonical_paths);
                 self.sidebar_model.data_state = SidebarDataState::Ready;
                 let pr_enrichment =
                     if let Some((key, worktrees, recent, head_repositories)) = pr_request {
@@ -576,7 +575,8 @@ impl Cagents {
                             })
                             .unwrap_or_default();
                         let cancellation = self
-                            .repository_pr_cancellations
+                            .repository_load
+                            .pr_cancellations
                             .get(&project_id)
                             .cloned()
                             .unwrap_or_default();
@@ -629,8 +629,10 @@ impl Cagents {
                     // and re-selecting resolves every card's owner.
                     task = if let Some(channel) = self.durable.active_channel {
                         self.select_channel(channel)
-                    } else {
+                    } else if self.passive_owners_need_resolution(&active) {
                         self.read_passive_owners(project_id, generation, active)
+                    } else {
+                        Task::none()
                     };
                 }
                 // Every window shares which projects exist, and a
@@ -664,7 +666,9 @@ impl Cagents {
                 {
                     project.github_status = unavailable.label().into();
                 }
-                self.github_availability.insert(project_id, unavailable);
+                self.repository_load
+                    .github_availability
+                    .insert(project_id, unavailable);
                 self.status = Some(TransientNotice::error(error.clone()));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();
@@ -725,7 +729,7 @@ mod tests {
             let loaded =
                 load_repository_checkout(path, Some(id), &CancellationToken::new()).unwrap();
             assert_eq!(loaded.project.repository, metadata);
-            app.repository_generations.insert(id, generation);
+            app.repository_load.generations.insert(id, generation);
             drop(app.update(Message::RepositoryLoaded {
                 open_cards,
                 project_id: id,
@@ -765,7 +769,7 @@ mod tests {
             let repository = loaded.project.repository.clone();
             let registry = uuid::Uuid::new_v4();
             app.workspace_model.identity = registry;
-            app.repository_generations.insert(project, 1);
+            app.repository_load.generations.insert(project, 1);
             let (send, queued) = workspace_model_sync::test_model_channel();
             app.workspace_model_tx = send;
             let prior = app.active_workspace.clone();

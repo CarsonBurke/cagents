@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -90,9 +90,23 @@ impl Queue {
 }
 
 #[derive(Default)]
-pub(in crate::host) struct Pending {
+struct PendingState {
     queues: BTreeMap<Source, Queue>,
     retrying: bool,
+}
+
+/// Leaf-locked queue of pending native execution observations shared on
+/// [`HostLock`](crate::host::state::HostLock).
+///
+/// Lock ordering: never acquire `HostMutex<HostState>` or
+/// `SharedChatPresentation` while holding this guard.
+#[derive(Clone, Default)]
+pub(in crate::host) struct Pending(Arc<Mutex<PendingState>>);
+
+impl Pending {
+    fn lock(&self) -> MutexGuard<'_, PendingState> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 pub(in crate::host) fn observed(
@@ -103,20 +117,15 @@ pub(in crate::host) fn observed(
     update: Update,
 ) {
     let source = (session, instance);
+    if !host
+        .chat_presentation()
+        .has_execution_instance(session, instance)
+    {
+        return;
+    }
     let first = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state
-            .chats
-            .get(&session)
-            .is_some_and(|record| record.execution_instance == instance)
-        {
-            return;
-        }
-        let queue = state
-            .native_execution_observations
-            .queues
-            .entry(source)
-            .or_default();
+        let mut pending = host.native_execution_observations().lock();
+        let queue = pending.queues.entry(source).or_default();
         queue.observations.push_back(Arc::new(Observation {
             run,
             update,
@@ -144,17 +153,15 @@ pub(in crate::host) fn flush_observations(
 
 fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
     let (session, instance) = source;
-    let registry = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state
-            .native_execution_observations
-            .queues
-            .contains_key(&source)
-        {
-            return Ok(());
-        }
-        state.execution_registry.clone()
-    };
+    if !host
+        .native_execution_observations()
+        .lock()
+        .queues
+        .contains_key(&source)
+    {
+        return Ok(());
+    }
+    let registry = host.services().execution_registry();
     // Serialize the callback, retry worker and teardown flush until each
     // committed observation is removed. Never run SQL under HostState.
     let mut store = registry
@@ -163,25 +170,24 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
     let mut changed = false;
     let result = (|| {
         loop {
-            let (observation, session, handle) = {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(observation) = state
-                    .native_execution_observations
+            let Some(observation) = host
+                .native_execution_observations()
+                .lock()
+                .queues
+                .get(&source)
+                .and_then(|queue| queue.observations.front().cloned())
+            else {
+                return Ok(());
+            };
+            let target = host
+                .chat_presentation()
+                .observation_target(session, instance);
+            let Some((session, handle)) = target else {
+                host.native_execution_observations()
+                    .lock()
                     .queues
-                    .get(&source)
-                    .and_then(|queue| queue.observations.front().cloned())
-                else {
-                    return Ok(());
-                };
-                let Some(record) = state
-                    .chats
-                    .get(&session)
-                    .filter(|record| record.execution_instance == instance)
-                else {
-                    state.native_execution_observations.queues.remove(&source);
-                    return Ok(());
-                };
-                (observation, record.session.clone(), record.handle.clone())
+                    .remove(&source);
+                return Ok(());
             };
             let result = match store.as_deref_mut() {
                 Some(store) => store.record_native_agent_run(
@@ -198,16 +204,14 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                 changed |= *recorded;
             }
             let retry = {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if store.is_none() && state.execution_registry.is_some() {
+                if store.is_none() && host.services().execution_registry().is_some() {
                     // The new writer can now commit this head.
                     return Err(
                         "The agent execution registry changed during the observation".into(),
                     );
                 }
-                let Entry::Occupied(mut entry) =
-                    state.native_execution_observations.queues.entry(source)
-                else {
+                let mut pending = host.native_execution_observations().lock();
+                let Entry::Occupied(mut entry) = pending.queues.entry(source) else {
                     return Ok(());
                 };
                 let queue = entry.get_mut();
@@ -283,8 +287,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
 }
 
 fn retry(host: &SharedHost) {
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let pending = &mut state.native_execution_observations;
+    let mut pending = host.native_execution_observations().lock();
     if pending.retrying || pending.queues.is_empty() {
         return;
     }
@@ -293,10 +296,16 @@ fn retry(host: &SharedHost) {
         let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
+        {
+            let mut pending = host.native_execution_observations().lock();
+            if pending.queues.is_empty() {
+                pending.retrying = false;
+                return service::Next::Stop;
+            }
+        }
+        let shutting_down = host.shutting_down();
         let sources = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let shutting_down = state.shutting_down;
-            let pending = &mut state.native_execution_observations;
+            let mut pending = host.native_execution_observations().lock();
             if shutting_down || pending.queues.is_empty() {
                 pending.retrying = false;
                 return service::Next::Stop;
@@ -395,5 +404,92 @@ mod tests {
         let deadline = recovered_again + RETRY;
         assert!(queue.ready(deadline));
         assert_eq!(queue.failed(deadline, true), RetryDecision::Complete);
+    }
+
+    #[test]
+    fn empty_flush_and_retry_do_not_block_on_host_mutex() {
+        let host = Arc::new(crate::host::state::HostLock::new(
+            crate::host::state::HostState::new(crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("observations-test"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new("fixture"),
+            }),
+        ));
+        let _guard = host.lock().unwrap();
+        let worker_host = Arc::clone(&host);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = flush_observations(&worker_host, TerminalId::new(), Uuid::new_v4());
+            retry(&worker_host);
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty observation flush and retry must not block on HostMutex");
+        assert!(result.is_ok());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn observed_and_drain_do_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let instance = Uuid::new_v4();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            instance,
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            chat_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        // Install an execution registry so drain settles without scheduling retries.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::host::model::Registry::at(&dir.path().join("model.sqlite3")).unwrap();
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+
+        let _guard = host.lock().unwrap();
+        let worker_host = Arc::clone(&host);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            observed(
+                &worker_host,
+                chat_id,
+                instance,
+                RunId::new(),
+                Update::Waiting,
+            );
+            let flush = flush_observations(&worker_host, chat_id, instance);
+            let _ = done_tx.send(flush);
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live observed() and flush_observations() must not block on HostMutex");
+        assert!(result.is_ok());
+        worker.join().unwrap();
     }
 }

@@ -161,6 +161,22 @@ code editor measure edits, keep `[Image N]` references whole and place late
 insertions from it. `attachment_draft::tests::word_and_line_selections_report_and_edit_the_span_they_cover`
 covers it.
 
+## Inline boxes
+
+`text::Editor::set_inline_boxes` takes `InlineTokens`, pairs of literal text
+and a width in ems, and asks the editor to lay every occurrence of each text
+out as one unbreakable box of that width; `inline_boxes` reports where each
+drawn box is, by line, byte range and bounds. The defaults do nothing, so an
+editor without inline layout keeps plain text. iced_graphics implements them
+with cosmic-text's inline boxes (vendor/iced-graphics/README.cagents.md), and
+iced_widget's `TextEditor::inline_boxes` and `text_editor::Content::inline_boxes`
+expose them. The chat composer stands each `[Image N]` reference's chip in its
+box. They are an editor extension rather than a highlighter `Format` field
+because iced_highlighter, a git dependency, builds `Format` by struct literal.
+`repository_widget::text_editor::tests::native_inline_boxes_take_their_width_whole_and_follow_edits`
+in cagents-ui-kit covers them. Remove them when the pinned editor lays out
+inline objects.
+
 ## Shared descendants for retained layouts
 
 `layout::Node::share_children` lets retained transcript rows keep the
@@ -198,3 +214,33 @@ now assert when extraction meets a name it has already taken, naming the ID,
 wherever the two widgets sit in the tree. Release builds keep the upstream
 behavior. `extracting_named_state_reports_duplicates_across_branches` in
 `tests/support/iced_tree.rs` covers it.
+
+## Reduced motion and smooth wheel animation hooks (#3501)
+
+`animation::reduced_motion` / `animation::set_reduced_motion` store the
+desktop's reduced-motion preference process-wide (mirroring `text::Blink`).
+`operation::Scrollable` adds default methods `target_offset`,
+`is_wheel_animating`, and `anchor_to` so layout-time anchor corrections (such
+as transcript history prepends or row settling) can shift both current and
+in-flight wheel-animation targets without cancelling the user's wheel glide,
+and wrappers can distinguish wheel-animation frames from programmatic jumps.
+
+## Isolated named-state subtrees and scoped layout invalidation (#8080)
+
+`Tree::new_isolated` sets `Tree::isolated_named` on a subtree root, causing
+enclosing `Tree::take_all_named` and `Tree::restore_cached_named_states`
+traversals to stop before that descendant so unchanged retained subtrees are
+not walked on every frame while keeping their child `Tree` in `Tree::children`
+(including when wrapped in transparent proxy widgets such as `Container` or
+`Element::map`). Retained containers reconcile their isolated child via
+`Tree::diff_isolated` (panic-safe scoped `NAMED` swap + restore) or
+`Tree::diff_in_place_isolated` (empty `NAMED` scope for structurally stable
+shells), both of which preserve `isolated_named` on the root.
+
+`Shell::track_layout_invalidation` runs an update closure and reports whether it
+invalidated layout without losing any earlier invalidation on the shell.
+`widget::operation::invalidate_layout` and
+`widget::operation::track_layout_invalidation` let widgets and `Operation`
+implementations signal layout-affecting mutations during `operate()` to any
+enclosing retained subtree or row without custom `Operation::custom` sentinels.
+`isolated_subtree_primitives` in `crates/iced-contracts` covers these contracts.

@@ -32,6 +32,23 @@ impl ControlClient {
         )
     }
 
+    /// Asks the daemon to choose and reserve the account a native chat about
+    /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
+    /// `Ok(None)` from a daemon that predates the route, whose caller starts
+    /// on the account it would have used without it.
+    pub fn chat_account_route(
+        &mut self,
+        request: crate::terminal_ipc::named::ChatAccountRoute,
+    ) -> Result<Option<crate::terminal_ipc::named::ChatAccountRouteReply>, ControlError> {
+        // Routing may refresh stale alternate accounts on the daemon before
+        // answering, up to `ROUTING_TIMEOUT`; give the reply room beyond that
+        // probe budget so the client doesn't time out mid-refresh.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::account::routing::ROUTING_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a
@@ -68,6 +85,28 @@ impl ControlClient {
         }
         let authority = self.device_authority(authority)?;
         self.request_named(ChatAutomations { authority, chat })
+    }
+
+    /// The sessions `listed` names, with how many sessions of automations
+    /// that answer permission prompts it left out; see
+    /// [`crate::terminal_ipc::named::SessionListing`]. `Ok(None)` from a
+    /// daemon that predates this read.
+    pub fn session_listing(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        listed: crate::agent_execution::directory::Listed,
+        answerers: bool,
+    ) -> Result<Option<crate::agent_execution::directory::ListingWithAnswerers>, ControlError> {
+        use crate::terminal_ipc::named::SessionListing;
+        if !self.supports(SessionListing::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(SessionListing {
+            authority,
+            listed,
+            answerers,
+        })
     }
 
     /// `authority` as the selected device knows it: a hosted session's

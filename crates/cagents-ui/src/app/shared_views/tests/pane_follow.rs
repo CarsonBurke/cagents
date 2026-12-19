@@ -142,7 +142,7 @@ fn transfer_over(
 fn deliver(app: &mut Cagents, updates: Vec<ModelUpdate>, run: bool) {
     if !run {
         for update in updates {
-            drop(app.update(Message::WorkspaceModelObserved(update)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
         }
         return;
     }
@@ -174,7 +174,7 @@ fn notice(app: &Cagents) -> Option<&str> {
 fn a_window_follows_the_pane_it_was_showing_and_can_go_back() {
     let (mut app, source, destination, [moved, stays]) = two_panes(0);
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
 
     assert!(holds(&app, destination, moved.id));
     assert_eq!(app.durable.active_channel, Some(destination));
@@ -193,7 +193,7 @@ fn a_window_follows_the_pane_it_was_showing_and_can_go_back() {
 fn a_window_reading_another_pane_stays_and_offers_the_moved_one() {
     let (mut app, source, destination, [moved, stays]) = two_panes(1);
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
 
     assert!(holds(&app, destination, moved.id));
     assert_eq!(app.durable.active_channel, Some(source));
@@ -211,7 +211,7 @@ fn a_window_reading_another_pane_stays_and_offers_the_moved_one() {
 fn the_notice_belongs_to_the_channel_it_describes() {
     let (mut app, source, destination, [moved, _]) = two_panes(1);
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     assert!(notice(&app).is_some());
 
     // Going to the pane some other way leaves nothing for the notice to do,
@@ -229,12 +229,12 @@ fn the_notice_belongs_to_the_channel_it_describes() {
 fn the_notice_goes_once_the_pane_it_offers_moves_on() {
     let (mut app, source, destination, [moved, _]) = two_panes(1);
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     assert!(notice(&app).is_some());
 
     // Moved back here, the pane is in sight and Open has nowhere to go.
     let edge = transfer_edge(&app, moved.id, destination, source, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     assert!(holds(&app, source, moved.id));
     assert_eq!(app.durable.active_channel, Some(source));
     assert_eq!(notice(&app), None);
@@ -251,7 +251,7 @@ fn coming_back_to_the_window_restarts_the_notice() {
         ))),
     );
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     let shown = app.pane_follow.as_ref().unwrap().deadline();
 
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -274,7 +274,7 @@ fn a_window_does_not_chase_its_own_move() {
     };
     let active = app.durable.active_channel;
     let edge = transfer_edge(&app, moved.id, source, destination, operation);
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
 
     assert!(holds(&app, destination, moved.id));
     assert_eq!(app.durable.active_channel, active);
@@ -286,7 +286,7 @@ fn a_window_on_another_channel_is_left_alone() {
     let (mut app, source, destination, [moved, _]) = two_panes(0);
     drop(app.navigate_to_channel(destination));
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
 
     assert!(holds(&app, destination, moved.id));
     assert_eq!(app.durable.active_channel, Some(destination));

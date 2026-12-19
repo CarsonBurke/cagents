@@ -117,7 +117,8 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
@@ -199,10 +200,14 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
     // installation. Deliberately stop here: no commit request was applied.
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     spec.execution = Some(context.clone());
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let environment = spec.environment.clone();
     let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();
+        Handle::start_remote_owned(spec, source.clone(), Some(prepared), environment, |_| {})
+            .unwrap();
     let identity = pending.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {

@@ -7,6 +7,93 @@ pub(super) enum InventoryObservation {
     Created(Vec<TerminalDescriptor>),
 }
 
+/// Hosted terminal observation, startup accounting, and adoption state owned by
+/// [`Cagents`].
+pub(super) struct State {
+    pub(super) wake_tx: async_channel::Sender<TerminalWakeup>,
+    pub(super) wake_rx: async_channel::Receiver<TerminalWakeup>,
+    pub(super) hosted_rx: async_channel::Receiver<InventoryObservation>,
+    pub(super) pending_lineage: HashMap<TerminalId, uuid::Uuid>,
+    /// Terminal starts this window has dispatched and not yet accounted for.
+    ///
+    /// Adoption must not claim a terminal a start is about to claim, and a
+    /// start can change the identity it ends up with, so the only safe answer
+    /// is to know whether any start is outstanding. The counter uses interior
+    /// mutability because the start path holds `&self`; every mutation happens
+    /// on the update thread.
+    pub(super) starts: std::sync::Mutex<HashMap<CardId, usize>>,
+    /// Observations held back while a start was outstanding.
+    pub(super) pending_adoptions: Vec<TerminalSession>,
+    /// Restored agent terminals that are not on screen, attached one at a
+    /// time after startup so their rows show what the agent is doing.
+    pub(super) restored_agent_attaches: VecDeque<CardId>,
+    pub(super) relaunched: HashSet<TerminalId>,
+    pub(super) crash_notices: HashMap<CardId, crate::model::HostSessionProof>,
+}
+
+impl State {
+    pub(super) fn new(
+        wake_tx: async_channel::Sender<TerminalWakeup>,
+        wake_rx: async_channel::Receiver<TerminalWakeup>,
+        hosted_rx: async_channel::Receiver<InventoryObservation>,
+    ) -> Self {
+        Self {
+            wake_tx,
+            wake_rx,
+            hosted_rx,
+            pending_lineage: HashMap::new(),
+            starts: std::sync::Mutex::new(HashMap::new()),
+            pending_adoptions: Vec::new(),
+            restored_agent_attaches: VecDeque::new(),
+            relaunched: HashSet::new(),
+            crash_notices: HashMap::new(),
+        }
+    }
+
+    pub(super) fn begin_start(&self, card: CardId) {
+        self.starts
+            .lock()
+            .expect("terminal starts lock")
+            .entry(card)
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+    }
+
+    pub(super) fn finish_start(&mut self, card: CardId) -> usize {
+        let starts = self.starts.get_mut().expect("terminal starts lock");
+        if let Some(count) = starts.get_mut(&card) {
+            *count -= 1;
+            if *count == 0 {
+                starts.remove(&card);
+            }
+        }
+        starts.values().sum()
+    }
+
+    pub(super) fn starts_in_flight(&self) -> usize {
+        self.starts
+            .lock()
+            .expect("terminal starts lock")
+            .values()
+            .sum()
+    }
+
+    pub(super) fn start_in_flight(&self, card: CardId) -> bool {
+        self.starts
+            .lock()
+            .expect("terminal starts lock")
+            .contains_key(&card)
+    }
+
+    pub(super) fn set_relaunched(&mut self, id: TerminalId, relaunched: bool) {
+        if relaunched {
+            self.relaunched.insert(id);
+        } else {
+            self.relaunched.remove(&id);
+        }
+    }
+}
+
 fn read_observed_lineage(
     queries: impl IntoIterator<Item = (TerminalDescriptor, Vec<TerminalSession>)>,
     mut read: impl FnMut(&mut TerminalDescriptor, Vec<TerminalSession>) -> Result<(), ControlError>,
@@ -78,7 +165,7 @@ impl Cagents {
         &mut self,
         terminals: Vec<TerminalDescriptor>,
     ) -> Task<Message> {
-        self.pending_terminal_lineage.clear();
+        self.terminal_adoption.pending_lineage.clear();
         self.observe_hosted_descriptors(terminals)
     }
 
@@ -92,11 +179,8 @@ impl Cagents {
                 || !terminal.upgrade_relaunches.is_empty(),
                 |summary| summary.relaunched,
             );
-            if relaunched {
-                self.relaunched_terminals.insert(terminal.session.id);
-            } else {
-                self.relaunched_terminals.remove(&terminal.session.id);
-            }
+            self.terminal_adoption
+                .set_relaunched(terminal.session.id, relaunched);
         }
         let reconnect = self.reconnect_observed_terminals(&terminals);
         let adoption = self.observe_hosted_terminals(
@@ -121,7 +205,9 @@ impl Cagents {
         // A new observation for this ID supersedes any previous read task,
         // including when the new worker carries no historical lineage.
         for terminal in terminals {
-            self.pending_terminal_lineage.remove(&terminal.session.id);
+            self.terminal_adoption
+                .pending_lineage
+                .remove(&terminal.session.id);
         }
         if candidates.is_empty() {
             return Task::none();
@@ -149,7 +235,9 @@ impl Cagents {
             if terminal.session.continuity.live_proof().as_ref() == Some(&proof) {
                 continue;
             }
-            self.pending_terminal_lineage.insert(saved.id, query);
+            self.terminal_adoption
+                .pending_lineage
+                .insert(saved.id, query);
             let (_, sources) = queries
                 .entry(saved.id)
                 .or_insert_with(|| ((**terminal).clone(), Vec::new()));
@@ -191,11 +279,15 @@ impl Cagents {
     ) -> Task<Message> {
         let result = result.map(|mut terminals| {
             terminals.retain(|terminal| {
-                self.pending_terminal_lineage.get(&terminal.session.id) == Some(&query)
+                self.terminal_adoption
+                    .pending_lineage
+                    .get(&terminal.session.id)
+                    == Some(&query)
             });
             terminals
         });
-        self.pending_terminal_lineage
+        self.terminal_adoption
+            .pending_lineage
             .retain(|_, pending| *pending != query);
         match result {
             Ok(terminals) if !terminals.is_empty() => {
@@ -245,7 +337,7 @@ impl Cagents {
         }
         let mut tasks = Vec::new();
         for (card, session, visible) in reconnect {
-            self.terminal_recovery_attempts.remove(&session.id);
+            self.terminal_recovery.recovery_attempts.remove(&session.id);
             let residency = Residency::Hydrating {
                 epoch: unix_millis().max(1) as u64,
             };
@@ -274,7 +366,7 @@ impl Cagents {
     }
 
     fn notice_observed_screen_loss(&mut self, terminals: &[TerminalDescriptor]) {
-        self.terminal_crash_notices.retain(|card, _| {
+        self.terminal_adoption.crash_notices.retain(|card, _| {
             self.durable
                 .cards
                 .iter()
@@ -303,11 +395,13 @@ impl Cagents {
                                 && source.launch == saved.launch
                                 && source.continuity.live_proof() == saved.continuity.live_proof()
                         }))
-                    || self.terminal_crash_notices.get(&card.id) == Some(&proof)
+                    || self.terminal_adoption.crash_notices.get(&card.id) == Some(&proof)
                 {
                     continue;
                 }
-                self.terminal_crash_notices.insert(card.id, proof.clone());
+                self.terminal_adoption
+                    .crash_notices
+                    .insert(card.id, proof.clone());
                 self.status = Some(TransientNotice::warning(
                     "A terminal survived the service restart. Output from before the restart was not recovered; running programs continue.",
                 ));
@@ -329,7 +423,7 @@ impl Cagents {
         // does not hold the identity the daemon already published. Deciding now
         // would race it, so the observation waits for a quiet moment instead.
         if self.terminal_starts_in_flight() > 0 {
-            self.pending_adoptions.extend(terminals);
+            self.terminal_adoption.pending_adoptions.extend(terminals);
             return Task::none();
         }
         let mut tasks = Vec::new();
@@ -377,26 +471,14 @@ impl Cagents {
     /// Releases one in-flight terminal start and decides the observations it
     /// held back, then lets the next restored agent attach.
     pub(super) fn finish_terminal_start(&mut self, card: CardId) -> Task<Message> {
-        let remaining: usize = {
-            let starts = self
-                .terminal_starts
-                .get_mut()
-                .expect("terminal starts lock");
-            if let Some(count) = starts.get_mut(&card) {
-                *count -= 1;
-                if *count == 0 {
-                    starts.remove(&card);
-                }
-            }
-            starts.values().sum()
-        };
+        let remaining = self.terminal_adoption.finish_start(card);
         if remaining > 0 {
             return Task::none();
         }
-        let adopted = if self.pending_adoptions.is_empty() {
+        let adopted = if self.terminal_adoption.pending_adoptions.is_empty() {
             Task::none()
         } else {
-            let pending = std::mem::take(&mut self.pending_adoptions);
+            let pending = std::mem::take(&mut self.terminal_adoption.pending_adoptions);
             self.observe_hosted_terminals(pending)
         };
         Task::batch([
@@ -407,28 +489,16 @@ impl Cagents {
     }
 
     pub(super) fn terminal_starts_in_flight(&self) -> usize {
-        self.terminal_starts
-            .lock()
-            .expect("terminal starts lock")
-            .values()
-            .sum()
+        self.terminal_adoption.starts_in_flight()
     }
 
     pub(super) fn terminal_start_in_flight(&self, card: CardId) -> bool {
-        self.terminal_starts
-            .lock()
-            .expect("terminal starts lock")
-            .contains_key(&card)
+        self.terminal_adoption.start_in_flight(card)
     }
 
     /// Counts a terminal start from the start path, which only holds `&self`.
     pub(super) fn begin_terminal_start(&self, card: CardId) {
-        self.terminal_starts
-            .lock()
-            .expect("terminal starts lock")
-            .entry(card)
-            .and_modify(|count| *count += 1)
-            .or_insert(1);
+        self.terminal_adoption.begin_start(card);
     }
 
     fn adoptable(&self, session: &TerminalSession) -> bool {
@@ -438,7 +508,7 @@ impl Cagents {
             && crate::agent_execution::console_agent(&session.launch).is_none()
             // A terminal in the middle of a native-chat handoff is already this
             // window's, even before the card that will hold it is written.
-            && !self.pending_terminal_handoffs.contains_key(&session.id)
+            && !self.terminal_recovery.pending_handoffs.contains_key(&session.id)
             && !self
                 .durable
                 .cards
@@ -499,7 +569,9 @@ impl Cagents {
         // admits it when the strip scrolls it into view.
         self.register_presence(card_id, Exposure::Offscreen, residency);
         if observed {
-            self.restored_agent_attaches.push_back(card_id);
+            self.terminal_adoption
+                .restored_agent_attaches
+                .push_back(card_id);
         }
         // A channel strip shows exactly its own cards, and an adopted terminal
         // is not one of them. Another worktree's strip is rebuilt from the
@@ -659,11 +731,19 @@ mod tests {
 
         super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
         drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
-        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+        assert!(
+            !app.terminal_adoption
+                .pending_lineage
+                .contains_key(&saved.id)
+        );
 
         app.project_devices = Default::default();
         drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
-        assert!(app.pending_terminal_lineage.contains_key(&saved.id));
+        assert!(
+            app.terminal_adoption
+                .pending_lineage
+                .contains_key(&saved.id)
+        );
     }
 
     #[test]
@@ -721,7 +801,7 @@ mod tests {
             app.lifecycle.state(agent).map(|(_, residency)| residency),
             Some(&Residency::Hibernated)
         );
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_eq!(app.terminal_starts_in_flight(), 1);
     }
 
@@ -912,18 +992,18 @@ mod tests {
             digest: [0; 32],
         });
         drop(app.observe_hosted_descriptors(vec![descriptor.clone()]));
-        assert!(app.relaunched_terminals.contains(&saved.id));
+        assert!(app.terminal_adoption.relaunched.contains(&saved.id));
         assert_eq!(app.terminal_starts_in_flight(), 0);
-        let original = app.pending_terminal_lineage[&saved.id];
+        let original = app.terminal_adoption.pending_lineage[&saved.id];
 
         let mut delayed = descriptor.clone();
         delayed.upgrade_sources.push(saved.clone());
         descriptor.lineage.as_mut().unwrap().token = uuid::Uuid::new_v4();
         drop(app.observe_hosted_descriptors(vec![descriptor.clone()]));
-        let next = app.pending_terminal_lineage[&saved.id];
+        let next = app.terminal_adoption.pending_lineage[&saved.id];
         drop(app.observe_hosted_lineage_result(original, Ok(vec![delayed])));
         assert!(matches!(app.cards[&card], CardRuntime::Failed(_)));
-        assert_eq!(app.pending_terminal_lineage[&saved.id], next);
+        assert_eq!(app.terminal_adoption.pending_lineage[&saved.id], next);
         assert_eq!(app.terminal_starts_in_flight(), 0);
 
         drop(app.observe_hosted_snapshot(Vec::new()));
@@ -931,13 +1011,21 @@ mod tests {
         missing.upgrade_sources.push(saved.clone());
         drop(app.observe_hosted_lineage_result(next, Ok(vec![missing])));
         assert!(matches!(app.cards[&card], CardRuntime::Failed(_)));
-        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+        assert!(
+            !app.terminal_adoption
+                .pending_lineage
+                .contains_key(&saved.id)
+        );
 
         drop(app.observe_hosted_snapshot(vec![descriptor.clone()]));
-        let current = app.pending_terminal_lineage[&saved.id];
+        let current = app.terminal_adoption.pending_lineage[&saved.id];
         descriptor.upgrade_sources.push(saved.clone());
         drop(app.observe_hosted_lineage_result(current, Ok(vec![descriptor])));
-        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+        assert!(
+            !app.terminal_adoption
+                .pending_lineage
+                .contains_key(&saved.id)
+        );
         assert!(matches!(app.cards[&card], CardRuntime::Loading));
         assert_eq!(app.terminal_starts_in_flight(), 1);
     }
@@ -1042,11 +1130,11 @@ mod tests {
 
         let _ = app.observe_hosted_terminals(vec![session.clone()]);
         assert!(cards_for(&app, session.id).is_empty());
-        assert_eq!(app.pending_adoptions.len(), 1);
+        assert_eq!(app.terminal_adoption.pending_adoptions.len(), 1);
 
         let _ = app.finish_terminal_start(card);
         assert_eq!(cards_for(&app, session.id).len(), 1);
-        assert!(app.pending_adoptions.is_empty());
+        assert!(app.terminal_adoption.pending_adoptions.is_empty());
     }
 
     #[test]
@@ -1174,10 +1262,130 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_terminal_from_an_adopted_terminal_opens_in_its_project_channel() {
+        use crate::app::workspace_model_sync::test_model_channel;
+        use crate::workspace_model::{
+            ModelEdit, WorkspaceModel,
+            views::{Change, Scope, View},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(temp.path()).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &[&repo_str]);
+        let scope = app
+            .worktree_view_scope(&repo)
+            .expect("the worktree has a view");
+        let model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            sequence: 1,
+            views: vec![View {
+                revision: 1,
+                ..View::empty(scope.clone())
+            }],
+            ..Default::default()
+        };
+        assert!(app.install_workspace_model_snapshot(model));
+        app.shared_views.initialize(scope, Vec::new());
+        let (sender, published) = test_model_channel();
+        app.workspace_model_tx = sender;
+        app.status = None;
+
+        // Adopt an externally spawned terminal in the project and open it from
+        // the sidebar, which places the window on the project's legacy strip.
+        let session = hosted(&repo_str);
+        drop(app.observe_hosted_terminals(vec![session.clone()]));
+        let adopted_card = cards_for(&app, session.id)[0].id;
+        drop(app.focus_attention_card(adopted_card));
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.active_workspace.as_deref(), Some(repo.as_path()));
+        assert_eq!(app.workspace.focused(), Some(adopted_card));
+
+        // Pressing Ctrl+Shift+T (NewTerminal) must move into the project's
+        // channel rather than inserting into the closed Scope::Worktree strip.
+        drop(app.update(Message::NewTerminal));
+        let channel_id = app
+            .durable
+            .active_channel
+            .expect("NewTerminal enters a channel for the project");
+        let new_card = app
+            .workspace
+            .focused()
+            .expect("the new terminal is focused");
+        assert_ne!(new_card, adopted_card);
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == channel_id && channel.cards.contains(&new_card)),
+            "the new terminal belongs to the active channel"
+        );
+        assert!(
+            !matches!(app.cards.get(&new_card), Some(CardRuntime::Failed(_))),
+            "the new terminal did not fail"
+        );
+
+        app.publish_view_changes();
+        let edits: Vec<_> = std::iter::from_fn(|| published.try_recv_request().ok())
+            .map(|request| request.edit)
+            .collect();
+        assert!(
+            !edits.iter().any(|edit| matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    scope: Scope::Worktree { .. },
+                    change: Change::Insert { pane, .. },
+                    ..
+                } if pane.id == new_card
+            )),
+            "new terminal must never be inserted into a closed worktree view: {edits:?}"
+        );
+    }
+
     fn card_terminal(app: &Cagents, card: CardId) -> TerminalId {
         match &app.card_state(card).expect("card exists").kind {
             CardKind::Terminal(session) => session.id,
             _ => panic!("adopted card is a terminal"),
         }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn state_counts_in_flight_starts_and_relaunched_ids() {
+        let (wake_tx, wake_rx) = async_channel::unbounded();
+        let (_, hosted_rx) = async_channel::unbounded();
+        let mut state = State::new(wake_tx, wake_rx, hosted_rx);
+        let first = CardId::new();
+        let second = CardId::new();
+        let terminal = TerminalId::new();
+
+        assert_eq!(state.starts_in_flight(), 0);
+        assert!(!state.start_in_flight(first));
+
+        state.begin_start(first);
+        state.begin_start(first);
+        state.begin_start(second);
+        assert_eq!(state.starts_in_flight(), 3);
+        assert!(state.start_in_flight(first));
+        assert!(state.start_in_flight(second));
+
+        assert_eq!(state.finish_start(first), 2);
+        assert!(state.start_in_flight(first));
+        assert_eq!(state.finish_start(first), 1);
+        assert!(!state.start_in_flight(first));
+        assert_eq!(state.finish_start(second), 0);
+        assert_eq!(state.finish_start(second), 0);
+
+        state.set_relaunched(terminal, true);
+        assert!(state.relaunched.contains(&terminal));
+        state.set_relaunched(terminal, false);
+        assert!(!state.relaunched.contains(&terminal));
     }
 }

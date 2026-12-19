@@ -64,6 +64,8 @@ pub struct IconButton<'a, Message> {
     disabled_reason: Option<Cow<'a, str>>,
     focus_stop: bool,
     tone: Option<Tone>,
+    /// Drawn on [`design::soft_lift`] rather than the quiet surface.
+    soft: bool,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -105,6 +107,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         disabled_reason: None,
         focus_stop: false,
         tone: None,
+        soft: false,
         on_press: None,
         id: None,
     }
@@ -120,6 +123,14 @@ impl<'a, Message> IconButton<'a, Message> {
 
     pub fn on_press_maybe(mut self, message: Option<Message>) -> Self {
         self.on_press = message;
+        self
+    }
+
+    /// Lifts the control off the [`design::raised`] surface it sits on with
+    /// a borderless [`design::soft_lift`], as the composer's Send is: the
+    /// one control there that stands for what pressing Enter does.
+    pub fn soft(mut self) -> Self {
+        self.soft = true;
         self
     }
 
@@ -180,6 +191,12 @@ impl<'a, Message> IconButton<'a, Message> {
     /// Draws the glyph in `tone` instead of the neutral ink. A semantic tone
     /// is resolved from the drawing theme, so a row builder never locks the
     /// process-global theme to name a color.
+    ///
+    /// A tone says what something is, such as a notice's severity or a
+    /// microphone that is listening, not that a toggle is on:
+    /// [`Self::selected`] and [`Self::pressed`] show that with the selected
+    /// fill, and an accent glyph beside it would set the toggle apart from
+    /// every other one.
     pub fn tone(mut self, tone: impl Into<Tone>) -> Self {
         self.tone = Some(tone.into());
         self
@@ -222,6 +239,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             disabled_reason,
             focus_stop,
             tone,
+            soft,
             on_press,
             id,
         } = control;
@@ -247,7 +265,11 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .name(name.clone())
             .selected(selected)
             .focus_stop(focus_stop)
-            .class(control_style(selected, tone))
+            .class(if soft {
+                soft_control_style(selected, tone)
+            } else {
+                control_style(selected, tone)
+            })
             .width(scale.target())
             .height(scale.target())
             .padding(0)
@@ -295,21 +317,14 @@ pub fn toolbar_actions<'a, Message: 'a>(
 pub fn segmented_controls<'a, Message: 'a>(
     controls: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    widget::container(widget::row::with_children(controls).align_y(iced::Alignment::Center))
-        .padding(space::XXS)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(segment_track_fill(theme))),
-                border: iced::Border {
-                    // Concentric with the controls it wraps: their radius plus
-                    // the inset between the two edges.
-                    radius: (design::RADIUS_S + space::XXS).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
+    widget::container(
+        widget::row::with_children(controls)
+            .spacing(space::XXS)
+            .align_y(iced::Alignment::Center),
+    )
+    .padding(space::XXS)
+    .class(super::segmented_track_style(space::XXS))
+    .into()
 }
 
 /// The shell's flat control surface: no border, no fill until hovered.
@@ -380,6 +395,82 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(pressed_fill(theme))),
             ..appearance(focused, theme)
+        }),
+    }
+}
+
+/// How far a selected soft control's fill leans toward its tone, or toward
+/// the ink when it has none, beyond the soft lift it rests on.
+const SOFT_SELECTED_TINT: f32 = 0.18;
+
+/// An icon control on [`design::soft_lift`], borderless, deepening under the
+/// pointer as the composer's other soft controls do. Selected, as an armed
+/// Stop is, its fill leans toward its tone, so the state reads in the body
+/// and not the glyph alone. Keyboard focus rings it.
+pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::Button {
+    let appearance = move |focused: bool, theme: &cosmic::Theme, fill: iced::Color| {
+        let component = &theme.current_container().component;
+        let fill = if selected {
+            let toward = tone.map_or(component.on.into(), |tone| tone.resolve(theme));
+            design::mix(fill, toward, SOFT_SELECTED_TINT)
+        } else {
+            fill
+        };
+        focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                icon_color: Some(tone.map_or(component.on.into(), |tone| tone.resolve(theme))),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift(theme))
+        }),
+        disabled: Box::new(move |theme| widget::button::Style {
+            icon_color: Some(disabled_icon_color(theme)),
+            ..appearance(false, theme, design::soft_lift(theme))
+        }),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift_hovered(theme))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift_pressed(theme))
+        }),
+    }
+}
+
+/// A chip that opens what it names, such as a file attached to a message.
+/// At rest it keeps the sunken face of a chip that does nothing, so the two
+/// read alike; under the pointer and when pressed it deepens as a control
+/// does, and keyboard focus rings it.
+pub fn sunken_control_style() -> cosmic::theme::Button {
+    let appearance = |focused: bool, theme: &cosmic::Theme, over: Option<iced::Color>| {
+        let fill = over.map_or_else(
+            || design::sunken(theme),
+            |over| design::mix(design::sunken(theme), over, over.a),
+        );
+        focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                border_radius: design::RADIUS_S.into(),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(focused, theme, None)),
+        disabled: Box::new(move |theme| appearance(false, theme, None)),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(hover_fill(theme)))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(pressed_fill(theme)))
         }),
     }
 }
@@ -463,6 +554,7 @@ pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
 /// chosen one is the strongest of the group on a light pane as on a dark
 /// one. The component fill it used to be is lighter than a light pane, and a
 /// selected segment's ink tint brought it back to the pane's own shade.
+#[cfg(test)]
 pub fn segment_track_fill(theme: &cosmic::Theme) -> iced::Color {
     design::ink_tint(theme, design::HOVERED_TINT)
 }
@@ -511,6 +603,61 @@ fn disabled_icon_color(theme: &cosmic::Theme) -> iced::Color {
     design::mix(component.base.into(), component.on.into(), 0.38)
 }
 
+/// The height of the count [`counted`] pins to a control.
+const COUNT_HEIGHT: f32 = 14.0;
+
+/// `control` with `count` pinned to its top-right corner as an accent pill:
+/// how many things behind it want the user, such as paused automations.
+/// Drawn over the control rather than beside it, so a toolbar keeps its
+/// rhythm and the control never moves as the count comes and goes. The
+/// pill takes no input and is hidden from assistive technology; presses and
+/// hovers reach the control. At zero no
+/// pill is drawn. Say the count in the control's own name.
+pub fn counted<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    count: usize,
+) -> Element<'a, Message> {
+    let control = control.into();
+    // Always a stack, so a count arriving or clearing keeps the control's
+    // widget state and keyboard focus rather than rebuilding it.
+    if count == 0 {
+        return iced::widget::Stack::with_children(vec![control]).into();
+    }
+    let label = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    let pill = super::count_pill(
+        label,
+        super::CountShape {
+            height: COUNT_HEIGHT,
+            text_size: 9.5,
+            font: design::heading_font(),
+            inset: 1.5,
+            ring: None,
+        },
+        |theme| {
+            (
+                design::accent_color(theme),
+                Some(super::on_accent_color(theme)),
+            )
+        },
+    );
+    // The control is the stack's first layer, which sizes it, so the pill
+    // sits inside the control's top-right corner, clear of its centred glyph.
+    iced::widget::Stack::with_children(vec![
+        control,
+        widget::container(super::decorative(pill))
+            .align_x(iced::Alignment::End)
+            .align_y(iced::Alignment::Start)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    ])
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +701,34 @@ mod tests {
             assert!(focused.outline_width > 0.0, "selected: {selected}");
             assert_eq!(focused.outline_color, design::accent_color(&theme));
         }
+    }
+
+    /// A selected soft control, as an armed Stop is, is told apart by its
+    /// body, which leans toward its tone, not by its glyph alone.
+    #[test]
+    fn a_selected_soft_control_fills_toward_its_tone() {
+        let theme = cosmic::Theme::dark();
+        let tone = Some(Tone::Themed(design::destructive_color));
+        let fill = |selected| {
+            let cosmic::theme::Button::Custom { active, .. } = soft_control_style(selected, tone)
+            else {
+                panic!("a custom style");
+            };
+            match active(false, &theme).background {
+                Some(iced::Background::Color(color)) => color,
+                other => panic!("a solid fill, not {other:?}"),
+            }
+        };
+        let (rest, armed) = (fill(false), fill(true));
+        assert_eq!(rest, design::soft_lift(&theme));
+        let red = design::destructive_color(&theme);
+        let distance = |color: iced::Color| {
+            (color.r - red.r).abs() + (color.g - red.g).abs() + (color.b - red.b).abs()
+        };
+        assert!(
+            distance(armed) < distance(rest),
+            "{armed:?} leans toward {red:?}"
+        );
     }
 
     /// A control pressed from the keyboard that goes disabled, as Refresh
@@ -681,7 +856,7 @@ mod tests {
         let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let container = theme.current_container();
             for surface in [container.base.into(), container.component.base.into()] {
                 let lift = |fill| design::contrast(over(surface, fill), surface);
@@ -815,7 +990,7 @@ mod tests {
         let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let container = theme.current_container();
             let name = app_theme.label();
             for pane in [container.base.into(), container.component.base.into()] {

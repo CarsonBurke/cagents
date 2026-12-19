@@ -381,6 +381,137 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
     }
 }
 
+/// How fast an indeterminate progress bar sweeps across its track, in cycles
+/// per second (matching the prior 0.035 step per 50 ms tick).
+const PROGRESS_BAR_CYCLES_PER_SEC: f64 = 0.7;
+
+/// Frame cadence for a focused indeterminate progress bar.
+const PROGRESS_BAR_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A thin sliding accent bar that owns its clock: there is no application
+/// subscription and no view rebuild behind its motion.
+///
+/// When `active` is false, the widget still reserves its `height` across the
+/// full width (so toolbars never jump when loading begins or ends), draws
+/// nothing, and schedules no redraws.
+pub fn indeterminate_progress_bar<'a, Message: 'a>(
+    active: bool,
+    height: f32,
+) -> Element<'a, Message> {
+    Element::new(IndeterminateProgressBar { active, height })
+}
+
+struct IndeterminateProgressBar {
+    active: bool,
+    height: f32,
+}
+
+#[derive(Default)]
+struct ProgressBarState {
+    started_at: Option<cosmic::iced::time::Instant>,
+    phase: f32,
+}
+
+impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for IndeterminateProgressBar
+{
+    fn tag(&self) -> cosmic::iced::advanced::widget::tree::Tag {
+        cosmic::iced::advanced::widget::tree::Tag::of::<ProgressBarState>()
+    }
+
+    fn state(&self) -> cosmic::iced::advanced::widget::tree::State {
+        cosmic::iced::advanced::widget::tree::State::new(ProgressBarState::default())
+    }
+
+    fn size(&self) -> cosmic::iced::Size<Length> {
+        cosmic::iced::Size {
+            width: Length::Fill,
+            height: Length::Fixed(self.height),
+        }
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut cosmic::iced::advanced::widget::Tree,
+        _renderer: &cosmic::Renderer,
+        limits: &cosmic::iced::advanced::layout::Limits,
+    ) -> cosmic::iced::advanced::layout::Node {
+        cosmic::iced::advanced::layout::atomic(limits, Length::Fill, self.height)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        event: &cosmic::iced::Event,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        _cursor: cosmic::iced::mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, Message>,
+        viewport: &cosmic::iced::Rectangle,
+    ) {
+        if let cosmic::iced::Event::Window(cosmic::iced::window::Event::RedrawRequested(now)) =
+            event
+        {
+            let state = tree.state.downcast_mut::<ProgressBarState>();
+            if !self.active || !layout.bounds().intersects(viewport) {
+                state.started_at = None;
+                state.phase = 0.0;
+                return;
+            }
+            let start = *state.started_at.get_or_insert(*now);
+            let elapsed = now.saturating_duration_since(start).as_secs_f64();
+            state.phase = ((elapsed * PROGRESS_BAR_CYCLES_PER_SEC) % 1.0) as f32;
+            let cadence = if ANIMATE_ACTIVITY.get() {
+                PROGRESS_BAR_FRAME
+            } else {
+                SPINNER_BACKGROUND_FRAME
+            };
+            shell.request_redraw_at(*now + cadence);
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        _style: &cosmic::iced::advanced::renderer::Style,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        _cursor: cosmic::iced::mouse::Cursor,
+        viewport: &cosmic::iced::Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+
+        if !self.active {
+            return;
+        }
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let phase = tree.state.downcast_ref::<ProgressBarState>().phase;
+        let bar_w = bounds.width * 0.25;
+        let bar = cosmic::iced::Rectangle {
+            x: bounds.x + (bounds.width - bar_w) * phase,
+            width: bar_w,
+            ..bounds
+        };
+        if let Some(visible) = bar.intersection(&clip) {
+            renderer.fill_quad(
+                cosmic::iced::advanced::renderer::Quad {
+                    bounds: visible,
+                    ..Default::default()
+                },
+                iced::Color::from(*theme.cosmic().accent_color()),
+            );
+        }
+    }
+}
+
 /// The sweep a radial gauge fills for `fraction`, as start and end angles in
 /// radians measured from twelve o'clock, or `None` when nothing is filled.
 ///
@@ -432,15 +563,74 @@ struct BudgetRadial {
     tone: Option<crate::design::Tone>,
 }
 
-/// The ring's tessellated geometry and what it was built from.
+/// Cached tessellated geometry for a radial ring gauge and the inputs it was
+/// built from.
 ///
 /// A status line redraws with the rest of the window many times a second
-/// while its budget changes a few times a minute, so the two strokes are
-/// rebuilt only when the figure or a color actually moves.
+/// while its budget or device load changes much less often, so the two strokes
+/// are rebuilt only when the figure, theme colors, or size actually move.
 #[derive(Default)]
-struct RadialState {
+pub struct RadialGaugeCache {
     geometry: cosmic::widget::canvas::Cache,
     drawn: std::cell::Cell<Option<RadialKey>>,
+}
+
+impl RadialGaugeCache {
+    /// Draws a radial gauge ring at `bounds` using cached geometry when
+    /// `fraction`, `tone`, `theme`, and `bounds.size()` are unchanged.
+    pub fn draw(
+        &self,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        bounds: cosmic::iced::Rectangle,
+        viewport: &cosmic::iced::Rectangle,
+        fraction: f32,
+        tone: Option<crate::design::Tone>,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        use cosmic::iced::advanced::graphics::geometry::Renderer as _;
+        use cosmic::widget::canvas;
+
+        let radius = (bounds.width.min(bounds.height) - crate::design::RADIAL_GAUGE_STROKE) / 2.0;
+        if radius <= 0.0 || !bounds.intersects(viewport) {
+            return;
+        }
+        let key = RadialKey {
+            sweep: radial_sweep(fraction),
+            track: crate::design::track(theme),
+            used: tone.map_or_else(
+                || crate::design::accent_color(theme),
+                |tone| tone.resolve(theme),
+            ),
+            size: bounds.size(),
+        };
+        if self.drawn.replace(Some(key)) != Some(key) {
+            self.geometry.clear();
+        }
+        let geometry = self.geometry.draw(renderer, key.size, |frame| {
+            let stroke = canvas::Stroke::default().with_width(crate::design::RADIAL_GAUGE_STROKE);
+            // The unfilled ring is drawn whatever the occupancy, because a
+            // gauge has to read as a whole for its filled part to mean
+            // anything.
+            let mut track = canvas::path::Builder::new();
+            track.circle(frame.center(), radius);
+            frame.stroke(&track.build(), stroke.with_color(key.track));
+            if let Some((start, end)) = key.sweep {
+                let mut used = canvas::path::Builder::new();
+                used.arc(canvas::path::Arc {
+                    center: frame.center(),
+                    radius,
+                    start_angle: cosmic::iced::Radians(start),
+                    end_angle: cosmic::iced::Radians(end),
+                });
+                frame.stroke(&used.build(), stroke.with_color(key.used));
+            }
+        });
+
+        renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
+            renderer.draw_geometry(geometry);
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -455,11 +645,11 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
     for BudgetRadial
 {
     fn tag(&self) -> cosmic::iced::advanced::widget::tree::Tag {
-        cosmic::iced::advanced::widget::tree::Tag::of::<RadialState>()
+        cosmic::iced::advanced::widget::tree::Tag::of::<RadialGaugeCache>()
     }
 
     fn state(&self) -> cosmic::iced::advanced::widget::tree::State {
-        cosmic::iced::advanced::widget::tree::State::new(RadialState::default())
+        cosmic::iced::advanced::widget::tree::State::new(RadialGaugeCache::default())
     }
 
     fn size(&self) -> cosmic::iced::Size<Length> {
@@ -492,51 +682,14 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
         _cursor: cosmic::iced::mouse::Cursor,
         viewport: &cosmic::iced::Rectangle,
     ) {
-        use cosmic::iced::advanced::Renderer as _;
-        use cosmic::iced::advanced::graphics::geometry::Renderer as _;
-        use cosmic::widget::canvas;
-
-        let bounds = layout.bounds();
-        let radius = (bounds.width.min(bounds.height) - crate::design::RADIAL_GAUGE_STROKE) / 2.0;
-        if radius <= 0.0 || !bounds.intersects(viewport) {
-            return;
-        }
-        let key = RadialKey {
-            sweep: radial_sweep(self.fraction),
-            track: crate::design::track(theme),
-            used: self.tone.map_or_else(
-                || crate::design::accent_color(theme),
-                |tone| tone.resolve(theme),
-            ),
-            size: bounds.size(),
-        };
-        let state = tree.state.downcast_ref::<RadialState>();
-        if state.drawn.replace(Some(key)) != Some(key) {
-            state.geometry.clear();
-        }
-        let geometry = state.geometry.draw(renderer, key.size, |frame| {
-            let stroke = canvas::Stroke::default().with_width(crate::design::RADIAL_GAUGE_STROKE);
-            // The unfilled ring is drawn whatever the occupancy, because a
-            // gauge has to read as a whole for its filled part to mean
-            // anything.
-            let mut track = canvas::path::Builder::new();
-            track.circle(frame.center(), radius);
-            frame.stroke(&track.build(), stroke.with_color(key.track));
-            if let Some((start, end)) = key.sweep {
-                let mut used = canvas::path::Builder::new();
-                used.arc(canvas::path::Arc {
-                    center: frame.center(),
-                    radius,
-                    start_angle: cosmic::iced::Radians(start),
-                    end_angle: cosmic::iced::Radians(end),
-                });
-                frame.stroke(&used.build(), stroke.with_color(key.used));
-            }
-        });
-
-        renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
-            renderer.draw_geometry(geometry);
-        });
+        tree.state.downcast_ref::<RadialGaugeCache>().draw(
+            renderer,
+            theme,
+            layout.bounds(),
+            viewport,
+            self.fraction,
+            self.tone,
+        );
     }
 }
 
@@ -1137,5 +1290,93 @@ mod tests {
                 "{nothing} drew a sweep of its own"
             );
         }
+    }
+
+    fn redraw_progress(
+        element: &mut Element<'_, ()>,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        origin: cosmic::iced::Point,
+        now: cosmic::iced::time::Instant,
+    ) -> (
+        cosmic::iced::window::RedrawRequest,
+        f32,
+        Option<cosmic::iced::time::Instant>,
+    ) {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse};
+        use cosmic::iced::{Event, Point, Rectangle, Size, window};
+
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let node = layout::Node::new(Size::new(200.0, 2.0)).move_to(origin);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            tree,
+            &Event::Window(window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let state = tree.state.downcast_ref::<ProgressBarState>();
+        (shell.redraw_request(), state.phase, state.started_at)
+    }
+
+    #[test]
+    fn indeterminate_progress_bar_schedules_redraws_only_when_active_and_visible() {
+        use cosmic::iced::{Point, time::Instant, window};
+
+        let t0 = Instant::now();
+        animate_activity(true);
+
+        // Active & visible schedules 50ms redraws and advances phase at 0.7 cycles/s.
+        let mut active: Element<'_, ()> = indeterminate_progress_bar(true, 2.0);
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(active.as_widget());
+        let (req0, phase0, started0) =
+            redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t0);
+        assert_eq!(req0, window::RedrawRequest::At(t0 + PROGRESS_BAR_FRAME));
+        assert!((phase0 - 0.0).abs() < 1e-5);
+        assert_eq!(started0, Some(t0));
+
+        let t1 = t0 + Duration::from_millis(500);
+        let (req1, phase1, _) = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t1);
+        assert_eq!(req1, window::RedrawRequest::At(t1 + PROGRESS_BAR_FRAME));
+        assert!(
+            (phase1 - 0.35).abs() < 1e-4,
+            "expected phase 0.35 after 500ms, got {phase1}"
+        );
+
+        // Unfocused window slows down to SPINNER_BACKGROUND_FRAME.
+        animate_activity(false);
+        let t2 = t0 + Duration::from_secs(1);
+        let (req2, phase2, _) = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t2);
+        assert_eq!(
+            req2,
+            window::RedrawRequest::At(t2 + SPINNER_BACKGROUND_FRAME)
+        );
+        assert!(
+            (phase2 - 0.7).abs() < 1e-4,
+            "expected phase 0.7, got {phase2}"
+        );
+
+        // Off-viewport resets started_at/phase and requests no redraw.
+        animate_activity(true);
+        let (req_off, phase_off, started_off) =
+            redraw_progress(&mut active, &mut tree, Point::new(0.0, 900.0), t2);
+        assert_eq!(req_off, window::RedrawRequest::Wait);
+        assert_eq!(started_off, None);
+        assert_eq!(phase_off, 0.0);
+
+        // Inactive requests no redraw and resets started_at/phase.
+        let _ = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t0);
+        let _ = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t1);
+        let mut inactive: Element<'_, ()> = indeterminate_progress_bar(false, 2.0);
+        let (req_idle, phase_idle, started_idle) =
+            redraw_progress(&mut inactive, &mut tree, Point::new(0.0, 10.0), t2);
+        assert_eq!(req_idle, window::RedrawRequest::Wait);
+        assert_eq!(started_idle, None);
+        assert_eq!(phase_idle, 0.0);
     }
 }

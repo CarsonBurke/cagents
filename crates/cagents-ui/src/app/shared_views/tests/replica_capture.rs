@@ -15,7 +15,7 @@ fn install_writer(app: &mut Cagents, directory: &tempfile::TempDir) {
     let settings_path = directory.path().join("settings.toml");
     settings::save(&settings_path, &app.settings).unwrap();
     app.settings = settings::load(&settings_path).unwrap();
-    app.settings_base = app.settings.clone();
+    app.settings_persistence.base = Arc::new(app.settings.clone());
     app.settings_path = Some(settings_path);
     app.settings_write_blocked = false;
     app.session = Some(writer);
@@ -144,7 +144,7 @@ fn presentation_replica_capture_updates_immediately_and_reopens_the_latest_sqlit
     for revision in 21..25 {
         let title = format!("Replica {revision}");
         let update = presentation_edge(&app, Scope::Channel(source), revision, &title, 0.73);
-        drop(app.update(Message::WorkspaceModelObserved(update)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
         assert_eq!(app.card_state(pane.id).unwrap().title, title);
         assert_eq!(app.workspace_model.views[0].revision, revision);
         assert_eq!(
@@ -273,7 +273,7 @@ fn presentation_replica_capture_bare_flush_materializes_before_its_receipt() {
     let (mut app, source, _, pane) = presentation_fixture();
     let _directory = writer_fixture(&mut app);
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Before flush", 0.62);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     let generation = app.replica_capture.generation;
     assert!(app.replica_capture.pending.is_some());
     let save = app.capture_workspace_save().unwrap();
@@ -336,7 +336,7 @@ fn presentation_replica_capture_owner_change_and_navigation_fence_old_timers() {
     app.materialize_replica_snapshot();
     assert!(app.replica_capture.pending.is_none());
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Navigate latest", 0.65);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     let generation = app.replica_capture.generation;
     assert!(app.replica_capture.pending.is_some());
     drop(app.select_channel(destination));
@@ -352,7 +352,7 @@ fn presentation_replica_capture_drop_flushes_latest_without_a_timer_delivery() {
     let (mut app, source, _, pane) = presentation_fixture();
     let directory = writer_fixture(&mut app);
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Saved by Drop", 0.66);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert!(app.replica_capture.pending.is_some());
     drop(app);
     let (mut writer, restored) = crate::session::SessionRuntime::open(
@@ -410,7 +410,7 @@ fn presentation_replica_capture_normal_save_absorbs_once_and_keeps_reported_titl
     let (mut app, source, _, pane) = presentation_fixture();
     let _directory = writer_fixture(&mut app);
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Replicated", 0.68);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     let generation = app.replica_capture.generation;
     app.reported_title_save.cards.insert(pane.id);
     app.card_state_mut(pane.id).unwrap().title = "Held local reported title".into();
@@ -479,7 +479,7 @@ fn presentation_replica_capture_keeps_exact_acknowledgments_in_both_echo_orders(
         } else {
             (receipt, observer)
         };
-        drop(app.update(Message::WorkspaceModelObserved(first)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(first))));
         assert_eq!(
             app.shared_views
                 .pending
@@ -487,7 +487,7 @@ fn presentation_replica_capture_keeps_exact_acknowledgments_in_both_echo_orders(
                 .any(|(id, _, _)| *id == operation),
             observer_first
         );
-        drop(app.update(Message::WorkspaceModelObserved(second)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(second))));
         assert!(
             !app.shared_views
                 .pending
@@ -526,19 +526,19 @@ fn presentation_replica_capture_actual_registry_join_drains_and_invalidates() {
     let (mut app, source, _, _) = presentation_fixture();
     let _directory = writer_fixture(&mut app);
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Before replacement", 0.64);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     let generation = app.replica_capture.generation;
     assert!(app.replica_capture.pending.is_some());
     let mut replacement = app.workspace_model.clone();
     replacement.identity = uuid::Uuid::new_v4();
     let identity = replacement.identity;
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::ConnectedClosed {
             proof: None,
             model: replacement,
             closed: vec![],
         },
-    )));
+    ))));
     assert_eq!(app.durable.workspace_model_identity, Some(identity));
     assert!(app.replica_capture.pending.is_none());
     let offers = app.replica_capture.offers;
@@ -667,7 +667,7 @@ fn presentation_replica_capture_trace_smoke_matches_deferred_work_accounting_tag
         .finish();
     crate::test_tracing::with_thread_subscriber(subscriber, || {
         let update = presentation_edge(&app, Scope::Channel(source), 21, "Trace replica", 0.67);
-        drop(app.update(Message::WorkspaceModelObserved(update)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
         let generation = app.replica_capture.generation;
         // Drive an overdue offer and then its stale delivery without any
         // sub-second scheduling assumption; early rearming has clock tests.
@@ -727,7 +727,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         "Before repository load",
         0.68,
     );
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert!(app.replica_capture.pending.is_some());
     let generation = app.replica_capture.generation;
     let captures = app.replica_capture.captures;
@@ -742,7 +742,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
             kind: ProjectKind::Git,
             ordinal: 1,
         });
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     let loaded = LoadedRepository {
         name_from_checkout: true,
         project: ProjectState {
@@ -755,6 +755,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         },
         repository: None,
         worktrees: vec![],
+        canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
@@ -796,7 +797,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         "After repository load",
         0.72,
     );
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.local_projection_count.get(), 0);
     assert_eq!(app.shared_views.selected_projection_count.get(), 1);
     assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
@@ -879,7 +880,7 @@ fn presentation_replica_capture_repository_alias_adoption_keeps_draft_and_ordere
         chat_ui::State::with_drafts(HashMap::from([(alias, "cross-repository draft  ".into())]));
     install_writer(&mut app, &directory);
     let update = presentation_edge(&app, Scope::Channel(source), 21, "Pending replica", 0.68);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert!(app.replica_capture.pending.is_some());
 
     // The incoming canonical identity moved across repositories while the

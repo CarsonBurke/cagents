@@ -6,7 +6,12 @@ use crate::{
     workspace_model::views::{CapturedTerminalSource, Change, Pane, Scope, TerminalRemovalBasis},
 };
 
-pub(in crate::host) struct SourceAdmission<'a>(rusqlite::Transaction<'a>);
+/// The write transaction, then the write turn taken before it: the holder
+/// locks the host inside the transaction.
+pub(in crate::host) struct SourceAdmission<'a> {
+    tx: rusqlite::Transaction<'a>,
+    _turn: super::super::lock::TakenTurn,
+}
 
 impl Registry {
     pub(in crate::host) fn unbound_terminal_update(
@@ -38,12 +43,13 @@ impl Registry {
         .transpose()
     }
     pub(in crate::host) fn source_admission(&mut self) -> Result<SourceAdmission<'_>, String> {
+        let turn = self.take_write_turn();
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         schema::require_current(&tx)?;
-        Ok(SourceAdmission(tx))
+        Ok(SourceAdmission { tx, _turn: turn })
     }
 }
 
@@ -55,10 +61,10 @@ impl SourceAdmission<'_> {
         &self,
         terminal: crate::model::TerminalId,
     ) -> Result<Option<String>, String> {
-        terminal_retention::read_generation(&self.0, terminal)
+        terminal_retention::read_generation(&self.tx, terminal)
     }
     pub(in crate::host) fn validate(&self, capture: &CapturedTerminalSource) -> Result<(), String> {
-        views::bindings::captured(&self.0, capture, None)?;
+        views::bindings::captured(&self.tx, capture, None)?;
         Ok(())
     }
 
@@ -66,7 +72,7 @@ impl SourceAdmission<'_> {
         &self,
         session: crate::model::TerminalId,
     ) -> Result<Option<crate::agent_execution::Agent>, String> {
-        super::execution::agent_for_session_in(&self.0, session)
+        super::execution::agent_for_session_in(&self.tx, session)
     }
 
     pub(in crate::host) fn validate_pending(
@@ -74,7 +80,7 @@ impl SourceAdmission<'_> {
         scope: &Scope,
         pane: &Pane,
     ) -> Result<(), String> {
-        let view = views::read(&self.0, scope)?;
+        let view = views::read(&self.tx, scope)?;
         if view.retired.contains(&pane.id)
             || view.panes.iter().find(|candidate| candidate.id == pane.id) != Some(pane)
         {
@@ -99,7 +105,7 @@ impl SourceAdmission<'_> {
         if pending.is_some() {
             Registry::pending_terminal_save_fixture_error()?;
         }
-        let tx = self.0;
+        let tx = self.tx;
         let mut edges = Vec::new();
         let pane: Option<String> = tx
             .query_row(

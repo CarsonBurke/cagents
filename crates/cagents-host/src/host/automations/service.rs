@@ -66,10 +66,17 @@ pub(in crate::host) fn process_under_control(
     authority: crate::agent_execution::Authority,
     request: crate::automations::Request,
 ) -> Result<crate::automations::Response, Error> {
-    if authority.token().is_some() && !request.allowed_from_hosted_conversation() {
-        return Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into()));
-    }
     if authority.token().is_some() {
+        let person_in_shell = matches!(
+            agent_execution::caller(host, &authority),
+            Ok((_, Some(session))) if agent_execution::presenter::person_in(&authority, session)
+        );
+        if person_in_shell {
+            return process_user(host, request);
+        }
+        if !request.allowed_from_hosted_conversation() {
+            return Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into()));
+        }
         return process_hosted(host, &authority, request);
     }
     process_user(host, request)
@@ -82,10 +89,8 @@ fn process_user(
     use crate::automations::{Request, Response};
     let registry = agent_execution::registry(host)?;
     let handle = || {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automations
-            .clone()
+        host.services()
+            .automations()
             .ok_or_else(|| "The automation scheduler is unavailable".to_owned())
     };
     let resolves_attention = matches!(
@@ -149,7 +154,8 @@ fn process_user(
             let approval = if let Some((_, identity)) = &verified {
                 handle()?;
                 agent_execution::selected_account(&proposal.definition.agent)?;
-                let next = Compiled::new(&proposal.definition.schedule)?.next_after(now()?)?;
+                let next =
+                    next_after(&proposal.definition.when, now()?)?.ok_or(ANSWERING_IS_PERSONS)?;
                 Some((next, identity.clone()))
             } else {
                 None
@@ -241,16 +247,14 @@ fn process_user(
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
         }
-    };
-    if resolves_attention {
-        let broker = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
-        if let Some(broker) = broker {
-            broker.reconcile_automation_attention();
+        request @ (Request::PromptAnswering
+        | Request::SetSessionPrompts { .. }
+        | Request::PromptDecisions { .. }) => {
+            return super::prompts::process(host, request).map_err(Into::into);
         }
+    };
+    if resolves_attention && let Some(broker) = host.services().notifications() {
+        broker.reconcile_automation_attention();
     }
     super::wake(host);
     Ok(response)
@@ -263,22 +267,13 @@ pub(in crate::host) fn hosted_project(
     registry: &agent_execution::SharedRegistry,
     source: crate::model::TerminalId,
 ) -> Result<(crate::workspace_model::WorkspaceModel, std::path::PathBuf), Error> {
-    let directory = {
-        let host = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(chat) = host.chats.get(&source) {
-            chat.session.launch.recipe.working_directory.clone()
-        } else {
-            host.terminals
-                .get(&source)
-                .ok_or_else(|| {
-                    Error::PermissionDenied("The requesting session is no longer live".into())
-                })?
-                .session
-                .launch
-                .working_directory
-                .clone()
-        }
-    };
+    let directory = host
+        .chat_presentation()
+        .working_directory(source)
+        .or_else(|| host.presentation().working_directory(source))
+        .ok_or_else(|| {
+            Error::PermissionDenied("The requesting session is no longer live".into())
+        })?;
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let repository = crate::project_location::place(&directory, &model)
         .project
@@ -346,6 +341,9 @@ fn process_hosted(
     };
     match request {
         Request::Propose { request, definition } => {
+            if definition.when.is_event() || definition.builtin.is_some() {
+                return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
+            }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
                 &definition.agent.target.repository, Some(&model),
@@ -394,9 +392,7 @@ fn process_hosted(
 /// Windows offer a project's pending automation requests, and read them
 /// again when told they changed rather than polling the registry.
 fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .automation_proposals_changed(repository);
+    host.watchers().automation_proposals_changed(repository);
 }
 
 pub(in crate::host) fn create(
@@ -492,6 +488,90 @@ fn retire_reuse_under_control(
     }
 }
 
+/// Keeps the saved reuse time on an edit from a peer whose positional
+/// layout has no place for one, which would otherwise clear it without the
+/// person having changed it.
+pub(in crate::host) fn keep_saved_reuse_time(
+    host: &SharedHost,
+    operation: &mut crate::automations::Request,
+) {
+    use crate::automations::{Request, SessionMode};
+    let Request::Edit { id, definition, .. } = operation else {
+        return;
+    };
+    if definition.session_mode != SessionMode::Reuse || definition.reuse_minutes.is_some() {
+        return;
+    }
+    if let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation(*id)
+    }) && saved.definition.session_mode == SessionMode::Reuse
+    {
+        definition.reuse_minutes = saved.definition.reuse_minutes;
+    }
+}
+
+/// What [`retire_expired_reuse`] did.
+#[derive(Debug, Default)]
+pub(in crate::host) struct ReuseRetirement {
+    /// When the next idle agent outlives its reuse time.
+    pub(in crate::host) next: Option<u64>,
+    /// An agent's provider was still settling; try again shortly.
+    pub(in crate::host) settling: bool,
+    /// The agents whose provider couldn't be stopped, and why. They stay
+    /// their automation's, to try again.
+    pub(in crate::host) failed: Vec<(crate::model::AgentId, String)>,
+}
+
+/// Stops the idle agents automations keep for their next run once they
+/// have waited longer than their automation's reuse time, as a fresh run's
+/// agent is stopped, so that next run starts a new conversation; `only`
+/// narrows it to one automation. The caller holds shared control admission.
+pub(in crate::host) fn retire_expired_reuse(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    only: Option<Uuid>,
+    now_ms: u64,
+) -> Result<ReuseRetirement, String> {
+    use agent_execution::Reconciliation;
+    let (expired, next) = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .expired_reuse_agents(only, now_ms)?;
+    let mut done = ReuseRetirement {
+        next,
+        ..Default::default()
+    };
+    for (automation, run) in expired {
+        // Fenced on this exact run: one a new run reached first is left to
+        // that run, and reused.
+        match agent_execution::reconcile_agent_run_under_control(
+            host,
+            &run,
+            agent_execution::AutomationRelease::Fresh,
+        ) {
+            Ok(Reconciliation::Closed | Reconciliation::Idle) => {
+                if let Err(error) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release_expired_reuse(automation, run.agent)
+                {
+                    done.failed.push((run.agent, error));
+                }
+            }
+            Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
+                done.settling = true;
+            }
+            // The person took it over: it is theirs now, not reused.
+            Ok(Reconciliation::UserOwned) => {}
+            Err(error) => done.failed.push((run.agent, error)),
+        }
+    }
+    Ok(done)
+}
+
 pub(super) fn enabled(
     host: &SharedHost,
     id: Uuid,
@@ -519,22 +599,147 @@ pub(super) fn enabled(
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
-        Some(Compiled::new(&automation.definition.schedule)?.next_after(now)?)
+        next_after(&automation.definition.when, now)?
     } else {
         None
     };
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set_automation_enabled(id, revision, next, confirmed, now)
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if automation.definition.when.is_event() {
+        registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
+    } else {
+        registry.set_automation_enabled(id, revision, next, confirmed, now)
+    }
 }
+
+/// Where an automation added to, or moved to, the open project at
+/// `repository` runs: the project's own checkout, not its Git directory,
+/// unless that checkout is gone.
+pub(super) fn project_target(repository: std::path::PathBuf) -> crate::agent_execution::Target {
+    let checkout = crate::workspace_model::primary_checkout(&repository);
+    crate::agent_execution::Target {
+        directory: if checkout.is_dir() {
+            checkout.to_path_buf()
+        } else {
+            repository.clone()
+        },
+        repository,
+        placement: None,
+    }
+}
+
+/// An automation that moved to another project: its edit version before,
+/// and after.
+pub(super) struct Moved {
+    pub(super) id: Uuid,
+    pub(super) from: u64,
+    pub(super) to: u64,
+}
+
+/// What [`move_stranded`] did.
+#[derive(Default)]
+pub(super) struct Moves {
+    pub(super) moved: Vec<Moved>,
+    /// Those that couldn't move, and why. Each is tried again at the next
+    /// look; until it moves, its runs are refused, so its prompts go to the
+    /// person.
+    pub(super) failed: Vec<(Uuid, String)>,
+}
+
+/// Moves each automation answering prompts in every project whose own
+/// project closed to the first open project, keeping it on or off. One
+/// still running moves at a later look, as does one whose idle agent can't
+/// be closed yet, reported in [`Moves::failed`]. With no project open there
+/// is nowhere to move: closing the last one turned them off. The caller
+/// holds shared control admission and is the only one starting their runs.
+pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
+    let registry = agent_execution::registry(host)?;
+    let (stranded, project) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let stranded = registry.stranded_automations()?;
+        if stranded.is_empty() {
+            return Ok(Moves::default());
+        }
+        (stranded, registry.projects()?.into_iter().next())
+    };
+    let mut moves = Moves::default();
+    let Some(project) = project else {
+        return Ok(moves);
+    };
+    for automation in stranded {
+        // It moves once its run is wound up; one held by an interrupted
+        // run answers nothing until the person resolves it.
+        if automation.active_firing.is_some() || automation.blocked.is_some() {
+            continue;
+        }
+        let result =
+            retire_reuse_under_control(host, &automation, automation.revision).and_then(|()| {
+                let mut definition = automation.definition.clone();
+                definition.agent.target = project_target(project.repository.clone());
+                let (mut definition, identity) = prepare_builtin(host, definition)?;
+                // Only where it runs changes, never the account it runs on.
+                definition.agent.account = automation.definition.agent.account.clone();
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .move_automation(
+                        automation.id,
+                        automation.revision,
+                        definition,
+                        now()?,
+                        identity,
+                    )
+            });
+        match result {
+            Ok(after) => moves.moved.push(Moved {
+                id: automation.id,
+                from: automation.revision,
+                to: after.revision,
+            }),
+            Err(error) => moves.failed.push((automation.id, error)),
+        }
+    }
+    Ok(moves)
+}
+
+/// When a scheduled automation next runs after `now_ms`; none for one an
+/// event starts. Fails for a schedule that can't run.
+pub(super) fn next_after(
+    when: &crate::automations::When,
+    now_ms: u64,
+) -> Result<Option<crate::automations::Occurrence>, String> {
+    when.schedule()
+        .map(|schedule| Compiled::new(schedule)?.next_after(now_ms))
+        .transpose()
+}
+
+/// Why an agent can't ask for an automation that answers permission
+/// prompts, or for a built-in: they answer for the person, who sets them up.
+const ANSWERING_IS_PERSONS: &str =
+    "Only you can set up an automation that answers permission prompts or a built-in one";
 
 fn prepare(
     host: &SharedHost,
+    definition: Definition,
+) -> Result<(Definition, target::Identity), String> {
+    prepare_in(host, definition, true)
+}
+
+/// As [`prepare`], for a built-in added off: one whose provider has no
+/// account yet is still added, and takes the default account when turned on.
+pub(super) fn prepare_builtin(
+    host: &SharedHost,
+    definition: Definition,
+) -> Result<(Definition, target::Identity), String> {
+    prepare_in(host, definition, false)
+}
+
+fn prepare_in(
+    host: &SharedHost,
     mut definition: Definition,
+    account_required: bool,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
-    Compiled::new(&definition.schedule)?.next_after(now()?)?;
+    next_after(&definition.when, now()?)?;
     let model = agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -547,7 +752,11 @@ fn prepare(
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity)?;
-    definition.agent.account = Some(agent_execution::selected_account(&definition.agent)?.id());
+    match agent_execution::selected_account(&definition.agent) {
+        Ok(account) => definition.agent.account = Some(account.id()),
+        Err(error) if account_required => return Err(error),
+        Err(_) => {}
+    }
     Ok((definition, identity))
 }
 
@@ -680,8 +889,8 @@ mod tests {
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
             enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
-            "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto or \
-             plan. Edit the automation's permission mode to run it again."
+            "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
+             plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );
         let saved = agent_execution::registry(&host)
             .unwrap()
@@ -750,12 +959,14 @@ mod tests {
                 name: "Own receipt".into(),
                 prompt: "PRIVATE_AUDIT_PROMPT".into(),
                 agent: accepted.agent.spec.clone(),
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             };
             let own = registry
@@ -943,12 +1154,14 @@ mod tests {
                 name: "Moved".into(),
                 prompt: "Check".into(),
                 agent: accepted.agent.spec.clone(),
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -973,6 +1186,7 @@ mod tests {
                         },
                         None,
                         true,
+                        None,
                         now,
                     )
                     .unwrap();
@@ -1127,12 +1341,14 @@ mod tests {
                     name: "Nightly recap".into(),
                     prompt: "Summarize the day".into(),
                     agent: accepted.agent.spec.clone(),
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Fresh,
+                    reuse_minutes: None,
                     precheck: None,
                 },
             },

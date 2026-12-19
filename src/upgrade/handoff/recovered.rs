@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 pub(super) const RECOVERED_FILE: &str = "daemon-upgrade.recovered.json";
 const ARCHIVE_PREFIX: &str = "daemon-upgrade.recovered.";
 const BINDINGS_FILE: &str = "daemon-upgrade.recovered-bindings.json";
+/// Recovered chats their serving daemon closed on purpose, as part of
+/// carrying a retired feature over. Closing a chat forgets its recovered
+/// entry, so this is the update verifier's only evidence that the daemon it
+/// handed the chat to received it and retired it, rather than lost it.
+const RETIRED_FILE: &str = "daemon-upgrade.recovered-retired.json";
+const RETIRED_VERSION: u16 = 1;
 
 // A lease-holding daemon can open several Store handles during recovery.
 // Serialize publication, retirement and collection across those handles.
@@ -18,6 +24,41 @@ pub struct RecoveredChat {
     pub replacement: chat::Session,
     #[serde(default)]
     pub aliases: Vec<chat::Session>,
+}
+
+/// Why a serving daemon closed a recovered chat itself. Only a reason named
+/// here accounts for a chat an update's census expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// The Permission reviewer's own agents, closed when its built-in
+    /// automation takes over from it.
+    LegacyPermissionReviewer,
+    /// An automation's agent, stopped or closed once its run finished, its
+    /// reuse time ran out or its automation changed or moved.
+    AutomationRelease,
+    /// A provider left idle past its prompt cache, stopped to free its
+    /// resources until the conversation is next used.
+    IdleProvider,
+    /// An idle provider nobody was looking at, stopped to make room for a
+    /// chat starting on a full daemon.
+    CapacityLimit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredChat {
+    reason: CloseReason,
+    /// The recovered entry as it stood when the chat was closed: the exact
+    /// replacement its daemon served and the sources it was issued for.
+    entry: RecoveredChat,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredReport {
+    version: u16,
+    retired: Vec<RetiredChat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +191,7 @@ fn read_shard(
 #[derive(Debug, Default)]
 pub struct RecoveredChats {
     entries: BTreeMap<crate::model::TerminalId, StoredChat>,
+    retired: Vec<RetiredChat>,
     root: Option<fs_safety::Root>,
     #[cfg(all(target_os = "macos", feature = "host"))]
     observations: Vec<RecoveredChat>,
@@ -177,7 +219,7 @@ impl RecoveredChat {
     #[cfg(any(feature = "host", test))]
     fn continues_launch(&self, previous: &Self) -> bool {
         same_recovery_launch(&self.evidence.launch, &previous.evidence.launch)
-            || (previous.replacement.has_unnamed_retained_claude_actor()
+            || (previous.replacement.has_unnamed_retained_actor()
                 && self.evidence.source.native_continuity.retains_provider()
                 && self.evidence.previous_sources.iter().any(|alias| {
                     alias.source == previous.replacement
@@ -543,6 +585,67 @@ impl RecoveredChats {
             saved.entry.replacement == *current && saved.proves(self.root.as_ref(), source)
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// True when `serving` itself closed the chat `source` describes, on
+    /// purpose, after it was issued as that chat's exact replacement. A chat
+    /// that is merely absent, or was closed by an earlier daemon, is not.
+    ///
+    /// Only the sources the recovered entry held itself count, not those
+    /// archived from earlier updates: an update's census names the chat as
+    /// the daemon it replaced served it, which the entry keeps.
+    pub fn proves_retired(&self, source: &chat::Session, serving: &HostSessionProof) -> bool {
+        self.retired_from(source, serving).is_some()
+    }
+
+    /// [`Self::proves_retired`] for a chat still listed by a read taken just
+    /// before its daemon closed it: exactly the replacement it recorded.
+    pub fn proves_retired_listed(
+        &self,
+        source: &chat::Session,
+        current: &chat::Session,
+        serving: &HostSessionProof,
+    ) -> bool {
+        self.retired_from(source, serving)
+            .is_some_and(|entry| entry.replacement == *current)
+    }
+
+    fn retired_from(
+        &self,
+        source: &chat::Session,
+        serving: &HostSessionProof,
+    ) -> Option<&RecoveredChat> {
+        if !serving.is_complete()
+            || !source
+                .proof
+                .as_ref()
+                .is_some_and(HostSessionProof::is_complete)
+        {
+            return None;
+        }
+        self.retired
+            .iter()
+            .find(|RetiredChat { reason, entry }| {
+                // A new reason must decide whether it accounts for a chat.
+                let deliberate = match reason {
+                    CloseReason::LegacyPermissionReviewer
+                    | CloseReason::AutomationRelease
+                    | CloseReason::IdleProvider
+                    | CloseReason::CapacityLimit => true,
+                };
+                deliberate
+                    && entry.replacement.id == source.id
+                    && entry.replacement.proof.as_ref() == Some(serving)
+                    && entry
+                        .issued()
+                        .any(|(issued, launch)| same_issued_source(issued, launch, source))
+            })
+            .map(|retired| &retired.entry)
+    }
 }
 
 #[cfg(any(feature = "host", test))]
@@ -552,10 +655,19 @@ struct ArchiveWrite {
 }
 
 #[cfg(any(feature = "host", test))]
+enum BindingsUpdate {
+    Unchanged,
+    Write(Vec<u8>),
+    Remove,
+}
+
+#[cfg(any(feature = "host", test))]
 struct RecoveredPublication {
     head: Vec<u8>,
-    bindings: Option<Vec<u8>>,
+    bindings: BindingsUpdate,
     archive: Vec<ArchiveWrite>,
+    current_proofs: Vec<HostSessionProof>,
+    source_proofs: Vec<HostSessionProof>,
 }
 
 impl Store {
@@ -601,6 +713,92 @@ impl Store {
         Ok(entries)
     }
 
+    fn read_retired(&self) -> Result<Vec<RetiredChat>, String> {
+        let Some(bytes) = self.read_named(RETIRED_FILE)? else {
+            return Ok(Vec::new());
+        };
+        let report: RetiredReport =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if report.version != RETIRED_VERSION || report.retired.len() > MAX_CHATS {
+            return Err("Unsupported deliberately closed conversation evidence".into());
+        }
+        Ok(report.retired)
+    }
+
+    /// Records, before the daemon `serving` closes the recovered chat `id`
+    /// itself, that it does so on purpose, keeping the exact lineage its
+    /// recovered entry holds. Closing then forgets that entry as usual. False
+    /// when no update handed the chat to `serving`, so none can expect it.
+    ///
+    /// Only `serving`'s retirements are kept: a verifier accepts one only
+    /// from the daemon serving it.
+    #[cfg(any(feature = "host", test))]
+    pub fn record_retired(
+        &self,
+        id: crate::model::TerminalId,
+        serving: &HostSessionProof,
+        reason: CloseReason,
+    ) -> Result<bool, String> {
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        // A head nobody can read proves no chat, recorded or not.
+        let mut head = match self.read_recovered() {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::warn!(%error, "recovered conversation evidence is unreadable");
+                return Ok(false);
+            }
+        };
+        let Some(saved) = head
+            .remove(&id)
+            .filter(|saved| saved.entry.replacement.proof.as_ref() == Some(serving))
+        else {
+            return Ok(false);
+        };
+        let mut retired = self.read_retired().unwrap_or_else(|error| {
+            tracing::warn!(%error, "replacing unreadable deliberately closed conversation evidence");
+            Vec::new()
+        });
+        retired.retain(|kept| {
+            kept.entry.replacement.id != id
+                && kept.entry.replacement.proof.as_ref() == Some(serving)
+        });
+        if retired.len() >= MAX_CHATS {
+            return Err("Too many deliberately closed conversations to record".into());
+        }
+        retired.push(RetiredChat {
+            reason,
+            entry: saved.entry,
+        });
+        self.write_retired(retired)?;
+        Ok(true)
+    }
+
+    /// Withdraws the record [`Self::record_retired`] made for `id`, when the
+    /// chat could not be closed after all.
+    #[cfg(any(feature = "host", test))]
+    pub fn forget_retired(&self, id: crate::model::TerminalId) -> Result<(), String> {
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut retired = self.read_retired()?;
+        let before = retired.len();
+        retired.retain(|kept| kept.entry.replacement.id != id);
+        if retired.len() == before {
+            return Ok(());
+        }
+        self.write_retired(retired)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn write_retired(&self, retired: Vec<RetiredChat>) -> Result<(), String> {
+        let bytes = encode_bounded(
+            &RetiredReport {
+                version: RETIRED_VERSION,
+                retired,
+            },
+            "Deliberately closed conversations exceed their 8 MiB byte limit",
+        )?;
+        self.write_named(RETIRED_FILE, &bytes)
+    }
+
     fn read_bindings(&self) -> Result<Vec<ArchiveBinding>, String> {
         let Some(bytes) = self.read_named(BINDINGS_FILE)? else {
             return Ok(Vec::new());
@@ -613,6 +811,12 @@ impl Store {
     pub fn recovered_chats(&self) -> Result<RecoveredChats, String> {
         Ok(RecoveredChats {
             entries: self.read_recovered()?,
+            // Unreadable retirements prove nothing; a chat that needed one is
+            // then reported missing, never accounted for.
+            retired: self.read_retired().unwrap_or_else(|error| {
+                tracing::warn!(%error, "deliberately closed conversation evidence is unreadable");
+                Vec::new()
+            }),
             root: Some(self.root.try_clone().map_err(|error| error.to_string())?),
             #[cfg(all(target_os = "macos", feature = "host"))]
             observations: Vec::new(),
@@ -636,10 +840,80 @@ impl Store {
                 archive.write_named(&name, &bytes)?;
             }
         }
-        if let Some(bindings) = publication.bindings {
-            self.write_named(BINDINGS_FILE, &bindings)?;
+        if let BindingsUpdate::Write(bindings) = &publication.bindings {
+            self.write_named(BINDINGS_FILE, bindings)?;
         }
-        self.write_named(RECOVERED_FILE, &publication.head)
+        self.write_named(RECOVERED_FILE, &publication.head)?;
+        if matches!(publication.bindings, BindingsUpdate::Remove) {
+            self.unlink_optional(BINDINGS_FILE)?;
+        }
+        if !publication.current_proofs.is_empty()
+            && let Err(error) = self
+                .prune_retired_for_proofs(&publication.current_proofs, &publication.source_proofs)
+        {
+            tracing::warn!(%error, "could not prune superseded retired conversation evidence");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn unlink_optional(&self, name: &str) -> Result<(), String> {
+        match fs_safety::unlink_within(&self.root, OsStr::new(name)) {
+            Ok(()) => fs_safety::sync_directory(&self.root).map_err(|error| error.to_string()),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn unattached_chat_ids(&self) -> Option<std::collections::BTreeSet<crate::model::TerminalId>> {
+        match self.read_unattached::<UnattachedChat>() {
+            Ok(Some(entries)) => Some(entries.into_iter().map(|entry| entry.summary.id).collect()),
+            Ok(None) => Some(std::collections::BTreeSet::new()),
+            Err(error) => {
+                tracing::warn!(%error, "unattached conversation evidence is unreadable; skipping stale recovery pruning");
+                None
+            }
+        }
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn prune_retired_for_proofs(
+        &self,
+        current_proofs: &[HostSessionProof],
+        source_proofs: &[HostSessionProof],
+    ) -> Result<(), String> {
+        let mut retired = match self.read_retired() {
+            Ok(retired) => retired,
+            Err(error) => {
+                tracing::warn!(%error, "deliberately closed conversation evidence is unreadable; skipping pruning");
+                return Ok(());
+            }
+        };
+        let before = retired.len();
+        retired.retain(|kept| {
+            let Some(proof) = kept
+                .entry
+                .replacement
+                .proof
+                .as_ref()
+                .filter(|proof| proof.is_complete())
+            else {
+                return false;
+            };
+            let same_boot = current_proofs
+                .iter()
+                .any(|current| current.boot_id == proof.boot_id);
+            same_boot && (current_proofs.contains(proof) || source_proofs.contains(proof))
+        });
+        if retired.len() == before {
+            return Ok(());
+        }
+        if retired.is_empty() {
+            self.unlink_optional(RETIRED_FILE)
+        } else {
+            self.write_retired(retired)
+        }
     }
 
     #[cfg(feature = "host")]
@@ -664,7 +938,7 @@ impl Store {
             fs_safety::create_temporary_in(&self.root, 0o600).map_err(|error| error.to_string())?;
         let result = (|| {
             file.write_all(&publication.head)?;
-            if let Some(bindings) = &publication.bindings {
+            if let BindingsUpdate::Write(bindings) = &publication.bindings {
                 file.write_all(bindings)?;
             }
             for write in &publication.archive {
@@ -759,12 +1033,79 @@ impl Store {
         entries: &[RecoveredChat],
         mut head: BTreeMap<crate::model::TerminalId, StoredChat>,
     ) -> Result<RecoveredPublication, String> {
+        let mut current_proofs = Vec::new();
+        let mut source_proofs = Vec::new();
+        let mut incoming_ids = std::collections::BTreeSet::new();
+        for entry in entries {
+            incoming_ids.insert(entry.replacement.id);
+            if let Some(proof) = entry
+                .replacement
+                .proof
+                .as_ref()
+                .filter(|proof| proof.is_complete())
+                && !current_proofs.contains(proof)
+            {
+                current_proofs.push(proof.clone());
+            }
+            if let Some(proof) = entry
+                .evidence
+                .source
+                .proof
+                .as_ref()
+                .filter(|proof| proof.is_complete())
+                && !source_proofs.contains(proof)
+            {
+                source_proofs.push(proof.clone());
+            }
+        }
+        // Prune entries belonging to superseded daemon proofs (from prior
+        // boots or 2+ incarnations ago) that are neither part of this update
+        // nor referenced by unattached conversation evidence. Immediate
+        // predecessor proofs remain intact for unattached lookup, incremental
+        // writes, and immediate rollback.
+        let mut pruned_head = false;
+        if !current_proofs.is_empty()
+            && let Some(unattached_ids) = self.unattached_chat_ids()
+        {
+            let before = head.len();
+            head.retain(|id, saved| {
+                if incoming_ids.contains(id) || unattached_ids.contains(id) {
+                    return true;
+                }
+                let Some(proof) = saved
+                    .entry
+                    .replacement
+                    .proof
+                    .as_ref()
+                    .filter(|proof| proof.is_complete())
+                else {
+                    return false;
+                };
+                let same_boot = current_proofs
+                    .iter()
+                    .any(|current| current.boot_id == proof.boot_id);
+                if !same_boot {
+                    return false;
+                }
+                #[cfg(target_os = "macos")]
+                if saved.entry.replacement.launch.provider == crate::agent::Provider::Codex
+                    && saved.entry.replacement.native_continuity
+                        == chat::NativeContinuity::ReconnectOnly
+                    && saved.entry.replacement.owns_codex_listener()
+                    && saved.entry.replacement.terminal.is_none()
+                {
+                    return true;
+                }
+                current_proofs.contains(proof) || source_proofs.contains(proof)
+            });
+            pruned_head = head.len() != before;
+        }
         let mut archive = Vec::new();
         let mut bindings = head
             .values()
             .filter_map(ArchiveBinding::for_chat)
             .collect::<Vec<_>>();
-        let mut changed_bindings = false;
+        let mut changed_bindings = pruned_head;
         for entry in entries {
             validate_chat_source(&entry.evidence.source, &entry.evidence.launch)?;
             if entry.replacement.id != entry.evidence.source.id
@@ -864,14 +1205,20 @@ impl Store {
         Ok(RecoveredPublication {
             head: self.encode_recovered(&head)?,
             bindings: if changed_bindings {
-                Some(encode_bounded(
-                    &bindings,
-                    "Recovered conversation bindings exceed their 8 MiB byte limit",
-                )?)
+                if bindings.is_empty() {
+                    BindingsUpdate::Remove
+                } else {
+                    BindingsUpdate::Write(encode_bounded(
+                        &bindings,
+                        "Recovered conversation bindings exceed their 8 MiB byte limit",
+                    )?)
+                }
             } else {
-                None
+                BindingsUpdate::Unchanged
             },
             archive,
+            current_proofs,
+            source_proofs,
         })
     }
 
@@ -996,7 +1343,7 @@ impl Store {
         }))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", test))]
     pub fn retire_recovered(&self, id: crate::model::TerminalId) -> Result<(), String> {
         let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let mut head = self.read_recovered()?;
@@ -1057,15 +1404,31 @@ impl Store {
             false
         })
         .map_err(|error| error.to_string())?;
-        if obsolete.is_empty() {
-            return Ok(());
-        }
-        // A writer may have renamed the head but failed its directory sync.
-        // Make the observed head durable before reclaiming any of its history.
-        fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
         let mut failed = None;
-        for lineage in obsolete {
-            if let Err(error) = self.remove_recovered_archive(lineage) {
+        if !obsolete.is_empty() {
+            // A writer may have renamed the head but failed its directory sync.
+            // Make the observed head durable before reclaiming any of its history.
+            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
+            for lineage in obsolete {
+                if let Err(error) = self.remove_recovered_archive(lineage) {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        let mut bindings = self.read_bindings()?;
+        let before = bindings.len();
+        bindings.retain(|binding| live.contains(&binding.stamp.lineage));
+        if bindings.len() != before {
+            let result = if bindings.is_empty() {
+                self.unlink_optional(BINDINGS_FILE)
+            } else {
+                encode_bounded(
+                    &bindings,
+                    "Recovered conversation bindings exceed their 8 MiB byte limit",
+                )
+                .and_then(|bytes| self.write_named(BINDINGS_FILE, &bytes))
+            };
+            if let Err(error) = result {
                 failed.get_or_insert(error);
             }
         }
@@ -1651,5 +2014,254 @@ mod tests {
                 vec![checkpoint],
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn record_recovered_prunes_superseded_proofs_bindings_and_retired_while_keeping_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+
+        let make_entry = |incarnation_from: &str, incarnation_to: &str| {
+            let mut entry = recovered_fixture(crate::agent::Provider::Claude);
+            entry
+                .evidence
+                .source
+                .proof
+                .as_mut()
+                .unwrap()
+                .host_incarnation = incarnation_from.into();
+            entry.replacement.proof.as_mut().unwrap().host_incarnation = incarnation_to.into();
+            entry
+        };
+        let advance = |previous: &RecoveredChat, next_incarnation: &str| {
+            let mut next = previous.clone();
+            next.evidence.source = previous.replacement.clone();
+            next.evidence.previous_sources.clear();
+            next.aliases.clear();
+            next.replacement.proof.as_mut().unwrap().host_incarnation = next_incarnation.into();
+            next
+        };
+
+        // Generation 1 (p0 -> p1): active, stale, unattached_stopped, and retired_p1.
+        let active_p1 = make_entry("p0", "p1");
+        let stale_p1 = make_entry("p0", "p1");
+        let stopped_p1 = make_entry("p0", "p1");
+        let retired_p1 = make_entry("p0", "p1");
+        let active_oldest = active_p1.evidence.source.clone();
+        store
+            .record_recovered(&[
+                active_p1.clone(),
+                stale_p1.clone(),
+                stopped_p1.clone(),
+                retired_p1.clone(),
+            ])
+            .unwrap();
+        // Give stale_p1 and active_p1 archive lineages via a p1 -> p1b step so
+        // bindings and archive directories exist for both.
+        let active_p1b = advance(&active_p1, "p1b");
+        let stale_p1b = advance(&stale_p1, "p1b");
+        let stopped_p1b = advance(&stopped_p1, "p1b");
+        let retired_p1b = advance(&retired_p1, "p1b");
+        store
+            .record_recovered(&[
+                active_p1b.clone(),
+                stale_p1b.clone(),
+                stopped_p1b.clone(),
+                retired_p1b.clone(),
+            ])
+            .unwrap();
+        let stale_lineage = store.read_recovered().unwrap()[&stale_p1b.replacement.id]
+            .archive
+            .unwrap()
+            .lineage;
+        let active_lineage = store.read_recovered().unwrap()[&active_p1b.replacement.id]
+            .archive
+            .unwrap()
+            .lineage;
+        assert!(
+            directory
+                .path()
+                .join(archive_directory(stale_lineage))
+                .is_dir()
+        );
+        // Record a deliberate retirement under p1b and an unattached stopped chat.
+        assert!(
+            store
+                .record_retired(
+                    retired_p1b.replacement.id,
+                    retired_p1b.replacement.proof.as_ref().unwrap(),
+                    CloseReason::IdleProvider,
+                )
+                .unwrap()
+        );
+        store.retire_recovered(retired_p1b.replacement.id).unwrap();
+        store
+            .record_unattached(
+                &[UnattachedChat::new(
+                    Chat {
+                        source: stopped_p1b.replacement.clone(),
+                        launch: stopped_p1b.evidence.launch.clone(),
+                        previous_sources: Vec::new(),
+                    },
+                    "stopped during earlier upgrade".into(),
+                )],
+                &[],
+            )
+            .unwrap();
+
+        // Generation 2 (p1b -> p2): only active advances. Immediate predecessor
+        // entries (p1b) and p1b retirements stay intact for rollback/verification.
+        let active_p2 = advance(&active_p1b, "p2");
+        store
+            .record_recovered(std::slice::from_ref(&active_p2))
+            .unwrap();
+        let after_p2 = store.read_recovered().unwrap();
+        assert!(after_p2.contains_key(&active_p2.replacement.id));
+        assert!(after_p2.contains_key(&stale_p1b.replacement.id));
+        assert!(after_p2.contains_key(&stopped_p1b.replacement.id));
+        assert_eq!(store.recovered_chats().unwrap().retired_count(), 1);
+
+        // Generation 3 (p2 -> p3): only active advances. Now p1b is superseded
+        // (2 generations old): stale_p1b and retired_p1b must be pruned, while
+        // active and unattached-referenced stopped_p1b remain intact.
+        let active_p3 = advance(&active_p2, "p3");
+        store
+            .record_recovered(std::slice::from_ref(&active_p3))
+            .unwrap();
+        let after_p3 = store.read_recovered().unwrap();
+        assert!(after_p3.contains_key(&active_p3.replacement.id));
+        assert!(
+            !after_p3.contains_key(&stale_p1b.replacement.id),
+            "superseded p1b entry must be pruned from recovered.json"
+        );
+        assert!(
+            after_p3.contains_key(&stopped_p1b.replacement.id),
+            "entry referenced by unattached.json must stay for stopped_reason"
+        );
+        assert_eq!(
+            store.recovered_chats().unwrap().retired_count(),
+            0,
+            "superseded p1b retired record must be pruned"
+        );
+        assert!(!directory.path().join(RETIRED_FILE).exists());
+        assert!(
+            store.recovered_chats().unwrap().proves(
+                &active_oldest,
+                &active_p3.replacement,
+                active_p3.replacement.proof.as_ref().unwrap(),
+            ),
+            "active chat must still prove its oldest p0 source"
+        );
+        let bindings = store.read_bindings().unwrap();
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| binding.replacement.id != stale_p1b.replacement.id),
+            "pruned entry must also be removed from bindings"
+        );
+
+        // Archive collection sweeps the pruned entry's orphaned directory while
+        // keeping active's archive intact.
+        store.collect_recovered_archives().unwrap();
+        assert!(
+            !directory
+                .path()
+                .join(archive_directory(stale_lineage))
+                .exists()
+        );
+        assert!(
+            directory
+                .path()
+                .join(archive_directory(active_lineage))
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn record_recovered_prunes_prior_boot_and_collect_cleans_orphan_bindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+
+        let mut old_boot_1 = recovered_fixture(crate::agent::Provider::Claude);
+        old_boot_1.evidence.source.proof.as_mut().unwrap().boot_id = "boot-old".into();
+        old_boot_1.replacement.proof.as_mut().unwrap().boot_id = "boot-old".into();
+        store
+            .record_recovered(std::slice::from_ref(&old_boot_1))
+            .unwrap();
+        let mut old_boot_2 = old_boot_1.clone();
+        old_boot_2.evidence.source = old_boot_1.replacement.clone();
+        old_boot_2
+            .replacement
+            .proof
+            .as_mut()
+            .unwrap()
+            .host_incarnation = "old-2".into();
+        store
+            .record_recovered(std::slice::from_ref(&old_boot_2))
+            .unwrap();
+        assert!(directory.path().join(BINDINGS_FILE).is_file());
+
+        // New kernel boot: prior-boot entry and its bindings are pruned right away.
+        let mut new_boot = recovered_fixture(crate::agent::Provider::Claude);
+        new_boot.evidence.source.proof.as_mut().unwrap().boot_id = "boot-new".into();
+        new_boot.replacement.proof.as_mut().unwrap().boot_id = "boot-new".into();
+        store
+            .record_recovered(std::slice::from_ref(&new_boot))
+            .unwrap();
+        let head = store.read_recovered().unwrap();
+        assert_eq!(head.len(), 1);
+        assert!(head.contains_key(&new_boot.replacement.id));
+        assert!(
+            !directory.path().join(BINDINGS_FILE).exists(),
+            "empty bindings file must be removed once prior-boot entries are pruned"
+        );
+
+        // Orphan bindings left on disk are also cleaned by collect_recovered_archives.
+        let orphan = vec![ArchiveBinding {
+            replacement: old_boot_2.replacement,
+            stamp: ArchiveStamp {
+                lineage: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+        }];
+        store
+            .write_named(BINDINGS_FILE, &serde_json::to_vec(&orphan).unwrap())
+            .unwrap();
+        store.collect_recovered_archives().unwrap();
+        assert!(!directory.path().join(BINDINGS_FILE).exists());
+    }
+
+    #[test]
+    fn unreadable_unattached_file_skips_pruning_to_preserve_stopped_reason_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+
+        let mut old = recovered_fixture(crate::agent::Provider::Claude);
+        old.evidence.source.proof.as_mut().unwrap().host_incarnation = "p0".into();
+        old.replacement.proof.as_mut().unwrap().host_incarnation = "p1".into();
+        store.record_recovered(std::slice::from_ref(&old)).unwrap();
+
+        // Corrupt unattached.json so unattached_chat_ids() cannot tell which
+        // IDs it references; pruning must fail safe and preserve `old`.
+        store
+            .write_named(UNATTACHED_FILE, b"not valid json")
+            .unwrap();
+
+        let mut newer = recovered_fixture(crate::agent::Provider::Claude);
+        newer
+            .evidence
+            .source
+            .proof
+            .as_mut()
+            .unwrap()
+            .host_incarnation = "p2".into();
+        newer.replacement.proof.as_mut().unwrap().host_incarnation = "p3".into();
+        store
+            .record_recovered(std::slice::from_ref(&newer))
+            .unwrap();
+
+        let head = store.read_recovered().unwrap();
+        assert!(head.contains_key(&old.replacement.id));
+        assert!(head.contains_key(&newer.replacement.id));
     }
 }

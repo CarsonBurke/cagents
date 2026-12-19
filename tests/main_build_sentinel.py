@@ -1,25 +1,24 @@
 #!/usr/bin/python3
 """Exercise the watcher against real disposable Git history, with no Rust builds or API writes."""
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SOURCE = ROOT / "scripts/main-build-sentinel"
-loader = importlib.machinery.SourceFileLoader("sentinel", str(SOURCE))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-sentinel = importlib.util.module_from_spec(spec)
-loader.exec_module(sentinel)
+sentinel = script_loader.load_script("sentinel", SOURCE)
 
 
 class SentinelTests(unittest.TestCase):
@@ -152,81 +151,20 @@ if Path('broken-' + lane).exists():
         gate.chmod(0o755)
         (self.origin / "Cargo.toml").write_text(
             '[workspace]\nmembers = [".", "crates/*"]\n\n[package]\nname = "cagents"\n')
-        application = self.origin / "crates/cagents-ui/Cargo.toml"
-        application.parent.mkdir(parents=True)
-        application.write_text('[package]\nname = "cagents-ui"\n')
-        accounts = self.origin / "crates/cagents-ui-accounts/Cargo.toml"
-        accounts.parent.mkdir(parents=True)
-        accounts.write_text('[package]\nname = "cagents-ui-accounts"\n')
-        composer = self.origin / "crates/cagents-ui-composer/Cargo.toml"
-        composer.parent.mkdir(parents=True)
-        composer.write_text('[package]\nname = "cagents-ui-composer"\n')
-        kit = self.origin / "crates/cagents-ui-kit/Cargo.toml"
-        kit.parent.mkdir(parents=True)
-        kit.write_text('[package]\nname = "cagents-ui-kit"\n')
-        cli = self.origin / "crates/cagents-cli/Cargo.toml"
-        cli.parent.mkdir(parents=True)
-        cli.write_text('[package]\nname = "cagents-cli"\n')
-        daemon = self.origin / "crates/cagents-host/Cargo.toml"
-        daemon.parent.mkdir(parents=True)
-        daemon.write_text('[package]\nname = "cagents-host"\n')
-        terminal = self.origin / "crates/ghostty-vt/Cargo.toml"
-        terminal.parent.mkdir(parents=True)
-        terminal.write_text('[package]\nname = "ghostty-vt"\n')
-        chat = self.origin / "crates/cagents-chat-host/Cargo.toml"
-        chat.parent.mkdir(parents=True)
-        chat.write_text('[package]\nname = "cagents-chat-host"\n')
-        terminal_host = self.origin / "crates/cagents-terminal-host/Cargo.toml"
-        terminal_host.parent.mkdir(parents=True)
-        terminal_host.write_text('[package]\nname = "cagents-terminal-host"\n')
-        terminal_client = self.origin / "crates/cagents-terminal-client/Cargo.toml"
-        terminal_client.parent.mkdir(parents=True)
-        terminal_client.write_text('[package]\nname = "cagents-terminal-client"\n')
-        work_client = self.origin / "crates/cagents-work-client/Cargo.toml"
-        work_client.parent.mkdir(parents=True)
-        work_client.write_text('[package]\nname = "cagents-work-client"\n')
-        system = self.origin / "crates/cagents-os/Cargo.toml"
-        system.parent.mkdir(parents=True)
-        system.write_text('[package]\nname = "cagents-os"\n')
-        ids = self.origin / "crates/cagents-ids/Cargo.toml"
-        ids.parent.mkdir(parents=True)
-        ids.write_text('[package]\nname = "cagents-ids"\n')
-        repository = self.origin / "crates/cagents-repository/Cargo.toml"
-        repository.parent.mkdir(parents=True)
-        repository.write_text('[package]\nname = "cagents-repository"\n')
-        terminal_ui = self.origin / "crates/cagents-ui-terminal/Cargo.toml"
-        terminal_ui.parent.mkdir(parents=True)
-        terminal_ui.write_text('[package]\nname = "cagents-ui-terminal"\n')
-        dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
-        dictation.parent.mkdir(parents=True)
-        dictation.write_text('[package]\nname = "cagents-dictate"\n')
-        browser = self.origin / "crates/cagents-browser/Cargo.toml"
-        browser.parent.mkdir(parents=True)
-        browser.write_text('[package]\nname = "cagents-browser"\n')
-        editor = self.origin / "crates/ceditor/Cargo.toml"
-        editor.parent.mkdir(parents=True)
-        editor.write_text('[package]\nname = "ceditor"\n')
-        settings = self.origin / "crates/cagents-ui-settings/Cargo.toml"
-        settings.parent.mkdir(parents=True)
-        settings.write_text('[package]\nname = "cagents-ui-settings"\n')
-        transcript = self.origin / "crates/cagents-ui-transcript/Cargo.toml"
-        transcript.parent.mkdir(parents=True)
-        transcript.write_text('[package]\nname = "cagents-ui-transcript"\n')
-        git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
-        git_watch.parent.mkdir(parents=True)
-        git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
-        source_control = self.origin / "crates/cagents-source-control/Cargo.toml"
-        source_control.parent.mkdir(parents=True)
-        source_control.write_text('[package]\nname = "cagents-source-control"\n')
-        conversation_history = self.origin / "crates/cagents-conversation-history/Cargo.toml"
-        conversation_history.parent.mkdir(parents=True)
-        conversation_history.write_text('[package]\nname = "cagents-conversation-history"\n')
-        fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
-        fixture_workspace.parent.mkdir(parents=True)
-        fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')
-        window_store = self.origin / "crates/cagents-window-store/Cargo.toml"
-        window_store.parent.mkdir(parents=True)
-        window_store.write_text('[package]\nname = "cagents-window-store"\n')
+        # Every package a lane selects, so none is left out as an older
+        # commit's missing package would be.
+        for package in ("cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit",
+                        "cagents-cli", "cagents-host", "ghostty-vt", "cagents-chat-host",
+                        "cagents-terminal-host", "cagents-terminal-client", "cagents-work-client", "cagents-os",
+                        "cagents-ids", "cagents-repository", "cagents-ui-terminal", "cagents-dictate",
+                        "cagents-browser", "ceditor", "cagents-ui-settings", "cagents-ui-transcript",
+                        "cagents-git-watch", "cagents-source-control", "cagents-conversation-history",
+                        "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
+                        "cagents-iced-contracts", "cagents-cosmic-text-contracts", "cagents-mobile-api",
+                        "ghostty-vt-sys"):
+            manifest = self.origin / "crates" / package / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f'[package]\nname = "{package}"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
@@ -244,6 +182,9 @@ if sys.argv[1:3] == ['issue', 'list']:
     print('[]')
 if sys.argv[1:3] == ['issue', 'create']:
     print('https://github.com/fixture/repository/issues/42')
+if sys.argv[1:3] == ['workflow', 'run'] and os.environ.get('SENTINEL_QUALIFY_FAIL'):
+    print('HTTP 502: Bad Gateway', file=sys.stderr)
+    sys.exit(1)
 ''')
         gh.chmod(0o755)
         # Records each start of the prebuild service with how many lanes were
@@ -440,7 +381,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "browser", "cef", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "app", "cef", "editor", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()
@@ -605,8 +546,10 @@ if Path('warning-' + lane).exists():
             verdict = sentinel.require_tests(self.repo, self.state, self.first)
         self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["sha"], self.first)
-        self.assertEqual([lane for _, lane in self.recorded_tests()],
-                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
+        self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
+        recorded = [lane for _, lane in self.recorded_tests()]
+        self.assertEqual(recorded[:2], ["cli", "host"])
+        self.assertEqual(sorted(recorded[2:]), sorted(list(sentinel.TEST_LANES)[1:]))
 
     def test_bisection_defers_then_queues_under_sustained_contention(self):
         self.tick()
@@ -795,7 +738,7 @@ if Path('warning-' + lane).exists():
         recent = logs / f"{obsolete}-test-cli.log"
         recent.touch()
         os.utime(recent, (fresh, fresh))
-        symlink = logs / f"{obsolete}-browser.log"
+        symlink = logs / f"{obsolete}-app.log"
         symlink.symlink_to(keep[-1])
         hardlink = logs / f"{obsolete}-ui.log"
         hardlink.hardlink_to(keep[-1])
@@ -842,6 +785,31 @@ if Path('warning-' + lane).exists():
         self.assertIn("log unavailable on fw16", body)
         self.assertTrue(state["tests_failing"])
 
+
+    def test_recovery_clears_the_lanes_and_closes_the_test_issue_once(self):
+        # scripts/land-pr refuses PRs into the lanes the issue's body lists.
+        self.state.mkdir()
+        state = {"tests_failing": True, "test_issue": 7, "github_repository": "o/r"}
+        passed = {"sha": self.first, "passed": True, "lanes": {}}
+        calls = []
+
+        def github(path, state, *args):
+            calls.append(args[:3])
+            if args[:2] == ("issue", "close") and len(calls) == 3:
+                raise sentinel.GitHubNotificationError("HTTP 502")
+            return ""
+
+        with patch.object(sentinel, "github", github):
+            with self.assertRaises(sentinel.GitHubNotificationError):
+                sentinel.report_tests(self.state, state, passed)
+            # The retry closes it without a second comment.
+            sentinel.report_tests(self.state, state, passed)
+        self.assertEqual(calls, [("issue", "edit", "7"), ("issue", "comment", "7"),
+                                 ("issue", "close", "7"), ("issue", "close", "7")])
+        self.assertEqual((self.state / "test-issue.md").read_text(),
+                         f"Main's tests pass at `{self.first}` on fw16 in every lane.\n")
+        self.assertFalse(state["tests_failing"])
+        self.assertNotIn("test_recovery", state)
 
     def recorded_tests(self):
         path = self.root / "tests"
@@ -941,7 +909,9 @@ if Path('warning-' + lane).exists():
             verdict = sentinel.require_tests(self.repo, self.state, tested)
             self.assertEqual(verdict["outside_code"], ["cli"])
             self.assertEqual(json.loads(path.read_text())["background_tests"]["lanes"], {})
-            self.assertEqual(self.recorded_tests()[2:], [[tested, lane] for lane in sentinel.TEST_LANES])
+            self.assertEqual(sorted(self.recorded_tests()[2:]),
+                             sorted([[tested, lane] for lane in sentinel.TEST_LANES]))
+            self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
 
     def test_an_exact_request_uses_its_own_fixture_marker_baseline(self):
         root, marker = self.stray_fixture_root()
@@ -1146,6 +1116,129 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.assertEqual(sum(sha == failing for sha, _ in self.recorded_tests()), len(sentinel.TEST_LANES))
 
+    def test_passing_required_verdict_on_main_clears_open_test_failure_issue(self):
+        self.tick()
+        (self.origin / "failing-ui").touch()
+        failing = self.commit("break a UI test")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        state_file = self.state / "state.json"
+        self.assertTrue(json.loads(state_file.read_text())["tests_failing"])
+        self.assertEqual(json.loads(state_file.read_text())["tested"], failing)
+
+        # A passing requested verdict for an older commit must NOT clear the issue.
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, self.first)["passed"])
+        self.assertNotIn("tests_pending", json.loads(state_file.read_text()))
+
+        # A passing requested verdict for an unmerged side branch must NOT clear the issue.
+        (self.origin / "failing-ui").unlink()
+        self.command("git", "-C", str(self.origin), "checkout", "-q", "-b", "side-branch", failing)
+        (self.origin / "side.txt").write_text("fix on side branch\n")
+        self.command("git", "-C", str(self.origin), "add", "-A")
+        self.command("git", "-C", str(self.origin), "commit", "-qm", "side branch fix")
+        side_sha = self.command("git", "-C", str(self.origin), "rev-parse", "HEAD")
+        self.command("git", "-C", str(self.origin), "checkout", "-q", "main")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "side-branch")
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, side_sha)["passed"])
+        self.assertNotIn("tests_pending", json.loads(state_file.read_text()))
+
+        # A passing requested verdict on main descending from the failing commit hands
+        # off via tests_pending even when origin/main is stale locally, so the next
+        # tick closes the issue without re-testing.
+        (self.origin / "failing-ui").unlink()
+        fixed = self.commit("fix the UI test on main")
+        # Fetch the object without advancing origin/main so rev-parse succeeds on stale origin/main.
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", f"{fixed}:refs/tmp/fixed")
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], fixed)
+        # Re-querying an already-cached passing verdict while tests_pending is cleared
+        # (or already queued) still hands off cleanly when tests_failing is True.
+        state = json.loads(state_file.read_text())
+        state.pop("tests_pending")
+        state["background_tests"] = {"sha": failing, "lanes": {"cli": {"status": 0, "seconds": 1}}}
+        state_file.write_text(json.dumps(state))
+        recorded = self.recorded_tests()
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], fixed)
+        self.assertEqual(self.recorded_tests(), recorded)
+        self.now += 120
+        self.tick()
+        after = json.loads(state_file.read_text())
+        self.assertFalse(after["tests_failing"])
+        self.assertEqual(after["tested"], fixed)
+        self.assertEqual(after["tests_last_good"], fixed)
+        self.assertNotIn("tests_pending", after)
+        self.assertNotIn("background_tests", after)
+        self.assertEqual(self.recorded_tests(), recorded)
+        self.assertEqual((self.state / "test-issue.md").read_text(),
+                         f"Main's tests pass at `{fixed}` on fw16 in every lane.\n")
+        self.assertIn(["issue", "close", str(after["test_issue"]), "--repo", "fixture/repository"],
+                      self.recorded())
+
+        # A newer commit after `fixed` is still tested normally once cooldown elapses.
+        newer = self.commit("commit after recovery")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertEqual(json.loads(state_file.read_text())["tested"], newer)
+
+    def test_exact_verdict_recovery_respects_pending_order(self):
+        self.tick()
+        state_file = self.state / "state.json"
+
+        # Break main, report failure, then land fixed -> newer_failing -> newer_passing.
+        (self.origin / "failing-ui").touch()
+        failing1 = self.commit("break ui first")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        (self.origin / "failing-ui").unlink()
+        fixed = self.commit("fix ui")
+        (self.origin / "failing-ui").touch()
+        failing2 = self.commit("break ui second")
+        (self.origin / "failing-ui").unlink()
+        newer_fixed = self.commit("fix ui second")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
+
+        # Seed verdicts for all three descending commits.
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertFalse(sentinel.require_tests(self.repo, self.state, failing2)["passed"])
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, newer_fixed)["passed"])
+        # Newer passing pending must not be overwritten by older `fixed`.
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+
+        # Newer failing pending must also not be overwritten by older `fixed`.
+        state = json.loads(state_file.read_text())
+        state["tests_pending"] = failing2
+        state_file.write_text(json.dumps(state))
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], failing2)
+
+        # Unreported first failure (tests_failing=False, failing tests_pending) IS
+        # superseded by a strictly newer passing commit so no stale issue opens.
+        state = json.loads(state_file.read_text())
+        state["tests_failing"] = False
+        state["tested"] = self.first
+        state["tests_pending"] = failing2
+        state_file.write_text(json.dumps(state))
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, newer_fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+        before_gh = len(self.recorded())
+        self.now += 120
+        self.tick()
+        after = json.loads(state_file.read_text())
+        self.assertFalse(after["tests_failing"])
+        self.assertEqual(after["tested"], newer_fixed)
+        self.assertEqual(after["tests_last_good"], newer_fixed)
+        self.assertEqual(len(self.recorded()), before_gh)
+
     def test_an_exact_verdict_is_reported_during_infrastructure_backoff(self):
         self.tick()
         state_file = self.state / "state.json"
@@ -1175,7 +1268,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("error: 1 target failed:", body)
         self.assertNotIn("passing_number_", body)
         self.assertNotIn("later_number_", body)
-        self.assertIn("`RUST_TEST_THREADS=2 scripts/cargo-gate test --locked --all-targets --no-fail-fast "
+        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} scripts/cargo-gate test --locked --all-targets --no-fail-fast "
                       + " ".join(sentinel.TEST_LANES["ui"]) + "`", body)
 
     def test_the_issue_keeps_child_stderr_after_a_nested_libtest_summary(self):
@@ -1230,17 +1323,17 @@ if Path('warning-' + lane).exists():
         for lane, (remote, count, fixture) in threads.items():
             self.assertEqual((remote, count, fixture), ("fw16", sentinel.TEST_THREADS.get(lane), None), lane)
 
-    def test_a_browser_failure_reports_the_command_that_ran(self):
+    def test_a_ui_failure_reports_the_command_that_ran(self):
         command = ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
                    "--no-default-features", "-p", "cagents-ui", "--features",
-                   "cagents-ui/browser-protocol-fixture"]
+                   "cagents/ui,cagents-ui/browser-protocol-fixture"]
         self.state.mkdir(exist_ok=True)
         verdict = {"sha": self.first, "passed": False,
-                   "lanes": {"browser": {"status": 101, "seconds": 1, "command": command}}}
+                   "lanes": {"ui": {"status": 101, "seconds": 1, "command": command}}}
         with patch.object(sentinel, "github"):
             sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
         body = (self.state / "test-issue.md").read_text()
-        self.assertIn(f"`RUST_TEST_THREADS=2 {' '.join(command)}`", body)
+        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} {' '.join(command)}`", body)
 
     def test_a_lane_stopped_outside_the_code_keeps_no_verdict_and_is_tested_again_later(self):
         self.tick()
@@ -1449,6 +1542,39 @@ if Path('warning-' + lane).exists():
         self.assertTrue((target / "warm-cache").exists())
         self.assertTrue(ignored.exists())
         self.assertFalse(any(entry[0] == "issue" for entry in self.recorded()))
+
+    def test_a_checkout_stopped_before_moving_head_is_finished_rather_than_reported(self):
+        self.tick()
+        (self.origin / "added-later").write_text("new\n")
+        later = self.commit("a commit the checkout reaches")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        # A checkout back to the first commit that wrote its files and index
+        # but stopped before HEAD moved, as when Git cannot take HEAD's lock.
+        self.command("git", "-C", str(checkout), "read-tree", "--reset", "-u", self.first)
+        self.assertEqual(self.command("git", "-C", str(checkout), "rev-parse", "HEAD"), later)
+        self.assertFalse((checkout / "added-later").exists())
+        merged = self.commit("merge after the interrupted checkout")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
+        self.assertEqual(self.command("git", "-C", str(checkout), "status", "--porcelain"), "")
+        self.assertFalse(any(entry[0] == "issue" for entry in self.recorded()))
+
+    def test_a_staged_edit_that_matches_no_main_commit_still_stops_the_watcher(self):
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        manifest = checkout / "Cargo.toml"
+        changed = manifest.read_text() + "# retain this staged edit\n"
+        manifest.write_text(changed)
+        self.command("git", "-C", str(checkout), "add", "Cargo.toml")
+        self.commit("merge while the watcher is blocked")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, r"sentinel checkout is dirty[\s\S]*Cargo\.toml"):
+            self.tick()
+        self.assertEqual(manifest.read_text(), changed)
 
     def test_a_tracked_edit_stops_the_watcher_and_is_reported_once_until_recovery(self):
         self.tick()
@@ -1779,6 +1905,222 @@ for name in BINS:
         self.tick()
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
 
+    def test_require_tests_runs_ui_and_core_tracks_concurrently_in_separate_worktrees(self):
+        self.tick()
+        (self.origin / "litter-cli").touch()
+        tip = self.commit("parallel require_tests")
+        ui_started = threading.Event()
+        core_started = threading.Event()
+        seen_worktrees = {}
+        real_run = subprocess.run
+
+        def coordinated_run(command, *args, **kwargs):
+            cwd = kwargs.get("cwd")
+            if isinstance(command, list) and len(command) >= 2 and command[1] == "test":
+                lane = next(name for name, spec in sentinel.TEST_LANES.items()
+                            if all(token in command for token in spec))
+                seen_worktrees[lane] = Path(cwd).name
+                if lane == "ui":
+                    ui_started.set()
+                    self.assertTrue(core_started.wait(timeout=5),
+                                    "core track did not start concurrently with ui track")
+                elif lane == "cli":
+                    core_started.set()
+                    self.assertTrue(ui_started.wait(timeout=5),
+                                    "ui track did not start concurrently with core track")
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(sentinel.subprocess, "run", side_effect=coordinated_run):
+            verdict = sentinel.require_tests(self.repo, self.state, tip)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
+        for lane in sentinel.UI_TEST_TRACK:
+            self.assertEqual(seen_worktrees[lane], "main-build-sentinel")
+        for lane in set(sentinel.TEST_LANES) - set(sentinel.UI_TEST_TRACK):
+            self.assertEqual(seen_worktrees[lane], sentinel.CORE_WORKTREE)
+        # Dirty files written during core track tests are cleaned before returning.
+        core_checkout = self.repo / ".worktrees" / sentinel.CORE_WORKTREE
+        self.assertEqual(sentinel.checkout_changes(core_checkout), [])
+        # trim_build includes both worktrees and their mirrored build directories.
+        self.now += sentinel.BUILD_TRIM_SECONDS + 1
+        sentinel.trim_build(self.repo, self.state)
+        prune_roots = json.loads(self.prunes.read_text().splitlines()[-1])[1].split(":")
+        self.assertIn(str(core_checkout), prune_roots)
+        self.assertIn(str(Path("/var/tmp/cargo-build") / core_checkout.resolve().relative_to("/")),
+                      prune_roots)
+
+    def test_non_rust_commits_fast_path_checks_and_inherit_passing_verdicts(self):
+        self.tick()
+        first_verdict = sentinel.read_verdict(self.state, self.first)
+        self.assertTrue(first_verdict["passed"])
+        tests_before = len(self.recorded_tests())
+
+        # A docs/CI/README-only commit near the end of TEST_PASS_COOLDOWN skips Rust
+        # checks, inherits the passing verdict, and preserves the original finished time.
+        doc_path = self.origin / "docs/notes.md"
+        doc_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_path.write_text("updated docs\n")
+        (self.origin / "README.md").write_text("updated readme\n")
+        docs_sha = self.commit("docs only")
+        self.now += sentinel.TEST_PASS_COOLDOWN - 60
+        with patch.object(sentinel, "check_commit", side_effect=AssertionError("should skip Rust checks")):
+            self.tick()
+        verdict = sentinel.read_verdict(self.state, docs_sha)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["inherited_from"], self.first)
+        self.assertEqual(verdict["finished"], first_verdict["finished"])
+        self.assertEqual(len(self.recorded_tests()), tests_before)
+
+        # Direct require_tests on a second chained docs commit inherits immediately
+        # and traces inherited_from back to the actually-tested commit.
+        doc_path.write_text("more docs\n")
+        docs_sha2 = self.commit("chained docs")
+        self.command("git", "-C", str(self.repo), "fetch", "--no-tags", "origin", "main")
+        verdict2 = sentinel.require_tests(self.repo, self.state, docs_sha2)
+        self.assertTrue(verdict2["passed"])
+        self.assertEqual(verdict2["inherited_from"], self.first)
+        self.assertEqual(verdict2["finished"], first_verdict["finished"])
+        self.assertEqual(len(self.recorded_tests()), tests_before)
+
+        # Moving past the ORIGINAL cooldown (only +120s after docs_sha, not a full
+        # new cooldown!) must allow the next Rust commit to run tests without delay.
+        (self.origin / "src").mkdir(exist_ok=True)
+        (self.origin / "src/lib.rs").write_text("// changed\n")
+        rust_sha = self.commit("rust change")
+        self.now += 120
+        self.tick()
+        rust_verdict = sentinel.read_verdict(self.state, rust_sha)
+        self.assertIsNotNone(rust_verdict)
+        self.assertTrue(rust_verdict["passed"])
+        self.assertNotIn("inherited_from", rust_verdict)
+        self.assertGreater(len(self.recorded_tests()), tests_before)
+
+        # Renaming a Rust source file into docs/ must NOT fast-path checks or tests.
+        self.command("git", "-C", str(self.origin), "mv", "src/lib.rs", "docs/lib.rs")
+        rename_sha = self.commit("move rust file into docs")
+        tests_before_rename = len(self.recorded_tests())
+        self.now += sentinel.TEST_PASS_COOLDOWN + 120
+        self.tick()
+        rename_verdict = sentinel.read_verdict(self.state, rename_sha)
+        self.assertIsNotNone(rename_verdict)
+        self.assertNotIn("inherited_from", rename_verdict)
+        self.assertGreater(len(self.recorded_tests()), tests_before_rename)
+
+    def test_passing_main_tip_dispatches_release_qualification_once_and_respects_guardrails(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        self.tick()
+        dispatches = [call for call in self.recorded() if call[:2] == ["workflow", "run"]]
+        self.assertEqual(dispatches, [[
+            "workflow", "run", "release.yml", "-R", "fixture/repository",
+            "--ref", "main", "-f", "verify_macos=true",
+        ]])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], passing)
+        self.assertEqual(state["qualified_dispatched_at"], self.now)
+
+        # Re-ticking the same commit does not dispatch again.
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # A docs-only commit inherits the passing verdict immediately, but does
+        # not cancel an in-progress qualification within QUALIFY_INHERITED_COOLDOWN.
+        docs = self.origin / "docs"
+        docs.mkdir(exist_ok=True)
+        (docs / "note.md").write_text("hello\n")
+        docs_sha = self.commit("docs: note")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], docs_sha)
+        self.assertEqual(state["qualified_dispatched"], passing)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Once QUALIFY_INHERITED_COOLDOWN elapses, the docs tip dispatches.
+        self.now += sentinel.QUALIFY_INHERITED_COOLDOWN
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
+
+        # A transient gh failure is fail-open and retries after QUALIFY_RETRY_COOLDOWN.
+        self.now += sentinel.TEST_PASS_COOLDOWN + sentinel.MAIN_FETCH_INTERVAL
+        (self.origin / "src.rs").write_text("fn ok() {}\n")
+        next_sha = self.commit("feat: next rust change")
+        with patch.dict(os.environ, SENTINEL_QUALIFY_FAIL="1"):
+            self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], next_sha)
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
+        self.assertEqual(state["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
+
+        # Before retry cooldown, does not retry.
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
+
+        # After retry cooldown, succeeds and clears retry_after.
+        self.now += sentinel.QUALIFY_RETRY_COOLDOWN
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], next_sha)
+        self.assertNotIn("qualify_retry_after", state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 4)
+
+    def test_release_qualification_skips_when_remote_main_moved_or_disabled(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], passing)
+        self.assertNotIn("qualified_dispatched", state)
+
+        # Remote main moves past `passing` before qualification runs -> do not dispatch an untested tip.
+        self.commit("feat: newer untested commit on remote")
+        sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
+        self.assertNotIn("qualified_dispatched", state)
+
+    def test_release_qualification_handles_corrupt_verdict_and_backward_clock_fail_open(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Corrupt verdict JSON on disk must not raise.
+        docs = self.origin / "docs"
+        docs.mkdir(exist_ok=True)
+        (docs / "clock.md").write_text("x\n")
+        docs_sha = self.commit("docs: clock test")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], docs_sha)
+        verdict_path = self.state / "verdicts" / f"{docs_sha}.json"
+        saved_verdict = verdict_path.read_text()
+        verdict_path.write_text("{not valid json")
+        sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Restore verdict and step wall clock backward -> does not stay suppressed forever.
+        verdict_path.write_text(saved_verdict)
+        self.now = state["qualified_dispatched_at"] - 60
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
+
 
 class HandOverTests(unittest.TestCase):
     def setUp(self):
@@ -1862,13 +2204,12 @@ class HandOverTests(unittest.TestCase):
             self.assertIsNone(sentinel.newest_watcher(self.repo))
 
     def hand_over(self, environment):
-        program = ("import importlib.machinery, importlib.util, sys\n"
-                   f"loader = importlib.machinery.SourceFileLoader('sentinel', {str(SOURCE)!r})\n"
-                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
-                   "sentinel = importlib.util.module_from_spec(spec)\n"
-                   "loader.exec_module(sentinel)\n"
+        program = ("import sys\n"
+                   f"sys.path.insert(0, {str(SOURCE.parent)!r})\n"
+                   "from script_loader import load_script\n"
+                   f"sentinel = load_script('sentinel', {str(SOURCE)!r})\n"
                    "sys.argv = ['main-build-sentinel', '--repository', sys.argv[1]]\n"
-                   f"sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
+                   "sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
                    "print('not handed over')\n")
         return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
                               env=environment, check=True, capture_output=True, text=True).stdout
@@ -1954,71 +2295,45 @@ class LaneSelectionTests(unittest.TestCase):
     def test_work_client_checks_with_the_cli_and_application_lanes(self):
         client = "cagents-work-client"
         packages = {"cagents", "cagents-cli", "cagents-ui", client}
-        for lane in ("cli", "app", "browser"):
+        for lane in ("cli", "app"):
             self.assertIn(client, sentinel.present(sentinel.LANES[lane], packages))
         for lane in ("host", "daemon", "ui"):
             self.assertNotIn(client, sentinel.present(sentinel.LANES[lane], packages))
 
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
-        lane = sentinel.LANES["browser"]
+        lane = sentinel.LANES["app"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
-                         ["-p", "cagents-ui", "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui"])
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit"])
         before_splits = {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}
         self.assertEqual(sentinel.present(lane, before_splits),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
+
+    def test_the_browser_import_is_tested_in_the_ui_lane(self):
+        packages = {"cagents", "cagents-ui", "cagents-browser-import"}
+        self.assertIn("cagents-browser-import", sentinel.test_command("ui", packages))
 
     def test_a_commit_from_before_the_kit_was_split_out_tests_without_it(self):
         command = sentinel.test_command("ui", {"cagents", "cagents-ui"})
         self.assertNotIn("cagents-ui-kit", command)
         self.assertEqual(command[command.index("--no-fail-fast") + 1:],
-                         ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui"])
+                         ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui,cagents-ui/browser-protocol-fixture"])
         self.assertIn("cagents-ui-kit", sentinel.test_command("ui", {"cagents", "cagents-ui", "cagents-ui-kit"}))
 
-    def test_accounts_checks_in_both_ui_graphs_but_tests_once_after_the_browser_contract_moves(self):
+    def test_accounts_checks_and_tests_in_the_ui_lane(self):
         accounts = "cagents-ui-accounts"
         packages = {"cagents", "cagents-ui", accounts}
-        for lane in ("app", "browser"):
-            self.assertIn(accounts, sentinel.present(sentinel.LANES[lane], packages))
+        self.assertIn(accounts, sentinel.present(sentinel.LANES["app"], packages))
         for lane in ("cli", "host"):
             self.assertNotIn(accounts, sentinel.test_command(lane, packages))
-
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            self.assertIn(accounts, sentinel.test_command("browser", packages, checkout))
-            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
-            contract.parent.mkdir(parents=True)
-            contract.touch()
-            self.assertNotIn(accounts, sentinel.test_command("browser", packages, checkout))
-            self.assertIn(accounts, sentinel.test_command("ui", packages, checkout))
-
-    def test_browser_avoids_repeat_targets_once_the_thread_contract_moves(self):
-        packages = (sentinel.BROWSER_REPEAT_PACKAGES |
-                    {"cagents-ui", "cagents-ui-kit", "cagents-ui-settings"})
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            before = sentinel.test_command("browser", packages, checkout)
-            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
-            contract.parent.mkdir(parents=True)
-            contract.touch()
-            after = sentinel.test_command("browser", packages, checkout)
-            browserless = sentinel.test_command("ui", packages, checkout)
-        self.assertEqual(after[after.index("--no-default-features") + 1:],
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
-        for package in sentinel.BROWSER_REPEAT_PACKAGES:
-            self.assertIn(package, before)
-            self.assertIn(package, browserless)
-            self.assertNotIn(package, after)
+        self.assertIn(accounts, sentinel.test_command("ui", packages))
 
     def test_a_commit_from_before_the_daemon_was_split_out_builds_it_from_the_library(self):
         # The host feature alone, as that commit's own lane selected it.

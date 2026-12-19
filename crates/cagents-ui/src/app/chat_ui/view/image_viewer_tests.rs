@@ -57,7 +57,7 @@ fn show_images_stored(
             let mut cached = CachedItem::new(&content, runtime.syntax_theme);
             cached.image = Some(handle.clone());
             cached.image_item = Some(item.clone());
-            runtime.cache.insert(id.clone(), cached);
+            runtime.cache.edit().insert(id.clone(), cached);
             Arc::make_mut(&mut runtime.snapshot).items.push(item);
             (id, handle.id())
         })
@@ -424,7 +424,12 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
     // the unreadable one from the transcript's whole preview, which is no
     // read of its stored copy.
     let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.cache.get_mut(&images[0].0).unwrap().image_whole = true;
+    runtime
+        .cache
+        .edit()
+        .get_mut(&images[0].0)
+        .unwrap()
+        .image_whole = true;
     show_images_stored(runtime, 1, true);
     images::sync(runtime);
     assert_eq!(app.image_viewer(host).unwrap().position(), (2, 3));
@@ -461,7 +466,7 @@ fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     let (id, _) = show_images(runtime, 1).pop().unwrap();
     let item = runtime.snapshot.items.last().unwrap().clone();
-    let cached = runtime.cache.get_mut(&id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&id).unwrap();
     cached.image = None;
     cached.image_source = Some(item.clone());
     cached.image_item = Some(item.clone());
@@ -537,7 +542,7 @@ fn the_viewer_keeps_its_image_and_borrows_the_rest() {
     step(&mut app, target, 1);
 
     let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.cache.get_mut(&images[1].0).unwrap().image = None;
+    runtime.cache.edit().get_mut(&images[1].0).unwrap().image = None;
     images::sync(runtime);
     assert_eq!(
         shown(&app, target),

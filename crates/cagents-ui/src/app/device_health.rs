@@ -84,10 +84,38 @@ impl Cagents {
     /// Each device's health, while the window watches devices other than
     /// its primary. Without it, nothing reads their health.
     pub(super) fn device_health_subscription(&self) -> Option<Subscription<Message>> {
-        self.watches_devices().then(|| {
-            Subscription::run(crate::daemon_health::devices_stream).map(Message::DeviceHealth)
-        })
+        self.watches_devices()
+            .then(|| Subscription::run(devices_health_stream).map(Message::DeviceHealth))
     }
+}
+
+pub(super) fn daemon_health_stream()
+-> impl cosmic::iced::futures::Stream<Item = crate::daemon_health::State> {
+    cosmic::iced::futures::stream::unfold(
+        (crate::daemon_health::subscribe(), true),
+        |(mut receiver, first)| async move {
+            if !first {
+                receiver.changed().await.ok()?;
+            }
+            let state = receiver.borrow_and_update().clone();
+            Some((state, (receiver, false)))
+        },
+    )
+}
+
+pub(super) fn devices_health_stream() -> impl cosmic::iced::futures::Stream<
+    Item = Arc<HashMap<crate::device::DeviceKey, crate::daemon_health::State>>,
+> {
+    cosmic::iced::futures::stream::unfold(
+        (crate::daemon_health::subscribe_devices(), true),
+        |(mut receiver, first)| async move {
+            if !first {
+                receiver.changed().await.ok()?;
+            }
+            let states = receiver.borrow_and_update().clone();
+            Some((states, (receiver, false)))
+        },
+    )
 }
 
 #[cfg(test)]

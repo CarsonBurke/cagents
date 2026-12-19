@@ -1,0 +1,816 @@
+#!/usr/bin/python3
+"""Safely prune stale linked Git worktrees and merged local branches.
+
+By default this script performs a dry run and reports what it would remove and
+why every other worktree or branch stays. Pass --apply to remove eligible
+worktrees, branches, and stale Git worktree admin records.
+
+A linked worktree is eligible for removal only when ALL of the following hold:
+- it is not the primary checkout, the current working tree, or listed with
+  --keep;
+- no live process has its working directory inside the worktree;
+- it is at least --min-age-seconds old (default: 3600s) so freshly created
+  worktrees are never raced;
+- it is not locked and not one of the repository's reserved infrastructure
+  checkouts (.worktrees/main-build-sentinel*, .worktrees/prebuild-release*,
+  .worktrees/.prebuild, .worktrees/.install-local, .worktrees/gh-pr-status*,
+  .worktrees/cev-*);
+- it has no staged, unstaged, or untracked files and no active merge, rebase,
+  cherry-pick, revert, or bisect state;
+- it is not a fresh branch with no commits of its own (or a detached checkout
+  at the base ref tip), unless --include-fresh is passed; and
+- its HEAD is already an ancestor of --base (default: origin/main, falling
+  back to main), OR --include-gone is passed and its checked-out branch tracks
+  a deleted upstream ([gone]) whose diff is already present in --base (e.g.
+  after a GitHub squash merge, never dropping unpushed commits).
+
+A local branch is eligible for deletion only when it is not protected
+(main, master, the --base branch, or --keep-branch), is not checked out in any
+remaining worktree, and is either an ancestor of --base (and not a fresh
+uncommitted branch unless --include-fresh is passed) or (with
+--include-gone) tracks a deleted upstream ([gone]) whose changes are already
+present in --base.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+DEFAULT_MIN_AGE_SECONDS = 3600
+
+RESERVED_WORKTREE_NAMES = (
+    re.compile(r"^main-build-sentinel(?:$|[-.])"),
+    re.compile(r"^prebuild-release(?:$|[-.])"),
+    re.compile(r"^\.prebuild$"),
+    re.compile(r"^\.install-local$"),
+    re.compile(r"^gh-pr-status(?:$|[-.])"),
+    re.compile(r"^cev-"),
+)
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+IN_PROGRESS_MARKERS = (
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+)
+
+
+@dataclass(frozen=True)
+class WorktreeRecord:
+    path: Path
+    head: str | None
+    branch: str | None
+    bare: bool
+    locked: bool
+    prunable: bool
+
+
+@dataclass(frozen=True)
+class WorktreeDecision:
+    path: str
+    branch: str | None
+    action: str  # "remove" | "keep"
+    reason: str
+    head: str | None = None
+
+
+@dataclass(frozen=True)
+class BranchDecision:
+    branch: str
+    action: str  # "delete" | "keep"
+    reason: str
+    sha: str | None = None
+
+
+def run_git(
+    repo: Path,
+    *args: str,
+    check: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=env,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def resolve_repo_root(repo: Path) -> Path:
+    top = run_git(repo, "rev-parse", "--show-toplevel", check=True).stdout.strip()
+    return Path(os.path.realpath(top))
+
+
+def resolve_common_dir(repo: Path) -> Path:
+    raw = run_git(repo, "rev-parse", "--git-common-dir", check=True).stdout.strip()
+    path = Path(raw)
+    if not path.is_absolute():
+        path = repo / path
+    return Path(os.path.realpath(path))
+
+
+def resolve_base_ref(repo: Path, requested: str | None) -> str:
+    candidates = [requested] if requested else ["origin/main", "main", "origin/master", "master"]
+    for ref in candidates:
+        assert ref is not None
+        if run_git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    if requested:
+        raise RuntimeError(f"Base ref {requested!r} does not resolve to a commit")
+    raise RuntimeError("Could not resolve a default base ref (tried origin/main, main, origin/master, master)")
+
+
+def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
+    out = run_git(repo, "worktree", "list", "--porcelain", check=True).stdout
+    records: list[WorktreeRecord] = []
+    current: dict[str, object] = {}
+
+    def flush() -> None:
+        if not current:
+            return
+        raw_path = str(current["worktree"])
+        path = Path(os.path.realpath(raw_path)) if os.path.exists(raw_path) else Path(os.path.abspath(raw_path))
+        branch = current.get("branch")
+        if isinstance(branch, str) and branch.startswith("refs/heads/"):
+            branch = branch.removeprefix("refs/heads/")
+        records.append(
+            WorktreeRecord(
+                path=path,
+                head=current.get("HEAD") if isinstance(current.get("HEAD"), str) else None,
+                branch=branch if isinstance(branch, str) else None,
+                bare=bool(current.get("bare", False)),
+                locked=bool(current.get("locked", False)),
+                prunable=bool(current.get("prunable", False)),
+            )
+        )
+        current.clear()
+
+    for line in out.splitlines():
+        if not line:
+            flush()
+            continue
+        if line.startswith("worktree "):
+            current["worktree"] = line.removeprefix("worktree ")
+        elif line.startswith("HEAD "):
+            current["HEAD"] = line.removeprefix("HEAD ")
+        elif line.startswith("branch "):
+            current["branch"] = line.removeprefix("branch ")
+        elif line == "bare":
+            current["bare"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            current["prunable"] = True
+    flush()
+    return records
+
+
+def is_reserved_worktree(path: Path, primary: Path) -> bool:
+    worktrees_dir = primary / ".worktrees"
+    try:
+        rel = path.relative_to(worktrees_dir)
+    except ValueError:
+        return False
+    if not rel.parts:
+        return False
+    top_name = rel.parts[0]
+    return any(pattern.search(top_name) for pattern in RESERVED_WORKTREE_NAMES)
+
+
+def worktree_git_dir(path: Path) -> Path | None:
+    result = run_git(path, "rev-parse", "--git-dir")
+    if result.returncode != 0:
+        return None
+    raw = Path(result.stdout.strip())
+    if not raw.is_absolute():
+        raw = path / raw
+    return raw
+
+
+def has_in_progress_git_op(path: Path) -> bool:
+    git_dir = worktree_git_dir(path)
+    if git_dir is None:
+        return True
+    return any((git_dir / marker).exists() for marker in IN_PROGRESS_MARKERS)
+
+
+def is_clean_worktree(path: Path) -> bool:
+    result = run_git(path, "status", "--porcelain=v1", "--untracked-files=normal")
+    return result.returncode == 0 and result.stdout == ""
+
+
+def is_ancestor(repo: Path, commit: str, base_ref: str) -> bool:
+    return run_git(repo, "merge-base", "--is-ancestor", commit, base_ref).returncode == 0
+
+
+def resolve_commit(repo: Path, ref: str) -> str | None:
+    result = run_git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+_SQUASH_CHECK_ENV = {
+    "GIT_AUTHOR_NAME": "cagents-prune-check",
+    "GIT_AUTHOR_EMAIL": "cagents-prune-check@invalid",
+    "GIT_AUTHOR_DATE": "1970-01-01T00:00:00+0000",
+    "GIT_COMMITTER_NAME": "cagents-prune-check",
+    "GIT_COMMITTER_EMAIL": "cagents-prune-check@invalid",
+    "GIT_COMMITTER_DATE": "1970-01-01T00:00:00+0000",
+}
+
+
+def is_squash_or_cherry_merged(repo: Path, commit: str, base_ref: str) -> bool:
+    """Return True only when all changes in `commit` are already present in `base_ref`.
+
+    Checks (1) normal ancestry, (2) patch-equivalent linear rebased/cherry-picked
+    commits via `git cherry` (only when `base_ref..commit` has no merge commits
+    and no empty commits), and (3) squash-merge equivalence by comparing a
+    deterministic temporary single-commit tree against `base_ref` via `git cherry`.
+    Never touches any branch ref or working tree.
+    """
+    if is_ancestor(repo, commit, base_ref):
+        return True
+
+    merge_base = run_git(repo, "merge-base", base_ref, commit)
+    if merge_base.returncode != 0:
+        return False
+    base_sha = merge_base.stdout.strip()
+    if not base_sha:
+        return False
+
+    # Never drop a branch whose diff vs merge-base is empty (e.g., --allow-empty
+    # commits carrying commit metadata/history that isn't in base_ref).
+    if run_git(repo, "diff", "--quiet", base_sha, commit).returncode == 0:
+        return False
+
+    # Rebased or cherry-picked commit series: only safe when base_ref..commit
+    # contains zero merge commits (git cherry skips merges) and non-empty output.
+    merges = run_git(repo, "rev-list", "--merges", "--count", f"{base_ref}..{commit}")
+    if merges.returncode == 0 and merges.stdout.strip() == "0":
+        cherry = run_git(repo, "cherry", base_ref, commit)
+        if cherry.returncode == 0:
+            lines = [line for line in cherry.stdout.splitlines() if line.strip()]
+            if lines and all(line.startswith("- ") for line in lines):
+                return True
+
+    tree = run_git(repo, "rev-parse", f"{commit}^{{tree}}")
+    if tree.returncode != 0 or not tree.stdout.strip():
+        return False
+    dangling = run_git(
+        repo,
+        "commit-tree",
+        tree.stdout.strip(),
+        "-p",
+        base_sha,
+        "-m",
+        "prune-worktrees-squash-check",
+        extra_env=_SQUASH_CHECK_ENV,
+    )
+    if dangling.returncode != 0 or not dangling.stdout.strip():
+        return False
+    squashed = run_git(repo, "cherry", base_ref, dangling.stdout.strip())
+    if squashed.returncode != 0:
+        return False
+    lines = [line for line in squashed.stdout.splitlines() if line.strip()]
+    return bool(lines) and all(line.startswith("- ") for line in lines)
+
+
+_OWN_COMMIT_PREFIXES = (
+    "commit:",
+    "commit (amend):",
+    "commit (merge):",
+    "commit (initial):",
+    "cherry-pick:",
+    "merge ",
+    "rebase",
+    "revert:",
+)
+
+
+def branch_has_own_commits(repo: Path, branch: str) -> bool:
+    """Return True if the branch reflog records any commit/merge/rebase on this branch."""
+    result = run_git(repo, "reflog", "show", "--format=%gs", f"refs/heads/{branch}", "--")
+    if result.returncode != 0:
+        return False
+    entries = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return any(entry.startswith(_OWN_COMMIT_PREFIXES) for entry in entries)
+
+
+def branch_last_activity(common_dir: Path, branch: str) -> float | None:
+    """Return the newest mtime across the branch reflog and loose ref file."""
+    candidates = [
+        common_dir / "logs" / "refs" / "heads" / branch,
+        common_dir / "refs" / "heads" / branch,
+    ]
+    newest: float | None = None
+    for candidate in candidates:
+        try:
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest:
+            newest = mtime
+    return newest
+
+
+def active_process_cwds(proc_root: Path = Path("/proc"), self_pid: int | None = None) -> set[Path]:
+    """Return realpaths of current working directories of other live processes."""
+    if not proc_root.is_dir():
+        return set()
+    own_pid = os.getpid() if self_pid is None else self_pid
+    cwds: set[Path] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return cwds
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        if int(entry.name) == own_pid:
+            continue
+        try:
+            target = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if target:
+            cwds.add(Path(os.path.realpath(target)))
+    return cwds
+
+
+def path_is_in_use(worktree: Path, process_cwds: set[Path]) -> bool:
+    for proc_cwd in process_cwds:
+        if proc_cwd == worktree or worktree in proc_cwd.parents:
+            return True
+    return False
+
+
+def worktree_last_activity(
+    path: Path,
+    common_dir: Path | None = None,
+    branch: str | None = None,
+) -> float | None:
+    """Return the newest mtime across the worktree root, its git admin metadata, and branch reflog."""
+    candidates = [path]
+    git_dir = worktree_git_dir(path)
+    if git_dir is not None:
+        candidates.extend(
+            [
+                git_dir,
+                git_dir / "HEAD",
+                git_dir / "index",
+                git_dir / "logs" / "HEAD",
+            ]
+        )
+    if common_dir is not None and branch:
+        candidates.append(common_dir / "logs" / "refs" / "heads" / branch)
+    newest: float | None = None
+    for candidate in candidates:
+        try:
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest:
+            newest = mtime
+    return newest
+
+
+def local_branch_tracks(repo: Path) -> dict[str, tuple[str, str]]:
+    """Map local branch name -> (commit_sha, upstream_track_short)."""
+    out = run_git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short)\t%(objectname)\t%(upstream:track)",
+        "refs/heads",
+        check=True,
+    ).stdout
+    branches: dict[str, tuple[str, str]] = {}
+    for line in out.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        name = parts[0]
+        sha = parts[1] if len(parts) > 1 else ""
+        track = parts[2] if len(parts) > 2 else ""
+        branches[name] = (sha, track)
+    return branches
+
+
+def plan_prune(
+    repo: Path,
+    base_ref: str,
+    cwd: Path,
+    keep_paths: set[Path],
+    keep_branches: set[str],
+    include_gone: bool,
+    min_age_seconds: int = DEFAULT_MIN_AGE_SECONDS,
+    include_fresh: bool = False,
+    now: float | None = None,
+    process_cwds: set[Path] | None = None,
+) -> tuple[list[WorktreeDecision], list[BranchDecision], list[str]]:
+    records = parse_worktrees(repo)
+    if not records:
+        return [], [], []
+    primary = records[0].path
+    common_dir = resolve_common_dir(repo)
+    branches = local_branch_tracks(repo)
+    base_sha = resolve_commit(repo, base_ref)
+    current_time = time.time() if now is None else now
+    live_cwds = active_process_cwds() if process_cwds is None else process_cwds
+    squash_cache: dict[str, bool] = {}
+
+    def squash_merged(commit: str) -> bool:
+        if commit not in squash_cache:
+            squash_cache[commit] = is_squash_or_cherry_merged(repo, commit, base_ref)
+        return squash_cache[commit]
+
+    worktree_decisions: list[WorktreeDecision] = []
+    prunable_admin: list[str] = []
+    kept_branches_in_use: set[str] = set()
+
+    for index, record in enumerate(records):
+        if record.prunable or not record.path.exists():
+            prunable_admin.append(str(record.path))
+            continue
+
+        if index == 0 or record.bare:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "primary", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if cwd == record.path or record.path in cwd.parents:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "current", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if path_is_in_use(record.path, live_cwds):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "in-use", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if record.path in keep_paths:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "kept", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if record.locked:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "locked", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if is_reserved_worktree(record.path, primary):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "reserved", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if has_in_progress_git_op(record.path):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "in-progress", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if not is_clean_worktree(record.path):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "dirty", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if not record.head:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unknown-head", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if min_age_seconds > 0:
+            last_activity = worktree_last_activity(record.path, common_dir, record.branch)
+            if last_activity is None or (current_time - last_activity) < min_age_seconds:
+                worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "recent", record.head))
+                if record.branch:
+                    kept_branches_in_use.add(record.branch)
+                continue
+
+        if is_ancestor(repo, record.head, base_ref):
+            # A branch worktree with zero commits of its own (or a detached
+            # checkout sitting right at base tip) may be a freshly created
+            # workspace before its first commit — keep unless --include-fresh.
+            is_fresh = not include_fresh and (
+                (record.branch is not None and not branch_has_own_commits(repo, record.branch))
+                or (record.branch is None and base_sha is not None and record.head == base_sha)
+            )
+            if is_fresh:
+                worktree_decisions.append(
+                    WorktreeDecision(str(record.path), record.branch, "keep", "fresh (no own commits)", record.head)
+                )
+                if record.branch:
+                    kept_branches_in_use.add(record.branch)
+                continue
+            worktree_decisions.append(
+                WorktreeDecision(str(record.path), record.branch, "remove", f"merged into {base_ref}", record.head)
+            )
+            continue
+
+        if include_gone and record.branch and branches.get(record.branch, ("", ""))[1] == "[gone]":
+            if squash_merged(record.head):
+                worktree_decisions.append(
+                    WorktreeDecision(str(record.path), record.branch, "remove", "upstream gone (squashed)", record.head)
+                )
+                continue
+            worktree_decisions.append(
+                WorktreeDecision(str(record.path), record.branch, "keep", "upstream gone (unmerged changes)", record.head)
+            )
+            kept_branches_in_use.add(record.branch)
+            continue
+
+        worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unmerged", record.head))
+        if record.branch:
+            kept_branches_in_use.add(record.branch)
+
+    base_branch_name = base_ref.removeprefix("origin/").removeprefix("refs/heads/")
+    protected = PROTECTED_BRANCHES | {base_branch_name} | keep_branches
+
+    branch_decisions: list[BranchDecision] = []
+    for name in sorted(branches):
+        sha, track = branches[name]
+        if name in protected:
+            branch_decisions.append(BranchDecision(name, "keep", "protected", sha))
+        elif name in kept_branches_in_use:
+            branch_decisions.append(BranchDecision(name, "keep", "checked out", sha))
+        elif min_age_seconds > 0 and (
+            (last := branch_last_activity(common_dir, name)) is None
+            or (current_time - last) < min_age_seconds
+        ):
+            branch_decisions.append(BranchDecision(name, "keep", "recent", sha))
+        elif sha and is_ancestor(repo, sha, base_ref):
+            if not include_fresh and not branch_has_own_commits(repo, name):
+                branch_decisions.append(BranchDecision(name, "keep", "fresh (no own commits)", sha))
+            else:
+                branch_decisions.append(BranchDecision(name, "delete", f"merged into {base_ref}", sha))
+        elif include_gone and track == "[gone]":
+            if sha and squash_merged(sha):
+                branch_decisions.append(BranchDecision(name, "delete", "upstream gone (squashed)", sha))
+            else:
+                branch_decisions.append(BranchDecision(name, "keep", "upstream gone (unmerged changes)", sha))
+        else:
+            branch_decisions.append(BranchDecision(name, "keep", "unmerged", sha))
+
+    return worktree_decisions, branch_decisions, prunable_admin
+
+
+def find_stray_shots_dirs(repo: Path) -> list[str]:
+    """Return top-level untracked directories under `repo` whose sole content is an empty `shots/` folder."""
+    stray: list[str] = []
+    for entry in sorted(repo.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            children = list(entry.iterdir())
+        except OSError:
+            continue
+        if len(children) != 1 or children[0].name != "shots":
+            continue
+        shots = children[0]
+        if shots.is_symlink() or not shots.is_dir():
+            continue
+        try:
+            if any(shots.iterdir()):
+                continue
+        except OSError:
+            continue
+        tracked = run_git(repo, "ls-files", "--", entry.name, check=False)
+        if tracked.returncode != 0 or tracked.stdout.strip():
+            continue
+        stray.append(str(entry))
+    return stray
+
+
+def apply_prune(
+    repo: Path,
+    worktrees: list[WorktreeDecision],
+    branches: list[BranchDecision],
+    prunable_admin: list[str],
+    stray_shots: list[str] | None = None,
+    base_ref: str | None = None,
+) -> None:
+    for item in worktrees:
+        if item.action != "remove":
+            continue
+        # Re-check active processes, HEAD SHA, and cleanliness immediately
+        # before removing each worktree so concurrent commits or processes
+        # entering during earlier removals are never raced or lost.
+        path = Path(item.path)
+        if not path.exists():
+            continue
+        if path_is_in_use(path, active_process_cwds()):
+            raise RuntimeError(f"Refusing to remove {item.path}: a live process is using this worktree")
+        if item.head is not None and resolve_commit(path, "HEAD") != item.head:
+            raise RuntimeError(f"Refusing to remove {item.path}: HEAD moved after planning")
+        if has_in_progress_git_op(path) or not is_clean_worktree(path):
+            raise RuntimeError(f"Refusing to remove {item.path}: worktree became dirty before removal")
+        run_git(repo, "worktree", "remove", str(path), check=True)
+
+    if prunable_admin or any(item.action == "remove" for item in worktrees):
+        run_git(repo, "worktree", "prune", check=True)
+
+    for item in branches:
+        if item.action != "delete":
+            continue
+        # Verify the branch ref has not moved since planning before deleting it.
+        current_sha = resolve_commit(repo, f"refs/heads/{item.branch}")
+        if current_sha is None:
+            continue
+        if item.sha is not None and current_sha != item.sha:
+            raise RuntimeError(
+                f"Refusing to delete branch {item.branch}: ref moved after planning"
+            )
+        if item.reason == "upstream gone (squashed)":
+            if base_ref is not None and not is_squash_or_cherry_merged(repo, current_sha, base_ref):
+                raise RuntimeError(
+                    f"Refusing to delete branch {item.branch}: no longer verified squashed into {base_ref}"
+                )
+        else:
+            # Verify ancestry against base_ref (even when local HEAD lags origin/main)
+            # before calling `git branch -D --`, which enforces checked-out worktree
+            # protection and cleans up branch.<name> config sections.
+            if base_ref is not None and not is_ancestor(repo, current_sha, base_ref):
+                raise RuntimeError(
+                    f"Refusing to delete branch {item.branch}: no longer merged into {base_ref}"
+                )
+        run_git(repo, "branch", "-D", "--", item.branch, check=True)
+
+    for stray_path in stray_shots or []:
+        entry = Path(stray_path)
+        shots = entry / "shots"
+        if not entry.exists() or entry.is_symlink() or not entry.is_dir():
+            continue
+        if not shots.exists() or shots.is_symlink() or not shots.is_dir():
+            continue
+        if list(entry.iterdir()) != [shots] or any(shots.iterdir()):
+            raise RuntimeError(f"Refusing to remove {stray_path}: directory is no longer an empty shots/ wrapper")
+        shots.rmdir()
+        entry.rmdir()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Safely prune stale clean linked Git worktrees and merged local branches (dry-run by default)."
+    )
+    parser.add_argument(
+        "--repository",
+        type=Path,
+        default=None,
+        help="Path inside the Git repository to inspect (default: current directory).",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Base ref to test merge ancestry against (default: origin/main, else main).",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually remove eligible worktrees, branches, and stale admin metadata (default: dry run).",
+    )
+    parser.add_argument(
+        "--include-gone",
+        action="store_true",
+        help="Also prune clean worktrees and branches whose upstream was deleted ([gone]) and whose changes are verified present in --base.",
+    )
+    parser.add_argument(
+        "--min-age-seconds",
+        type=int,
+        default=DEFAULT_MIN_AGE_SECONDS,
+        help=f"Keep worktrees modified more recently than this many seconds (default: {DEFAULT_MIN_AGE_SECONDS}).",
+    )
+    parser.add_argument(
+        "--include-fresh",
+        action="store_true",
+        help="Also prune clean fresh branches with no commits of their own (or detached worktrees at the --base tip).",
+    )
+    parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        help="Worktree path to never prune (repeatable).",
+    )
+    parser.add_argument(
+        "--keep-branch",
+        action="append",
+        default=[],
+        help="Local branch name to never delete (repeatable).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the plan/result as JSON.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also print kept worktrees and branches with their reasons.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    start_dir = Path(os.path.realpath(args.repository or Path.cwd()))
+    cwd = Path(os.path.realpath(Path.cwd()))
+    try:
+        repo = resolve_repo_root(start_dir)
+        # Ensure common dir is reachable for sanity.
+        resolve_common_dir(repo)
+        base_ref = resolve_base_ref(repo, args.base)
+        keep_paths = {Path(os.path.realpath(p)) for p in args.keep}
+        keep_branches = set(args.keep_branch)
+        worktrees, branches, prunable_admin = plan_prune(
+            repo=repo,
+            base_ref=base_ref,
+            cwd=cwd,
+            keep_paths=keep_paths,
+            keep_branches=keep_branches,
+            include_gone=args.include_gone,
+            min_age_seconds=max(0, args.min_age_seconds),
+            include_fresh=args.include_fresh,
+        )
+        stray_shots = find_stray_shots_dirs(repo)
+        if args.apply:
+            apply_prune(repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref)
+    except RuntimeError as error:
+        print(f"prune-worktrees: {error}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        payload = {
+            "applied": args.apply,
+            "base": base_ref,
+            "worktrees": [asdict(item) for item in worktrees],
+            "branches": [asdict(item) for item in branches],
+            "prunable_admin": prunable_admin,
+            "stray_shots": stray_shots,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    verb = "Removed" if args.apply else "Would remove"
+    branch_verb = "Deleted" if args.apply else "Would delete"
+    removed_wt = [item for item in worktrees if item.action == "remove"]
+    deleted_br = [item for item in branches if item.action == "delete"]
+
+    for item in removed_wt:
+        label = f"{item.path} ({item.branch})" if item.branch else item.path
+        print(f"{verb} worktree: {label} [{item.reason}]")
+    for path in prunable_admin:
+        print(f"{'Pruned' if args.apply else 'Would prune'} stale worktree record: {path}")
+    for item in deleted_br:
+        print(f"{branch_verb} branch: {item.branch} [{item.reason}]")
+    for path in stray_shots:
+        print(f"{verb} stray shots directory: {path}")
+
+    if args.verbose:
+        for item in worktrees:
+            if item.action == "keep":
+                label = f"{item.path} ({item.branch})" if item.branch else item.path
+                print(f"Keep worktree: {label} [{item.reason}]")
+        for item in branches:
+            if item.action == "keep":
+                print(f"Keep branch: {item.branch} [{item.reason}]")
+
+    if not removed_wt and not deleted_br and not prunable_admin and not stray_shots:
+        print(f"Nothing to prune against {base_ref}.")
+    elif not args.apply:
+        print(
+            f"Dry run complete against {base_ref}: "
+            f"{len(removed_wt)} worktree(s), {len(deleted_br)} branch(es), "
+            f"{len(prunable_admin)} stale record(s), {len(stray_shots)} stray shots dir(s). "
+            "Re-run with --apply to remove."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

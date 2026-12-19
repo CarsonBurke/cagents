@@ -13,7 +13,12 @@ scan reads each image's text by OCR and refuses any that shows
     names, logins, addresses or anything else that must not appear in a
     public image, one per line, # starting a comment. For each address, its
     part before the @ counts too when it has five or more characters, so a
-    misread or cut-off address is still found. None of these leave this machine.
+    misread or cut-off address is still found;
+  - the login name, as a whole word, or the home directory of this machine or
+    of the evidence host, where native-evidence runs the app, as a path such as
+    /home/LOGIN/.local/state/cev/TASK/fixture/... shows them. The evidence host
+    is asked for its own over SSH, and nothing is checked when it cannot answer.
+None of these leave this machine.
 Matching ignores case and spaces, which OCR adds and drops, and reads the
 symbols OCR mistakes @ for as @. The report names each image and what kind of
 identity it shows, masked. --warn reports without failing, as native-evidence
@@ -32,6 +37,10 @@ CHECK OPTIONS:
   --identity TEXT  refuse TEXT as well; repeatable
   --allow TEXT     accept this address or identity, or any address at this
                    domain; repeatable
+  --evidence-host HOST  whose login name and home directory to refuse as well
+                   as this machine's. Defaults to CAGENTS_SCREENSHOT_EVIDENCE_HOST,
+                   then CAGENTS_EVIDENCE_REMOTE, then fw16; "none" refuses
+                   only this machine's.
   --ocr-host HOST  where to read text over SSH when this machine has no
                    tesseract with English data; the images go there, the
                    identities never do. Defaults to CAGENTS_SCREENSHOT_OCR_HOST,
@@ -41,15 +50,19 @@ OCR misses what it cannot read, such as tiny, faint or stylized text and
 avatars, so a clean scan does not replace looking at each image.
 
 Exit status: 0 when every image is clean (or with --warn), 1 when one shows
-an identity or publishing failed, 2 for a usage error, 3 when no OCR could run.
+an identity or publishing failed, 2 for a usage error, 3 when no OCR could run
+or the evidence host did not say its login.
 """
 
 import argparse
+import getpass
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -65,6 +78,7 @@ AT = re.compile(r"(?<=[A-Za-z0-9._%+-])(?:\s*@?\s*[®©]\s*|\(a\)|\s+@\s+|\s*@\s
 DOT = re.compile(r"(?<=[A-Za-z0-9])\s*\.\s*(?=[a-z0-9-]{2,24}\b|[A-Z0-9-]{2,24}\b)")
 # Not addresses: a scaled asset (logo@2x.png) and a forge's SSH user.
 NOT_ADDRESS = re.compile(r"[^@]+@\d+(?:\.\d+)?x\..+|git@(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)")
+MISREAD = re.compile("rn")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.webp$")
 DEFAULT_OCR_HOST = "fw16"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
@@ -108,6 +122,75 @@ def account_addresses() -> list[str]:
         return []
     return [account["name"] for account in accounts
             if isinstance(account, dict) and isinstance(account.get("name"), str) and "@" in account["name"]]
+
+
+class HostUnknown(Exception):
+    """The evidence host did not say whose it is."""
+
+
+# Login names that name no one.
+NOBODY = frozenset({"root", "nobody"})
+# Prints these before its answer, so a login script's own output is not read
+# as the answer.
+ANSWER = "pr-screenshots-login"
+
+
+def local_logins() -> list[tuple[str, str, str]]:
+    """This machine's login name and home directory, as the environment and as
+    the account database say, since a fixture's environment names its own:
+    (login, home, whose)."""
+    found = []
+    try:
+        found.append((getpass.getuser(), str(Path.home()), "this machine's"))
+    except (OSError, KeyError, RuntimeError):
+        pass
+    try:
+        account = pwd.getpwuid(os.getuid())
+        found.append((account.pw_name, account.pw_dir, "this machine's"))
+    except KeyError:
+        pass
+    return found
+
+
+def host_logins(host: str) -> list[tuple[str, str, str]]:
+    """The evidence host's login name and home directory, which a fixture path
+    there shows in the app. Only the question goes there; raises HostUnknown."""
+    if host in ("", "none") or host in {socket.gethostname(), socket.getfqdn(), "localhost"}:
+        return []
+    try:
+        answer = subprocess.run([*SSH, host, f"""sh -c 'echo {ANSWER} && id -un && printf "%s\\n" "$HOME"'"""],
+                                capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        lines = answer.stdout.splitlines()
+        login, home = lines[lines.index(ANSWER) + 1:][:2]
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        login = home = ""
+    if not login.strip() or not home.startswith("/"):
+        raise HostUnknown(f"{host}, the evidence host, did not say its login name and home directory; check it "
+                          "can be reached, or name another with --evidence-host, or none for no other host")
+    return [(login.strip(), home.strip(), f"{host}'s")]
+
+
+def login_identities(evidence_host: str, warn: str | None) -> list[tuple[str, str, bool]]:
+    """(identity, where it came from, whether only a whole word counts) for
+    the login names and home directories here and on the evidence host. A
+    login name is a whole word, so a short one isn't found inside others.
+    With warn, the prefix of its warnings, a host that doesn't answer is
+    reported and the rest checked."""
+    try:
+        logins = local_logins() + host_logins(evidence_host)
+    except HostUnknown as error:
+        if not warn:
+            raise
+        print(f"{warn}{error}", file=sys.stderr)
+        logins = local_logins()
+    found = []
+    for login, home, whose in logins:
+        if login.strip() and login.casefold() not in NOBODY:
+            found.append((login, f"{whose} login name", True))
+        # A home of / or /root names no one.
+        if home.strip("/") and home.rstrip("/") != "/root":
+            found.append((home.rstrip("/"), f"{whose} home directory", False))
+    return found
 
 
 def private_identities(extra: list[str], allow: list[str]) -> list[tuple[str, str]]:
@@ -160,7 +243,8 @@ def addresses(text: str) -> list[str]:
     return found
 
 
-def findings(text: str, identities: list[tuple[str, str]], allow: list[str]) -> list[str]:
+def findings(text: str, identities: list[tuple[str, str]], allow: list[str],
+             logins: list[tuple[str, str, bool]] = ()) -> list[str]:
     allow = [normalized(entry).lstrip("@") for entry in allow]
     found = []
     for address in addresses(text):
@@ -172,6 +256,17 @@ def findings(text: str, identities: list[tuple[str, str]], allow: list[str]) -> 
     for identity, source in identities:
         if normalized(identity) in flat and normalized(identity) not in allow:
             found.append(f"a private identity ({mask(identity)}, from {source})")
+    # OCR reads m as rn, so both sides read it as m.
+    spaced, joined = MISREAD.sub("m", text.casefold()), MISREAD.sub("m", flat)
+    for identity, source, word in logins:
+        shown = normalized(identity)
+        if shown in allow or any(normalized(entry) == shown for entry, _ in identities):
+            continue
+        read = MISREAD.sub("m", shown)
+        if re.search(rf"(?<![a-z0-9]){re.escape(read)}(?![a-z0-9])", spaced) if word else read in joined:
+            description = f"a private identity ({mask(identity)}, from {source})"
+            if description not in found:
+                found.append(description)
     return found
 
 
@@ -221,8 +316,9 @@ def read_text(image: Path, data: bytes, route: list[str], seconds: int) -> str:
 def check(images: dict[Path, bytes], options, seconds: int) -> dict[Path, list[str]]:
     """What each image shows that it must not; raises Unreadable."""
     identities = private_identities(options.identity, options.allow)
+    logins = login_identities(options.evidence_host, options.warn_prefix)
     route = ocr_route(options.ocr_host, seconds)
-    return {image: findings(read_text(image, data, route, seconds), identities, options.allow)
+    return {image: findings(read_text(image, data, route, seconds), identities, options.allow, logins)
             for image, data in images.items()}
 
 
@@ -321,6 +417,8 @@ def main(arguments: list[str]) -> int:
         command.add_argument("images", nargs="+", type=Path, metavar="IMAGE")
         command.add_argument("--identity", action="append", default=[])
         command.add_argument("--allow", action="append", default=[])
+        command.add_argument("--evidence-host", default=os.environ.get("CAGENTS_SCREENSHOT_EVIDENCE_HOST")
+                             or os.environ.get("CAGENTS_EVIDENCE_REMOTE") or DEFAULT_OCR_HOST)
         command.add_argument("--ocr-host", default=os.environ.get("CAGENTS_SCREENSHOT_OCR_HOST")
                              or os.environ.get("CAGENTS_EVIDENCE_REMOTE") or DEFAULT_OCR_HOST)
         if name == "scan":
@@ -332,6 +430,7 @@ def main(arguments: list[str]) -> int:
     options = parser.parse_args(arguments)
     warn = getattr(options, "warn", False)
     prefix = "native-evidence: warning: " if warn else "pr-screenshots: "
+    options.warn_prefix = prefix if warn else None
     # A warning at shot time holds a native slot, so it gives OCR less time.
     seconds = 30 if warn else 120
     if options.command == "publish" and (problems := refuse_unpublishable(options.images)):
@@ -350,6 +449,10 @@ def main(arguments: list[str]) -> int:
             return 2
     try:
         results = check(images, options, seconds)
+    except HostUnknown as error:
+        print(f"pr-screenshots: cannot check for identities, so nothing was published: {error}"
+              if options.command == "publish" else f"pr-screenshots: {error}", file=sys.stderr)
+        return 3
     except Unreadable as error:
         if warn:
             print(f"{prefix}did not check the shot for identities: {error}", file=sys.stderr)

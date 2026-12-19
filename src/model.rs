@@ -184,6 +184,87 @@ pub enum LoginShellError {
 }
 
 impl LaunchRecipe {
+    /// With a PTY, a recognized shell without a command or script operand is an
+    /// interactive launch. Unknown invocation forms stay active conservatively.
+    pub fn is_interactive_shell(&self) -> bool {
+        let Some(name) = std::path::Path::new(&self.program)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            return false;
+        };
+        match name {
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "ksh93" | "mksh"
+            | "pdksh" | "yash" | "csh" | "tcsh" => {
+                let mut arguments = self.arguments.iter();
+                while let Some(argument) = arguments.next() {
+                    match argument.as_str() {
+                        "--" => return arguments.next().is_none(),
+                        "--login" | "--interactive" | "--noprofile" | "--norc" | "--no-config"
+                        | "--posix" => {}
+                        "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
+                            if arguments.next().is_none() {
+                                return false;
+                            }
+                        }
+                        option
+                            if option.starts_with('-')
+                                && !option.starts_with("--")
+                                && option.len() > 1
+                                && option[1..]
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphabetic() && byte != b'c') => {}
+                        _ => return false,
+                    }
+                }
+                true
+            }
+            "nu" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.as_str(),
+                    "-l" | "--login"
+                        | "-i"
+                        | "--interactive"
+                        | "-n"
+                        | "--no-config-file"
+                        | "--no-std-lib"
+                        | "--no-history"
+                )
+            }),
+            "xonsh" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.as_str(),
+                    "-l" | "--login"
+                        | "-i"
+                        | "--interactive"
+                        | "--no-rc"
+                        | "--no-env"
+                        | "--no-script-cache"
+                        | "--timings"
+                )
+            }),
+            "elvish" => self
+                .arguments
+                .iter()
+                .all(|argument| argument.as_str() == "-norc"),
+            "pwsh" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.to_ascii_lowercase().as_str(),
+                    "-l" | "-login"
+                        | "-i"
+                        | "-interactive"
+                        | "-nologo"
+                        | "-nol"
+                        | "-noprofile"
+                        | "-nop"
+                        | "-noexit"
+                        | "-noe"
+                )
+            }),
+            _ => false,
+        }
+    }
+
     pub fn shell(working_directory: PathBuf) -> Result<Self, LoginShellError> {
         Ok(Self {
             program: login_shell()?,
@@ -1347,7 +1428,9 @@ pub struct ProjectChannel {
     pub id: ChannelId,
     pub project_id: ProjectId,
     pub title: String,
-    #[serde(default)]
+    /// Saved with an agent's name as the person's, the only given name an
+    /// older build reads, beside a mark it ignores that restores the agent's.
+    #[serde(flatten, with = "saved_title_source")]
     pub title_source: ChannelTitleSource,
     /// The creation rank the shared registry assigned, mirrored here so the
     /// order survives a restart without a daemon round trip.
@@ -1382,25 +1465,133 @@ pub struct ProjectChannel {
     pub focused: Option<CardId>,
 }
 
-/// Legacy nonempty names and explicit renames remain authoritative. Automatic
-/// names may refresh only with the current conversation's shared-view proof.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Who named a channel, which decides who may name it again. Ordered by
+/// rank: a person's name beats an agent's, which beats the names a channel's
+/// conversation gives it. Legacy nonempty names and explicit renames remain
+/// authoritative. Automatic names may refresh only with the current
+/// conversation's shared-view proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum ChannelTitleSource {
     Prompt,
     Provider,
+    /// The person's name.
     #[default]
     Manual,
+    /// An agent's name (`ModelEdit::AgentRetitleChannel`), which only an
+    /// agent changes and a person's name hides. Appended in
+    /// [`AGENT_NAMES`]; an older client is sent it as `Manual`.
+    ///
+    /// [`AGENT_NAMES`]: crate::terminal_ipc::AGENT_NAMES
+    Agent,
 }
 
 impl ChannelTitleSource {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Prompt => 0,
+            Self::Provider => 1,
+            Self::Agent => 2,
+            Self::Manual => 3,
+        }
+    }
+
+    /// Whether someone gave the name, the person or an agent, rather than
+    /// the channel's conversation.
+    pub fn is_given(self) -> bool {
+        matches!(self, Self::Manual | Self::Agent)
+    }
+
     pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        suggested != Self::Manual && (title.is_empty() || suggested > self)
+        !suggested.is_given() && (title.is_empty() || suggested > self)
     }
 
     /// Refreshes from the same conversation only after its shared ownership has
     /// been checked. Legacy unproven suggestions retain the stricter upgrade rule.
     pub fn accepts_refresh(self, title: &str, suggested: Self) -> bool {
-        suggested != Self::Manual && (title.is_empty() || suggested >= self)
+        !suggested.is_given() && (title.is_empty() || suggested >= self)
+    }
+}
+
+impl Ord for ChannelTitleSource {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for ChannelTitleSource {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// As derived, except that a client from before [`AGENT_NAMES`] is sent an
+/// agent's name as the person's, the only given name it knows.
+///
+/// [`AGENT_NAMES`]: crate::terminal_ipc::AGENT_NAMES
+impl Serialize for ChannelTitleSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let source = match self {
+            Self::Agent
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::AGENT_NAMES) =>
+            {
+                Self::Manual
+            }
+            source => *source,
+        };
+        let (index, name) = match source {
+            Self::Prompt => (0, "Prompt"),
+            Self::Provider => (1, "Provider"),
+            Self::Manual => (2, "Manual"),
+            Self::Agent => (3, "Agent"),
+        };
+        serializer.serialize_unit_variant("ChannelTitleSource", index, name)
+    }
+}
+
+/// A window's saved channel keeps an agent's name as a name someone gave,
+/// so a build from before [`ChannelTitleSource::Agent`] still opens the
+/// workspace after a rollback, as the registry's own downgrade keeps it. The
+/// `agent_named` mark, which such a build ignores, gives it back to the agent
+/// here, so a channel republished from this record stays the agent's to name.
+mod saved_title_source {
+    use super::ChannelTitleSource;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        title_source: ChannelTitleSource,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        agent_named: bool,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        source: &ChannelTitleSource,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let agent_named = *source == ChannelTitleSource::Agent;
+        Saved {
+            title_source: if agent_named {
+                ChannelTitleSource::Manual
+            } else {
+                *source
+            },
+            agent_named,
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ChannelTitleSource, D::Error> {
+        let saved = Saved::deserialize(deserializer)?;
+        Ok(
+            if saved.agent_named && saved.title_source == ChannelTitleSource::Manual {
+                ChannelTitleSource::Agent
+            } else {
+                saved.title_source
+            },
+        )
     }
 }
 
@@ -2362,6 +2553,55 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// A rolled-back build reads every saved channel name, so an agent's
+    /// is saved as one someone gave, as the registry's downgrade keeps it.
+    #[test]
+    fn a_saved_channel_keeps_an_agents_name_readable_by_older_builds() {
+        let channel = ProjectChannel {
+            title_source: ChannelTitleSource::Agent,
+            id: ChannelId::new(),
+            project_id: ProjectId::new(),
+            title: "Release".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: None,
+        };
+        let saved = serde_json::to_value(&channel).unwrap();
+        assert_eq!(saved["title_source"], "Manual");
+        assert_eq!(saved["agent_named"], true);
+        // This build gives the name back to the agent.
+        let read: ProjectChannel = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, channel);
+        // An older build, which knows no mark, reads a name someone gave.
+        let mut older = saved;
+        older.as_object_mut().unwrap().remove("agent_named");
+        let read: ProjectChannel = serde_json::from_value(older).unwrap();
+        assert_eq!(read.title, "Release");
+        assert_eq!(read.title_source, ChannelTitleSource::Manual);
+        // Other sources save as before, with no mark, and a record from
+        // before sources existed reads as the default.
+        let person = ProjectChannel {
+            title_source: ChannelTitleSource::Manual,
+            ..channel
+        };
+        let saved = serde_json::to_value(&person).unwrap();
+        assert!(saved.get("agent_named").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProjectChannel>(saved.clone()).unwrap(),
+            person
+        );
+        let mut unsourced = saved;
+        unsourced.as_object_mut().unwrap().remove("title_source");
+        assert_eq!(
+            serde_json::from_value::<ProjectChannel>(unsourced)
+                .unwrap()
+                .title_source,
+            ChannelTitleSource::default()
+        );
+    }
+
     #[test]
     fn card_structure_tracks_keys_across_writers_and_restored_snapshots() {
         let mut cards = Cards::from([titled("First"), titled("Second")]);
@@ -2879,5 +3119,52 @@ mod tests {
         trim_browser_history(&mut short, &mut short_index);
         assert_eq!(short.len(), 1);
         assert_eq!(short_index, 0);
+    }
+
+    #[test]
+    fn interactive_shell_covers_posix_and_modern_shells_conservatively() {
+        let recipe = |program: &str, arguments: &[&str]| LaunchRecipe {
+            program: program.into(),
+            arguments: arguments.iter().map(|arg| (*arg).into()).collect(),
+            working_directory: PathBuf::from("/tmp"),
+            environment: BTreeMap::new(),
+            unset_environment: BTreeSet::new(),
+        };
+        for (program, arguments, expected) in [
+            ("/bin/bash", &["-l"][..], true),
+            ("/bin/sh", &["-c", "echo hi"][..], false),
+            ("/usr/bin/nu", &[][..], true),
+            ("/usr/bin/nu", &["--login", "--no-config-file"][..], true),
+            ("/usr/bin/nu", &["-c", "ls"][..], false),
+            ("/usr/bin/nu", &["-e", "ls"][..], false),
+            ("/usr/bin/nu", &["--execute", "ls"][..], false),
+            ("/usr/bin/nu", &["script.nu"][..], false),
+            ("/usr/bin/xonsh", &[][..], true),
+            ("/usr/bin/xonsh", &["-l", "--no-rc"][..], true),
+            ("/usr/bin/xonsh", &["-c", "print(1)"][..], false),
+            ("/usr/bin/xonsh", &["script.xsh"][..], false),
+            ("/usr/bin/elvish", &[][..], true),
+            ("/usr/bin/elvish", &["-norc"][..], true),
+            ("/usr/bin/elvish", &["-c", "echo hi"][..], false),
+            ("/usr/bin/elvish", &["-compileonly"][..], false),
+            ("/usr/bin/elvish", &["script.elv"][..], false),
+            ("/usr/bin/pwsh", &[][..], true),
+            (
+                "/usr/bin/pwsh",
+                &["-Login", "-NoLogo", "-NoProfile"][..],
+                true,
+            ),
+            ("/usr/bin/pwsh", &["-c", "Get-Date"][..], false),
+            ("/usr/bin/pwsh", &["-Command", "Get-Date"][..], false),
+            ("/usr/bin/pwsh", &["-File", "script.ps1"][..], false),
+            ("/usr/bin/pwsh", &["-EncodedCommand", "AAAA"][..], false),
+            ("/usr/bin/pwsh", &["script.ps1"][..], false),
+        ] {
+            assert_eq!(
+                recipe(program, arguments).is_interactive_shell(),
+                expected,
+                "{program} {arguments:?}"
+            );
+        }
     }
 }

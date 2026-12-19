@@ -68,6 +68,12 @@ def generate(profile, seed, root, epoch, replace=False, log=print):
     os.makedirs(os.path.join(root, "home"), exist_ok=True)
     for project in planner.projects:
         repositories.create(root, project, epoch)
+    # Keep a compatibility link at <root>/projects -> home/projects for scenes
+    # that still address generated checkouts relative to the fixture root.
+    home_projects = os.path.join(home, "projects")
+    legacy_projects = os.path.join(root, "projects")
+    if profile.projects_in_home and os.path.isdir(home_projects) and not os.path.lexists(legacy_projects):
+        os.symlink(os.path.join("home", "projects"), legacy_projects)
     timings = {"repositories": time.monotonic() - started}
 
     mark = time.monotonic()

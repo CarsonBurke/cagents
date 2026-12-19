@@ -320,7 +320,7 @@ fn restore_with_policy_for_start(
     let (proof, predecessor) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, source)?;
-        if state.shutting_down
+        if state.shutting_down()
             || (state.chat_spawning.contains_key(&source.id) && admission.is_none())
             || state.native_closing.contains_key(&source.id)
             || retained_actor::local_startup_conflicts(&state, source, None)
@@ -332,7 +332,7 @@ fn restore_with_policy_for_start(
         if state
             .chats
             .get(&source.id)
-            .is_some_and(|record| record.handle.owns_work())
+            .is_some_and(|record| record.handle().owns_work())
         {
             return Err(retryable_unavailable(
                 "The native conversation already has a live actor; attach to it",
@@ -340,8 +340,8 @@ fn restore_with_policy_for_start(
         }
         if state.chat_handoffs.contains_key(&source.id)
             || state.chats.values().any(|record| {
-                record.handle.owns_work()
-                    && same_conversation(&record.session.launch, &source.launch)
+                record.handle().owns_work()
+                    && same_conversation(&record.session().launch, &source.launch)
             })
             || state.chat_spawning.iter().any(|(id, pending)| {
                 *id != source.id && same_conversation(&pending.launch, &source.launch)
@@ -375,7 +375,7 @@ fn restore_with_policy_for_start(
             state
                 .chats
                 .get(&source.id)
-                .map(|record| record.execution_instance),
+                .map(|record| record.execution_instance()),
         )
     };
     if let Some(instance) = predecessor {
@@ -423,8 +423,8 @@ fn restore_reserved(
     if Handle::is_remote_record(&record) {
         return super::retained_actor::restore_for_start(host, client, source, proof, record);
     }
-    if source.launch.provider == Provider::Claude {
-        return Err("The retained Claude owner uses an unsupported private protocol; its owner and evidence were preserved".into());
+    if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        return Err("The retained actor owner uses an unsupported private protocol; its owner and evidence were preserved".into());
     }
     let execution_registry = if workspace_defers_adoption(host, client) {
         None
@@ -602,7 +602,10 @@ fn restore_authenticated(
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if crate::daemon::termination_requested()
-                || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                || host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .shutting_down()
             {
                 return Err(SetupError::Unavailable(
                     "Daemon shutdown interrupted native adoption".into(),
@@ -650,7 +653,7 @@ fn restore_authenticated(
     }
     let paired = (|| {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(SetupError::Unavailable(
                 "Daemon shutdown interrupted native adoption".into(),
             ));
@@ -705,10 +708,14 @@ fn restore_authenticated(
             return Err(SetupError::Unavailable(error));
         }
     };
+    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+        session.launch.provider,
+        &session.launch.recipe,
+    );
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
-    if state.shutting_down
+    if state.shutting_down()
         || !pair_unchanged
         || require_unreserved_terminals(&state, &session).is_err()
     {
@@ -731,29 +738,34 @@ fn restore_authenticated(
         ..Observation::default()
     };
     let previous_sources = retained_upgrade_sources(sources, &session);
-    let record = Record {
+    let subscribers = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, false)])
+    };
+    let observations = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, observation)])
+    };
+    let stream = super::presentation::ChatStream::shared_with_sandbox(
+        handle.clone(),
         execution_instance,
+        &session,
+        launched_sandbox,
+        subscribers,
+        observations,
+    );
+    let record = Record {
         console_recipe: execution_console,
         paired_terminal: paired,
-        session,
-        handle,
         source_process: None,
-        subscribers: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, false)])
-        },
-        observations: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, observation)])
-        },
+        stream,
         completion_observed: false,
-        returning_terminal: false,
     };
     drop(state);
     let response =
-        session_snapshot(&record.session, &record.handle).map_err(SetupError::Unavailable)?;
+        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?;
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
@@ -763,19 +775,19 @@ fn restore_authenticated(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_current = pair_projection_is_current(
         &state,
-        record.session.terminal.as_deref(),
+        record.session().terminal.as_deref(),
         record.paired_terminal.as_ref(),
     );
     let current = state.chats.get(&id);
-    if state.shutting_down
-        || require_unreserved_terminals(&state, &record.session).is_err()
+    if state.shutting_down()
+        || require_unreserved_terminals(&state, &record.session()).is_err()
         || state.proof() != proof
-        || current.map(|current| current.execution_instance) != predecessor
-        || current.is_some_and(|current| current.handle.owns_work())
+        || current.map(|current| current.execution_instance()) != predecessor
+        || current.is_some_and(|current| current.handle().owns_work())
         || !pair_current
     {
         drop(state);
-        let _ = record.handle.close();
+        let _ = record.handle().close();
         return Err(if pair_current {
             SetupError::Unavailable("Native adoption changed before attachment publication".into())
         } else {
@@ -786,7 +798,7 @@ fn restore_authenticated(
     // flag, not a holder RPC. Keep it uncommitted through every refusal above
     // so dropping the failed attachment preserves the original provider.
     record
-        .handle
+        .handle()
         .commit_native_installation()
         .map_err(SetupError::Unavailable)?;
     let retired = state.chats.insert(id, record);
@@ -800,6 +812,7 @@ fn restore_authenticated(
         state
             .workspace_deferred_native
             .insert(id, execution_instance);
+        state.chat_presentation.set_has_deferred_native(true);
     }
     state.inventory_changed();
     drop(state);
@@ -870,16 +883,16 @@ pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result
         };
         let owner = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down {
+            if state.shutting_down() {
                 break;
             }
             state
                 .chats
                 .get(&id)
                 .filter(|record| {
-                    record.execution_instance == instance
-                        && record.handle.owns_work()
-                        && record.session.proof.as_ref() == Some(state.proof())
+                    record.execution_instance() == instance
+                        && record.handle().owns_work()
+                        && record.session().proof.as_ref() == Some(state.proof())
                 })
                 .map(|record| {
                     let retained = state
@@ -889,7 +902,7 @@ pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result
                         .flatten()
                         .map(|alias| HostedSession::Chat(alias.source.clone()))
                         .collect::<Vec<_>>();
-                    (record.session.clone(), record.handle.clone(), retained)
+                    (record.session(), record.handle(), retained)
                 })
         };
         if let Some((source, handle, retained)) = owner {
@@ -955,9 +968,9 @@ fn publish_reopened_owner(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let claims = state.workspace_deferred_interaction.get(&id) == Some(&instance)
         && state.chats.get(&id).is_some_and(|record| {
-            record.execution_instance == instance
-                && record.handle.same_attachment(handle)
-                && record.handle.owns_work()
+            record.execution_instance() == instance
+                && record.handle().same_attachment(handle)
+                && record.handle().owns_work()
         });
     if claims {
         drop(state);
@@ -996,6 +1009,9 @@ fn clear_deferred_owner(state: &mut HostState, id: TerminalId, instance: uuid::U
     if state.workspace_deferred_native.get(&id) == Some(&instance) {
         state.workspace_deferred_native.remove(&id);
         state.workspace_deferred_interaction.remove(&id);
+        state
+            .chat_presentation
+            .set_has_deferred_native(!state.workspace_deferred_native.is_empty());
     }
 }
 

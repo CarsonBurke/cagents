@@ -9,7 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 
 use crate::work::Column;
 
@@ -21,39 +23,6 @@ const FORGE_ACTIVITY_SCHEMA_VERSION: i32 = 2;
 /// Keep a warm snapshot for recently active checkouts that might reopen.
 pub(super) const INACTIVE_FORGE_SNAPSHOTS: i64 = 64;
 
-mod schema {
-    diesel::table! {
-        session_activity (worktree) {
-            worktree -> Binary,
-            at_unix_ms -> BigInt,
-        }
-    }
-    diesel::table! {
-        pins (repository, item) {
-            repository -> Binary,
-            item -> Text,
-            placement -> Text,
-        }
-    }
-    diesel::table! {
-        forge (repository) {
-            repository -> Binary,
-            synced_at_unix_ms -> BigInt,
-            snapshot -> Text,
-            last_used_at_unix_ms -> BigInt,
-        }
-    }
-    diesel::table! {
-        tickets (reference) {
-            reference -> Text,
-            identifier -> Text,
-            title -> Text,
-            url -> Text,
-        }
-    }
-}
-use schema::{forge, pins, session_activity, tickets};
-
 /// What a Linear reference, a linked issue's id or a branch name's
 /// identifier, resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,24 +32,26 @@ pub(super) struct Ticket {
     pub url: String,
 }
 
-#[derive(diesel::QueryableByName)]
-struct SchemaVersion {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    user_version: i32,
-}
-
-fn has_forge_column(connection: &mut SqliteConnection, name: &str) -> QueryResult<bool> {
-    use diesel::sql_types::{Bool, Text};
-
-    diesel::select(
-        diesel::dsl::sql::<Bool>("EXISTS (SELECT 1 FROM pragma_table_info('forge') WHERE name = ")
-            .bind::<Text, _>(name)
-            .sql(")"),
+fn has_forge_column(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('forge') WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
     )
-    .get_result(connection)
 }
 
-pub(super) struct Store(SqliteConnection);
+fn placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(2));
+    for index in 0..count {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+pub(super) struct Store(Connection);
 
 fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
@@ -109,13 +80,17 @@ impl Store {
         let absolute = std::path::absolute(path).map_err(failed)?;
         let uri = url::Url::from_file_path(absolute)
             .map_err(|()| failed("the path cannot be represented as a file URI"))?;
-        let mut connection = SqliteConnection::establish(uri.as_str()).map_err(failed)?;
-        let schema_version = |connection: &mut SqliteConnection| {
-            diesel::sql_query("PRAGMA user_version")
-                .get_result::<SchemaVersion>(connection)
-                .map(|version| version.user_version)
+        let mut connection = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(failed)?;
+        let schema_version = |connection: &Connection| -> rusqlite::Result<i32> {
+            connection.query_row("PRAGMA user_version", [], |row| row.get(0))
         };
-        let version = schema_version(&mut connection).map_err(failed)?;
+        let version = schema_version(&connection).map_err(failed)?;
         let newer = || failed("it was created by a newer cagents version");
         if version > FORGE_ACTIVITY_SCHEMA_VERSION {
             return Err(newer());
@@ -123,77 +98,87 @@ impl Store {
         // Losing the last write to a power cut costs at most one pin or one
         // activity stamp; every other fact is re-read from Git.
         connection
-            .batch_execute(
+            .execute_batch(
                 "PRAGMA busy_timeout=1000;
                  PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;",
             )
             .map_err(failed)?;
         if version != SCHEMA_VERSION
-            || !has_forge_column(&mut connection, "last_used_at_unix_ms").map_err(failed)?
+            || !has_forge_column(&connection, "last_used_at_unix_ms").map_err(failed)?
         {
-            let supported = connection
-            .immediate_transaction(|connection| {
-                let version = schema_version(connection)?;
-                if version > FORGE_ACTIVITY_SCHEMA_VERSION {
-                    return Ok::<_, diesel::result::Error>(false);
-                }
-                if version < SCHEMA_VERSION {
-                    connection.batch_execute(
-                        "CREATE TABLE IF NOT EXISTS session_activity (
-                             worktree BLOB PRIMARY KEY, at_unix_ms INTEGER NOT NULL);
-                         CREATE TABLE IF NOT EXISTS pins (
-                             repository BLOB NOT NULL, item TEXT NOT NULL, placement TEXT NOT NULL,
-                             PRIMARY KEY (repository, item));
-                         CREATE TABLE IF NOT EXISTS forge (
-                             repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
-                             snapshot TEXT NOT NULL);
-                         CREATE TABLE IF NOT EXISTS tickets (
-                             reference TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL,
-                             url TEXT NOT NULL);",
-                    )?;
-                }
-                let has_used = has_forge_column(connection, "last_used_at_unix_ms")?;
-                let has_legacy = has_forge_column(connection, "last_active_at_unix_ms")?;
-                // Leave the v2 column name free for the v2 daemon's migration.
-                // An intervening v2 run may have stamped its own column again.
-                match (has_used, has_legacy) {
-                    (false, false) => connection.batch_execute(
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed)?;
+            let version = schema_version(&tx).map_err(failed)?;
+            if version > FORGE_ACTIVITY_SCHEMA_VERSION {
+                return Err(newer());
+            }
+            if version < SCHEMA_VERSION {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS session_activity (
+                         worktree BLOB PRIMARY KEY, at_unix_ms INTEGER NOT NULL);
+                     CREATE TABLE IF NOT EXISTS pins (
+                         repository BLOB NOT NULL, item TEXT NOT NULL, placement TEXT NOT NULL,
+                         PRIMARY KEY (repository, item));
+                     CREATE TABLE IF NOT EXISTS forge (
+                         repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
+                         snapshot TEXT NOT NULL);
+                     CREATE TABLE IF NOT EXISTS tickets (
+                         reference TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL,
+                         url TEXT NOT NULL);",
+                )
+                .map_err(failed)?;
+            }
+            let has_used = has_forge_column(&tx, "last_used_at_unix_ms").map_err(failed)?;
+            let has_legacy = has_forge_column(&tx, "last_active_at_unix_ms").map_err(failed)?;
+            // Leave the v2 column name free for the v2 daemon's migration.
+            // An intervening v2 run may have stamped its own column again.
+            match (has_used, has_legacy) {
+                (false, false) => tx
+                    .execute_batch(
                         "ALTER TABLE forge ADD COLUMN last_used_at_unix_ms INTEGER NOT NULL DEFAULT 0;
                          UPDATE forge SET last_used_at_unix_ms = synced_at_unix_ms;",
-                    )?,
-                    (false, true) => connection.batch_execute(
+                    )
+                    .map_err(failed)?,
+                (false, true) => tx
+                    .execute_batch(
                         "ALTER TABLE forge RENAME COLUMN last_active_at_unix_ms TO last_used_at_unix_ms;",
-                    )?,
-                    (true, true) => connection.batch_execute(
+                    )
+                    .map_err(failed)?,
+                (true, true) => tx
+                    .execute_batch(
                         "UPDATE forge SET last_used_at_unix_ms = last_active_at_unix_ms
                          WHERE last_active_at_unix_ms > last_used_at_unix_ms;
                          ALTER TABLE forge DROP COLUMN last_active_at_unix_ms;",
-                    )?,
-                    (true, false) => {}
-                }
-                if version != SCHEMA_VERSION {
-                    connection.batch_execute(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
-                }
-                Ok(true)
-            })
-            .map_err(failed)?;
-            if !supported {
-                return Err(newer());
+                    )
+                    .map_err(failed)?,
+                (true, false) => {}
             }
+            if version != SCHEMA_VERSION {
+                tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
+                    .map_err(failed)?;
+            }
+            tx.commit().map_err(failed)?;
         }
         Ok(Self(connection))
     }
 
     /// When an agent last worked in each worktree.
     pub(super) fn session_activity(&mut self) -> Result<HashMap<PathBuf, u64>, String> {
-        Ok(session_activity::table
-            .select((session_activity::worktree, session_activity::at_unix_ms))
-            .load::<(Vec<u8>, i64)>(&mut self.0)
-            .map_err(failed)?
-            .into_iter()
-            .map(|(worktree, at)| (path(worktree), millis(at)))
-            .collect())
+        let mut statement = self
+            .0
+            .prepare("SELECT worktree, at_unix_ms FROM session_activity")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                let worktree: Vec<u8> = row.get(0)?;
+                let at: i64 = row.get(1)?;
+                Ok((path(worktree), millis(at)))
+            })
+            .map_err(failed)?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(failed)
     }
 
     /// Records activity stamps, never moving one backwards, and forgets those
@@ -204,42 +189,54 @@ impl Store {
         stamps: &[(PathBuf, u64)],
         forget_before_unix_ms: u64,
     ) -> Result<(), String> {
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                for (worktree, at) in stamps {
-                    diesel::sql_query(
-                        "INSERT INTO session_activity (worktree, at_unix_ms) VALUES (?, ?)
-                         ON CONFLICT (worktree) DO UPDATE
-                         SET at_unix_ms = max(at_unix_ms, excluded.at_unix_ms)",
-                    )
-                    .bind::<diesel::sql_types::Binary, _>(bytes(worktree))
-                    .bind::<diesel::sql_types::BigInt, _>(stored(*at))
-                    .execute(connection)?;
-                }
-                diesel::delete(
-                    session_activity::table
-                        .filter(session_activity::at_unix_ms.lt(stored(forget_before_unix_ms))),
+        let tx = self.0.transaction().map_err(failed)?;
+        {
+            let mut upsert = tx
+                .prepare(
+                    "INSERT INTO session_activity (worktree, at_unix_ms) VALUES (?1, ?2)
+                     ON CONFLICT (worktree) DO UPDATE
+                     SET at_unix_ms = max(at_unix_ms, excluded.at_unix_ms)",
                 )
-                .execute(connection)?;
-                Ok(())
-            })
-            .map_err(failed)
+                .map_err(failed)?;
+            for (worktree, at) in stamps {
+                upsert
+                    .execute(params![bytes(worktree), stored(*at)])
+                    .map_err(failed)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM session_activity WHERE at_unix_ms < ?1",
+            params![stored(forget_before_unix_ms)],
+        )
+        .map_err(failed)?;
+        tx.commit().map_err(failed)
     }
 
     /// Every pin, by repository and item storage key.
     pub(super) fn pins(&mut self) -> Result<BTreeMap<(PathBuf, String), Column>, String> {
-        let rows = pins::table
-            .select((pins::repository, pins::item, pins::placement))
-            .load::<(Vec<u8>, String, String)>(&mut self.0)
+        let mut statement = self
+            .0
+            .prepare("SELECT repository, item, placement FROM pins")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(failed)?;
         // A column a newer version added is ignored rather than failing the
         // whole board; the pin stays stored for that version.
-        Ok(rows
-            .into_iter()
-            .filter_map(|(repository, item, placement)| {
-                Some(((path(repository), item), placement.parse().ok()?))
-            })
-            .collect())
+        let mut pins = BTreeMap::new();
+        for row in rows {
+            let (repository, item, placement) = row.map_err(failed)?;
+            if let Ok(column) = placement.parse() {
+                pins.insert((path(repository), item), column);
+            }
+        }
+        Ok(pins)
     }
 
     pub(super) fn set_pin(
@@ -248,15 +245,16 @@ impl Store {
         item: &str,
         column: Option<Column>,
     ) -> Result<(), String> {
-        let key = (pins::repository.eq(bytes(repository)), pins::item.eq(item));
         match column {
-            Some(column) => diesel::insert_into(pins::table)
-                .values((key.0, key.1, pins::placement.eq(column.as_str())))
-                .on_conflict((pins::repository, pins::item))
-                .do_update()
-                .set(pins::placement.eq(column.as_str()))
-                .execute(&mut self.0),
-            None => diesel::delete(pins::table.filter(key.0).filter(key.1)).execute(&mut self.0),
+            Some(column) => self.0.execute(
+                "INSERT INTO pins (repository, item, placement) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (repository, item) DO UPDATE SET placement = excluded.placement",
+                params![bytes(repository), item, column.as_str()],
+            ),
+            None => self.0.execute(
+                "DELETE FROM pins WHERE repository = ?1 AND item = ?2",
+                params![bytes(repository), item],
+            ),
         }
         .map(drop)
         .map_err(failed)
@@ -269,23 +267,33 @@ impl Store {
         repository: &Path,
         keep: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>, String> {
-        let items = pins::table
-            .filter(pins::repository.eq(bytes(repository)))
-            .select(pins::item)
-            .load::<String>(&mut self.0)
-            .map_err(failed)?;
+        let items = {
+            let mut statement = self
+                .0
+                .prepare("SELECT item FROM pins WHERE repository = ?1")
+                .map_err(failed)?;
+            let rows = statement
+                .query_map([bytes(repository)], |row| row.get::<_, String>(0))
+                .map_err(failed)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?
+        };
         let gone = items
             .into_iter()
             .filter(|item| !keep(item))
             .collect::<Vec<_>>();
         if !gone.is_empty() {
-            diesel::delete(
-                pins::table
-                    .filter(pins::repository.eq(bytes(repository)))
-                    .filter(pins::item.eq_any(&gone)),
-            )
-            .execute(&mut self.0)
-            .map_err(failed)?;
+            let tx = self.0.transaction().map_err(failed)?;
+            {
+                let mut delete = tx
+                    .prepare("DELETE FROM pins WHERE repository = ?1 AND item = ?2")
+                    .map_err(failed)?;
+                for item in &gone {
+                    delete
+                        .execute(params![bytes(repository), item])
+                        .map_err(failed)?;
+                }
+            }
+            tx.commit().map_err(failed)?;
         }
         Ok(gone)
     }
@@ -295,12 +303,13 @@ impl Store {
         &mut self,
         repository: &Path,
     ) -> Result<Option<(u64, String)>, String> {
-        forge::table
-            .find(bytes(repository))
-            .select((forge::synced_at_unix_ms, forge::snapshot))
-            .first::<(i64, String)>(&mut self.0)
+        self.0
+            .query_row(
+                "SELECT synced_at_unix_ms, snapshot FROM forge WHERE repository = ?1",
+                [bytes(repository)],
+                |row| Ok((millis(row.get::<_, i64>(0)?), row.get::<_, String>(1)?)),
+            )
             .optional()
-            .map(|row| row.map(|(at, snapshot)| (millis(at), snapshot)))
             .map_err(failed)
     }
 
@@ -308,26 +317,41 @@ impl Store {
         &mut self,
         active: impl Iterator<Item = &'a Path>,
     ) -> Result<(), String> {
-        let inactive = diesel::alias!(forge as inactive_forge);
-        let repository = inactive.field(forge::repository);
-        let overflow = inactive
-            .filter(repository.ne_all(active.map(bytes)))
-            .select(repository)
-            .order((
-                // A downgraded daemon can write a listing without stamping
-                // activity. Its listing timestamp still counts as activity.
-                diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "max(inactive_forge.last_used_at_unix_ms, inactive_forge.synced_at_unix_ms)",
+        let active: Vec<&[u8]> = active.map(bytes).collect();
+        // A downgraded daemon can write a listing without stamping activity.
+        // Its listing timestamp still counts as activity.
+        if active.is_empty() {
+            self.0
+                .execute(
+                    "DELETE FROM forge WHERE repository IN (
+                         SELECT repository FROM forge
+                         ORDER BY max(last_used_at_unix_ms, synced_at_unix_ms) DESC, repository ASC
+                         LIMIT -1 OFFSET ?1
+                     )",
+                    params![INACTIVE_FORGE_SNAPSHOTS],
                 )
-                .desc(),
-                repository.asc(),
-            ))
-            .limit(i64::MAX)
-            .offset(INACTIVE_FORGE_SNAPSHOTS);
-        diesel::delete(forge::table.filter(forge::repository.eq_any(overflow)))
-            .execute(&mut self.0)
-            .map(drop)
-            .map_err(failed)
+                .map(drop)
+                .map_err(failed)
+        } else {
+            let sql = format!(
+                "DELETE FROM forge WHERE repository IN (
+                     SELECT repository FROM forge
+                     WHERE repository NOT IN ({})
+                     ORDER BY max(last_used_at_unix_ms, synced_at_unix_ms) DESC, repository ASC
+                     LIMIT -1 OFFSET ?
+                 )",
+                placeholders(active.len()),
+            );
+            let mut bound: Vec<rusqlite::types::Value> = active
+                .into_iter()
+                .map(|repo| rusqlite::types::Value::Blob(repo.to_vec()))
+                .collect();
+            bound.push(rusqlite::types::Value::Integer(INACTIVE_FORGE_SNAPSHOTS));
+            self.0
+                .execute(&sql, params_from_iter(bound))
+                .map(drop)
+                .map_err(failed)
+        }
     }
 
     pub(super) fn mark_forge_snapshots_active<'a>(
@@ -335,12 +359,24 @@ impl Store {
         repositories: impl Iterator<Item = &'a Path>,
         at_unix_ms: u64,
     ) -> Result<(), String> {
-        diesel::update(forge::table.filter(forge::repository.eq_any(repositories.map(bytes))))
-            .filter(forge::last_used_at_unix_ms.lt(stored(at_unix_ms)))
-            .set(forge::last_used_at_unix_ms.eq(stored(at_unix_ms)))
-            .execute(&mut self.0)
-            .map(drop)
-            .map_err(failed)
+        let repositories: Vec<&[u8]> = repositories.map(bytes).collect();
+        if repositories.is_empty() {
+            return Ok(());
+        }
+        let at = stored(at_unix_ms);
+        let tx = self.0.transaction().map_err(failed)?;
+        {
+            let mut update = tx
+                .prepare(
+                    "UPDATE forge SET last_used_at_unix_ms = ?1
+                     WHERE repository = ?2 AND last_used_at_unix_ms < ?1",
+                )
+                .map_err(failed)?;
+            for repository in repositories {
+                update.execute(params![at, repository]).map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)
     }
 
     pub(super) fn save_forge_snapshot(
@@ -349,23 +385,17 @@ impl Store {
         synced_at_unix_ms: u64,
         snapshot: &str,
     ) -> Result<(), String> {
-        diesel::insert_into(forge::table)
-            .values((
-                forge::repository.eq(bytes(repository)),
-                forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
-                forge::snapshot.eq(snapshot),
-                forge::last_used_at_unix_ms.eq(stored(synced_at_unix_ms)),
-            ))
-            .on_conflict(forge::repository)
-            .do_update()
-            .set((
-                forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
-                forge::snapshot.eq(snapshot),
-                forge::last_used_at_unix_ms.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "max(forge.last_used_at_unix_ms, excluded.last_used_at_unix_ms)",
-                )),
-            ))
-            .execute(&mut self.0)
+        let synced = stored(synced_at_unix_ms);
+        self.0
+            .execute(
+                "INSERT INTO forge (repository, synced_at_unix_ms, snapshot, last_used_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?2)
+                 ON CONFLICT (repository) DO UPDATE SET
+                     synced_at_unix_ms = excluded.synced_at_unix_ms,
+                     snapshot = excluded.snapshot,
+                     last_used_at_unix_ms = max(forge.last_used_at_unix_ms, excluded.last_used_at_unix_ms)",
+                params![bytes(repository), synced, snapshot],
+            )
             .map(drop)
             .map_err(failed)
     }
@@ -373,49 +403,44 @@ impl Store {
 
 impl Store {
     pub(super) fn tickets(&mut self) -> Result<BTreeMap<String, Ticket>, String> {
-        Ok(tickets::table
-            .select((
-                tickets::reference,
-                tickets::identifier,
-                tickets::title,
-                tickets::url,
-            ))
-            .load::<(String, String, String, String)>(&mut self.0)
-            .map_err(failed)?
-            .into_iter()
-            .map(|(reference, identifier, title, url)| {
-                (
-                    reference,
+        let mut statement = self
+            .0
+            .prepare("SELECT reference, identifier, title, url FROM tickets")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
                     Ticket {
-                        identifier,
-                        title,
-                        url,
+                        identifier: row.get(1)?,
+                        title: row.get(2)?,
+                        url: row.get(3)?,
                     },
-                )
+                ))
             })
-            .collect())
+            .map_err(failed)?;
+        rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            .map_err(failed)
     }
 
     pub(super) fn save_ticket(&mut self, reference: &str, ticket: &Ticket) -> Result<(), String> {
-        let values = (
-            tickets::identifier.eq(&ticket.identifier),
-            tickets::title.eq(&ticket.title),
-            tickets::url.eq(&ticket.url),
-        );
-        diesel::insert_into(tickets::table)
-            .values((tickets::reference.eq(reference), values))
-            .on_conflict(tickets::reference)
-            .do_update()
-            .set(values)
-            .execute(&mut self.0)
+        self.0
+            .execute(
+                "INSERT INTO tickets (reference, identifier, title, url) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (reference) DO UPDATE SET
+                     identifier = excluded.identifier,
+                     title = excluded.title,
+                     url = excluded.url",
+                params![reference, &ticket.identifier, &ticket.title, &ticket.url],
+            )
             .map(drop)
             .map_err(failed)
     }
 
     /// Forgets a reference Linear no longer answers with an issue.
     pub(super) fn forget_ticket(&mut self, reference: &str) -> Result<(), String> {
-        diesel::delete(tickets::table.filter(tickets::reference.eq(reference)))
-            .execute(&mut self.0)
+        self.0
+            .execute("DELETE FROM tickets WHERE reference = ?1", [reference])
             .map(drop)
             .map_err(failed)
     }
@@ -559,9 +584,9 @@ mod tests {
     fn migrating_v1_uses_the_listing_timestamp_as_initial_activity() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("work.sqlite3");
-        let mut connection = SqliteConnection::establish(file.to_str().unwrap()).unwrap();
+        let connection = Connection::open(&file).unwrap();
         connection
-            .batch_execute(
+            .execute_batch(
                 "CREATE TABLE forge (repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
                     snapshot TEXT NOT NULL);
                  INSERT INTO forge VALUES (CAST('/legacy' AS BLOB), 7, '{}');
@@ -576,16 +601,20 @@ mod tests {
             store.forge_snapshot(repository).unwrap(),
             Some((7, "{}".into()))
         );
-        let activity = forge::table
-            .find(bytes(repository))
-            .select(forge::last_used_at_unix_ms)
-            .first::<i64>(&mut store.0)
+        let activity: i64 = store
+            .0
+            .query_row(
+                "SELECT last_used_at_unix_ms FROM forge WHERE repository = ?1",
+                [bytes(repository)],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(activity, 7);
-        let version = diesel::sql_query("PRAGMA user_version")
-            .get_result::<SchemaVersion>(&mut store.0)
+        let version: i32 = store
+            .0
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version.user_version, 1);
+        assert_eq!(version, 1);
         drop(store);
         assert!(Store::open(&file).is_ok());
     }
@@ -602,7 +631,7 @@ mod tests {
             .unwrap();
         store
             .0
-            .batch_execute(
+            .execute_batch(
                 "ALTER TABLE forge RENAME COLUMN last_used_at_unix_ms TO last_active_at_unix_ms;
                  PRAGMA user_version=2;",
             )
@@ -610,7 +639,7 @@ mod tests {
         drop(store);
 
         drop(Store::open(&file).unwrap());
-        let legacy = rusqlite::Connection::open(&file).unwrap();
+        let legacy = Connection::open(&file).unwrap();
         let version: i32 = legacy
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
@@ -639,16 +668,19 @@ mod tests {
         drop(legacy);
 
         let mut store = Store::open(&file).unwrap();
-        let activity = |store: &mut Store, repository| {
-            forge::table
-                .find(bytes(repository))
-                .select(forge::last_used_at_unix_ms)
-                .first::<i64>(&mut store.0)
+        let activity = |store: &Store, repository| -> i64 {
+            store
+                .0
+                .query_row(
+                    "SELECT last_used_at_unix_ms FROM forge WHERE repository = ?1",
+                    [bytes(repository)],
+                    |row| row.get(0),
+                )
                 .unwrap()
         };
-        assert_eq!(activity(&mut store, v2), 30);
-        assert_eq!(activity(&mut store, Path::new("/downgraded")), 40);
-        assert!(!has_forge_column(&mut store.0, "last_active_at_unix_ms").unwrap());
+        assert_eq!(activity(&store, v2), 30);
+        assert_eq!(activity(&store, Path::new("/downgraded")), 40);
+        assert!(!has_forge_column(&store.0, "last_active_at_unix_ms").unwrap());
         for ordinal in 0..INACTIVE_FORGE_SNAPSHOTS {
             let older = PathBuf::from(format!("/older/{ordinal:02}"));
             store.save_forge_snapshot(&older, 10, "{}").unwrap();
@@ -670,8 +702,8 @@ mod tests {
     fn a_newer_schema_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("work.sqlite3");
-        let mut connection = SqliteConnection::establish(file.to_str().unwrap()).unwrap();
-        connection.batch_execute("PRAGMA user_version=3;").unwrap();
+        let connection = Connection::open(&file).unwrap();
+        connection.execute_batch("PRAGMA user_version=3;").unwrap();
         drop(connection);
         assert!(
             Store::open(&file)

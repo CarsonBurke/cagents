@@ -622,10 +622,7 @@ impl Client {
             return Ok(None);
         }
         let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
-            && matches!(
-                session.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            );
+            && session.native_continuity.is_supported_retained_actor();
         // The update saves only bounded plain text. Avoid fetching the
         // rest of a large receipt with long messages or attachments.
         let consumable = self
@@ -934,6 +931,18 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
     ReleasedSource {
         protocol: 273,
         release: "0.2.8",
+    },
+    ReleasedSource {
+        protocol: 283,
+        release: "0.2.9",
+    },
+    ReleasedSource {
+        protocol: 304,
+        release: "0.2.12",
+    },
+    ReleasedSource {
+        protocol: 305,
+        release: "0.2.15–0.2.18",
     },
 ];
 
@@ -1252,10 +1261,6 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         "the intermediate protocol from #6844 has no release qualified for live update",
     ),
     (
-        283,
-        "the intermediate protocol from #6877 has no release qualified for live update",
-    ),
-    (
         284,
         "the intermediate protocol from #6814 has no release qualified for live update",
     ),
@@ -1330,6 +1335,30 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         302,
         "the intermediate protocol from #7730 has no release qualified for live update",
+    ),
+    (
+        303,
+        "the intermediate protocol from #7744 has no release qualified for live update",
+    ),
+    (
+        306,
+        "the intermediate protocol from #8256 has no release qualified for live update",
+    ),
+    (
+        307,
+        "the intermediate protocol from #8381 has no release qualified for live update",
+    ),
+    (
+        308,
+        "the intermediate protocol from #8516 has no release qualified for live update",
+    ),
+    (
+        309,
+        "the intermediate protocol from #8611 has no release qualified for live update",
+    ),
+    (
+        310,
+        "the intermediate protocol from #8613 has no release qualified for live update",
     ),
 ];
 
@@ -2240,6 +2269,9 @@ mod admission_message_tests {
                 253,
                 272,
                 273,
+                283,
+                304,
+                305,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
@@ -2262,7 +2294,8 @@ mod admission_message_tests {
                  protocol 191 (0.1.3+local.e8bbb84f2), protocol 198 (0.2.0–0.2.3), \
                  protocol 203 (0.2.4+local.cf5aa63a2), protocol 208 (0.2.4 local builds), \
                  protocol 209 (0.2.4 local builds), protocol 218 (0.2.4), protocol 253 (0.2.6), \
-                 protocol 272 (0.2.7), protocol 273 (0.2.8) and protocol {}.",
+                 protocol 272 (0.2.7), protocol 273 (0.2.8), protocol 283 (0.2.9), \
+                 protocol 304 (0.2.12), protocol 305 (0.2.15–0.2.18) and protocol {}.",
                 crate::terminal_ipc::PROTOCOL_VERSION
             )));
             assert!(message.contains("did not request preparation or shutdown"));

@@ -134,13 +134,13 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ApplyWorkspaceEdit { edit } | R::EditWorkspaceModel { edit } => model_access(edit),
         // A channel creation and a view change, both open as edits; when the
         // move fails it retires its own channel as `RetireEmptyChannel` does.
-        R::MovePane { .. } => Access::Open,
+        // A rename is a view change or a channel's name.
+        R::MovePane { .. } | R::Rename { .. } => Access::Open,
         // A browser pane names no hosted process; opening and closing one are
         // view changes, open as edits.
         R::Browser(_) => Access::Open,
-        // The reviewer keeps its own store and answers nothing during the
-        // hold, when it is not running.
-        R::PermissionReviewer { .. } => Access::Open,
+        // Retired: refused whatever the hold.
+        R::RetiredPermissionReviewer => Access::Open,
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),
@@ -240,6 +240,7 @@ fn model_access(edit: &ModelEdit) -> Access<'static> {
         | ModelEdit::ReorderProjects { .. }
         | ModelEdit::SeedProjectOrder { .. }
         | ModelEdit::RetitleChannel { .. }
+        | ModelEdit::AgentRetitleChannel { .. }
         | ModelEdit::SuggestChannelTitle { .. }
         | ModelEdit::SeedView { .. }
         | ModelEdit::ChangeView { .. }
@@ -313,8 +314,12 @@ fn automation_access(request: &crate::automations::Request) -> Access<'static> {
         | R::Proposal { .. }
         | R::PendingProposals { .. }
         | R::ResolveProposal { .. }
-        | R::Audit { .. } => Access::Open,
-        R::RunNow { .. } | R::Cancel { .. } => Access::Held,
+        | R::Audit { .. }
+        | R::PromptAnswering
+        | R::PromptDecisions { .. } => Access::Open,
+        // Turning answering back on for a session lets an automation answer
+        // its prompts, which gives it work.
+        R::RunNow { .. } | R::Cancel { .. } | R::SetSessionPrompts { .. } => Access::Held,
     }
 }
 
@@ -421,6 +426,20 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
     admit_access(host, access(request), parked_exempt)
 }
 
+/// [`admit`] for a linked computer's relay: a reply it carries is a message
+/// sent here, as `Send` is, while taking mail only reads it, as an inbox does.
+pub(super) fn admit_relay(
+    host: &SharedHost,
+    request: &crate::device_trust::Relay,
+) -> Result<(), ProtocolError> {
+    use crate::device_trust::Relay as R;
+    let access = match request {
+        R::Authenticate { .. } | R::Watch { .. } | R::Acknowledge { .. } => Access::Open,
+        R::Reply { .. } => Access::Held,
+    };
+    admit_access(host, access, false)
+}
+
 /// [`admit`] for a named operation that acts on the conversation or terminal
 /// `id`, as a baseline request classified [`Access::Target`] does.
 pub(super) fn admit_target(host: &SharedHost, id: TerminalId) -> Result<(), ProtocolError> {
@@ -433,6 +452,9 @@ fn admit_access(
     access: Access<'_>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] parked_exempt: bool,
 ) -> Result<(), ProtocolError> {
+    if host.startup_state() == crate::terminal_ipc::StartupState::Ready {
+        return Ok(());
+    }
     let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
     let mut state: &mut HostState = &mut guard;
     #[cfg(target_os = "macos")]
@@ -440,7 +462,7 @@ fn admit_access(
         return Err(restoring_terminals());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if state.publishing_startup && !matches!(access, Access::Open | Access::Close(_)) {
+    if state.publishing_startup() && !matches!(access, Access::Open | Access::Close(_)) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             "The application update is still finishing",
@@ -610,9 +632,9 @@ fn conversation_held_by_recovery(state: &HostState, provider: Provider, id: &str
     };
     state.chats.iter().any(|(chat, record)| {
         !state.recovery_independence.contains(*chat)
-            && record.session.launch.provider == provider
-            && (record.handle.session_id().as_deref() == Some(id)
-                || record.session.launch.session_id.as_deref() == Some(id))
+            && record.session().launch.provider == provider
+            && (record.handle().session_id().as_deref() == Some(id)
+                || record.session().launch.session_id.as_deref() == Some(id))
     }) || state
         .retained_startup_checkpoint()
         .is_some_and(|checkpoint| {
@@ -802,10 +824,10 @@ impl Independence {
             return;
         }
         if let Some(record) = chats.get(&id)
-            && let Some(conversation) = record.handle.session_id()
+            && let Some(conversation) = record.handle().session_id()
         {
             self.conversations
-                .insert((record.session.launch.provider, conversation));
+                .insert((record.session().launch.provider, conversation));
         }
     }
 

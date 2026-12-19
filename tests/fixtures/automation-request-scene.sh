@@ -35,7 +35,7 @@ require_fixture_home CLAUDE_CONFIG_DIR "$config"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-run-once"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-reply.md"
 require_fixture_home HOME "$definition"
-[ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'automation-request-scene: start native-evidence first' >&2
     exit 2
 }
@@ -73,7 +73,7 @@ await() {
 }
 
 channel() {
-    evidence cli --json channel spawn --repository "$fixture/project" --title "$1" |
+    evidence cli --json channel spawn --repository "$fixture/home/project" --title "$1" |
         jq -er '.data.channel.id'
 }
 
@@ -110,10 +110,10 @@ show() {
     sleep 2
 }
 
-evidence cli project open "$fixture/project" >/dev/null
+evidence cli project open "$fixture/home/project" >/dev/null
 trap 'rm -f "$config/fixture-run-once" "$config/fixture-reply.md"' EXIT
 
-jq -n --arg project "$fixture/project" '{
+jq -n --arg project "$fixture/home/project" '{
     name: "Daily risk review",
     prompt: "Review the day'"'"'s changes and summarize risks.",
     agent: {
@@ -137,7 +137,7 @@ printf '%q automation propose --request-id %q --definition %q\n' \
 channel 'Notes' >/dev/null
 id=$(channel 'Release lead')
 evidence cli --json agent spawn --provider claude --surface chat --name release-lead \
-    --repository "$fixture/project" --channel "$id" \
+    --repository "$fixture/home/project" --channel "$id" \
     --prompt 'Schedule a daily risk review of this project.' >/dev/null
 show 'Release lead'
 await 'approve a daily|daily risk review\.' 90

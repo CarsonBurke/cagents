@@ -22,10 +22,19 @@ data class Welcome(
     val features: Set<String> = emptySet(),
     /** How the computer signs its push wakes, when it serves [Feature.PushWake]. */
     val push: PushOffer? = null,
+    /**
+     * The capabilities the computer serves but this phone's pairing doesn't
+     * allow, such as [Feature.StartWork] for a phone paired before the person
+     * was asked about it; pairing the phone again allows them.
+     */
+    val withheld: Set<String> = emptySet(),
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
         feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
+
+    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    fun withholds(feature: Feature): Boolean = feature.wire in withheld && !supports(feature)
 }
 
 /**
@@ -59,6 +68,15 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Waking the phone through a push service when an agent needs the person; see [PushOffer]. */
     PushWake("push_wake"),
+
+    /** Starting work: a new channel in an open project, and a new agent in a channel; see [WorkOptions]. */
+    StartWork("start_work"),
+
+    /** Sending up to [MAX_UPLOAD_IMAGES] photos with one message, where [ConversationDetails] sends one. */
+    MultipleImages("multiple_images"),
+
+    /** [Item.step], [FileChange.preview] and [ConversationState.finished]: steps named as the desktop names them. */
+    StepTitles("step_titles"),
 }
 
 /**
@@ -87,6 +105,9 @@ enum class ErrorCode(override val wire: String) : WireEnum {
     NotAllowed("not_allowed"),
     Unavailable("unavailable"),
     Internal("internal"),
+
+    /** The computer may or may not have done it; a change made with the same IDs can be asked for again. */
+    OutcomeUnknown("outcome_unknown"),
     Unknown("");
 
     object Serializer : WireEnumSerializer<ErrorCode>("ErrorCode", entries, Unknown)
@@ -254,6 +275,41 @@ enum class RunState(override val wire: String) : WireEnum {
 }
 
 // ---------------------------------------------------------------------------
+// Starting work
+// ---------------------------------------------------------------------------
+
+/** What a project offers a new agent, as `work.options` answers in its `start`. */
+@Serializable
+data class WorkOptions(
+    /** In the desktop's order; empty when no provider can start. */
+    val providers: List<StartProvider> = emptyList(),
+    /** The provider the desktop would start on. */
+    @SerialName("default_provider") val defaultProvider: String? = null,
+    /** Whether `worktree.create` can make the project a worktree. */
+    @SerialName("can_create_worktrees") val canCreateWorktrees: Boolean = false,
+    /** The project's worktrees, by the names `channel.create` takes. */
+    val worktrees: List<String> = emptyList(),
+)
+
+/** A provider a new agent can start on. */
+@Serializable
+data class StartProvider(
+    /** As a session's [Session.provider] names it. */
+    val id: String,
+    val label: String = id,
+    /** What it starts as; a surface this app doesn't know is [Surface.Unknown]. */
+    val surfaces: List<Surface> = emptyList(),
+    /** In its picker's order; empty when it takes none. */
+    @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
+    /** The mode the desktop would start in, when there is one. */
+    @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /** The model the desktop would start a new conversation on, by its ID; absent leaves it to the provider. */
+    val model: String? = null,
+    /** The reasoning effort the desktop would start [model] at, such as `high`; absent leaves it to the provider. */
+    val reasoning: String? = null,
+)
+
+// ---------------------------------------------------------------------------
 // Conversations
 // ---------------------------------------------------------------------------
 
@@ -325,7 +381,30 @@ data class ConversationState(
     val reasoning: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     @SerialName("fast_mode") val fastMode: FastMode? = null,
+    /** How a settled conversation's last turn ended; absent while it works. Sent under [Feature.StepTitles]. */
+    val finished: TurnEnd? = null,
 )
+
+/** What closes a settled transcript, as the desktop's "Finished 5 min ago": [at] is Unix milliseconds. */
+@Serializable
+data class TurnEnd(val outcome: TurnOutcome = TurnOutcome.Unknown, val at: Long? = null)
+
+@Serializable(with = TurnOutcome.Serializer::class)
+enum class TurnOutcome(override val wire: String) : WireEnum {
+    Finished("finished"),
+
+    /** An ordinary finish beside an error that still stands. */
+    FinishedWithError("finished_with_error"),
+
+    /** The person stopped it. */
+    Stopped("stopped"),
+    Failed("failed"),
+
+    /** Ended without its provider saying how; also what a value from a newer server reads as. */
+    Unknown("unknown");
+
+    object Serializer : WireEnumSerializer<TurnOutcome>("TurnOutcome", entries, Unknown)
+}
 
 /** What the provider does with what the person writes while a turn runs. */
 @Serializable
@@ -446,7 +525,23 @@ data class Choice(
     val note: Boolean = false,
 )
 
+/**
+ * The longest line the app may send a computer serving [Feature.MultipleImages],
+ * newline excluded; one from before it takes 1 MiB, enough for one photo.
+ */
+const val MAX_CLIENT_LINE_BYTES = 4 * 1024 * 1024
+
+/** The largest PNG the app may send. */
 const val MAX_UPLOAD_IMAGE_BYTES = 512 * 1024
+
+/** The most photos one message may carry, under [Feature.MultipleImages]; one without it. */
+const val MAX_UPLOAD_IMAGES = 5
+
+/** The longest text a message with photos may carry, in UTF-8 bytes. */
+const val MAX_IMAGE_TEXT_BYTES = 64 * 1024
+
+/** The longest photo name the app may send, in UTF-8 bytes. */
+const val MAX_IMAGE_NAME_BYTES = 256
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024
 
 @Serializable(with = DetailKind.Serializer::class)
@@ -485,7 +580,54 @@ data class Item(
     val body: ItemBody,
     val startedAt: Long? = null,
     val at: Long? = null,
+    /** What the desktop's row for this step says; absent for text and deliveries. Sent under [Feature.StepTitles]. */
+    val step: StepTitle? = null,
 )
+
+/**
+ * A step as the desktop's row names it, "[verb] [label]" ("Read src/report.rs"),
+ * and what it counts as in its group's summary: [count] of [tally].
+ * [path] says the label is the path of the one file it acted on.
+ */
+@Serializable
+data class StepTitle(
+    val verb: String = "",
+    val label: String = "",
+    val path: Boolean = false,
+    val tally: StepTally = StepTally.Unknown,
+    val count: Int = 1,
+)
+
+@Serializable(with = StepTally.Serializer::class)
+enum class StepTally(override val wire: String) : WireEnum {
+    /** Changed files, counted by path. */
+    Edit("edit"),
+
+    /** An edit still describing itself. */
+    Preparing("preparing"),
+    Run("run"),
+
+    /** Files read. */
+    Read("read"),
+    Search("search"),
+    List("list"),
+
+    /** A web search. */
+    Web("web"),
+    Tool("tool"),
+    Skill("skill"),
+
+    /** Context added to the conversation. */
+    Context("context"),
+
+    /** An image viewed. */
+    Image("image"),
+
+    /** A kind from a newer server; count it as a tool. */
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<StepTally>("StepTally", entries, Unknown)
+}
 
 @Serializable(with = Role.Serializer::class)
 enum class Role(override val wire: String) : WireEnum {
@@ -625,6 +767,11 @@ data class FileChange(
     val from: String? = null,
     @SerialName("added_lines") val addedLines: Long = 0,
     @SerialName("removed_lines") val removedLines: Long = 0,
+    /**
+     * The first changed lines, as the desktop's edit card shows them: each led by `+` or `-`,
+     * dedented, with an empty string between hunks. Sent under [Feature.StepTitles].
+     */
+    val preview: List<String> = emptyList(),
 )
 
 @Serializable(with = ChangeKind.Serializer::class)

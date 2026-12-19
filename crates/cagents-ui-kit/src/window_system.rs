@@ -1,6 +1,70 @@
-//! Explains how the window system ended a window that was already running.
+//! How cagents' windows meet the window system: how their surfaces are
+//! cleared, and how the window system ended a window that was already
+//! running.
 
+use cosmic::app::cosmic::Cosmic;
 use cosmic::iced;
+
+/// Whether the active windowing backend is X11.
+pub fn is_x11() -> bool {
+    iced_winit::platform_specific::is_x11()
+}
+
+/// Whether the main application window should ask the window system for a
+/// transparent surface.
+///
+/// - macOS uses an opaque window (`NSWindow` rounds and shadows it).
+/// - Wayland keeps a transparent surface so client-side rounded corners and
+///   frosted themes composite cleanly over what lies beneath.
+/// - X11 uses an opaque (depth-24) visual unless the active theme itself
+///   requires transparency: a 32-bit ARGB visual makes the X server redirect
+///   the window offscreen and withhold `VisibilityNotify`, so a covered window
+///   is never reported as occluded.
+pub fn main_window_transparent() -> bool {
+    select_window_transparent(
+        cfg!(target_os = "macos"),
+        is_x11(),
+        cosmic::theme::active().transparent,
+    )
+}
+
+pub(crate) fn select_window_transparent(
+    is_macos: bool,
+    is_x11: bool,
+    theme_transparent: bool,
+) -> bool {
+    if is_macos {
+        false
+    } else if is_x11 {
+        theme_transparent
+    } else {
+        true
+    }
+}
+
+/// The style every cagents window is drawn with: libcosmic's, except that an
+/// opaque window (macOS, or an opaque X11 visual) clears to the theme's
+/// background.
+///
+/// libcosmic clears a window that isn't maximized to transparent, so its
+/// rounded corners can show what lies beneath. cagents' macOS windows and
+/// opaque X11 windows have no alpha channel to clip those corners, so
+/// wherever nothing is drawn over the clear, a transparent clear would show
+/// as black.
+pub fn style<App: cosmic::Application>(
+    shell: &Cosmic<App>,
+    theme: &cosmic::Theme,
+) -> iced::theme::Style {
+    let style = shell.style(theme);
+    if !select_window_transparent(cfg!(target_os = "macos"), is_x11(), theme.transparent) {
+        iced::theme::Style {
+            background_color: theme.cosmic().bg_color().into(),
+            ..style
+        }
+    } else {
+        style
+    }
+}
 use iced_winit::winit::error::EventLoopError;
 
 /// Why the event loop stopped a window that had opened, as a clause a person
@@ -82,5 +146,23 @@ mod tests {
     fn errors_outside_the_event_loop_keep_their_message() {
         let error = std::io::Error::other("the daemon refused the window");
         assert_eq!(stopped_reason(&error), "the daemon refused the window");
+    }
+
+    #[test]
+    fn wayland_keeps_transparent_windows_for_rounded_corners() {
+        assert!(select_window_transparent(false, false, false));
+        assert!(select_window_transparent(false, false, true));
+    }
+
+    #[test]
+    fn x11_uses_an_opaque_visual_unless_the_theme_is_transparent() {
+        assert!(!select_window_transparent(false, true, false));
+        assert!(select_window_transparent(false, true, true));
+    }
+
+    #[test]
+    fn macos_always_uses_an_opaque_window() {
+        assert!(!select_window_transparent(true, false, false));
+        assert!(!select_window_transparent(true, false, true));
     }
 }

@@ -207,6 +207,7 @@ pub struct Proposal {
     #[serde(with = "versioned")]
     pub definition: Definition,
     pub created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
@@ -217,14 +218,51 @@ pub struct ProposalSummary {
     pub owner: Lineage,
     pub change: Change,
     pub name: String,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProposalState {
-    Pending,
-    Approved { command: Uuid, revision: u64 },
-    Rejected,
+pub use crate::proposals::ProposalState;
+
+mod proposal_state_wire {
+    use super::ProposalState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uuid::Uuid;
+
+    #[derive(Serialize, Deserialize)]
+    enum Wire {
+        Pending,
+        Approved { command: Uuid, revision: u64 },
+        Rejected,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &ProposalState,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = match *value {
+            ProposalState::Pending => Wire::Pending,
+            ProposalState::Approved { target, revision } => Wire::Approved {
+                command: target,
+                revision,
+            },
+            ProposalState::Declined => Wire::Rejected,
+        };
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ProposalState, D::Error> {
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Pending => ProposalState::Pending,
+            Wire::Approved { command, revision } => ProposalState::Approved {
+                target: command,
+                revision,
+            },
+            Wire::Rejected => ProposalState::Declined,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +311,9 @@ mod versioned {
     }
 }
 
+/// What started a command run. Nothing starts one from a hook yet, so `hook`
+/// is always `None` and `cause_chain` always empty; they remain because saved
+/// run records and the positional `History` response carry them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRun {
     pub command: Uuid,
@@ -291,9 +332,8 @@ pub enum Cause {
     Run(RunId),
 }
 
-/// Ancestor IDs in execution order. Hook loop detection compares typed IDs:
-/// any hook ancestor suppresses downstream hook dispatch, irrespective of its
-/// event or subject. Run and hook IDs never compare equal across kinds.
+/// Ancestor IDs in execution order, bounded so a decoded chain cannot grow
+/// without limit. Run and hook IDs never compare equal across kinds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CauseChain(Vec<Cause>);
@@ -465,15 +505,7 @@ impl RoutingDecision {
     pub fn from_evaluation(evaluation: &RoutingEvaluation) -> Option<Self> {
         let chosen = evaluation.chosen()?;
         let (window, reason) = match chosen.outcome.as_ref().ok()? {
-            RoutingBasis::Pace(score) => (
-                Some(score.window),
-                RoutingReason::PaceSurplus {
-                    remaining_basis_points: score.remaining_basis_points,
-                    window_remaining_basis_points: score.window_remaining_basis_points,
-                    in_flight_debit_basis_points: score.in_flight_debit_basis_points,
-                    reset_ms: score.reset_ms,
-                },
-            ),
+            RoutingBasis::Capacity(score) => (Some(score.window), RoutingReason::capacity(score)),
             RoutingBasis::Unmeasured(gap) => (None, RoutingReason::MissingUsage { gap: *gap }),
         };
         let refused = evaluation
@@ -576,27 +608,38 @@ pub enum RoutingReason {
         gap: UsageGap,
     },
     UserOverride,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EventKind {
-    PullRequestOpened,
-    PullRequestMerged,
-    PullRequestChecksFailed,
-    ReviewRequested,
-    AgentFinished {
-        outcome: Option<agent_execution::State>,
+    /// Placed by capacity: whether the account can sustain its work and
+    /// this run until its reset, and how much allowance the run uses that
+    /// would otherwise go unused.
+    Capacity {
+        /// Provider-reported allowance in the budget window.
+        remaining_basis_points: u16,
+        /// Expected to be spent by work already on the account before its
+        /// reset.
+        committed_basis_points: u16,
+        /// Probability of running out of `risk_window` before its reset.
+        risk_basis_points: u16,
+        /// The allowance most at risk.
+        risk_window: ScoredWindow,
+        /// Whether that risk was acceptable; if not, every account was
+        /// risky and this one stalls the least work.
+        safe: bool,
+        /// Absolute reset time in Unix milliseconds.
+        reset_ms: Option<u64>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hook {
-    pub id: HookId,
-    pub command: Uuid,
-    pub event: EventKind,
-    pub repository: Option<GitHubRepoKey>,
-    pub enabled: bool,
-    pub enabled_ms: Option<u64>,
+impl RoutingReason {
+    pub fn capacity(score: &crate::account::routing::CapacityScore) -> Self {
+        Self::Capacity {
+            remaining_basis_points: score.remaining_basis_points,
+            committed_basis_points: score.committed_basis_points,
+            risk_basis_points: score.risk_basis_points,
+            risk_window: score.risk_window,
+            safe: score.safe(),
+            reset_ms: score.reset_ms,
+        }
+    }
 }
 
 #[cfg(test)]

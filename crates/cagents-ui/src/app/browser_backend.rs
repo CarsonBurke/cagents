@@ -23,6 +23,9 @@ pub(super) struct State {
     /// Browser panes this check settled as unavailable. A later check that
     /// finds the browser available loads them again.
     settled: Vec<CardId>,
+    /// Overrides the beside-executable check for the CEF browser host in tests.
+    #[cfg(test)]
+    pub(super) host_available: Option<bool>,
 }
 
 struct ProbeProgress {
@@ -116,6 +119,19 @@ impl State {
             && matches!(self.phase, Phase::Checking { .. })
     }
 
+    fn host_available(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.host_available.unwrap_or(true)
+        }
+        #[cfg(not(test))]
+        {
+            cagents::companion::Product::Browser
+                .beside_current()
+                .is_ok_and(|path| path.is_file())
+        }
+    }
+
     pub(super) fn unavailable(&self) -> Option<BrowserUnavailable> {
         match self.phase {
             Phase::Unavailable(reason) => Some(reason),
@@ -157,7 +173,7 @@ impl State {
 
 impl Cagents {
     pub(super) fn browser_factory_task(&mut self) -> Task<Message> {
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             return Task::none();
         }
         let Some(parent_id) = self.core.main_window_id() else {
@@ -167,6 +183,14 @@ impl Cagents {
         };
         if self.browser_backend.parent.is_some() && self.browser_backend.parent != Some(parent_id) {
             self.release_browser_parent();
+        }
+        if self.browser_backend.parent == Some(parent_id)
+            && !matches!(self.browser_backend.phase, Phase::Idle)
+        {
+            return Task::none();
+        }
+        if !self.browser_backend.host_available() {
+            return self.browser_factory_unavailable(BrowserUnavailable::HostUnavailable);
         }
         let Some(generation) = self.browser_backend.begin(parent_id, Instant::now()) else {
             return Task::none();
@@ -217,7 +241,7 @@ impl Cagents {
         generation: Uuid,
         result: Result<BrowserFactoryBinding, BrowserUnavailable>,
     ) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -275,7 +299,7 @@ impl Cagents {
     }
 
     pub(super) fn browser_factory_poll(&mut self, generation: Uuid) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -366,7 +390,7 @@ impl Cagents {
         operation: Uuid,
         result: CapabilityProbe,
     ) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -446,7 +470,10 @@ impl Cagents {
         }
     }
 
-    fn browser_factory_unavailable(&mut self, reason: BrowserUnavailable) -> Task<Message> {
+    pub(super) fn browser_factory_unavailable(
+        &mut self,
+        reason: BrowserUnavailable,
+    ) -> Task<Message> {
         self.browser_backend.retire();
         // Preserve the parent-generation latch: retries may retry navigation,
         // but cannot create new protocol queues on this unavailable parent.
@@ -461,12 +488,19 @@ impl Cagents {
             .filter(|card| matches!(self.cards.get(&card.id), Some(CardRuntime::Loading)))
             .map(|card| card.id)
             .collect::<Vec<_>>();
+        let any_settled = !failed.is_empty();
         for card in failed {
             self.settle_unavailable_browser(card, reason);
         }
-        self.status = Some(
-            TransientNotice::error(reason.to_string()).with_key(NoticeKey::BrowserUnavailable),
-        );
+        // Running without the optional browser host (for example `mise run dev`
+        // without `--browser`) should not raise an unsolicited error toast when
+        // no browser pane is open. Opening or restoring a browser pane still
+        // explains why it fell back to the system browser.
+        if reason != BrowserUnavailable::HostUnavailable || any_settled {
+            self.status = Some(
+                TransientNotice::error(reason.to_string()).with_key(NoticeKey::BrowserUnavailable),
+            );
+        }
         Task::none()
     }
 
@@ -497,7 +531,7 @@ impl Cagents {
     /// on a second try, such as one the compositor was slow to answer. Panes
     /// it settled as unavailable load if this one finds the browser.
     pub(super) fn recheck_browser(&mut self) -> Task<Message> {
-        if self.exit.is_some() || !self.browser_backend.reopen() {
+        if self.window_exit.exit.is_some() || !self.browser_backend.reopen() {
             return Task::none();
         }
         self.browser_factory_task()
@@ -814,7 +848,6 @@ mod action_tests {
 
         #[tokio::test(flavor = "current_thread")]
         async fn an_agents_page_waits_to_learn_whose_it_is_then_opens_in_its_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             show_in_view(&mut app, card, 7);
@@ -838,12 +871,10 @@ mod action_tests {
                 app.cards.get(&card),
                 Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
             ));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn a_page_the_edges_show_is_the_persons_opens_in_the_persons_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             show_in_view(&mut app, card, 7);
@@ -855,12 +886,10 @@ mod action_tests {
             let spawned = spawns.spawns();
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, None);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn an_agents_page_found_in_the_persons_profile_reopens_in_its_own() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             hydrate(&mut app, card, parent).await;
@@ -878,12 +907,10 @@ mod action_tests {
                 app.cards.get(&card),
                 Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
             ));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         async fn without_the_daemon_an_unknown_page_waits_and_says_so() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -951,12 +978,10 @@ mod action_tests {
             assert_eq!(spawned.len(), 2);
             assert_eq!(spawned[1].1, browser_agents::profile(agent.lineage));
             assert_eq!(spawned[1].0.url, address);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -975,12 +1000,10 @@ mod action_tests {
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, browser_agents::profile(lineage));
             assert_eq!(spawned[0].0.url, address);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_the_persons_opens_at_once() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -993,22 +1016,6 @@ mod action_tests {
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, None);
             assert!(!app.browser_waits_for_daemon(card));
-            crate::browser::assume_profiles_separate(None);
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn servo_never_loads_an_agents_page() {
-            crate::browser::assume_profiles_separate(Some(false));
-            let spawns = BrowserHandle::record_spawns();
-            let (mut app, card, parent) = app();
-            let agent = agent_page(&mut app, card);
-            app.workspace_model.browser_agents.push(agent);
-            drop(app.settle_browser_agents());
-            hydrate(&mut app, card, parent).await;
-            assert!(spawns.spawns().is_empty());
-            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
-            assert!(app.browser_agent_unsupported(card));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -1458,5 +1465,50 @@ mod action_tests {
             factory.availability(),
             CapabilityProbe::Unavailable(BrowserUnavailable::ParentUnavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn missing_browser_host_latches_unavailable_preserves_descriptors_and_routes_links_externally()
+     {
+        let (mut app, card, _) = app();
+        let saved = app.card_state(card).unwrap().clone();
+        let opened = recording(&mut app);
+        app.browser_backend.host_available = Some(false);
+        let _ = app.browser_factory_task();
+        assert_eq!(
+            app.browser_unavailable_reason(),
+            Some(BrowserUnavailable::HostUnavailable)
+        );
+        assert!(app.browser_factory.is_none());
+        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+        assert_eq!(app.card_state(card).unwrap().kind, saved.kind);
+        assert!(app.browser_system_request(card).is_some());
+        // Calling again stays latched without starting a Wayland probe.
+        let _ = app.browser_factory_task();
+        assert_eq!(
+            app.browser_unavailable_reason(),
+            Some(BrowserUnavailable::HostUnavailable)
+        );
+        // Opening a new page goes to the system browser instead of a dead-end pane.
+        let page = Url::parse("https://example.test/from-link").unwrap();
+        let cards = app.durable.cards.len();
+        let task = app.add_browser(page.clone());
+        settle(&mut app, task).await;
+        assert_eq!(*opened.lock().unwrap(), vec![page]);
+        assert_eq!(app.durable.cards.len(), cards);
+    }
+
+    #[test]
+    fn missing_browser_host_without_browser_panes_stays_quiet_on_startup() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.browser_backend.host_available = Some(false);
+        app.status = None;
+        let _ = app.browser_factory_task();
+        assert_eq!(
+            app.browser_unavailable_reason(),
+            Some(BrowserUnavailable::HostUnavailable)
+        );
+        assert!(app.status.is_none());
     }
 }

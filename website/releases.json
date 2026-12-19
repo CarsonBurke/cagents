@@ -1,5 +1,62 @@
 [
   {
+    "tag": "v0.2.18",
+    "date": "2026-12-16",
+    "headline": "Embedded Linux browser panes now run on Chromium, updates unpack ahead of restart and reopen your windows together, and pickers, transcripts and Workspace have a cleaner look.",
+    "new": [
+      "Embedded Linux browser panes now run on Chromium with persistent sign-in import, direct file downloads, history and scroll restore, sandboxed pages, touch input and prompted clipboard read.",
+      "In-app updates are faster and smoother: Update checks for the latest release, unpacks before closing windows, relaunches them together, and lets you park idle sessions instead of blocking.",
+      "The model picker, permissions popover, dropdown menus, filter tabs, pull request hover cards, Changes header and Workspace view have been redesigned, with a soft periwinkle default accent.",
+      "Customize the composer status bar (branch and cost hidden by default, split-pane accounts beside their rings), and click any file edit to open it directly in an editor or diff pane.",
+      "Chat transcripts are cleaner, with coherent turn-state rows, a horizontal Context compacted divider, clearer expanded tool cards, and a single diff card per edit with no duplicates."
+    ],
+    "fixed": [
+      "Deleting channels with pending or stuck panes finishes right away without sidebar warnings, and saved windows no longer stall waiting on old sessions or continuity save refusals.",
+      "Opening the command palette and clearing / stays responsive in large workspaces, and multiple open inspectors show changes without needing focus.",
+      "Old-version background chat helpers rotate out automatically after updates, canceled update stages no longer block later retries, and stale update and window files clean themselves up.",
+      "Popovers dismiss reliably with Escape or clicking outside, row hover action buttons sit flush with the edge, and pull request state icons keep clear contrast."
+    ],
+    "install": [
+      "Linux now ships one unified cagents package with the Chromium browser instead of a separate browserless download; existing cagents-browserless Debian installs transition automatically."
+    ]
+  },
+  {
+    "tag": "v0.2.15",
+    "date": "2026-12-15",
+    "headline": "Attach any file to any chat, follow an agent's plan and edits as cards in its conversation, and use cagents on a Mac with trackpad scrolling that follows your fingers and far less CPU.",
+    "new": [
+      "Attach any number of files, of any type or size, to a chat with any provider, and open them from the conversation.",
+      "Each turn's file edits appear as cards that preview the changed lines and open the full change, and an agent's plan, including Claude Code's task list, shows as a card with its progress.",
+      "The Permission reviewer is now an ordinary automation you can turn on, edit and follow in Run history, and an automation that continues in the same agent can start over after a chosen idle time.",
+      "Open candidates with Ctrl+Shift+K (Cmd+Shift+K on macOS) or turn them off in General settings, sidebar checkouts are now an experiment, and the title bar's Attention inbox is gone.",
+      "Named app themes such as Dracula, Nord or Catppuccin now color your terminals and code, not just the window around them."
+    ],
+    "fixed": [
+      "On a Mac, trackpad scrolling follows your fingers, animation keeps an even pace with the display, and cagents uses far less CPU, drawing nothing while its window is hidden or minimized.",
+      "Terminal text, including faint suggestions and comments, stays readable against whatever color it is drawn on.",
+      "The command palette closes when you click away, press its shortcut again or switch apps, and closes any picker or menu left open beneath it.",
+      "Long paragraphs no longer shimmer or flash “Loading…” as they scroll, and an Antigravity reply stays whole when you send a message during it."
+    ]
+  },
+  {
+    "tag": "v0.2.12",
+    "date": "2026-12-13",
+    "headline": "Work in another computer's projects as you do in your own, start agents from your phone, and see how long each account's allowance will last.",
+    "new": [
+      "Windows connected to another computer open its files and changes in editor panes, review its pull requests through its own gh and Git, and save your edits back to it.",
+      "From the phone app, start channels and agents, answer a waiting agent from the session list, and get a notification when an agent needs you.",
+      "Usage charts show each provider's week with a forecast of how long each account's allowance lasts, and which account has the most to spare.",
+      "A chat's inspector leads with its worktree's changes and lists the subagents and scheduled runs it started, and a chat on a loop shows what Claude scheduled, with Stop.",
+      "Turn on experiments in Settings, starting with a workspace that holds panes from any channel side by side."
+    ],
+    "fixed": [
+      "Terminals and chats in a window connected to another computer rejoin by themselves once it answers again or your computer wakes.",
+      "A turn that ended without an outcome says so and offers to check and continue, and Stop ends a Claude chat's loop at once.",
+      "A Claude agent's finish shows even after hundreds of tool calls, and a long-running shell keeps its recent output if the background service crashes.",
+      "Long answers stream more smoothly, and cagents --version, ls and agent list answer almost instantly."
+    ]
+  },
+  {
     "tag": "v0.2.9",
     "date": "2026-12-06",
     "headline": "Direct your agents from your phone, let a reviewer answer permission prompts while you're away, and resume another computer's conversations in its window.",

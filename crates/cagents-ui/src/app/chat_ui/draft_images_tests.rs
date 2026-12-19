@@ -21,6 +21,13 @@ fn draft_with_images(app: &mut Cagents, prefix: &str, images: &[Attachment]) -> 
     target
 }
 
+/// The id of the `occurrence`th chip of the draft's `index`th attachment.
+fn chip_id(app: &Cagents, target: Target, index: usize, occurrence: usize) -> iced::widget::Id {
+    let runtime = chat_runtime(app, target.card);
+    let reference = runtime.attachments[index].reference.as_ref().unwrap();
+    view::inline_chip_id(target.card, reference.number, occurrence)
+}
+
 fn token(image: &Attachment) -> String {
     image.reference.as_ref().unwrap().token()
 }
@@ -186,11 +193,11 @@ fn a_key_keeps_the_keyboard_in_the_tray_and_the_x_returns_it_to_the_message() {
         let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
         let composer = card_control_id(target.card, "chat-composer");
 
-        // Delete on the first tile moves the keyboard to the one that took
-        // its place, so the next Delete removes that.
+        // Delete on the first image's chip moves the keyboard to the chip of
+        // the image that took its place, so the next Delete removes that.
         let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
-        let tile = view::attachment_tile_id(target.card, 0);
-        assert_eq!(task_focuses(task, &tile), (true, false));
+        let chip = chip_id(&app, target, 0, 0);
+        assert_eq!(task_focuses(task, &chip), (true, false));
 
         // A press of the × leaves the tray to the pointer: the next key
         // edits the message, and Ctrl+Z there takes the removal back.
@@ -204,16 +211,14 @@ fn a_key_keeps_the_keyboard_in_the_tray_and_the_x_returns_it_to_the_message() {
     });
 }
 
+/// A Claude draft takes any number of images: a deleted reference pasted
+/// back into a draft of 30 brings its image back.
 #[test]
-fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() {
+fn a_reference_pasted_back_into_a_draft_of_thirty_images_brings_its_image() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
-        let limit = chat::AttachmentRules::for_provider(Provider::Claude)
-            .max_count
-            .unwrap();
         let mut images = vec![first];
-        images
-            .extend((2..=limit).map(|n| chat::attachment_assets::test_image(&format!("{n}.png"))));
+        images.extend((2..=30).map(|n| chat::attachment_assets::test_image(&format!("{n}.png"))));
         let waiting = chat::attachment_assets::test_image("waiting.png");
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = draft_chat_for_provider(&mut app, Provider::Claude);
@@ -225,37 +230,20 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
             assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         };
         insert(runtime, &waiting);
-        for image in &images[..limit - 1] {
+        for image in &images {
             insert(runtime, image);
         }
-        // The reader deletes one reference, and another image fills the
-        // chat to its limit.
+        assert_eq!(runtime.attachments.len(), 31);
         caret_after(runtime, &token(&waiting));
         edit(runtime, text_editor::Edit::Backspace);
-        let draft = runtime.composer.text();
-        caret_after(runtime, &draft);
-        insert(runtime, &images[limit - 1]);
         assert_eq!(runtime.attachments, images);
 
-        // Pasting the deleted reference back leaves it text, and says why.
         let draft = runtime.composer.text();
         caret_after(runtime, &draft);
         edit(runtime, text_editor::Edit::Paste(Arc::new(token(&waiting))));
-        assert_eq!(runtime.attachments, images);
-        let note = runtime.composer_note().map(str::to_owned).unwrap();
-        assert!(note.contains(&waiting.label()), "{note}");
-
-        // Removing a tile doesn't let the refused image in, so undoing the
-        // removal brings back exactly the image it removed.
-        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
-        assert_eq!(chat_runtime(&app, card).attachments, images[1..]);
-        drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
-        assert_eq!(chat_runtime(&app, card).attachments, images);
-        assert_eq!(
-            chat_runtime(&app, card).composer_note(),
-            None,
-            "the reader has moved on from the refusal"
-        );
+        assert_eq!(runtime.attachments.len(), 31);
+        assert!(runtime.attachments.contains(&waiting));
+        assert_eq!(runtime.composer_note(), None);
     });
 }
 
@@ -368,12 +356,12 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
     });
 }
 
-/// What the focused tile at `index` does in the laid-out chat: the messages
-/// each key sends, and its accessible node's description.
+/// What the focused image control `id` does in the laid-out chat: the
+/// messages each key sends, and its accessible node's description.
 fn tile_keys(
     app: &Cagents,
     card: CardId,
-    index: usize,
+    id: iced::widget::Id,
     keys: &[iced::keyboard::Event],
 ) -> (Vec<Vec<Message>>, Option<String>) {
     use iced::advanced::{Layout, Shell, clipboard};
@@ -381,7 +369,6 @@ fn tile_keys(
     let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
     let mut element = app.chat_view(card);
     let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
-    let id = view::attachment_tile_id(card, index);
     let accessible =
         element
             .as_widget()
@@ -469,14 +456,14 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         };
 
         // An editable draft's tile removes and undoes.
-        let (sent, description) = tile_keys(&app, card, 0, &keys);
+        let (sent, description) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &keys);
         assert!(removes(&sent[0]) && undoes(&sent[1]));
         assert!(description.unwrap().contains("Delete removes it"));
 
         // A refused saved conversation that can't start fresh fixes it.
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
-        let (sent, description) = tile_keys(&app, card, 0, &keys);
+        let (sent, description) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &keys);
         assert!(!removes(&sent[0]), "Delete removes nothing");
         assert!(!undoes(&sent[1]), "Ctrl+Z is left to the workspace");
         assert!(
@@ -995,7 +982,7 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
             1,
             vec![0, 0, 0, 255],
         ));
-        runtime.cache.insert("image".into(), cached);
+        runtime.cache.edit().insert("image".into(), cached);
         Arc::make_mut(&mut runtime.snapshot).items = vec![
             chat::Item {
                 id: "image".into(),
@@ -1273,13 +1260,12 @@ fn copying_a_reference_into_another_draft_brings_its_image() {
     });
 }
 
+/// A copied image pasted into a Claude draft already holding 30 files
+/// attaches with its reference, and undo takes both back out.
 #[test]
-fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once_there_is_room() {
+fn a_copied_image_pasted_into_a_draft_of_thirty_files_attaches_with_its_reference() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let limit = chat::AttachmentRules::for_provider(Provider::Claude)
-            .max_count
-            .unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let source = draft_with_images(&mut app, "Here ", &[image.clone()]);
         let reference = token(&image);
@@ -1288,62 +1274,24 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
         place(&mut app, source, start + reference.len(), Some(start));
         drop(app.handle_chat_ui(Action::ComposerCopied(source)));
 
-        // A Claude draft already holding its limit of files.
         let card = draft_chat_for_provider(&mut app, Provider::Claude);
         let other = chat_runtime(&app, card).target;
-        let files: Vec<PathBuf> = (0..limit)
+        let files: Vec<PathBuf> = (0..30)
             .map(|n| PathBuf::from(format!("/project/notes-{n}.txt")))
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
         let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
-        let task = app.handle_chat_ui(Action::PastedText(
-            ticket.clone(),
-            Ok(Some(reference.clone())),
-        ));
-        assert!(task.units() > 0);
-        drop(task);
-        let carried = attachment_inserts::CarriedImages::read(vec![image.clone()], false, |_| {
-            panic!("the local fixture must use its own receipts")
-        })
-        .unwrap();
-        drop(app.handle_chat_ui(Action::CarriedPastePrepared(
-            ticket,
-            Arc::new(reference.clone()),
-            Ok(carried),
-        )));
+        drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(reference.clone())))));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit);
-        let note = runtime.composer_note().map(str::to_owned).unwrap();
-        assert!(note.contains("attachment limit"), "{note}");
-
-        // Removing a file is a step of its own: undo brings the file back
-        // first, then takes the paste out.
-        drop(app.handle_chat_ui(Action::RemoveAttachment(other, 0, Removal::Pointer)));
-        let runtime = app.chat_runtime_mut(other).unwrap();
-        assert_eq!(runtime.attachments.len(), limit - 1);
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.attachments.len(), limit);
-        assert!(!runtime.attachments.contains(&image));
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.composer.text(), "");
-        // Redoing the paste into the full draft still leaves the image out,
-        // and redoing the file's removal makes room without slipping it in:
-        // that step never touched the reference.
-        assert!(runtime.undo_composer(true));
-        assert_eq!(runtime.composer.text(), reference);
-        assert!(!runtime.attachments.contains(&image));
-        assert!(runtime.undo_composer(true));
-        assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit - 1);
-        // A step that brings the reference back now brings its image.
-        runtime.composer_action(text_editor::Action::SelectAll);
-        edit(runtime, text_editor::Edit::Backspace);
-        assert_eq!(runtime.composer.text(), "");
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit);
+        assert_eq!(runtime.attachments.len(), 31);
         assert!(runtime.attachments.contains(&image));
+        assert_eq!(runtime.composer_note(), None);
+
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.composer.text(), "");
+        assert_eq!(runtime.attachments.len(), 30);
+        assert!(!runtime.attachments.contains(&image));
     });
 }
 
@@ -1416,5 +1364,465 @@ fn copy_and_cut_chords_note_what_the_composer_copies() {
                 "Ctrl+{character}"
             );
         }
+    });
+}
+
+/// Images that Ctrl+Up brings back with their messages stay tied to their
+/// `[Image N]` text: deleting a reference lets its image go, as it does for
+/// one pasted into the draft.
+#[test]
+fn an_image_taken_back_with_the_whole_queue_leaves_with_its_reference() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.followups.push(Followup::new(
+            0,
+            format!("Compare {}", token(&first)),
+            vec![first.clone()],
+            None,
+        ));
+        runtime.followups.push(Followup::new(
+            1,
+            format!("with {}", token(&second)),
+            vec![second.clone()],
+            None,
+        ));
+        assert!(runtime.reference_counts.is_none());
+        drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer.text(),
+            format!("Compare {}\n\nwith {}", token(&first), token(&second))
+        );
+        assert_eq!(runtime.attachments, [first.clone(), second.clone()]);
+
+        caret_after(runtime, &token(&first));
+        edit(runtime, text_editor::Edit::Backspace);
+        assert!(!runtime.composer.text().contains(&token(&first)));
+        assert_eq!(runtime.attachments, [second.clone()]);
+        assert_eq!(sent_attachments(runtime), [second]);
+    });
+}
+
+/// The label and bounds of the accessible node `id` in the laid-out chat,
+/// if it is there.
+fn chip_node(
+    app: &Cagents,
+    card: CardId,
+    id: iced::widget::Id,
+) -> Option<(Option<String>, iced_accessibility::accesskit::Rect)> {
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.chat_view(card);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(720.0, 720.0));
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let id = iced_accessibility::A11yId::from(id);
+    a11y_nodes(&accessible)
+        .find(|node| *node.id() == id)
+        .map(|node| {
+            let node = node.node();
+            (
+                node.label().map(str::to_owned),
+                node.bounds().expect("the node has bounds"),
+            )
+        })
+}
+
+/// Each image the text names stands where its reference does, as a chip
+/// numbered from 1 in this message whatever its device-wide number, once per
+/// reference; only what the text does not name stays in the tray.
+#[test]
+fn chips_stand_at_their_references_numbered_from_one_per_message() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let third = chat::attachment_assets::test_image("third.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
+        let card = target.card;
+        // The first image goes, so the others keep device-wide numbers past
+        // 1 while their chips count from 1.
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let [second, third] = <[Attachment; 2]>::try_from(runtime.attachments.clone()).unwrap();
+        assert!(
+            numbers(&[second.clone(), third.clone()])
+                .iter()
+                .all(|n| *n > 1)
+        );
+        let draft = runtime.composer.text();
+        caret_after(runtime, &draft);
+        edit(
+            runtime,
+            text_editor::Edit::Paste(Arc::new(format!(" then {}", token(&second)))),
+        );
+        let draft = runtime.composer.text();
+        assert_eq!(draft.matches(&token(&second)).count(), 2);
+
+        let chip = |index, occurrence| {
+            chip_node(&app, card, chip_id(&app, target, index, occurrence))
+                .unwrap_or_else(|| panic!("chip {index}.{occurrence} is laid out"))
+        };
+        let node_of = |id| chip_node(&app, card, id);
+        let (second_label, second_at) = chip(0, 0);
+        let (again_label, again_at) = chip(0, 1);
+        let (third_label, third_at) = chip(1, 0);
+        assert_eq!(second_label.as_deref(), Some("Image 1, second.png"));
+        assert_eq!(again_label, second_label);
+        assert_eq!(third_label.as_deref(), Some("Image 2, third.png"));
+        assert!(node_of(chip_id(&app, target, 1, 1)).is_none());
+        // In text order on one line, none overlapping the next.
+        assert!(second_at.x1 <= third_at.x0 && third_at.x1 <= again_at.x0);
+        for at in [second_at, third_at, again_at] {
+            assert!((at.y0 - second_at.y0).abs() < 0.5, "one line");
+            assert!(at.y1 - at.y0 <= 20.0, "a chip fits the line");
+        }
+        // Named images leave the tray.
+        for index in 0..2 {
+            assert!(node_of(view::attachment_tile_id(card, index)).is_none());
+        }
+    });
+}
+
+/// A draft restored with its images, as after a relaunch, shows them as
+/// chips at once rather than in the tray until the first edit.
+#[test]
+fn a_restored_draft_shows_its_images_as_chips() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let written = draft_with_images(&mut app, "Look ", &[image]);
+        let runtime = chat_runtime(&app, written.card);
+        let (text, attachments) = (runtime.composer.text(), runtime.attachments.clone());
+        let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&text));
+        runtime.replace_attachments(attachments);
+        assert!(chip_node(&app, card, chip_id(&app, target, 0, 0)).is_some());
+        assert!(chip_node(&app, card, view::attachment_tile_id(card, 0)).is_none());
+    });
+}
+
+/// Chips count in the order the text names their images, not the order the
+/// images came: one pasted ahead of another is 1, and the other 2.
+#[test]
+fn chips_count_in_the_order_the_text_names_them() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|later| {
+        let earlier = chat::attachment_assets::test_image("earlier.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "then ", &[later.clone()]);
+        let card = target.card;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        attachment_draft::move_to(
+            &mut runtime.composer,
+            text_editor::Cursor {
+                position: text_editor::Position { line: 0, column: 0 },
+                selection: None,
+            },
+        );
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![earlier.clone()]));
+        let text = runtime.composer.text();
+        assert!(text.find(&token(&earlier)) < text.find(&token(&later)));
+        assert_eq!(runtime.attachments, [later, earlier]);
+        let label = |index| {
+            chip_node(&app, card, chip_id(&app, target, index, 0))
+                .and_then(|(label, _)| label)
+                .unwrap()
+        };
+        assert!(label(1).starts_with("Image 1"), "{}", label(1));
+        assert!(label(0).starts_with("Image 2"), "{}", label(0));
+    });
+}
+
+/// A press on a chip opens its image and leaves the keyboard in the text,
+/// wherever the keyboard was: the next Backspace edits the message rather
+/// than removing the image.
+#[test]
+fn a_chip_press_opens_its_image_and_keeps_the_keyboard_in_the_text() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[image]);
+        let card = target.card;
+        let (_, at) = chip_node(&app, card, chip_id(&app, target, 0, 0)).unwrap();
+        let pointer = crate::app::chat_ui::test_support::centre(at);
+        for focused in [
+            card_control_id(card, "chat-composer"),
+            chip_id(&app, target, 0, 0),
+        ] {
+            let mut chat = KeptChat::new(&app, card);
+            chat.focus(&app, focused.clone());
+            chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
+                pointer,
+            );
+            let pressed = chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                pointer,
+            );
+            assert!(
+                pressed.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+                )),
+                "{focused:?}: {pressed:?}"
+            );
+            chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+                pointer,
+            );
+            let typed = chat.send(&app, key(iced::keyboard::key::Named::Backspace), pointer);
+            assert!(
+                !typed.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::RemoveAttachment(..))
+                )),
+                "{focused:?}: {typed:?}"
+            );
+            assert!(
+                typed.iter().any(
+                    |message| matches!(message, Message::ChatUi(Action::Composer(found, _)) if *found == target)
+                ),
+                "{focused:?}: the message takes the key: {typed:?}"
+            );
+        }
+    });
+}
+
+/// A chip keeps its own keyboard focus when a chip before it goes, rather
+/// than handing it to whichever chip now stands in its place.
+#[test]
+fn a_focused_chip_keeps_its_focus_when_an_earlier_one_goes() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second]);
+        let card = target.card;
+        let mut chat = KeptChat::new(&app, card);
+        chat.focus(&app, chip_id(&app, target, 1, 0));
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let removed = chat.send(
+            &app,
+            key(iced::keyboard::key::Named::Delete),
+            iced::Point::ORIGIN,
+        );
+        assert!(
+            removed.iter().any(|message| matches!(
+                message,
+                Message::ChatUi(Action::RemoveAttachment(found, 0, Removal::Key)) if *found == target
+            )),
+            "the second image's chip still has the keyboard: {removed:?}"
+        );
+    });
+}
+
+fn key(named: iced::keyboard::key::Named) -> iced::Event {
+    let code = match named {
+        iced::keyboard::key::Named::Delete => iced::keyboard::key::Code::Delete,
+        _ => iced::keyboard::key::Code::Backspace,
+    };
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(named),
+        modified_key: iced::keyboard::Key::Named(named),
+        physical_key: iced::keyboard::key::Physical::Code(code),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
+
+/// A chat's widget state kept across events and rebuilds, so that what
+/// its widgets remember, such as focus, carries over as the app changes.
+struct KeptChat {
+    card: CardId,
+    tree: iced::advanced::widget::Tree,
+    renderer: cosmic::Renderer,
+}
+
+const VIEWPORT: iced::Size = iced::Size::new(720.0, 720.0);
+
+impl KeptChat {
+    fn new(app: &Cagents, card: CardId) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = app.chat_view(card);
+        let (tree, _) = laid_out(&mut element, &renderer, VIEWPORT);
+        Self {
+            card,
+            tree,
+            renderer,
+        }
+    }
+
+    /// `app`'s chat as it is now, on the kept state, and its layout.
+    fn current<'a>(
+        &mut self,
+        app: &'a Cagents,
+    ) -> (Element<'a, Message>, iced::advanced::layout::Node) {
+        let mut element = app.chat_view(self.card);
+        self.tree.diff(&mut element);
+        let node = element.as_widget_mut().layout(
+            &mut self.tree,
+            &self.renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, VIEWPORT),
+        );
+        (element, node)
+    }
+
+    fn focus(&mut self, app: &Cagents, id: iced::widget::Id) {
+        let (mut element, node) = self.current(app);
+        operated(
+            &mut element,
+            &mut self.tree,
+            &node,
+            &self.renderer,
+            iced::advanced::widget::operation::focusable::focus::<()>(id),
+        );
+    }
+
+    fn send(&mut self, app: &Cagents, event: iced::Event, pointer: iced::Point) -> Vec<Message> {
+        let (mut element, node) = self.current(app);
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut self.tree,
+            &event,
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Available(pointer),
+            &self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(VIEWPORT),
+        );
+        messages
+    }
+}
+
+/// Delete on a chip when the next image's chip is scrolled out of view lands
+/// focus on the nearest placed chip (or back on the composer text when none
+/// are placed) instead of sending focus to an invisible chip (#8219).
+#[test]
+fn delete_focuses_nearest_placed_chip_or_composer_when_next_is_unplaced() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let third = chat::attachment_assets::test_image("third.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
+        let composer = card_control_id(target.card, "chat-composer");
+        let second_chip = chip_id(&app, target, 1, 0);
+        let third_chip = chip_id(&app, target, 2, 0);
+
+        // Remove the first attachment by keyboard; pretend only the third chip
+        // is placed in view (the immediate next chip, second_chip, is scrolled
+        // out of view). Focus must skip the unplaced second chip and land on
+        // the nearest placed chip (third_chip).
+        let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
+        assert_eq!(
+            crate::app::tests::task_focuses_from(task, &third_chip, &composer),
+            (true, false),
+            "nearest placed chip receives focus when immediate next is absent"
+        );
+
+        // Remove again when no remaining chip is placed in view: focus must
+        // fall back to the composer text editor rather than staying nowhere.
+        let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
+        let _ = second_chip;
+        assert_eq!(
+            task_focuses(task, &composer),
+            (true, false),
+            "composer receives focus when no chip is placed"
+        );
+    });
+}
+
+/// The editor's accessible line text presents an inline image token using the
+/// chip's per-message label ("Image 1") rather than the raw device-wide token
+/// ("[Image N]") so screen readers do not hear two different numbers (#8219).
+#[test]
+fn editor_a11y_line_presents_per_message_chip_label_instead_of_device_token() {
+    use iced_accessibility::accesskit::Role;
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Check ", &[first, second.clone()]);
+        let card = target.card;
+        // Remove the first image so the surviving image has a device-wide token
+        // > 1 while its per-message chip number is 1.
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let raw_token = token(&second);
+        assert_ne!(raw_token, "[Image 1]", "device token must exceed 1");
+        let mut element = app.chat_view(card);
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, node) = laid_out(&mut element, &renderer, VIEWPORT);
+        let a11y = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let text_runs: Vec<String> = a11y_nodes(&a11y)
+            .filter(|node| node.node().role() == Role::TextRun)
+            .filter_map(|node| node.node().value().map(str::to_owned))
+            .collect();
+        assert!(
+            text_runs.iter().any(|text| text.contains("Image 1")),
+            "accessible text run should present per-message Image 1: {text_runs:?}"
+        );
+        assert!(
+            !text_runs.iter().any(|text| text.contains(&raw_token)),
+            "accessible text run must not repeat raw device token {raw_token}: {text_runs:?}"
+        );
+    });
+}
+
+/// Space on a focused chip in a read-only refused saved conversation opens its
+/// preview just like Enter does (#8219).
+#[test]
+fn space_on_a_read_only_inline_chip_opens_its_preview() {
+    use iced::keyboard::{self, key::Code, key::Physical};
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("read-only-space"));
+        let target = chat_runtime(&app, card).target;
+        write(&mut app, card, "Look ");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image]));
+        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
+        let space = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(" ".into()),
+            modified_key: keyboard::Key::Character(" ".into()),
+            physical_key: Physical::Code(Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat: false,
+        };
+        let (sent, _) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &[space]);
+        assert!(
+            sent[0].iter().any(|message| matches!(
+                message,
+                Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+            )),
+            "Space on a read-only chip should open its preview: {:?}",
+            sent[0]
+        );
     });
 }

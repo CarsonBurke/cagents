@@ -4,7 +4,7 @@
 //! Worker publications share only settled highlights with the renderer.
 
 use super::{markdown, monospace, prose_document};
-use crate::settings::EditorSyntaxTheme;
+use crate::settings::SyntaxTheme;
 use cosmic::iced::{self, widget::text::Span};
 use std::{
     collections::HashMap,
@@ -318,14 +318,14 @@ impl CodeBlock {
     pub const PARAGRAPH: usize = prose_document::INLINE_CODE_BYTES;
 
     /// A block that will not change.
-    pub fn new(language: Option<&str>, code: &str, theme: EditorSyntaxTheme) -> Self {
+    pub fn new(language: Option<&str>, code: &str, theme: SyntaxTheme) -> Self {
         let mut block = Self::open(language, code, theme);
         block.settle();
         block
     }
 
     /// A block that more text may be [added to](Self::extend).
-    fn open(language: Option<&str>, code: &str, theme: EditorSyntaxTheme) -> Self {
+    fn open(language: Option<&str>, code: &str, theme: SyntaxTheme) -> Self {
         let mut block = Self {
             palettes: Default::default(),
             tail: Some(Tail {
@@ -424,7 +424,7 @@ impl CodeBlock {
     pub fn drawn(
         language: Option<&str>,
         code: &str,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
     ) -> [Arc<[Span<'static, markdown::Uri>]>; 2] {
         let block = Self::new(language, code, theme);
         let light = block.highlight(false).all(code);
@@ -527,7 +527,7 @@ impl WorkerFences {
     pub fn prepare<'a>(
         &mut self,
         items: impl IntoIterator<Item = &'a markdown::Item>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         cancelled: &AtomicBool,
     ) -> Work {
         self.refresh(0, items, theme, cancelled)
@@ -540,7 +540,7 @@ impl WorkerFences {
         unchanged: usize,
         total: usize,
         changed: impl IntoIterator<Item = &'a markdown::Item>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         cancelled: &AtomicBool,
     ) -> Work {
         let work = self.refresh(unchanged, changed, theme, cancelled);
@@ -558,7 +558,7 @@ impl WorkerFences {
         &mut self,
         unchanged: usize,
         items: impl IntoIterator<Item = &'a markdown::Item>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         cancelled: &AtomicBool,
     ) -> Work {
         // Reusing a published map seeds the drawing cache without asserting
@@ -739,7 +739,7 @@ impl Fences {
     pub fn inline<'a>(
         &mut self,
         items: impl IntoIterator<Item = &'a markdown::Item>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         edit: InlineEdit,
     ) {
         let mut published = self.published.take();
@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn a_new_block_is_settled_and_an_open_one_is_not() {
-        let theme = EditorSyntaxTheme::Mocha;
+        let theme = SyntaxTheme::Mocha;
         let code = "let value = 1;";
         assert!(CodeBlock::new(Some("rust"), code, theme).is_settled());
         assert!(!CodeBlock::open(Some("rust"), code, theme).is_settled());
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn worker_reuses_only_unchanged_keys_and_publishes_both_palettes() {
-        const THEME: EditorSyntaxTheme = EditorSyntaxTheme::Mocha;
+        const THEME: SyntaxTheme = SyntaxTheme::Mocha;
         const FIXED: &str = "let stable = 1;\n";
         const ORIGINAL: &str = "let changed = 2;\n";
         const REPLACEMENT: &str = "let changed = 3;\n";
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn growing_publications_keep_duplicate_prefix_fences_and_retire_replaced_keys() {
-        const THEME: EditorSyntaxTheme = EditorSyntaxTheme::Auto;
+        const THEME: SyntaxTheme = SyntaxTheme::Auto;
         const FIXED: &str = "let stable = 1;\n";
         const OLD: &str = "let removed = 2;\n";
         const NEW: &str = "let added = 3;\n";
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn the_last_inline_candidate_is_never_a_worker_seed() {
-        const THEME: EditorSyntaxTheme = EditorSyntaxTheme::Auto;
+        const THEME: SyntaxTheme = SyntaxTheme::Auto;
         const FIRST: &str = "```rust\nlet first = 1;\n```\n\n";
         let initial = markdown::Content::parse(&format!("{FIRST}```rust\nlet tail = 2;\n"));
         let mut inline = Fences::default();
@@ -996,8 +996,8 @@ mod tests {
         let contents = |code: &str| markdown::Content::parse(&format!("```rust\n{code}"));
         let before = contents(open);
         let mut online = Fences::default();
-        let theme = EditorSyntaxTheme::Ocean;
-        online.inline(before.items(), EditorSyntaxTheme::Auto, InlineEdit::Update);
+        let theme = SyntaxTheme::Ocean;
+        online.inline(before.items(), SyntaxTheme::Auto, InlineEdit::Update);
         assert!(!online.block(Some("rust"), open).unwrap().is_settled());
 
         online.inline(before.items(), theme, InlineEdit::Recolour);
@@ -1015,14 +1015,13 @@ mod tests {
         );
     }
 
-    const THEMES: [EditorSyntaxTheme; 2] =
-        [EditorSyntaxTheme::Auto, EditorSyntaxTheme::SolarizedDark];
+    const THEMES: [SyntaxTheme; 2] = [SyntaxTheme::Auto, SyntaxTheme::SolarizedDark];
 
     #[test]
     fn code_selection_preserves_source_line_endings_and_trailing_newlines() {
         for code in ["", "line", "line\n", "first\r\nsecond\r\n", "\n\n"] {
             for language in [None, Some("rust")] {
-                let block = CodeBlock::new(language, code, EditorSyntaxTheme::Auto);
+                let block = CodeBlock::new(language, code, SyntaxTheme::Auto);
                 for dark in [false, true] {
                     let rendered = block
                         .highlight(dark)
@@ -1043,7 +1042,7 @@ mod tests {
     fn reference(
         language: Option<&str>,
         code: &str,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
     ) -> [Vec<Span<'static, markdown::Uri>>; 2] {
         let syntax = language
             .filter(|_| code.len() <= MAX_BYTES)
@@ -1210,7 +1209,7 @@ mod tests {
     /// whole line rather than starting again.
     #[test]
     fn a_fence_that_closes_mid_piece_gives_back_its_unfinished_line() {
-        let theme = EditorSyntaxTheme::Auto;
+        let theme = SyntaxTheme::Auto;
         let mut block = CodeBlock::open(Some("rust"), "let a = 1;\n/* open\n``", theme);
         assert!(block.extend(Some("rust"), "let a = 1;\n/* open\n"));
         assert_draws(
@@ -1232,7 +1231,7 @@ mod tests {
     /// leaves the block drawing what it drew.
     #[test]
     fn a_block_is_only_continued_by_its_own_text() {
-        let theme = EditorSyntaxTheme::Auto;
+        let theme = SyntaxTheme::Auto;
         let code = "fn main() {\n    let x = 1;\n";
         let mut block = CodeBlock::open(Some("rust"), code, theme);
         for (language, other) in [
@@ -1257,7 +1256,7 @@ mod tests {
     /// first line, as one that arrived that large is.
     #[test]
     fn a_block_that_outgrows_highlighting_starts_again_plain() {
-        let theme = EditorSyntaxTheme::Auto;
+        let theme = SyntaxTheme::Auto;
         let line = "let value = cache.get(&key).map(|entry| entry.len());\n";
         let small = line.repeat(MAX_BYTES / line.len());
         let large = format!("{small}{line}");
@@ -1333,7 +1332,7 @@ mod tests {
     /// as long as a row holds them, and from new ones once its text grows.
     #[test]
     fn a_block_draws_whole_from_the_same_spans_until_it_grows() {
-        let theme = EditorSyntaxTheme::Auto;
+        let theme = SyntaxTheme::Auto;
         for language in [Some("rust"), None] {
             let code = "let a = 1;\n";
             let mut block = CodeBlock::open(language, code, theme);
@@ -1380,7 +1379,7 @@ mod tests {
             })
             .collect::<String>();
         assert!(code.len() <= MAX_BYTES);
-        let block = CodeBlock::new(Some("rust"), &code, EditorSyntaxTheme::Auto);
+        let block = CodeBlock::new(Some("rust"), &code, SyntaxTheme::Auto);
         let spans = block.highlight(true).all(&code).len();
         assert!(
             spans > 10 * 1_000,

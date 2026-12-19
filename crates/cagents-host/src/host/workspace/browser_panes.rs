@@ -123,13 +123,7 @@ pub(in crate::host) fn browser(
                 Some((lineage, session)) => browser_cdp::Grant::Lineage { lineage, session },
                 None => browser_cdp::Grant::Person,
             };
-            let authority = caller.and_then(|_| {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agent_client_authorities
-                    .get(&origin)
-                    .cloned()
-            });
+            let authority = caller.and_then(|_| host.client_standing().authority(origin));
             browser_cdp::mint(host, grant, authority)
                 .map(Reply::Endpoint)
                 .map_err(unavailable)
@@ -260,6 +254,7 @@ fn open(
             id,
             title: initial_title(&url),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: default_pane_width(),
             // The daemon holds no live page, so the pane claims only its URL
@@ -366,11 +361,7 @@ fn after_lineage(view: &View, index: usize, lineage: Lineage, owners: &[Owner]) 
 /// title of the pane showing its session.
 fn identity(host: &SharedHost, lineage: Lineage, session: &Pane) -> Result<String, ProtocolError> {
     let agent = with_execution(host, |registry| registry.lineage_agent(lineage))?;
-    let shown = session
-        .user_title
-        .as_deref()
-        .unwrap_or(&session.title)
-        .trim();
+    let shown = session.shown_title().trim();
     Ok(agent
         .and_then(|agent| agent.name)
         .or_else(|| (!shown.is_empty()).then(|| shown.to_owned()))
@@ -550,15 +541,10 @@ fn set_control(
     if before.agent.control != control {
         // The agents driving a pane the person took over are detached before
         // the person is told it is theirs.
-        if control == BrowserControl::Person {
-            let bridge = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .browser_cdp
-                .clone();
-            if let Some(bridge) = bridge {
-                bridge.taken_over(browser);
-            }
+        if control == BrowserControl::Person
+            && let Some(bridge) = host.services().browser_cdp()
+        {
+            bridge.taken_over(browser);
         }
         // Publishes the new control.
         execution::announce(host, &registry);
@@ -595,9 +581,7 @@ fn describe(model: &WorkspaceModel, owner: &Owner) -> Option<BrowserPane> {
             BLANK_PAGE.parse().expect("the blank page is a URL")
         },
         title: if agents {
-            pane.user_title
-                .clone()
-                .unwrap_or_else(|| pane.title.clone())
+            pane.shown_title().to_owned()
         } else {
             String::new()
         },

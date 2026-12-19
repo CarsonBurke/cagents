@@ -14,7 +14,7 @@ workspace = true
 # The daemon's native conversations: provider protocols, their runtime and the
 # holders that keep them across restarts. A crate of its own so that editing
 # them recompiles only it and the daemon, not the shared library. Never
-# libcosmic or Servo.
+# libcosmic or CEF.
 [features]
 default = ["full"]
 # Product identity, as the shared library's `full` feature.
@@ -30,6 +30,9 @@ bench = false
 cagents = { path = "../..", default-features = false, features = ["host"] }
 base64 = "0.22"
 crossbeam-channel = "0.5"
+# Reads an attached image's header to tell whether a provider can take it
+# inline.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 croner = { version = "4.0", default-features = false, features = ["jiff"] }
 jiff = "0.2.35"
 libc = "0.2.189"

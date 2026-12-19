@@ -371,7 +371,7 @@ impl Feed {
             &format!("download/v{}/{}", release.version, asset.name),
             "downloading the release",
             asset.size,
-            Duration::from_secs(15 * 60),
+            download_time(asset.size),
             cancellation,
         )?;
         if file.metadata()?.len() != asset.size {
@@ -407,6 +407,12 @@ impl Feed {
                 "=https",
                 "--connect-timeout",
                 "30",
+                // Under a kilobyte a second for two minutes: stalled, whatever
+                // time the download has left.
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "120",
                 "--user-agent",
                 "cagents-updater",
                 "--max-filesize",
@@ -545,9 +551,30 @@ fn curl_available() -> bool {
     })
 }
 
+/// How long a release asset of `size` bytes may take to download: a
+/// quarter hour, or longer for an asset that takes longer than that at
+/// half a megabit per second. A release that carries the browser runtime
+/// is a few hundred megabytes, and a slow connection must still finish it;
+/// a stalled one is ended by curl's own low-speed limit long before this.
+fn download_time(size: u64) -> Duration {
+    const SLOWEST: u64 = 64 * 1024;
+    Duration::from_secs((15 * 60).max(size.div_ceil(SLOWEST)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_release_gets_time_for_a_slow_connection() {
+        assert_eq!(download_time(40 << 20), Duration::from_secs(15 * 60));
+        // 256 MiB at 64 KiB/s.
+        assert_eq!(download_time(256 << 20), Duration::from_secs(4096));
+        assert_eq!(
+            download_time(ARCHIVE_LIMIT),
+            Duration::from_secs(ARCHIVE_LIMIT / (64 * 1024))
+        );
+    }
     /// This build's own generation's names.
     const METADATA: &str = GENERATIONS[GENERATION - 1].0;
     const SIGNATURE: &str = GENERATIONS[GENERATION - 1].1;

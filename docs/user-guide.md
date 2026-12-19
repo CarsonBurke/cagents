@@ -35,8 +35,12 @@ Launch **cagents** from the application menu, or run `cagents ui`.
   editor **tabs** select files within an editor pane.
 - **New terminal** (`Ctrl+Shift+T`) starts in the selected worktree and opens directly
   to the right of the focused pane. The **New tab** menu offers **New
-  thread**, **Terminal**, and **Browser** with keyboard navigation; New thread
-  opens the model selector.
+  thread**, **Resume conversation**, **Terminal**, **Editor**, and **Browser**
+  with keyboard navigation; New thread opens the model selector, and Editor
+  opens an editor pane on the worktree a new terminal would start in (with a
+  single project and no channel open, its main checkout), with its inspector
+  showing **Files** to pick one from. **New editor** is also in
+  the command palette, and on the empty workspace of a worktree.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
   terminals launch a separate process, native chats start a separate
   conversation, and browser and repository panes open at the same location.
@@ -93,17 +97,20 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Action | Default |
 | --- | --- |
 | New terminal | `Ctrl+Shift+T` |
+| New editor | Unbound |
 | New native thread tab | `Ctrl+T` or `Ctrl+Shift+N` |
 | Choose native chat account | `Ctrl+E` |
 | Choose native chat model | `Ctrl+M` |
 | Choose native chat permission mode | `Ctrl+O` |
+| Start or stop dictation (or hold for push-to-talk) | `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS) |
 | Command palette | `Ctrl+Shift+P` |
 | Run a saved command | `Ctrl+P` outside a terminal, which keeps it for shell history |
 | Open settings | `Ctrl+Comma` |
 | Open worktrees | `Ctrl+Shift+E` |
+| Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` |
 | New project | `Ctrl+Shift+O` |
 | Show projects needing attention / all projects | `Alt+A` |
-| Show or hide checkouts in the sidebar | Unbound |
+| Show or hide checkouts in the sidebar (with the `sidebar_checkouts` experiment on) | Unbound |
 | Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Show or hide every pane's inspector | `Alt+Shift+I`, or the inspectors button at the top right |
 | Enter or leave the workspace (with the `workspace_view` experiment on) | `Alt+Shift+S`, or the workspace button at the top right |
@@ -220,7 +227,7 @@ or reveals it. Each header counts what its section holds, so a collapsed one
 still reads at a glance, and the inspector remembers which are expanded.
 
 - **Pull requests** lists the PRs the focused conversation worked on (see
-  [A conversation's pull requests](#a-conversations-pull-requests)). It appears
+  [A conversation's work](#a-conversations-work)). It appears
   once there is one.
 - **Worktrees** lists the other worktrees the conversation edited, most
   recently edited first: those whose branch heads no PR it worked on, such as
@@ -298,9 +305,19 @@ opening reviews in another workspace or moving focus to them.
 The shared browser in cagents and ceditor loads 50 PRs at a time. **Load more
 pull requests** follows the next cursor with no fixed total limit. Search by
 title, number, or author and filter drafts or check status across the loaded
-rows; the counts make that scope visible. An open, focused review refreshes
-every 30 seconds, keeping its file marks and discussion current.
-The same refresh updates its title, checks, review decision, and base branch.
+rows; the counts make that scope visible. The list and an open review keep
+themselves current, so neither has a refresh button: while on screen in the
+focused window they are read again every 30 seconds, and as soon as the window
+regains focus or the pane comes back into view once that much time has passed.
+Each read waits for GitHub's pacing, so a rate limit or a failure pauses it
+until GitHub allows reads again. A read of the review updates its file marks,
+discussion, title, checks, review decision, and base branch. While viewed files
+are hidden, each read also rechecks the marks of the next page of hidden files
+in turn, so a file marked unviewed on GitHub reappears after at most one read
+per page of hidden files. When a read
+fails, the list or review read earlier stays, and the reason shows with **Try
+again**, except while a GitHub rate limit holds reads, which resume on their
+own when it lifts.
 
 **Needs your review** means GitHub currently requests the authenticated viewer's
 review. **Re-requested** additionally requires an earlier request for the same
@@ -534,8 +551,11 @@ The pane shows one column per state below, or every card in one list newest
 first. The scope menu narrows it to one project, and search matches branches,
 projects, worktree paths, pull request titles and numbers, and Linear tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
-or a merged pull request moves its card without a refresh. Refresh rescans
-every project and polls GitHub at once. Clicking a card opens its worktree, or
+or a merged pull request moves its card on its own. While the pane is in view
+GitHub is checked every 30 seconds, and every pass while a check is running;
+bringing the pane back into view reads again any worktree whose files are not
+watched once its status is two minutes old, and asks GitHub again soon after a
+failed read. Clicking a card opens its worktree, or
 its pull request when it has no worktree. Its menu, also on right-click, opens
 either one or its Linear issue, copies the branch, and pins or unpins the card.
 A pin shows at once. A card's sessions are buttons that focus the session in
@@ -553,7 +573,7 @@ cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
 cagents work --column in-review   # one column
 cagents work --limit 0            # every card
-cagents work --fresh              # rescan and poll GitHub first, up to 20 s
+cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
 cagents work --fields card,column # only these fields of each card, as JSON
 ```
@@ -636,6 +656,43 @@ editors and GitHub repository, and removes the project; the folder button
 beside the view switch adds one. The filter matches projects, branches, pull
 request titles and worktrees being created, listing rows that spell the query
 out first.
+
+### Candidates
+
+The Work pane's fourth view lists the work agents filed for review with
+`cagents candidates create`. The **Candidates** button at the top right of the
+tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
+**Open candidates** open the pane on it, and a worktree or pull request
+conversation with a candidate links to it.
+
+The view keeps itself current: while it is on screen in the focused window it
+reads the list again every 15 seconds and an open candidate every 5, and when
+the window regains focus or the pane comes back into view it reads a list
+older than that at once. When the list can't be read, the reason shows with
+**Try again**, beside the candidates read earlier if there are any.
+
+Candidates are on by default. To remove them, turn off **Show candidates**
+under **Settings → General → Work**. The view, its button, links, palette
+entry and shortcut then go away, and the window stops checking the daemon for
+candidates. Agents can still file them with the `cagents` CLI, and turning the
+setting back on lists them again.
+
+### Preparing a worktree (`.cagents/worktree.toml`)
+
+If a repository's primary checkout defines `.cagents/worktree.toml` (for copying
+untracked files such as `.env` and defining setup commands), you can inspect,
+approve, and apply it from the CLI:
+
+```sh
+cagents work setup show                           # show copy patterns, commands, fingerprint, and trust
+cagents work setup trust --fingerprint SHA256     # explicitly trust setup commands (user CLI only)
+cagents work setup prepare .worktrees/fix-login   # copy approved files and print the prepared command
+```
+
+Copy-only configurations need no trust; setup commands require explicit user
+approval tied to the file's SHA-256 fingerprint and are never executed
+implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+format and safety guarantees.
 
 ### Removing a worktree
 
@@ -768,8 +825,14 @@ A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
 
 A fresh conversation closes the automation's idle provider after its result is
-durable. **Reuse this automation’s idle agent** keeps its own verified idle conversation for the
-next occurrence. A ready provider still finishing ordinary work retains the run’s
+durable. **Continue in the same agent** keeps its own verified idle conversation
+for the next occurrence. **Start over when idle for** limits how long: once that
+long has passed since its last run finished, cagents stops the idle conversation
+as it would a fresh one's, and the next run starts a new conversation, so earlier
+runs stop costing more with every turn and stop swaying later ones. The old
+conversation stays in run history, and in the workspace while its pane is open.
+**Never** keeps it for as long as it stays open. Changing it keeps the
+automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
 are skipped, and the finished prompt is never resent. History shows “session
 release pending” during cleanup. Explicitly pausing the schedule stays effective
@@ -819,8 +882,9 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Lifecycle** in the native automation details, or `automation audit`, lists
-committed management changes and system pause, block and recovery receipts.
+**Lifecycle** in the native automation details (**Show lifecycle receipts**,
+which stay current while shown), or `automation audit`, lists committed
+management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
 not a person's identity. Run outcomes remain in **Run history**. Audit reads do
@@ -870,6 +934,15 @@ this shape (the repository must already be open):
 }
 ```
 
+With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
+conversation once the last run finished 30 minutes ago, from 1 minute to 30
+days; leave it out to keep the conversation for as long as it stays open.
+
+To answer permission prompts (described below) instead of running on a
+schedule, replace `schedule` with
+`"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
+definition's own project only.
+
 `reasoning_effort` is optional: omit it, or use `null`, for the provider's
 default, or name a level the model offers, such as `"low"`. In the editor, the
 **Reasoning effort** picker lists the levels the chosen model advertises, as the
@@ -902,45 +975,67 @@ changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
 
-### Permission reviewer
+### Automations that answer permission prompts
 
-The Permission reviewer is a built-in automation, off until you turn it on at
-the top of the Automations pane or with `cagents permission-reviewer enable`.
-While it is on, an agent answers the permission prompts and questions your
-sessions stop on, as you would: it approves what the session's task clearly
-needs, denies destructive or irreversible actions the task doesn't call for,
-and leaves a prompt for you, with a note, when it can't tell. It only picks one
-of the answers the prompt offers; cagents adds no rules or policy of its own.
+An automation can start when an agent asks for permission instead of on a
+schedule: choose **When an agent asks for permission** under **Starts** in its
+editor. Its runs then answer the permission prompts and questions your sessions
+stop on, in every project or only its own, following its prompt. Each run is
+told the same rules after that prompt: it may only pick one of the answers a
+prompt offers, never grants a permission that lasts beyond that prompt, never
+types a secret, and can leave a prompt for you, with a note. These runs work
+read-only, so only providers with a read-only mode, currently Codex, are
+offered, and they have no shell precheck. When more than one is on, a session's
+prompts go to one for its own project before one for every project.
 
-It never races you. If you answer first, its answer is dropped, and a prompt it
-hasn't decided within about a minute stays for you, as does whatever was already
-waiting when you turned it on. Each decision appears in the session's
-transcript, such as "Approved by Permission reviewer: …", and in the reviewer's
-history. It never grants a lasting permission, such as "Allow for this
-session", and approves a plan only into a mode that asks before each edit;
-those choices stay yours. The reviewer runs on Codex, read-only, and one
-reviewer session is reused until 30 minutes pass without a decision.
+One that answers in every project belongs to no single project; its row in the
+Automations list says **Every project**. Its agent runs in an open project,
+and when that project closes it moves to another open one and keeps answering.
+It turns off only when you close the last open project, and moves to the next
+project you open, still off until you turn it on.
+
+They never race you. If you answer first, the automation's answer is dropped,
+and a prompt it hasn't decided within about a minute stays for you, as does
+whatever was already waiting when you turned it on. Each decision appears in the
+session's transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its
+session. A waiting prompt says whether an automation is still deciding it or has
+left it for you, and offers **Turn off for this session**, which holds for the
+sessions that resume it; the session's permissions menu has the same switch.
+Only you can change these settings; an agent's request is refused.
 
 ```sh
-cagents permission-reviewer status
-cagents permission-reviewer session SESSION_ID off
-cagents permission-reviewer configure --reuse-minutes 30
-cagents permission-reviewer history --session SESSION_ID
-cagents permission-reviewer disable
+cagents automation session SESSION_ID off
+cagents automation decisions --session SESSION_ID
+cagents automation decisions --automation AUTOMATION_ID --limit 50
 ```
 
-While it is on, a waiting prompt says whether the reviewer is still deciding
-it or has left it for you, and offers **Turn off for this session**, which
-holds for the sessions that resume it. Only you can change these settings; an agent's
-request is refused.
+Their sessions quote the prompts they answer, so `cagents ls` and
+`cagents ls --channel` leave them out and say how many; add `--all` to list
+them.
 
-Its card on the Automations pane lists the open sessions it is turned off
-for, each with a switch to turn it back on. The card's decisions name the
-session, what the prompt asked, such as the command, and when; select one to
-open its session, and **Show all decisions** for the rest of its history. The
-reviewer's own sessions, which read its instructions and other sessions'
-prompts, run in a channel of their own that no list of channels shows, and
-they don't appear on the Work board.
+### Built-in automations
+
+cagents ships ready-made automations you can add and adjust. Each starts off;
+turn it on, edit it, run it or remove it like any automation you wrote.
+
+- **Permission reviewer** answers permission prompts in every project, as you
+  would: it approves what a session's task clearly needs, denies destructive or
+  irreversible actions the task doesn't call for, and leaves a prompt for you
+  when it can't tell. It runs on Codex.
+
+A built-in you haven't edited follows improvements to its default in later
+versions of cagents, keeping your account, visibility and reuse time. Once you
+edit anything else, it stays as you left it; its page notes when a newer
+default exists, and **Restore default…** opens the editor with the default
+filled in, keeping those three, to review and save. A removed built-in isn't
+added back on its own: the Automations list offers **Add Permission reviewer**
+to add it again. If you had turned on the earlier Permission reviewer, it is
+this automation now, still on, with its decisions, its reuse time and the
+sessions you had turned it off for. By default it answers in one conversation
+until that has been idle for 30 minutes, then starts a new one; change that
+under **Start over when idle for**. It is added to the first project you have
+open.
 
 ## Saved commands
 
@@ -984,6 +1079,17 @@ text, cell coordinates, colors and links. If older rows exceed this limit, a
 notice identifies how many rows were omitted. Closing the terminal releases its
 retained history. Resizing a completed terminal changes its viewport height while
 preserving the original line wrapping and column coordinates.
+
+Account usage keeps itself current, so the Accounts pane and the status bar's
+account menus have no refresh button. While one of them is on screen in the
+focused window, each account's usage is read again once it is ten minutes old
+(two minutes for a Claude account close to a limit), and as soon as you return
+to the window, open an account menu or bring the pane back into view once it is
+five minutes old. A conversation that hits a limit has its account read at
+once. A running conversation's own usage reports, and other windows' reads,
+count as reads, and a window in the background reads nothing. Each row and
+menu says how old its figures are. A failed read is retried automatically, a
+little later each time; **Try again** beside the failure asks at once.
 
 The Accounts pane also explains which settings new provider homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
@@ -1068,7 +1174,14 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   region. Select the new range and turn **Selection** off and on to resume.
 - Replace or Replace all uses the same matching options. Regular expressions
   expand captures such as `$1`; plain replacements can **Preserve case** for
-  upper, lower and title case matches. Replace all is one undo step.
+  upper, lower and title case matches. **Replace** edits the selected match and
+  selects the next one, so pressing it again walks the file; if you moved the
+  caret, it first selects the next match from there. In the replacement field,
+  **Enter** replaces and **Ctrl+Enter** or **Ctrl+Alt+Enter** replaces all.
+  Replace all keeps your caret and view where they were and is one undo step;
+  undoing it returns the caret to where it was. After you move the caret,
+  next and previous match start from it. In ceditor, **Ctrl+H** opens Find with
+  the replacement field.
 - With a language server running, diagnostics appear in the gutter and under
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
@@ -1318,6 +1431,32 @@ guarantee that a provider's prompt cache remains available.
 
 See [native chat provider parity](native-chat-parity.md) for the supported
 operations and remaining provider-specific differences.
+
+### Dictation
+
+Speak messages directly into a native chat composer without sending audio off
+your machine. Speech recognition runs locally in the companion `cagents-dictate`
+helper, which starts when you dictate and exits when you stop so it uses no
+memory while idle.
+
+- **Start and stop:** click the microphone button beside the chat composer,
+  press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
+  the command palette. Tap the shortcut to toggle dictation on and off, or hold
+  it for push-to-talk.
+- **Speech models:** models are downloaded only when you opt in and verified by
+  SHA-256 against pinned upstream revisions. The default model is
+  **Parakeet TDT 0.6B v3** (25 European languages); **Parakeet TDT 0.6B v2**
+  (English) is also selectable under **Settings → Native chat → Dictation**.
+  Models are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
+  and shared across production and development instances (override with
+  `CAGENTS_DICTATION_MODELS`). You can also manage models from the command line
+  with `cagents-dictate models`, `cagents-dictate install MODEL`, and
+  `cagents-dictate remove MODEL`.
+- **Auto-send:** turn on **Send when dictation stops** under
+  **Settings → Native chat → Dictation** (`dictation_sends = true`) to send the
+  message automatically when you stop with the microphone button or shortcut.
+  **Done** and **Escape** always leave the text in the draft so you can review
+  or edit it first.
 
 ### Account credential isolation
 

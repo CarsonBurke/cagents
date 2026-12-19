@@ -58,6 +58,20 @@ pub(super) struct State {
     hovered_slot: Option<usize>,
     pub(super) closing_group: Vec<CardId>,
     pub(super) user_titles: crate::revision::Revisioned<HashMap<CardId, String>>,
+    /// Panes whose name the registry has held while this window watched. A
+    /// registry pane without a name then had it cleared, which this window
+    /// takes, rather than never received it, which this window publishes
+    /// again (#3032, #3085).
+    pub(super) published_titles: HashSet<CardId>,
+    /// Open, non-utility panes whose legacy `card.title == user_title` copy
+    /// was cleared during the one-time `titles_separated` migration (#7854).
+    /// Consumed when admitting or rebasing shared views so the cleared title
+    /// is published once instead of overwritten back from the registry.
+    pub(super) forgotten_titles: HashSet<CardId>,
+    /// Names agents gave panes, as the registry holds them. A person's name
+    /// in `user_titles` shows over one; the pane's own title shows without
+    /// either. Never saved: the registry gives them back on every start.
+    pub(super) agent_names: crate::revision::Revisioned<HashMap<CardId, String>>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
     /// Only the exact managed process keeps its spawn label over provider titles.
@@ -81,9 +95,9 @@ pub(super) struct State {
     /// When the hold that opened the workspace switcher began, which names
     /// the hold to the messages and timers that belong to it.
     pub(super) workspace_preview_since: Option<Instant>,
-    /// Where the switcher's list was last scrolled to, so following the
-    /// selection moves it no further than the selection requires.
-    pub(super) workspace_switcher_scroll: f32,
+    /// Where the switcher's list is scrolled, so following the selection
+    /// moves it no further than the selection requires.
+    pub(super) workspace_switcher_scroll: crate::interaction::ListScroll,
     pub(super) workspace_switcher_rows: Vec<workspace_switcher::Row>,
     /// The panes of the workspace the switcher highlights.
     pub(super) workspace_switcher_panes: workspace_switcher::Panes,
@@ -109,7 +123,6 @@ pub(super) struct State {
     /// The pane the notices popup was opened for, rather than from its
     /// control, where dismissing it returns the keyboard.
     notices_for: Option<CardId>,
-    attention_page: usize,
     focus_index: usize,
     /// The shell's own Tab traversal, set aside while a popup owns Tab: the
     /// two would each move focus on one key press, and whichever landed last
@@ -141,2429 +154,16 @@ pub(super) struct State {
 }
 
 #[cfg(test)]
-mod tests {
-    fn pane_menu_labels(app: &crate::app::Cagents, card: CardId) -> Vec<String> {
-        app.pane_menu_entries(card)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                widget::menu::Item::Button(label, _, _) => Some(label),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// An application page's tab menu closes it like any pane, and offers
-    /// nothing that has no meaning for a page: no copy of it, no folder path,
-    /// no place in Projects and no channel to move it to (#5551).
-    #[test]
-    fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let terminal = app.workspace.focused().unwrap();
-        assert!(pane_menu_labels(&app, terminal).contains(&"Clone pane".to_owned()));
-        for kind in [
-            CardKind::Settings,
-            CardKind::Accounts,
-            CardKind::Automations,
-            CardKind::Work,
-        ] {
-            drop(app.open_utility_card(kind.clone()));
-            let page = app.utility_card(&kind).unwrap();
-            let labels = pane_menu_labels(&app, page);
-            for absent in ["Clone pane", "Copy path", "Reveal in Projects", "Move to"] {
-                assert!(
-                    !labels.iter().any(|label| label.starts_with(absent)),
-                    "{kind:?} offers {absent}: {labels:?}"
-                );
-            }
-            assert_eq!(labels.last().map(String::as_str), Some("Close pane"));
-        }
-    }
-
-    /// A close that starts under a rename would have its message dropped, so the
-    /// pane stays queued until the rename ends.
-    #[test]
-    fn a_rename_holds_the_close_queue_until_it_ends() {
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.queue_card_close(card, false);
-        app.chrome_ui.rename = Some((RenameTarget::Pane(card), String::new()));
-        drop(app.next_queued_card_close());
-        assert_eq!(app.queued_card_closes.len(), 1);
-
-        app.chrome_ui.rename = None;
-        drop(app.next_queued_card_close());
-        assert!(app.queued_card_closes.is_empty());
-    }
-
-    #[test]
-    fn attention_popup_pages_unique_incidents_and_survives_an_empty_project_list() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.sidebar_model.projects.clear();
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        drop(app.update_chrome(Action::ToggleAttention));
-        assert!(app.attention_is_open());
-        assert_eq!(app.popup_focus_ring(Popup::Attention), ["attention.close"]);
-        let target = crate::model::TerminalId::new();
-        for index in 0..21 {
-            app.notification_ui
-                .snapshot
-                .notices
-                .push(crate::notifications::Notice {
-                    id: uuid::Uuid::new_v4(),
-                    event: crate::notifications::Event::session(
-                        target,
-                        crate::agent::Provider::Codex,
-                        "/tmp/toy".into(),
-                        crate::notifications::Evidence {
-                            key: format!("incident-{index}"),
-                            kind: crate::notifications::Kind::Succeeded,
-                        },
-                    ),
-                    delivered: false,
-                    acknowledged: false,
-                    window: None,
-                });
-        }
-        let proof = HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("attention-pages"),
-            boot_id: crate::model::BootId::new("attention-pages"),
-            host_incarnation: crate::model::HostIncarnation::new("attention-pages"),
-        };
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof)));
-        let snapshot = app.notification_ui.snapshot.clone();
-        drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot)));
-        let duplicate = app.notification_ui.snapshot.notices[0].clone();
-        app.notification_ui.snapshot.notices.push(duplicate);
-        let first = app.popup_focus_ring(Popup::Attention);
-        assert_eq!(first.len(), 22, "close, twenty incident actions, more");
-        assert_eq!(
-            first
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            first.len()
-        );
-        assert_eq!(first.last().unwrap(), "attention.next");
-        drop(app.update_chrome(Action::AttentionPage(1)));
-        let last = app.popup_focus_ring(Popup::Attention);
-        assert_eq!(last.len(), 3, "close, last incident, previous");
-        assert_eq!(last.last().unwrap(), "attention.previous");
-        app.notification_ui.snapshot.notices.clear();
-        assert_eq!(app.popup_focus_ring(Popup::Attention), ["attention.close"]);
-        drop(app.update_chrome(Action::Close));
-        assert!(!app.attention_is_open());
-        app.settings_reset_confirm = true;
-        drop(app.update_chrome(Action::ToggleAttention));
-        assert!(
-            !app.attention_is_open(),
-            "a modal keeps its existing keyboard owner"
-        );
-    }
-
-    /// The header `app` mounts in a window `width` wide: the bounds of its
-    /// identified containers and focusable controls, and of the tab strip's
-    /// scrolling viewport.
-    fn mounted_header(
-        app: &Cagents,
-        width: f32,
-    ) -> (HashMap<String, iced::Rectangle>, iced::Rectangle) {
-        use iced::advanced::{
-            Layout, layout,
-            widget::{Operation, Tree, operation::Focusable},
-        };
-        use iced::{Rectangle, Size};
-        struct Bounds(HashMap<String, Rectangle>, Option<Rectangle>);
-        impl Operation for Bounds {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
-                if let Some(id) = id {
-                    self.0.insert(id.to_string(), bounds);
-                }
-            }
-            fn scrollable(
-                &mut self,
-                id: Option<&widget::Id>,
-                bounds: Rectangle,
-                _: Rectangle,
-                _: iced::Vector,
-                _: &mut dyn iced::advanced::widget::operation::Scrollable,
-            ) {
-                if id == Some(&widget::Id::new("workspace.tabs")) {
-                    self.1 = Some(bounds);
-                }
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                bounds: Rectangle,
-                _: &mut dyn Focusable,
-            ) {
-                if let Some(id) = id {
-                    self.0.insert(id.to_string(), bounds);
-                }
-            }
-        }
-        let renderer = super::super::tests::headless_renderer();
-        let mut element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::new(width, 600.0), Size::new(width, 600.0)),
-        );
-        let mut bounds = Bounds(HashMap::new(), None);
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
-        (bounds.0, bounds.1.expect("native tab viewport"))
-    }
-
-    #[test]
-    fn narrow_header_mounts_four_complete_tabs() {
-        for width in [640.0, 900.0] {
-            let app = tab_fixture(30, width);
-            let (bounds, viewport) = mounted_header(&app, width);
-            let visible = app
-                .workspace
-                .order()
-                .filter(|id| {
-                    let tab = bounds[&card_control_id(*id, "tab").to_string()];
-                    tab.x >= viewport.x && tab.x + tab.width <= viewport.x + viewport.width + 0.1
-                })
-                .count();
-            assert!(
-                visible >= 4,
-                "only {visible} complete tabs fit in {viewport:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_strips_width_is_taken_while_a_dialog_is_open() {
-        // The sensor reports a width once, so one reported under a dialog
-        // must not be dropped for the strip to come back right after it.
-        let mut app = tab_fixture(7, 1_400.0);
-        app.settings_reset_confirm = true;
-        assert!(app.modal_is_open());
-        let (task, projection) = app.update_chrome_ui(Action::TabsMeasured(900.0));
-        drop(task);
-        assert_eq!(projection, Some(Projection::Unchanged));
-        assert_eq!(
-            app.tab_strip_geometry().0,
-            900.0 - design::PRIMARY_CONTROL_SIZE
-        );
-    }
-
-    #[test]
-    fn a_full_row_fills_the_mounted_strip_and_keeps_the_new_tab_control_in_view() {
-        for width in [1_400.0, 2_500.0] {
-            let mut app = tab_fixture(7, width);
-            for card in app.durable.cards.iter() {
-                app.chrome_ui
-                    .user_titles
-                    .insert(card.id, "A long conversation title for a tab".into());
-            }
-            drop(app.sync_chrome());
-            // The header reports the strip's width on its first layout.
-            let (_, viewport) = mounted_header(&app, width);
-            drop(app.update_chrome(Action::TabsMeasured(viewport.width)));
-            let (bounds, viewport) = mounted_header(&app, width);
-            let new_tab = bounds[&widget::Id::new(TOOLBAR_FOCUS_ID).to_string()];
-            let end = viewport.x + viewport.width;
-            assert!(
-                new_tab.x + new_tab.width <= end + 0.1,
-                "{width}: the new tab control ends at {}, past the strip's {end}",
-                new_tab.x + new_tab.width
-            );
-            // And the strip is filled up to its trailing inset, not left
-            // part empty.
-            assert!(
-                end - (new_tab.x + new_tab.width) < crate::tab_strip::EDGE_INSET + 0.5,
-                "{width}: {} px of the strip left empty",
-                end - (new_tab.x + new_tab.width)
-            );
-        }
-    }
-
-    fn tab_fixture(count: usize, width: f32) -> Cagents {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let cards: Vec<_> = (0..count)
-            .map(|_| super::super::tests::terminal_card_state())
-            .collect();
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.focused = cards.first().map(|card| card.id);
-        durable.cards = cards.into();
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(width);
-        drop(app.sync_chrome());
-        app
-    }
-
-    /// Removes the last shown tab, as closing it does.
-    fn close_last_tab(app: &mut Cagents) {
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.cards.remove(durable.cards.len() - 1);
-        let width = app.workspace.viewport_width();
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(width);
-        drop(app.sync_chrome());
-    }
-
-    #[test]
-    fn tabs_keep_their_width_under_the_pointer_until_it_leaves() {
-        // Long titles overflow five tabs at this width, so they shrink to
-        // share it; one close later they would widen.
-        let mut app = tab_fixture(5, 1100.0);
-        for card in app.durable.cards.iter() {
-            app.chrome_ui
-                .user_titles
-                .insert(card.id, "A long conversation title".into());
-        }
-        drop(app.sync_chrome());
-        let (_, compact) = app.tab_strip_geometry();
-        assert!(compact < measure_tab_title("A long conversation title") + TAB_CHROME_WIDTH);
-        drop(app.update_chrome(Action::TabsHover(true)));
-        let mut live = compact;
-        while live == compact && app.workspace.shown().count() > 1 {
-            close_last_tab(&mut app);
-            live = app.live_tab_strip_geometry().1;
-            assert_eq!(
-                app.tab_strip_geometry().1,
-                compact,
-                "a close keeps the width"
-            );
-        }
-        assert!(live > compact, "the row would have widened");
-        // A retitle under the pointer is held too.
-        let first = app.durable.cards[0].id;
-        app.chrome_ui.user_titles.insert(first, "W".into());
-        drop(app.sync_chrome());
-        assert_eq!(app.tab_strip_geometry().1, compact);
-        drop(app.update_chrome(Action::TabsHover(false)));
-        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
-    }
-
-    #[test]
-    fn a_new_tab_under_the_pointer_takes_a_fresh_hold() {
-        let mut app = tab_fixture(2, 1600.0);
-        drop(app.update_chrome(Action::TabsHover(true)));
-        Arc::make_mut(&mut app.durable)
-            .cards
-            .push(super::super::tests::terminal_card_state());
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1600.0);
-        drop(app.sync_chrome());
-        // The strip makes room for the new tab, and the pointer, still on
-        // it, holds it afresh at that width.
-        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
-        assert!(app.tabs_held());
-        let (available, width) = app.tab_strip_geometry();
-        assert_eq!(
-            app.chrome_ui.tabs_hold.get(),
-            Some(&crate::interaction::hover_hold::HeldWidth::new(
-                width,
-                available,
-                app.workspace.shown()
-            ))
-        );
-    }
-
-    #[test]
-    fn the_tab_that_slides_under_the_pointer_is_hovered_in_the_closed_ones_place() {
-        for held in [true, false] {
-            let mut app = tab_fixture(5, 1100.0);
-            let order: Vec<_> = app.workspace.shown().collect();
-            if held {
-                drop(app.update_chrome(Action::TabsHover(true)));
-            }
-            drop(app.update_chrome(Action::HoverTab(Some(order[1]))));
-            let durable = Arc::make_mut(&mut app.durable);
-            durable.cards.retain(|card| card.id != order[1]);
-            app.workspace = Cagents::rebuild_workspace(&app.durable);
-            app.workspace.resize_viewport(1100.0);
-            drop(app.sync_chrome());
-            // Held, the next tab's close button comes to rest under the
-            // pointer and shows; otherwise the tabs resized and nothing in
-            // particular is under it.
-            assert_eq!(app.chrome_ui.hovered_tab, held.then_some(order[2]));
-            // The pointer leaving the strip hovers nothing, whichever tab
-            // its last report named.
-            drop(app.update_chrome(Action::TabsHover(false)));
-            assert_eq!(app.chrome_ui.hovered_tab, None);
-        }
-    }
-
-    #[test]
-    fn a_narrowed_strip_renews_its_hold_at_the_narrower_width() {
-        let mut app = tab_fixture(5, 1600.0);
-        drop(app.update_chrome(Action::TabsHover(true)));
-        app.workspace.resize_viewport(900.0);
-        drop(app.sync_chrome());
-        let narrowed = app.live_tab_strip_geometry();
-        assert_eq!(app.tab_strip_geometry(), narrowed);
-        // The hold is renewed at the narrowed width: closing tabs keeps it,
-        // and never brings back the width the wider strip had.
-        while app.workspace.shown().count() > 1 {
-            close_last_tab(&mut app);
-            assert_eq!(app.tab_strip_geometry(), narrowed);
-        }
-        drop(app.update_chrome(Action::TabsHover(false)));
-        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
-    }
-
-    #[test]
-    fn other_tabs_under_the_pointer_are_not_held_at_the_last_ones_width() {
-        // Five compact tabs give way, under a pointer that stays, to two
-        // others, as when another set of tabs is shown in their place.
-        let mut app = tab_fixture(5, 1100.0);
-        for card in app.durable.cards.iter() {
-            app.chrome_ui
-                .user_titles
-                .insert(card.id, "A long conversation title".into());
-        }
-        drop(app.sync_chrome());
-        drop(app.update_chrome(Action::TabsHover(true)));
-        let durable = Arc::make_mut(&mut app.durable);
-        let others: Vec<_> = (0..2)
-            .map(|_| super::super::tests::terminal_card_state())
-            .collect();
-        durable.focused = others.first().map(|card| card.id);
-        durable.cards = others.into();
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1100.0);
-        drop(app.sync_chrome());
-        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
-    }
-
-    #[test]
-    fn tab_density_fits_four_compact_and_real_titles_when_comfortable() {
-        let app = tab_fixture(30, 900.0);
-        let (available, width) = app.tab_strip_geometry();
-        assert!(
-            4.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET
-                <= available + 0.1
-        );
-        let mut app = tab_fixture(2, 1600.0);
-        let id = app.durable.cards[0].id;
-        app.chrome_ui
-            .user_titles
-            .insert(id, "WWWWWWWWWWWWWWWWWWWW".into());
-        app.workspace.resize_viewport(1600.0);
-        drop(app.sync_chrome());
-        let (_, width) = app.tab_strip_geometry();
-        assert!(width >= measure_tab_title("WWWWWWWWWWWWWWWWWWWW") + 144.0);
-        use iced::advanced::{
-            Layout, layout,
-            widget::{Operation, Tree},
-        };
-        struct TitleBounds(Option<iced::Rectangle>);
-        impl Operation for TitleBounds {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
-                if text == "WWWWWWWWWWWWWWWWWWWW" {
-                    self.0 = Some(bounds);
-                }
-            }
-        }
-        let renderer = super::super::tests::headless_renderer();
-        let mut header = app.column_header(id, true, width);
-        let mut tree = Tree::new(header.as_widget());
-        let size = iced::Size::new(width, design::PRIMARY_CONTROL_SIZE);
-        let node =
-            header
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
-        let mut title = TitleBounds(None);
-        header
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut title);
-        assert!(
-            title.0.expect("actual mounted title text").width
-                >= measure_tab_title("WWWWWWWWWWWWWWWWWWWW"),
-            "the real title allocation must fit, after its icon, padding and controls"
-        );
-    }
-
-    #[test]
-    fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
-        for viewport in [900.0, 1500.0, 1600.0] {
-            let mut app = tab_fixture(12, viewport);
-            for card in app.durable.cards.iter() {
-                app.chrome_ui
-                    .user_titles
-                    .insert(card.id, "A long conversation title".into());
-            }
-            drop(app.sync_chrome());
-            let (available, width) = app.tab_strip_geometry();
-            assert!(width < design::TAB_MIN_WIDTH, "{viewport}: compact tabs");
-            let visible = ((available - 2.0 * crate::tab_strip::EDGE_INSET)
-                / (width + crate::tab_strip::SPACING))
-                .floor();
-            assert!(visible >= if viewport >= 1500.0 { 9.0 } else { 4.0 });
-            app.open_pane_inspector_now(app.workspace.focused().unwrap());
-            assert_eq!(app.tab_strip_geometry(), (available, width));
-        }
-    }
-
-    #[test]
-    fn tabs_shrink_continuously_past_the_rows_fit_boundary() {
-        let mut app = tab_fixture(2, 900.0);
-        let (_, comfortable) = app.tab_strip_geometry();
-        assert!(
-            comfortable >= design::TAB_MIN_WIDTH,
-            "few tabs fit below 1100 px"
-        );
-        let (available, _) = app.tab_strip_geometry();
-        let overhead = app.workspace.viewport_width() - available;
-        let fitting = overhead
-            + 2.0 * (comfortable + crate::tab_strip::SPACING)
-            + 2.0 * crate::tab_strip::EDGE_INSET;
-        app.workspace.resize_viewport(fitting + 0.5);
-        assert_eq!(app.tab_strip_geometry().1, comfortable);
-        // Just short of fitting, the tabs give up a sliver rather than
-        // collapsing to a compact width.
-        app.workspace.resize_viewport(fitting - 0.5);
-        let (available, width) = app.tab_strip_geometry();
-        assert!(width < comfortable && width > comfortable - 1.0, "{width}");
-        assert!(
-            (2.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET
-                - available)
-                .abs()
-                < 0.01
-        );
-    }
-
-    #[test]
-    fn a_wide_window_shares_its_strip_rather_than_leaving_it_empty() {
-        // Seven tabs, one with a title long enough to want the widest tab,
-        // in a window about 2,500 px wide: the user's report, where they
-        // fell to 112 px and left most of the strip empty.
-        let mut app = tab_fixture(7, 2_500.0);
-        let first = app.durable.cards[0].id;
-        app.chrome_ui.user_titles.insert(
-            first,
-            "codex-retry-the-workspace-snapshot-flake · cagents".into(),
-        );
-        drop(app.sync_chrome());
-        let (available, width) = app.tab_strip_geometry();
-        let row = 7.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET;
-        assert!(width >= design::TAB_MIN_WIDTH, "{width}");
-        assert!(
-            (row - available).abs() < 0.01,
-            "the row fills the strip ({row} of {available})"
-        );
-        // Every tab is wide enough for its title next to its mark and
-        // controls, wherever the longest title had to give way.
-        for card in &app.durable.cards {
-            let chrome = &app.card_chrome[&card.id];
-            if card.id != first {
-                assert!(
-                    chrome.title_width + TAB_CHROME_WIDTH <= width,
-                    "{}",
-                    chrome.title
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn new_terminal_after_worktree_move_keeps_existing_numbers_distinct() {
-        let mut app = tab_fixture(3, 1600.0);
-        let moved = PathBuf::from("/moved-worktree");
-        for card in &app.durable.cards {
-            app.worktree_owners.insert(card.id, moved.clone());
-        }
-        let card = super::super::tests::terminal_card_state();
-        let added = card.id;
-        app.worktree_owners.insert(added, moved);
-        Arc::make_mut(&mut app.durable).cards.insert(0, card);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_chrome());
-        assert!(app.card_chrome[&added].title.ends_with("(4)"));
-    }
-
-    #[test]
-    fn new_terminal_after_scope_edit_uses_the_destination_counter() {
-        let mut app = tab_fixture(6, 1600.0);
-        let moved = app.durable.cards[2].id;
-        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
-
-        let destination = PathBuf::from("/destination-worktree");
-        let resident = super::super::tests::terminal_card_state();
-        let resident_id = resident.id;
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.card_scopes.insert(resident_id, destination.clone());
-        durable.cards.push(resident);
-        drop(app.sync_chrome());
-        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
-
-        let cards_revision = app.durable.cards.revision();
-        Arc::make_mut(&mut app.durable)
-            .card_scopes
-            .insert(moved, destination.clone());
-        drop(app.sync_scoped_chrome(&[moved]));
-        assert_eq!(app.durable.cards.revision(), cards_revision);
-
-        let added = super::super::tests::terminal_card_state();
-        let added_id = added.id;
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.card_scopes.insert(added_id, destination.clone());
-        durable.cards.insert(0, added);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_scoped_chrome(&[added_id]));
-
-        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
-        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
-        assert_eq!(app.chrome_ui.terminal_ordinals[&added_id], 4);
-        assert_eq!(app.chrome_ui.terminal_next_ordinals[&destination], 4);
-    }
-
-    #[test]
-    fn reported_terminal_titles_keep_osc_precedence_over_launch_fallbacks() {
-        let mut app = tab_fixture(1, 1600.0);
-        let id = app.durable.cards[0].id;
-        if let CardKind::Terminal(session) = &mut Arc::make_mut(&mut app.durable).cards[0].kind {
-            session.launch.working_directory = PathBuf::from("/repo/alpha");
-        }
-        for reported in ["alpha", "Terminal", "/repo/alpha"] {
-            app.apply_reported_title(id, reported.into());
-            drop(app.sync_chrome());
-            assert_eq!(app.card_chrome[&id].title, reported);
-            assert!(app.core.window.header_title.starts_with(reported));
-        }
-    }
-
-    #[test]
-    fn terminal_ordinals_survive_an_unrelated_tab_closing() {
-        let mut app = tab_fixture(3, 1600.0);
-        let survivor = app.durable.cards[2].id;
-        let before = app.card_chrome[&survivor].title.clone();
-        assert!(before.ends_with("(3)"), "{before}");
-        assert_eq!(
-            app.card_chrome[&survivor]
-                .terminal_ordinal_suffix
-                .as_deref(),
-            Some(" (3)")
-        );
-        Arc::make_mut(&mut app.durable).cards.remove(0);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome[&survivor].title, before);
-        assert_eq!(
-            app.chrome_ui.terminal_ordinals.len(),
-            2,
-            "retired pane IDs must not accumulate in the ordinal cache"
-        );
-        let added = super::super::tests::terminal_card_state();
-        let added_id = added.id;
-        Arc::make_mut(&mut app.durable).cards.push(added);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_chrome());
-        assert!(
-            app.card_chrome[&added_id].title.ends_with("(4)"),
-            "retiring an ID must preserve the worktree's next ordinal"
-        );
-        assert_eq!(app.card_chrome[&survivor].title, before);
-    }
-
-    /// A terminal's number tells apart tabs titled alike, and only those:
-    /// beside a title that already does, it reads as a count (#6770).
-    #[test]
-    fn only_terminals_titled_alike_show_their_numbers() {
-        let mut app = tab_fixture(3, 1600.0);
-        let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
-        for id in &ids {
-            assert!(app.card_chrome[id].terminal_ordinal_suffix.is_some());
-        }
-        // An agent names its tab; the shells beside it keep their numbers.
-        app.apply_reported_title(ids[0], "agy · casmi".into());
-        drop(app.sync_scoped_chrome(&[ids[0]]));
-        assert_eq!(app.card_chrome[&ids[0]].title, "agy · casmi");
-        assert_eq!(app.card_chrome[&ids[0]].terminal_ordinal_suffix, None);
-        assert!(app.card_chrome[&ids[1]].title.ends_with(" (2)"));
-        // Once no other tab shares its title, a shell's number goes too.
-        app.apply_reported_title(ids[1], "Offline-mode cleanup".into());
-        drop(app.sync_scoped_chrome(&[ids[1]]));
-        for (id, title) in ids
-            .iter()
-            .zip(["agy · casmi", "Offline-mode cleanup", "Terminal"])
-        {
-            assert_eq!(app.card_chrome[id].title, title);
-            assert_eq!(app.card_chrome[id].terminal_ordinal_suffix, None);
-        }
-        // Titled alike again, both show the numbers they always had, and
-        // the scoped pass agrees with the full one.
-        app.apply_reported_title(ids[1], "Terminal".into());
-        drop(app.sync_scoped_chrome(&[ids[1]]));
-        assert_eq!(app.card_chrome[&ids[1]].title, "Terminal (2)");
-        assert_eq!(app.card_chrome[&ids[2]].title, "Terminal (3)");
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome[&ids[1]].title, "Terminal (2)");
-        assert_eq!(app.card_chrome[&ids[2]].title, "Terminal (3)");
-    }
-
-    /// Shells in two directories of one checkout read alike where a row
-    /// drops the directory ("fish"), so their tabs keep their numbers.
-    #[test]
-    fn shells_alike_beside_their_checkout_show_their_numbers() {
-        let mut app = tab_fixture(2, 1600.0);
-        let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
-        let place = |app: &mut Cagents, id: CardId, directory: &str| {
-            if let CardKind::Terminal(session) = &mut app.card_state_mut(id).unwrap().kind {
-                session.launch.working_directory = PathBuf::from(directory);
-            }
-        };
-        for (id, directory) in ids.iter().zip(["/repo/src", "/repo/docs"]) {
-            Arc::make_mut(&mut app.durable)
-                .card_scopes
-                .insert(*id, PathBuf::from("/repo"));
-            place(&mut app, *id, directory);
-        }
-        app.apply_reported_title(ids[0], "fish · src".into());
-        app.apply_reported_title(ids[1], "fish · docs".into());
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome[&ids[0]].title, "fish · src (1)");
-        assert_eq!(app.card_chrome[&ids[1]].title, "fish · docs (2)");
-        // Elsewhere than the checkout, a row keeps the directory.
-        place(&mut app, ids[1], "/elsewhere/docs");
-        drop(app.sync_scoped_chrome(&[ids[1]]));
-        assert_eq!(app.card_chrome[&ids[0]].title, "fish · src");
-        assert_eq!(app.card_chrome[&ids[1]].title, "fish · docs");
-    }
-
-    #[test]
-    fn closed_panes_wear_no_chrome_and_keep_their_numbers() {
-        let mut app = tab_fixture(3, 1600.0);
-        let closed = app.durable.cards[0].id;
-        let survivor = app.durable.cards[2].id;
-        let before = app.card_chrome[&survivor].title.clone();
-        // A long-lived workspace holds many more closed cards than open ones.
-        let history = (0..40)
-            .map(|_| {
-                let mut card = super::super::tests::terminal_card_state();
-                card.existence = super::super::project_ui::removed_existence("history");
-                card
-            })
-            .collect::<Vec<_>>();
-        Arc::make_mut(&mut app.durable).cards.extend(history);
-        app.card_state_mut(closed).unwrap().existence =
-            super::super::project_ui::removed_existence("closed by the test");
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.shared_views.chrome_cards_visited.set(0);
-        drop(app.sync_chrome());
-        assert_eq!(
-            app.shared_views.chrome_cards_visited.get(),
-            2,
-            "only the open panes are dressed"
-        );
-        assert_eq!(app.card_chrome.len(), 2);
-        assert!(!app.card_chrome.contains_key(&closed));
-        assert_eq!(app.card_chrome[&survivor].title, before);
-        assert_eq!(app.chrome_ui.terminal_ordinals[&closed], 1);
-        assert_eq!(app.chrome_ui.terminal_ordinals.len(), 43);
-        let added = super::super::tests::terminal_card_state();
-        let added_id = added.id;
-        Arc::make_mut(&mut app.durable).cards.push(added);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_chrome());
-        assert!(
-            app.card_chrome[&added_id].title.ends_with("(44)"),
-            "closed terminals keep their numbers: {}",
-            app.card_chrome[&added_id].title
-        );
-    }
-
-    #[test]
-    fn a_closed_card_the_strip_still_holds_keeps_its_chrome() {
-        let mut app = tab_fixture(2, 1600.0);
-        let card = app.durable.cards[1].id;
-        app.card_state_mut(card).unwrap().existence =
-            super::super::project_ui::removed_existence("closed by the test");
-        // Still dressed, and still kept current, by both projection paths.
-        app.chrome_ui.user_titles.insert(card, "Renamed".into());
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome[&card].title, "Renamed");
-        app.chrome_ui
-            .user_titles
-            .insert(card, "Renamed again".into());
-        drop(app.sync_scoped_chrome(&[card]));
-        assert_eq!(app.card_chrome[&card].title, "Renamed again");
-        // Once the strip lets it go, neither path dresses it.
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_scoped_chrome(&[card]));
-        assert!(!app.card_chrome.contains_key(&card));
-        drop(app.sync_chrome());
-        assert!(!app.card_chrome.contains_key(&card));
-        assert_eq!(app.chrome_ui.terminal_ordinals[&card], 2);
-    }
-
-    /// A closed terminal has no chrome, so only the workspace changing
-    /// releases its number when the card leaves it; the next terminal still
-    /// counts on from the highest number given.
-    #[test]
-    fn a_closed_terminal_leaving_the_workspace_releases_its_number() {
-        let mut app = tab_fixture(2, 1600.0);
-        let mut history = super::super::tests::terminal_card_state();
-        history.existence = super::super::project_ui::removed_existence("history");
-        let history_id = history.id;
-        Arc::make_mut(&mut app.durable).cards.push(history);
-        drop(app.sync_chrome());
-        assert_eq!(app.chrome_ui.terminal_ordinals[&history_id], 3);
-        assert!(!app.card_chrome.contains_key(&history_id));
-        let chrome = app.card_chrome.len();
-        Arc::make_mut(&mut app.durable)
-            .cards
-            .retain(|card| card.id != history_id);
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome.len(), chrome);
-        assert!(!app.chrome_ui.terminal_ordinals.contains_key(&history_id));
-        let added = super::super::tests::terminal_card_state();
-        let added_id = added.id;
-        Arc::make_mut(&mut app.durable).cards.push(added);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        drop(app.sync_chrome());
-        assert!(
-            app.card_chrome[&added_id].title.ends_with("(4)"),
-            "{}",
-            app.card_chrome[&added_id].title
-        );
-    }
-    use super::*;
-
-    #[test]
-    fn pane_menu_hints_follow_configured_focused_target_only() {
-        use widget::menu::Action as _;
-        let id = CardId::new();
-        let mut shortcuts = crate::settings::KeyboardShortcuts {
-            close_focused_column: vec!["Ctrl+Alt+F5".into()],
-            ..crate::settings::KeyboardShortcuts::default()
-        };
-        let bindings = pane_menu_bindings(id, true, false, &shortcuts);
-        let (key, action) = bindings
-            .iter()
-            .find(|(_, action)| matches!(action.1, PaneMenuCommand::Close))
-            .unwrap();
-        assert!(key.matches(
-            keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
-            &keyboard::Key::Named(keyboard::key::Named::F5),
-            None
-        ));
-        assert!(matches!(action.message(), Message::CloseCard(target) if target == id));
-        assert!(pane_menu_bindings(id, false, false, &shortcuts).is_empty());
-        shortcuts.close_focused_column.clear();
-        assert!(
-            !pane_menu_bindings(id, true, false, &shortcuts)
-                .values()
-                .any(|action| matches!(action.1, PaneMenuCommand::Close))
-        );
-    }
-
-    /// Retain the actual Settings pane while rename and palette modals change.
-    /// Apply runtime operations to every real control in this same tree.
-    fn rename_fixture_view(app: &Cagents) -> Element<'_, Message> {
-        widget::column::with_children(vec![
-            app.card_view(app.workspace.focused().unwrap(), true, false),
-            app.palette_surface()
-                .unwrap_or_else(|| widget::Space::new().width(1).height(1).into()),
-            app.pane_rename_surface()
-                .unwrap_or_else(|| widget::Space::new().width(1).height(1).into()),
-        ])
-        .into()
-    }
-
-    fn rename_fixture_step(
-        app: &Cagents,
-        tree: &mut iced::advanced::widget::Tree,
-        renderer: &cosmic::Renderer,
-        task: Task<Message>,
-        type_text: bool,
-    ) -> Vec<Message> {
-        use iced::advanced::{Layout, Shell, clipboard, layout, mouse};
-        use iced::{Event, Rectangle, Size, futures::StreamExt};
-
-        let mut element = rename_fixture_view(app);
-        tree.diff(element.as_widget_mut());
-        let viewport = Rectangle::with_size(Size::new(1000.0, 1600.0));
-        let node = element.as_widget_mut().layout(
-            tree,
-            renderer,
-            &layout::Limits::new(Size::ZERO, viewport.size()),
-        );
-        let executor = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut messages = Vec::new();
-        executor.block_on(async {
-            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-                // Apply actual immediate runtime effects. Destination changes
-                // also schedule maintenance timers; they are not the focus
-                // contract and need not finish before typing into the widget.
-                while let Ok(Some(action)) =
-                    tokio::time::timeout(Duration::from_millis(250), stream.next()).await
-                {
-                    match action {
-                        iced::runtime::Action::Widget(operation) => {
-                            let mut next = Some(operation);
-                            while let Some(mut operation) = next.take() {
-                                element.as_widget_mut().operate(
-                                    tree,
-                                    Layout::new(&node),
-                                    renderer,
-                                    operation.as_mut(),
-                                );
-                                if let iced::advanced::widget::operation::Outcome::Chain(chained) =
-                                    operation.finish()
-                                {
-                                    next = Some(chained);
-                                }
-                            }
-                        }
-                        iced::runtime::Action::Output(cosmic::Action::App(message)) => {
-                            messages.push(message);
-                        }
-                        iced::runtime::Action::Window(_) => {}
-                        _ => panic!("unexpected runtime action in focus fixture"),
-                    }
-                }
-            }
-        });
-        executor.shutdown_background();
-        if type_text {
-            element.as_widget_mut().update(
-                tree,
-                &Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character("x".into()),
-                    modified_key: keyboard::Key::Character("x".into()),
-                    physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: Some("x".into()),
-                    repeat: false,
-                }),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-        }
-        messages
-    }
-
-    fn rename_test_app() -> Cagents {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.cards.insert(card, CardRuntime::Settings);
-        app.card_state_mut(card).unwrap().kind = CardKind::Settings;
-        app
-    }
-
-    #[test]
-    fn rename_dismissal_restores_retained_settings_input_and_preserves_title_policy() {
-        use iced::advanced::widget::Tree;
-
-        for dismissal in 0..3 {
-            let mut app = rename_test_app();
-            let card = app.workspace.focused().unwrap();
-            let original = app.card_state(card).unwrap().title.clone();
-            let renderer = super::super::tests::headless_renderer();
-            let mut tree = Tree::new(rename_fixture_view(&app).as_widget());
-            let focus = iced::widget::operation::focus(crate::settings_widgets::search_id())
-                .map(cosmic::Action::App);
-            let before = rename_fixture_step(&app, &mut tree, &renderer, focus, true);
-            assert!(before.iter().any(|message| matches!(
-                message, Message::SettingsSearchChanged(value) if value == "x"
-            )));
-
-            let open = app.update_chrome(Action::Rename(card));
-            let during = rename_fixture_step(&app, &mut tree, &renderer, open, true);
-            assert!(during.iter().any(|message| matches!(
-                message, Message::ChromeUi(Action::RenameChanged(value)) if value == "x"
-            )));
-            assert!(
-                !during
-                    .iter()
-                    .any(|message| matches!(message, Message::SettingsSearchChanged(_)))
-            );
-            let _ = app.update_chrome(Action::RenameChanged(" New name ".into()));
-            let close = match dismissal {
-                0 => {
-                    app.chrome_key_event(&keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                        location: keyboard::Location::Standard,
-                        modifiers: keyboard::Modifiers::empty(),
-                        text: None,
-                        repeat: false,
-                    })
-                    .expect("rename handles Escape")
-                    .0
-                }
-                1 => app.update_chrome(Action::RenameCancel),
-                _ => app.update_chrome(Action::RenameSubmit),
-            };
-            assert!(app.pane_rename_surface().is_none());
-            assert_eq!(
-                app.card_state(card).unwrap().title,
-                if dismissal == 2 {
-                    "New name"
-                } else {
-                    &original
-                }
-            );
-            let after = rename_fixture_step(&app, &mut tree, &renderer, close, true);
-            assert!(after.iter().any(|message| matches!(
-                message, Message::SettingsSearchChanged(value) if value == "x"
-            )));
-        }
-    }
-
-    #[test]
-    fn channel_rename_submit_restores_the_current_settings_input() {
-        use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel};
-        use iced::advanced::widget::Tree;
-
-        let mut app = rename_test_app();
-        let card = app.workspace.focused().unwrap();
-        let channel = ChannelId::new();
-        Arc::make_mut(&mut app.durable)
-            .channels
-            .push(ProjectChannel {
-                id: channel,
-                project_id: crate::model::ProjectId::new(),
-                title: "Old channel".into(),
-                title_source: ChannelTitleSource::Prompt,
-                ordinal: 0,
-                shared: false,
-                cards: vec![card],
-                focused: Some(card),
-                checkout: None,
-            });
-        let renderer = super::super::tests::headless_renderer();
-        let mut tree = Tree::new(rename_fixture_view(&app).as_widget());
-        let open = app.update_chrome(Action::RenameChannel(channel));
-        let during = rename_fixture_step(&app, &mut tree, &renderer, open, true);
-        assert!(during.iter().any(|message| matches!(
-            message, Message::ChromeUi(Action::RenameChanged(value)) if value == "x"
-        )));
-        let _ = app.update_chrome(Action::RenameChanged(" New channel ".into()));
-        let submit = app.update_chrome(Action::RenameSubmit);
-        assert!(app.pane_rename_surface().is_none());
-        assert_eq!(app.workspace.focused(), Some(card));
-        let state = app
-            .durable
-            .channels
-            .iter()
-            .find(|state| state.id == channel)
-            .unwrap();
-        assert_eq!(state.title, "New channel");
-        assert_eq!(state.title_source, ChannelTitleSource::Manual);
-        let after = rename_fixture_step(&app, &mut tree, &renderer, submit, true);
-        assert!(after.iter().any(|message| matches!(
-            message, Message::SettingsSearchChanged(value) if value == "x"
-        )));
-    }
-
-    #[test]
-    fn blank_rename_submit_keeps_actual_input_focus() {
-        use iced::advanced::widget::Tree;
-
-        let mut app = rename_test_app();
-        let card = app.workspace.focused().unwrap();
-        let renderer = super::super::tests::headless_renderer();
-        let mut tree = Tree::new(rename_fixture_view(&app).as_widget());
-        let open = app.update_chrome(Action::Rename(card));
-        let _ = rename_fixture_step(&app, &mut tree, &renderer, open, false);
-        let _ = app.update_chrome(Action::RenameChanged(" ".into()));
-        let submit = app.update_chrome(Action::RenameSubmit);
-        assert!(app.pane_rename_surface().is_some());
-        let after = rename_fixture_step(&app, &mut tree, &renderer, submit, true);
-        assert!(after.iter().any(|message| matches!(
-            message, Message::ChromeUi(Action::RenameChanged(value)) if value.ends_with('x')
-        )));
-        assert!(
-            !after
-                .iter()
-                .any(|message| matches!(message, Message::SettingsSearchChanged(_)))
-        );
-    }
-
-    #[test]
-    fn a_blank_channel_rename_clears_only_a_given_name() {
-        use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
-        use crate::workspace_model::ModelEdit;
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
-        app.workspace_model_tx = tx;
-        for (title, source, given) in [
-            ("Roadmap", ChannelTitleSource::Manual, true),
-            ("From its conversation", ChannelTitleSource::Provider, false),
-            ("", ChannelTitleSource::Manual, false),
-        ] {
-            let id = ChannelId::new();
-            Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
-                id,
-                project_id: ProjectId::new(),
-                title: title.into(),
-                title_source: source,
-                ordinal: 0,
-                shared: true,
-                cards: Vec::new(),
-                focused: None,
-                checkout: None,
-            }];
-            if given {
-                // Named in this window, and the registry has not answered.
-                app.note_channel_retitle_queued(id, true);
-            }
-            assert_eq!(app.channel_is_named(id), given);
-            drop(app.update_chrome(Action::RenameChannel(id)));
-            // No conversation here names the channel, so the copy says what
-            // clearing does without promising a name.
-            let (placeholder, caption, submit) = app.channel_rename_copy(id, true);
-            assert_eq!(placeholder, "Channel name");
-            assert_eq!(
-                caption,
-                "The channel stays unnamed until its conversation names it."
-            );
-            assert_eq!(submit, given.then_some("Use automatic name"));
-            assert_eq!(
-                app.channel_rename_copy(id, false).1,
-                if given {
-                    "Clear the name to use its conversation's name."
-                } else {
-                    ""
-                }
-            );
-            drop(app.update_chrome(Action::RenameChanged(" \t".into())));
-            drop(app.update_chrome(Action::RenameSubmit));
-            let sent = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
-            if given {
-                assert!(app.chrome_ui.rename.is_none());
-                assert!(
-                    matches!(sent.as_slice(), [ModelEdit::RetitleChannel { id: channel, title }]
-                        if *channel == id && title.is_empty()),
-                    "{sent:?}"
-                );
-                assert_eq!(app.durable.channels[0].title, "");
-                assert!(!app.channel_is_named(id));
-            } else {
-                // Nothing to clear, so the draft stays open, as for a pane.
-                assert!(app.chrome_ui.rename.is_some());
-                assert!(sent.is_empty(), "{sent:?}");
-                assert_eq!(app.durable.channels[0].title, title);
-                assert_eq!(app.durable.channels[0].title_source, source);
-                assert!(!app.channel_is_named(id));
-                drop(app.update_chrome(Action::RenameCancel));
-            }
-        }
-    }
-
-    #[test]
-    fn stale_rename_cancel_does_not_steal_focus_from_a_new_palette() {
-        use iced::advanced::widget::Tree;
-
-        let mut app = rename_test_app();
-        let renderer = super::super::tests::headless_renderer();
-        let mut tree = Tree::new(rename_fixture_view(&app).as_widget());
-        let open = app.update_palette(palette_ui::Action::Open);
-        let _ = rename_fixture_step(&app, &mut tree, &renderer, open, false);
-        let late_cancel = app.update_chrome(Action::RenameCancel);
-        let after = rename_fixture_step(&app, &mut tree, &renderer, late_cancel, true);
-        assert!(after.iter().any(|message| matches!(
-            message, Message::Palette(palette_ui::Action::Query(value)) if value == "x"
-        )));
-        assert!(
-            !after
-                .iter()
-                .any(|message| matches!(message, Message::SettingsSearchChanged(_)))
-        );
-    }
-
-    #[test]
-    fn blank_pane_rename_keeps_the_draft_open_until_it_is_corrected() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let id = app.workspace.focused().unwrap();
-        let original = app.card_state(id).unwrap().title.clone();
-        for draft in ["", "   ", "\t\n"] {
-            app.chrome_ui.rename = Some((RenameTarget::Pane(id), draft.into()));
-            drop(app.update_chrome(Action::RenameSubmit));
-            assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, draft);
-            assert_eq!(app.card_state(id).unwrap().title, original);
-        }
-        app.chrome_ui.rename = Some((RenameTarget::Pane(id), original));
-        drop(app.update_chrome(Action::RenameChanged(" New name ".into())));
-        drop(app.update_chrome(Action::RenameSubmit));
-        assert!(app.chrome_ui.rename.is_none());
-        assert_eq!(app.card_state(id).unwrap().title, "New name");
-    }
-
-    #[test]
-    fn sidebar_toggle_keeps_the_users_choice_across_window_resizes() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        for width in [900.0, 1199.0, 1200.0, 1600.0] {
-            let _ = app.resize_main_window(width, 900.0);
-            assert_eq!(app.projects_sidebar_mode(), SidebarMode::Expanded);
-            let _ = app.update_chrome(Action::ToggleProjects);
-            assert_eq!(app.projects_sidebar_mode(), SidebarMode::Compact);
-            let _ = app.resize_main_window(1600.0, 900.0);
-            assert_eq!(app.projects_sidebar_mode(), SidebarMode::Compact);
-            let _ = app.resize_main_window(width, 900.0);
-            let _ = app.update_chrome(Action::ToggleProjects);
-            assert_eq!(app.projects_sidebar_mode(), SidebarMode::Expanded);
-        }
-    }
-
-    #[test]
-    fn revealing_a_card_expands_the_sidebar() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let _ = app.resize_main_window(1000.0, 900.0);
-        let _ = app.update_chrome(Action::ToggleProjects);
-        assert_eq!(app.projects_sidebar_mode(), SidebarMode::Compact);
-        let _ = app.update_chrome(Action::Reveal(card));
-        assert_eq!(app.projects_sidebar_mode(), SidebarMode::Expanded);
-        assert!(!app.workspace_inputs_blocked());
-    }
-
-    fn focus_main_window(app: &mut Cagents, focused: bool) {
-        app.core
-            .set_main_window_id(Some(cosmic::iced::window::Id::RESERVED));
-        let _ = app.update(Message::RefreshUi(
-            super::super::refresh_ui::Action::Focused(cosmic::iced::window::Id::RESERVED, focused),
-        ));
-        assert_eq!(app.refresh_ui.focused, focused);
-    }
-
-    /// The expiry timer runs only while a confirmation is waiting to retire
-    /// and someone could be reading it: the window in the foreground and the
-    /// notices closed. Time spent otherwise is added back to the deadline. It
-    /// fires as a message that retires what is due.
-    #[test]
-    fn confirmations_retire_only_while_someone_could_read_them() {
-        // A measurable pause, so a resume that shifted nothing cannot pass.
-        let pause = || std::thread::sleep(Duration::from_millis(5));
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        focus_main_window(&mut app, true);
-        app.notices.record(TransientNotice::error("Still failing."));
-        assert_eq!(
-            app.notices.next_expiry(),
-            None,
-            "an idle window arms no timer"
-        );
-        let recorded = Instant::now();
-        app.notices
-            .record_at(TransientNotice::success("Account added."), recorded);
-        let due = recorded + NOTICE_SUCCESS_LIFETIME;
-        assert_eq!(app.notices.next_expiry(), Some(due));
-
-        let _ = app.update(Message::ChromeUi(Action::ToggleNotices));
-        assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
-        assert_eq!(
-            app.notices.next_expiry(),
-            None,
-            "nothing retires while read"
-        );
-        let paused = app.notices.paused_at.expect("reading pauses the countdown");
-        // A timer that fired just before the popup opened changes nothing.
-        let _ = app.update(Message::ExpireNotices);
-        assert_eq!(app.notices.len(), 2);
-        assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
-        pause();
-        let before = Instant::now();
-        let _ = app.update(Message::ChromeUi(Action::Close));
-        let after = Instant::now();
-        let resumed = app.notices.next_expiry().expect("the countdown resumes");
-        // Moved on by exactly the pause, which ended inside the update.
-        assert!(
-            due + (before - paused) <= resumed && resumed <= due + (after - paused),
-            "the time spent reading is not counted"
-        );
-
-        focus_main_window(&mut app, false);
-        assert_eq!(app.notices.next_expiry(), None, "nothing retires unseen");
-        let paused = app.notices.paused_at.expect("the background pauses it");
-        let _ = app.update(Message::ExpireNotices);
-        assert_eq!(app.notices.len(), 2);
-        pause();
-        let before = Instant::now();
-        focus_main_window(&mut app, true);
-        let after = Instant::now();
-        let refocused = app.notices.next_expiry().expect("focus resumes it");
-        assert!(
-            resumed + (before - paused) <= refocused && refocused <= resumed + (after - paused),
-            "time in the background is not counted"
-        );
-
-        // Backdated, so the repeat is already due when the timer fires.
-        app.notices.record_at(
-            TransientNotice::success("Account added."),
-            recorded - NOTICE_SUCCESS_LIFETIME,
-        );
-        let _ = app.update(Message::ExpireNotices);
-        assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices.severity(), Some(NoticeSeverity::Error));
-        assert_eq!(app.notices.next_expiry(), None);
-    }
-
-    /// The header's notices control, and the focused pane's inspector
-    /// toggle below it, where the keyboard goes when the control does.
-    /// The header's notices control. The focused pane's inspector toggle,
-    /// where the keyboard goes when the control does, is mounted with the
-    /// pane in [`notice_focus_fixture`].
-    fn notice_header(app: &Cagents) -> Element<'_, Message> {
-        widget::row::with_children(app.notice_control()).into()
-    }
-
-    fn notice_focus_fixture(app: &Cagents) -> Element<'_, Message> {
-        widget::column::with_children(vec![
-            notice_header(app),
-            rename_fixture_view(app),
-            app.dialog()
-                .unwrap_or_else(|| widget::Space::new().width(1).height(1).into()),
-        ])
-        .into()
-    }
-
-    /// Mounts the header as `app` now draws it, then applies `task`'s widget
-    /// operations to it, as the runtime does once an update has been drawn.
-    /// Returns the messages the task produced and the ids holding focus after.
-    fn apply_to_header(
-        app: &Cagents,
-        tree: &mut iced::advanced::widget::Tree,
-        renderer: &cosmic::Renderer,
-        task: Task<Message>,
-    ) -> (Vec<Message>, Vec<String>) {
-        use iced::advanced::widget::operation::{Focusable, Outcome};
-        use iced::advanced::{Layout, layout, widget::Operation};
-        use iced::{Rectangle, Size, futures::StreamExt};
-
-        struct Focused(Vec<String>);
-        impl Operation for Focused {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                _: Rectangle,
-                state: &mut dyn Focusable,
-            ) {
-                if let Some(id) = id
-                    && state.is_focused()
-                {
-                    self.0.push(id.to_string());
-                }
-            }
-        }
-
-        let mut element = notice_focus_fixture(app);
-        tree.diff(element.as_widget_mut());
-        let node = element.as_widget_mut().layout(
-            tree,
-            renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(1000.0, 1600.0)),
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut messages = Vec::new();
-        runtime.block_on(async {
-            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
-                return;
-            };
-            while let Ok(Some(action)) =
-                tokio::time::timeout(Duration::from_millis(250), stream.next()).await
-            {
-                match action {
-                    iced::runtime::Action::Widget(operation) => {
-                        let mut next = Some(operation);
-                        while let Some(mut operation) = next.take() {
-                            element.as_widget_mut().operate(
-                                tree,
-                                Layout::new(&node),
-                                renderer,
-                                operation.as_mut(),
-                            );
-                            if let Outcome::Chain(chained) = operation.finish() {
-                                next = Some(chained);
-                            }
-                        }
-                    }
-                    iced::runtime::Action::Output(cosmic::Action::App(message)) => {
-                        messages.push(message);
-                    }
-                    _ => {}
-                }
-            }
-        });
-        runtime.shutdown_background();
-        let mut focused = Focused(Vec::new());
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(&node), renderer, &mut focused);
-        (messages, focused.0)
-    }
-
-    /// The notices control goes with the last notice, whatever removes it.
-    /// When it held the keyboard, the keyboard moves to the inspector toggle
-    /// beside it rather than to nowhere; otherwise it stays where it is.
-    #[test]
-    fn the_last_notice_going_moves_the_keyboard_off_its_control() {
-        let toggle = |app: &Cagents| {
-            card_control_id(app.workspace.focused().unwrap(), "inspector.toggle").to_string()
-        };
-        let control = widget::Id::new(NOTICES_CONTROL_ID).to_string();
-        // A confirmation retiring on its timer, and a failure withdrawn by
-        // the reader giving up on what failed.
-        let removals: [(&str, fn(&mut Cagents) -> Task<Message>); 2] = [
-            ("timer", |app| {
-                app.notices.record_at(
-                    TransientNotice::success("Copied."),
-                    Instant::now() - NOTICE_SUCCESS_LIFETIME,
-                );
-                app.update(Message::ExpireNotices)
-            }),
-            ("link cancel", |app| {
-                let _ = app.update(Message::AccountUi(
-                    super::super::account_ui::Action::LinkStart(crate::agent::Provider::Claude),
-                ));
-                let _ = app.update(Message::AccountUi(
-                    super::super::account_ui::Action::LinkReady {
-                        key: uuid::Uuid::new_v4(),
-                        result: Err(crate::control::RequestError::Failed(
-                            "no credentials there".into(),
-                        )),
-                    },
-                ));
-                app.update(Message::AccountUi(
-                    super::super::account_ui::Action::LinkCancel,
-                ))
-            }),
-        ];
-        for (path, remove) in removals {
-            for holds_keyboard in [true, false] {
-                let mut app = super::super::tests::context_inspector_test_app(true);
-                focus_main_window(&mut app, true);
-                app.notices.record(TransientNotice::warning("Placeholder."));
-                let renderer = super::super::tests::headless_renderer();
-                let mut tree = iced::advanced::widget::Tree::new(notice_header(&app).as_widget());
-                let target = if holds_keyboard {
-                    widget::Id::new(NOTICES_CONTROL_ID)
-                } else {
-                    widget::Id::new("elsewhere")
-                };
-                let (_, focused) = apply_to_header(
-                    &app,
-                    &mut tree,
-                    &renderer,
-                    iced::widget::operation::focus(target),
-                );
-                assert_eq!(focused == [control.clone()], holds_keyboard, "{path}");
-                app.notices.clear();
-
-                let query = remove(&mut app);
-                assert!(!app.has_chrome_notices(), "{path}");
-                let (mut messages, _) = apply_to_header(&app, &mut tree, &renderer, query);
-                assert!(
-                    matches!(messages.as_slice(), [Message::NoticeControlRetired]),
-                    "{path}: {messages:?}"
-                );
-                let moved = app.update(messages.pop().unwrap());
-                assert!(app.notice_control().is_none(), "{path}");
-                let (_, focused) = apply_to_header(&app, &mut tree, &renderer, moved);
-                if holds_keyboard {
-                    assert_eq!(focused, [toggle(&app)], "{path}");
-                } else {
-                    assert!(focused.is_empty(), "{path}: {focused:?}");
-                }
-            }
-        }
-
-        // A tree without the control answers nothing; the control still goes.
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        focus_main_window(&mut app, true);
-        app.notices.record_at(
-            TransientNotice::success("Copied."),
-            Instant::now() - NOTICE_SUCCESS_LIFETIME,
-        );
-        let query = app.update(Message::ExpireNotices);
-        assert!(app.notice_control().is_some(), "kept for the query");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut messages = runtime.block_on(async {
-            use cosmic::iced::futures::StreamExt;
-            let mut messages = Vec::new();
-            let mut stream = cosmic::iced::runtime::task::into_stream(query).unwrap();
-            while let Some(action) = stream.next().await {
-                match action {
-                    cosmic::iced::runtime::Action::Widget(operation) => drop(operation),
-                    cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => {
-                        messages.push(message);
-                    }
-                    _ => {}
-                }
-            }
-            messages
-        });
-        assert!(
-            matches!(messages.as_slice(), [Message::NoticeControlRetired]),
-            "{messages:?}"
-        );
-        let _ = app.update(messages.pop().unwrap());
-        assert!(app.notice_control().is_none());
-    }
-
-    #[test]
-    fn retiring_notices_never_take_focus_from_a_newer_keyboard_owner() {
-        use iced::advanced::widget::Tree;
-
-        // Interleave both before the widget operation and after its reply:
-        // neither a stale focus query nor its cleanup may override new UI.
-        for before_operation in [false, true] {
-            for owner in ["palette", "rename", "dialog", "editor"] {
-                let mut app = rename_test_app();
-                focus_main_window(&mut app, true);
-                app.notices.record_at(
-                    TransientNotice::success("Copied."),
-                    Instant::now() - NOTICE_SUCCESS_LIFETIME,
-                );
-                let renderer = super::super::tests::headless_renderer();
-                let mut tree = Tree::new(notice_focus_fixture(&app).as_widget());
-                let (_, focused) = apply_to_header(
-                    &app,
-                    &mut tree,
-                    &renderer,
-                    iced::widget::operation::focus(widget::Id::new(NOTICES_CONTROL_ID)),
-                );
-                assert_eq!(focused, [NOTICES_CONTROL_ID.to_owned()]);
-                let mut retirement = Some(app.update(Message::ExpireNotices));
-                let mut replies = if before_operation {
-                    Vec::new()
-                } else {
-                    apply_to_header(&app, &mut tree, &renderer, retirement.take().unwrap()).0
-                };
-                let (open, destination) = match owner {
-                    "palette" => (
-                        app.update_palette(palette_ui::Action::Open),
-                        widget::Id::new("palette.query"),
-                    ),
-                    "rename" => (
-                        app.update_chrome(Action::Rename(app.workspace.focused().unwrap())),
-                        widget::Id::new(RENAME_INPUT),
-                    ),
-                    "dialog" => {
-                        // Mount the real confirmation without requesting any
-                        // daemon operation; Cancel is an actual dialog widget.
-                        app.daemon_health_ui.confirmation = true;
-                        let destination = widget::Id::new("daemon-health.cancel");
-                        (
-                            iced::widget::operation::focus(destination.clone()),
-                            destination,
-                        )
-                    }
-                    _ => {
-                        let destination = crate::settings_widgets::search_id();
-                        (
-                            iced::widget::operation::focus(destination.clone()),
-                            destination,
-                        )
-                    }
-                };
-                let (_, focused) = apply_to_header(&app, &mut tree, &renderer, open);
-                assert_eq!(focused, [destination.to_string()], "{owner}");
-                if let Some(retirement) = retirement {
-                    replies = apply_to_header(&app, &mut tree, &renderer, retirement).0;
-                }
-                assert!(matches!(
-                    replies.as_slice(),
-                    [Message::NoticeControlRetired]
-                ));
-                let cleanup = app.update(replies.pop().unwrap());
-                let (_, focused) = apply_to_header(&app, &mut tree, &renderer, cleanup);
-                assert_eq!(
-                    focused,
-                    [destination.to_string()],
-                    "{owner}, before operation: {before_operation}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_new_notice_cancels_the_pending_focus_handoff() {
-        use iced::advanced::widget::Tree;
-
-        let mut app = rename_test_app();
-        focus_main_window(&mut app, true);
-        app.notices.record_at(
-            TransientNotice::success("Copied."),
-            Instant::now() - NOTICE_SUCCESS_LIFETIME,
-        );
-        let renderer = super::super::tests::headless_renderer();
-        let mut tree = Tree::new(notice_focus_fixture(&app).as_widget());
-        let _ = apply_to_header(
-            &app,
-            &mut tree,
-            &renderer,
-            iced::widget::operation::focus(widget::Id::new(NOTICES_CONTROL_ID)),
-        );
-        let retirement = app.update(Message::ExpireNotices);
-        app.notices
-            .record(TransientNotice::warning("A newer report."));
-        let (mut replies, focused) = apply_to_header(&app, &mut tree, &renderer, retirement);
-        assert_eq!(focused, [NOTICES_CONTROL_ID.to_owned()]);
-        assert!(matches!(
-            replies.as_slice(),
-            [Message::NoticeControlRetired]
-        ));
-        let cleanup = app.update(replies.pop().unwrap());
-        let (_, focused) = apply_to_header(&app, &mut tree, &renderer, cleanup);
-        assert_eq!(focused, [NOTICES_CONTROL_ID.to_owned()]);
-        assert_eq!(app.notices.len(), 1);
-    }
-
-    /// The pointer still rests on the Switch control, whose tooltip is open,
-    /// when the notices popup opens from the header's other end.
-    #[test]
-    fn a_header_tooltip_does_not_hide_the_notices_popup() {
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use iced::advanced::widget::{Id, Operation};
-        #[derive(Default)]
-        struct Shown(Vec<Id>);
-        impl Operation for Shown {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn container(&mut self, id: Option<&Id>, _: iced::Rectangle) {
-                self.0.extend(id.cloned());
-            }
-        }
-        let section = |id: &'static str| -> Element<'static, Message> {
-            widget::popover(widget::text("anchor"))
-                .popup(widget::container(widget::text(id)).id(Id::new(id)))
-                .into()
-        };
-        let header: Element<'static, Message> = widget::header_bar()
-            .start(section("tooltip"))
-            .end(section("notices"))
-            .into();
-        let mut renderer = crate::app::tests::headless_renderer();
-        let mut ui = UserInterface::build(
-            header,
-            iced::Size::new(800.0, 600.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        let mut shown = Shown::default();
-        ui.operate(&renderer, &mut shown);
-        for id in ["tooltip", "notices"] {
-            assert!(shown.0.contains(&Id::new(id)), "{id} is drawn");
-        }
-    }
-
-    #[test]
-    fn showing_a_switch_failure_keeps_its_explanation_open() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.notices
-            .record(TransientNotice::error("Native attachment failed."));
-        let _ = app.update_chrome(Action::ShowNoticesFor(card));
-        assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
-        let focus = app.chrome_ui.focus_index;
-        let _ = app.update_chrome(Action::ShowNoticesFor(card));
-        assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
-        assert_eq!(app.chrome_ui.focus_index, focus);
-        let _ = app.update_chrome(Action::Close);
-        assert_eq!(app.chrome_ui.popup, None);
-    }
-
-    #[test]
-    fn a_late_switch_failure_does_not_take_over_another_pane_or_dialog() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let source = app.workspace.focused().unwrap();
-        app.notices
-            .record(TransientNotice::error("Native attachment failed."));
-        let next = super::super::tests::terminal_card_state();
-        let destination = next.id;
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.cards.push(next);
-        durable.focused = Some(destination);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        let _ = app.update_chrome(Action::ShowNoticesFor(source));
-        assert_eq!(app.chrome_ui.popup, None);
-        assert_eq!(app.workspace.focused(), Some(destination));
-
-        app.settings_reset_confirm = true;
-        let _ = app.update_chrome(Action::ShowNoticesFor(destination));
-        assert_eq!(app.chrome_ui.popup, None);
-        assert!(app.settings_reset_confirm);
-        app.settings_reset_confirm = false;
-        let _ = app.update_chrome(Action::ToggleNewTab);
-        let _ = app.update_chrome(Action::ShowNoticesFor(destination));
-        assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
-    }
-
-    #[test]
-    fn restored_codex_status_is_an_icon_not_a_tab_or_window_name() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let id = app.workspace.focused().unwrap();
-        for (title, expected) in [
-            ("[ . ] Action Required | Fix parser", "Fix parser"),
-            ("[ ! ] Action Required | Fix parser", "Fix parser"),
-            ("[ ! ] Action Required", "Codex"),
-        ] {
-            let card = app.card_state_mut(id).unwrap();
-            let CardKind::Terminal(session) = &mut card.kind else {
-                unreachable!();
-            };
-            session.launch.program = "codex".into();
-            card.title = title.into();
-            drop(app.sync_chrome());
-            assert_eq!(app.card_chrome[&id].title, expected);
-            assert!(app.core.window.header_title.starts_with(expected));
-        }
-        let custom = "[ ! ] Action Required documentation";
-        app.chrome_ui.user_titles.insert(id, custom.into());
-        drop(app.sync_chrome());
-        assert_eq!(app.card_chrome[&id].title, custom);
-        assert_eq!(app.core.window.header_title, custom);
-    }
-
-    #[test]
-    fn tab_reaches_every_control_in_the_notices_popup() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.notices.record(TransientNotice::warning("first"));
-        app.notices.record(TransientNotice::error("second"));
-        let _ = app.update_chrome(Action::ToggleNotices);
-        let ring = app.popup_focus_ring(Popup::Notices);
-        let ids: Vec<String> = app
-            .notices
-            .recent()
-            .map(|entry| notice_dismiss_id(entry.id))
-            .collect();
-        assert_eq!(
-            ring,
-            [
-                NOTICES_DISMISS_ALL_ID,
-                NOTICES_CLOSE_ID,
-                ids[0].as_str(),
-                ids[1].as_str()
-            ]
-        );
-        // Opening lands on close, and Tab walks on to each notice's Dismiss.
-        assert_eq!(ring[app.chrome_ui.focus_index], NOTICES_CLOSE_ID);
-        let tab = keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        };
-        let mut visited = Vec::new();
-        for _ in 0..ring.len() {
-            assert!(app.chrome_key_event(&tab).is_some());
-            visited.push(ring[app.chrome_ui.focus_index].clone());
-        }
-        assert_eq!(
-            visited,
-            [
-                ids[0].as_str(),
-                ids[1].as_str(),
-                NOTICES_DISMISS_ALL_ID,
-                NOTICES_CLOSE_ID
-            ]
-        );
-
-        // Dismissing the last notice from the keyboard keeps focus in the
-        // popup, on what took its place.
-        app.chrome_ui.focus_index = 3;
-        let last = app.notices.recent().last().unwrap().id;
-        let _ = app.update(Message::DismissNotice(last));
-        assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
-        assert_eq!(app.chrome_ui.focus_index, 2);
-    }
-
-    /// The copy control of a command a notice ends with is in Tab's ring,
-    /// after that notice's Dismiss (#4505).
-    #[test]
-    fn tab_reaches_the_copy_control_of_a_notice_command() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.notices.record(TransientNotice::warning(
-            "box was reached over SSH, but its cagents daemon did not answer within 30 seconds. It may be busy or stuck: try again, or check it with `ssh box cagents daemon status`.",
-        ));
-        app.notices
-            .record(TransientNotice::warning("`/srv/repo` is not a directory"));
-        let _ = app.update_chrome(Action::ToggleNotices);
-        // Newest first: the path, then the command.
-        let ids: Vec<u64> = app.notices.recent().map(|entry| entry.id).collect();
-        assert_eq!(
-            app.popup_focus_ring(Popup::Notices),
-            [
-                NOTICES_DISMISS_ALL_ID.to_owned(),
-                NOTICES_CLOSE_ID.to_owned(),
-                notice_dismiss_id(ids[0]),
-                notice_dismiss_id(ids[1]),
-                notice_copy_id(ids[1]),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_open_popup_owns_tab_until_it_closes() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.notices.record(TransientNotice::warning("first"));
-        app.core.set_keyboard_nav(true);
-        let _ = app.update(Message::ChromeUi(Action::ToggleNotices));
-        // The shell's traversal would move focus a second time per Tab.
-        assert!(!app.core.keyboard_nav());
-        let _ = app.update(Message::ChromeUi(Action::Close));
-        assert!(app.core.keyboard_nav());
-
-        // A shell that had its traversal off keeps it off.
-        app.core.set_keyboard_nav(false);
-        let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
-        let _ = app.update(Message::ChromeUi(Action::Close));
-        assert!(!app.core.keyboard_nav());
-    }
-
-    #[test]
-    fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
-        use cosmic::iced::{
-            Event, Point, Size,
-            advanced::{clipboard, widget::operation},
-            event::Status,
-            futures::StreamExt,
-            mouse,
-            runtime::{UserInterface, user_interface::Cache},
-        };
-
-        const WINDOW: Size = Size::new(600.0, 500.0);
-        const ANCHOR: Point = Point::new(20.0, 16.0);
-
-        #[derive(Default)]
-        struct Clipboard(Vec<String>);
-
-        impl iced::advanced::Clipboard for Clipboard {
-            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
-                reply(None);
-            }
-
-            fn write(&mut self, kind: clipboard::Kind, contents: String) {
-                if matches!(kind, clipboard::Kind::Standard) {
-                    self.0.push(contents);
-                }
-            }
-        }
-
-        struct Frames {
-            cache: Cache,
-            cursor: Point,
-            find_bounds: Option<iced::Rectangle>,
-            focused: Option<widget::Id>,
-            clipboard: Clipboard,
-        }
-
-        impl Default for Frames {
-            fn default() -> Self {
-                Self {
-                    cache: Cache::new(),
-                    cursor: ANCHOR,
-                    find_bounds: None,
-                    focused: None,
-                    clipboard: Clipboard::default(),
-                }
-            }
-        }
-
-        fn frame(
-            app: &Cagents,
-            card: CardId,
-            renderer: &mut cosmic::Renderer,
-            frames: &mut Frames,
-            events: &[Event],
-            task: Task<Message>,
-        ) -> (Vec<Status>, Vec<Message>) {
-            // Use the actual pane tab and terminal find strip. The native
-            // runtime dispatches the menu overlay before its focused field.
-            let content = widget::column::with_children(vec![
-                app.column_header(card, true, WINDOW.width),
-                app.terminal_find_view(card).unwrap(),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill);
-            let palette = app.palette_surface().map_or_else(
-                || widget::Space::new().into(),
-                |palette| {
-                    widget::container(palette)
-                        .align_x(Alignment::Center)
-                        .padding(2.0 * design::HEADER_HEIGHT)
-                        .width(Length::Fill)
-                        .into()
-                },
-            );
-            // As the window composes them: the keyboard stays with the
-            // palette while it is open.
-            let content = crate::interaction::focus_holding_layer(
-                content.into(),
-                palette,
-                app.palette.is_open(),
-            );
-            let mut ui = UserInterface::build(
-                content,
-                WINDOW,
-                std::mem::replace(&mut frames.cache, Cache::new()),
-                renderer,
-            );
-            struct FindBounds {
-                id: widget::Id,
-                bounds: Option<iced::Rectangle>,
-                focused: Option<widget::Id>,
-            }
-            impl iced::advanced::widget::Operation for FindBounds {
-                fn traverse(
-                    &mut self,
-                    visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
-                ) {
-                    visit(self);
-                }
-                fn focusable(
-                    &mut self,
-                    id: Option<&widget::Id>,
-                    bounds: iced::Rectangle,
-                    state: &mut dyn operation::Focusable,
-                ) {
-                    if id == Some(&self.id) {
-                        self.bounds = Some(bounds);
-                    }
-                    if state.is_focused() {
-                        self.focused = id.cloned();
-                    }
-                }
-            }
-            let mut find = FindBounds {
-                id: widget::Id::from(format!("terminal-find-{card}")),
-                bounds: None,
-                focused: None,
-            };
-            let mut messages = Vec::new();
-            iced::futures::executor::block_on(async {
-                if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-                    while let Some(action) = stream.next().await {
-                        match action {
-                            iced::runtime::Action::Widget(mut operation) => loop {
-                                ui.operate(renderer, operation.as_mut());
-                                match operation.finish() {
-                                    operation::Outcome::Chain(next) => operation = next,
-                                    _ => break,
-                                }
-                            },
-                            iced::runtime::Action::Output(cosmic::Action::App(message)) => {
-                                messages.push(message);
-                            }
-                            _ => panic!("unexpected runtime effect in native key fixture"),
-                        }
-                    }
-                }
-            });
-            let cursor = mouse::Cursor::Available(frames.cursor);
-            let (_, statuses) = ui.update(
-                events,
-                cursor,
-                renderer,
-                &mut frames.clipboard,
-                &mut messages,
-            );
-            ui.operate(renderer, &mut find);
-            frames.find_bounds = find.bounds;
-            frames.focused = find.focused;
-            frames.cache = ui.into_cache();
-            (statuses, messages)
-        }
-
-        let key = |named, modifiers| keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(named),
-            modified_key: keyboard::Key::Named(named),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        };
-        enum Foreground {
-            None,
-            PaneMenu(usize),
-            FindMenu,
-            Palette,
-        }
-        let mut renderer = super::super::tests::headless_renderer();
-        for (native_focus, remembered_focus, backwards, foreground) in [
-            (false, false, false, Foreground::FindMenu),
-            (false, false, false, Foreground::Palette),
-            (true, true, false, Foreground::PaneMenu(3)),
-            (true, true, false, Foreground::PaneMenu(1)),
-            (true, false, false, Foreground::None),
-            (true, false, true, Foreground::None),
-            (true, true, false, Foreground::None),
-            (true, true, true, Foreground::None),
-            (false, true, false, Foreground::None),
-        ] {
-            let mut app = super::super::tests::context_inspector_test_app(true);
-            app.pane_inspectors = pane_inspector::PaneInspectors::default();
-            let card = app.workspace.focused().unwrap();
-            let directory = tempfile::tempdir().unwrap();
-            app.cards.insert(
-                card,
-                CardRuntime::Terminal(super::super::tests::unconnected_surface(
-                    directory.path(),
-                    TerminalId::new(),
-                )),
-            );
-            drop(app.handle_terminal_find(terminal_ui::Action::Query(card, "needle".into())));
-            let find = app.terminal_find.entry(card).or_default();
-            find.open = true;
-            find.focused = remembered_focus;
-            find.matches = (0..3)
-                .map(|row| crate::terminal::SearchMatch {
-                    start_row: row,
-                    start_column: 0,
-                    end_row: row,
-                    end_column: 6,
-                })
-                .collect::<Vec<_>>()
-                .into();
-            let mut frames = Frames::default();
-            let focus = if native_focus {
-                iced::widget::operation::focus(widget::Id::from(format!("terminal-find-{card}")))
-                    .map(cosmic::Action::App)
-            } else {
-                Task::none()
-            };
-            let _ = frame(&app, card, &mut renderer, &mut frames, &[], focus);
-            assert_eq!(
-                app.terminal_find[&card].focused, remembered_focus,
-                "programmatic native focus does not update the remembered flag"
-            );
-            let find_menu = matches!(foreground, Foreground::FindMenu);
-            let palette = matches!(foreground, Foreground::Palette);
-            let menu_steps = match foreground {
-                Foreground::None | Foreground::Palette => 0,
-                Foreground::PaneMenu(steps) => steps,
-                Foreground::FindMenu => 2,
-            };
-            if palette {
-                let open = app.update(Message::Palette(palette_ui::Action::Open));
-                let query = app.update(Message::Palette(palette_ui::Action::Query(
-                    "move pane left".into(),
-                )));
-                let (_, messages) = frame(
-                    &app,
-                    card,
-                    &mut renderer,
-                    &mut frames,
-                    &[],
-                    open.chain(query),
-                );
-                for message in messages {
-                    drop(app.update(message));
-                }
-                assert!(app.palette.is_open());
-                assert!(app.workspace_inputs_blocked());
-                assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
-                // The real palette floats below the exposed find field;
-                // clicking that field leaves the keyboard in the palette,
-                // which holds back every key the field would read.
-                frames.cursor = frames.find_bounds.expect("native find field").center();
-                for event in [
-                    Event::Mouse(mouse::Event::CursorMoved {
-                        position: frames.cursor,
-                    }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                ] {
-                    let (_, messages) = frame(
-                        &app,
-                        card,
-                        &mut renderer,
-                        &mut frames,
-                        &[event],
-                        Task::none(),
-                    );
-                    for message in messages {
-                        drop(app.update(message));
-                    }
-                }
-                assert!(app.palette.is_open());
-                assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
-                assert!(
-                    !app.terminal_find[&card].focused,
-                    "the blocked find field keeps no focus"
-                );
-            }
-            if find_menu {
-                // Exercise the real text field's in-window context-menu
-                // fallback. Native Wayland popup dispatch needs app evidence.
-                frames.cursor = frames.find_bounds.expect("native find field").center();
-                for event in [
-                    Event::Mouse(mouse::Event::CursorMoved {
-                        position: frames.cursor,
-                    }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                    Event::Keyboard(keyboard::Event::ModifiersChanged(
-                        keyboard::Modifiers::COMMAND,
-                    )),
-                    Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Character("a".into()),
-                        modified_key: keyboard::Key::Character("a".into()),
-                        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyA),
-                        location: keyboard::Location::Standard,
-                        modifiers: keyboard::Modifiers::COMMAND,
-                        text: None,
-                        repeat: false,
-                    }),
-                    Event::Keyboard(keyboard::Event::ModifiersChanged(
-                        keyboard::Modifiers::empty(),
-                    )),
-                ] {
-                    let (statuses, messages) = frame(
-                        &app,
-                        card,
-                        &mut renderer,
-                        &mut frames,
-                        std::slice::from_ref(&event),
-                        Task::none(),
-                    );
-                    for message in messages {
-                        drop(app.update(message));
-                    }
-                    if let Event::Keyboard(event) = event {
-                        drop(app.update(Message::KeyEvent {
-                            event,
-                            captured: statuses == [Status::Captured],
-                        }));
-                    }
-                }
-                assert!(
-                    app.terminal_find[&card].focused,
-                    "ordinary click focused find"
-                );
-            }
-            if menu_steps > 0 {
-                for event in [
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
-                    Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
-                ] {
-                    let (_, messages) = frame(
-                        &app,
-                        card,
-                        &mut renderer,
-                        &mut frames,
-                        &[event],
-                        Task::none(),
-                    );
-                    for message in messages {
-                        drop(app.update(message));
-                    }
-                }
-                for _ in 0..menu_steps {
-                    let event = key(
-                        keyboard::key::Named::ArrowDown,
-                        keyboard::Modifiers::empty(),
-                    );
-                    let (statuses, messages) = frame(
-                        &app,
-                        card,
-                        &mut renderer,
-                        &mut frames,
-                        &[Event::Keyboard(event.clone())],
-                        Task::none(),
-                    );
-                    assert_eq!(statuses, [Status::Captured]);
-                    assert!(messages.is_empty(), "menu navigation emits no find command");
-                    drop(app.update(Message::KeyEvent {
-                        event,
-                        captured: true,
-                    }));
-                }
-            }
-            let event = key(
-                keyboard::key::Named::Enter,
-                if backwards {
-                    keyboard::Modifiers::SHIFT
-                } else {
-                    keyboard::Modifiers::empty()
-                },
-            );
-            let (statuses, messages) = frame(
-                &app,
-                card,
-                &mut renderer,
-                &mut frames,
-                &[Event::Keyboard(event.clone())],
-                Task::none(),
-            );
-            for message in messages.iter().cloned() {
-                drop(app.update(message));
-            }
-            // Include the real subscription after widget messages. Copy path
-            // checks menu isolation without Rename's modal shielding it.
-            drop(app.update(Message::KeyEvent {
-                event,
-                captured: statuses == [Status::Captured],
-            }));
-            assert_eq!(
-                app.terminal_find[&card].selected,
-                if menu_steps > 0 || !native_focus {
-                    0
-                } else if backwards {
-                    2
-                } else {
-                    1
-                },
-                "only the field with native focus may step, exactly once; \
-                 widget messages: {messages:?}, clipboard writes: {:?}, statuses: {statuses:?}",
-                frames.clipboard.0,
-            );
-            if find_menu {
-                assert_eq!(statuses, [Status::Captured]);
-                assert!(messages.is_empty(), "the text menu owns Enter");
-                assert_eq!(frames.clipboard.0, ["needle"], "Copy runs exactly once");
-                assert!(app.terminal_find[&card].focused);
-            } else if palette {
-                assert_eq!(statuses, [Status::Captured]);
-                assert!(
-                    !messages
-                        .iter()
-                        .any(|message| matches!(message, Message::TerminalFind(_))),
-                    "the find field the press reached has no Enter to answer: {messages:?}"
-                );
-                // The palette's field kept the keyboard, so Enter is the
-                // palette's: it runs the command it highlights.
-                assert!(!app.palette.is_open(), "Enter is the palette's");
-                assert_eq!(
-                    app.settings.palette_recents.first().map(String::as_str),
-                    Some("command:move_pane_left")
-                );
-                assert_eq!(app.workspace.focused(), Some(card));
-                assert_eq!(app.workspace.order().collect::<Vec<_>>(), [card]);
-            } else if menu_steps > 0 {
-                assert_eq!(statuses, [Status::Captured]);
-                assert_eq!(messages.len(), 1, "Enter activates only one menu action");
-                assert!(matches!(
-                    (&messages[0], menu_steps),
-                    (Message::ChromeUi(Action::Rename(target)), 1)
-                        | (Message::ChromeUi(Action::CopyPath(target)), 3) if *target == card
-                ));
-            } else if native_focus {
-                assert_eq!(statuses, [Status::Captured]);
-                assert_eq!(messages.len(), 1, "Enter emits one find command");
-                assert!(matches!(
-                    &messages[0],
-                    Message::TerminalFind(terminal_ui::Action::Next(target, previous))
-                        if *target == card && *previous == backwards
-                ));
-            } else {
-                assert!(messages.is_empty(), "remembered focus cannot claim Enter");
-            }
-        }
-    }
-
-    #[test]
-    fn terminal_activation_leaves_enter_for_the_input_surface() {
-        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
-        use cosmic::iced::{Event, Rectangle, Size};
-
-        let app = super::super::tests::context_inspector_test_app(true);
-        let renderer = super::super::tests::headless_renderer();
-        let card = app.workspace.focused().unwrap();
-        assert!(matches!(
-            app.card_state(card).unwrap().kind,
-            CardKind::Terminal(_)
-        ));
-        for (target, title_activated) in [
-            (workspace_widget::card_focus_id(card), false),
-            (card_control_id(card, "title"), true),
-        ] {
-            let mut header = app.column_header(card, true, 320.0);
-            let mut tree = Tree::new(header.as_widget());
-            let viewport = Rectangle::with_size(Size::new(320.0, 40.0));
-            let node = header.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            header.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &mut iced::advanced::widget::operation::focusable::focus::<()>(target),
-            );
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            header.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert_eq!(shell.is_event_captured(), title_activated);
-            drop(shell);
-            assert_eq!(
-                messages
-                    .iter()
-                    .any(|message| matches!(message, Message::FocusCard(id) if *id == card)),
-                title_activated,
-            );
-        }
-    }
-
-    #[test]
-    fn chat_column_title_does_not_adopt_the_terminal_focus_id() {
-        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
-        use cosmic::iced::{Event, Rectangle, Size};
-
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let state = Arc::make_mut(&mut app.durable)
-            .cards
-            .iter_mut()
-            .find(|state| state.id == card)
-            .unwrap();
-        let CardKind::Terminal(terminal) = &mut state.kind else {
-            unreachable!();
-        };
-        terminal.launch.program = "codex".into();
-        let session = chat_ui::conversion(terminal).expect("codex terminal converts");
-        state.kind = CardKind::Chat(session);
-
-        let renderer = super::super::tests::headless_renderer();
-        for (target, title_activated) in [
-            (workspace_widget::card_focus_id(card), false),
-            (card_control_id(card, "title"), true),
-        ] {
-            let mut header = app.column_header(card, true, 320.0);
-            let mut tree = Tree::new(header.as_widget());
-            let viewport = Rectangle::with_size(Size::new(320.0, 40.0));
-            let node = header.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            header.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &mut iced::advanced::widget::operation::focusable::focus::<()>(target.clone()),
-            );
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            header.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert_eq!(
-                shell.is_event_captured(),
-                title_activated,
-                "focus target {target:?} should activate the title: {title_activated}"
-            );
-        }
-    }
-
-    /// Escape, a popup's Close control, or its own control again return
-    /// the keyboard to the control that opened it; a press outside leaves
-    /// the keyboard where the press put it.
-    #[test]
-    fn dismissing_a_header_popup_returns_to_its_control() {
-        use crate::app::tests::task_focuses;
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        for (open, popup, control) in [
-            (Action::ToggleNewTab, Popup::NewTab, TOOLBAR_FOCUS_ID),
-            (Action::ToggleNotices, Popup::Notices, NOTICES_CONTROL_ID),
-            (
-                Action::ToggleAttention,
-                Popup::Attention,
-                ATTENTION_CONTROL_ID,
-            ),
-        ] {
-            let control = widget::Id::new(control);
-            drop(app.update_chrome(open.clone()));
-            assert_eq!(app.chrome_ui.popup, Some(popup));
-            let Message::ChromeUi(dismiss) = popup.close().dismiss() else {
-                unreachable!()
-            };
-            assert!(matches!(&dismiss, Action::Dismiss(to) if *to == control));
-            let task = app.update_chrome(dismiss);
-            assert_eq!(app.chrome_ui.popup, None);
-            assert_eq!(task_focuses(task, &control), (true, false), "{popup:?}");
-
-            drop(app.update_chrome(open.clone()));
-            let task = app.update_chrome(open.clone());
-            assert_eq!(app.chrome_ui.popup, None);
-            assert_eq!(
-                task_focuses(task, &control),
-                (true, false),
-                "{popup:?} toggled"
-            );
-
-            drop(app.update_chrome(open));
-            let task = app.update_chrome(Action::Close);
-            assert_eq!(app.chrome_ui.popup, None);
-            assert_eq!(
-                task_focuses(task, &control),
-                (false, true),
-                "{popup:?} outside"
-            );
-        }
-    }
-}
+mod tests;
 
 impl State {
-    pub(super) fn with_user_titles(mut self, titles: HashMap<CardId, String>) -> Self {
+    pub(super) fn with_user_titles(
+        mut self,
+        titles: HashMap<CardId, String>,
+        published: HashSet<CardId>,
+    ) -> Self {
         self.user_titles = titles.into();
+        self.published_titles = published;
         self
     }
     pub(super) fn with_projects_collapsed(mut self, collapsed: bool) -> Self {
@@ -2582,7 +182,7 @@ impl State {
     }
 
     /// The rename open now and its draft, if one is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn rename_draft(&self) -> Option<&str> {
         self.rename.as_ref().map(|(_, draft)| draft.as_str())
     }
@@ -2628,7 +228,6 @@ impl State {
 pub enum Popup {
     NewTab,
     Notices,
-    Attention,
     /// The waiting update's list of who it waits for.
     Update,
     /// The status bar's device chooser.
@@ -2645,7 +244,6 @@ impl Popup {
         widget::Id::new(match self {
             Self::NewTab => TOOLBAR_FOCUS_ID,
             Self::Notices => NOTICES_CONTROL_ID,
-            Self::Attention => ATTENTION_CONTROL_ID,
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
@@ -2657,7 +255,11 @@ impl Popup {
     /// walks whatever it draws rather than a ring of named controls.
     pub(super) fn focus_scope(self) -> Option<widget::Id> {
         match self {
-            Self::NewTab | Self::Notices | Self::Attention | Self::Update => None,
+            Self::Notices | Self::Update => None,
+            // The pointer moves the menu's keyboard row, so its keys step
+            // from wherever the keyboard is rather than from a count of
+            // their own.
+            Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Account(provider) => Some(widget::Id::new(format!(
@@ -2698,10 +300,11 @@ pub enum NewTab {
     Thread,
     Resume,
     Browser,
+    Editor,
 }
 
 // Threads choose their model in the composer; backend details are automatic.
-const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 4] = [
+const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
     (
         "New thread",
         "Choose a model and start a conversation",
@@ -2719,6 +322,13 @@ const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 4] = [
         "Shell in the current worktree",
         NewTab::Terminal,
         "chrome.new-tab.terminal",
+    ),
+    (
+        "Editor",
+        // The menu names the worktree, or what it needs; see `new_tab_menu`.
+        "Browse and edit files in the current worktree",
+        NewTab::Editor,
+        "chrome.new-tab.editor",
     ),
     (
         "Browser",
@@ -2756,10 +366,8 @@ pub enum Action {
     ToggleNewTab,
     ToggleNotices,
     MergedWorktreeNoticeVisible(u64),
-    ToggleAttention,
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
-    AttentionPage(usize),
     ShowNoticesFor(CardId),
     /// Closes the open popup, leaving the keyboard where it is: a press
     /// outside it, or something else taking its place.
@@ -2803,6 +411,17 @@ enum PaneMenuCommand {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaneMenu(CardId, PaneMenuCommand);
+
+/// What a card of `kind` is titled before its runtime names it: a chat's
+/// provider default, nothing for a terminal, which then shows its command
+/// and directory, and its kind for any other pane.
+fn untitled_card_title(kind: &CardKind) -> &'static str {
+    match kind {
+        CardKind::Chat(session) => session.launch.provider.chat_title(),
+        CardKind::Terminal(_) => "",
+        kind => super::card_kind_labels(Some(kind)).type_label,
+    }
+}
 
 // These shortcuts act on the focused pane. Do not advertise them on an
 // unrelated tab's context menu as if they targeted that tab.
@@ -2970,7 +589,6 @@ const NOTICES_CONTROL_ID: &str = "chrome.notices";
 /// The rename's field, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
-const ATTENTION_CONTROL_ID: &str = "attention.control";
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
@@ -3146,35 +764,6 @@ impl Cagents {
     /// popup always has its close control.
     fn popup_focus_ring(&self, popup: Popup) -> Vec<Cow<'static, str>> {
         match popup {
-            Popup::NewTab => new_tab_choices()
-                .map(|(_, _, _, id)| Cow::Borrowed(id))
-                .collect(),
-            Popup::Attention => {
-                let mut ring = vec![Cow::Borrowed("attention.close")];
-                let notices = if self.attention_backend_current() {
-                    self.attention_notices()
-                } else {
-                    Vec::new()
-                };
-                let page = self
-                    .chrome_ui
-                    .attention_page
-                    .min(notices.len().saturating_sub(1) / 20);
-                ring.extend(
-                    notices
-                        .iter()
-                        .skip(page * 20)
-                        .take(20)
-                        .map(|notice| Cow::Owned(format!("attention.open.{}", notice.id))),
-                );
-                if page > 0 {
-                    ring.push(Cow::Borrowed("attention.previous"));
-                }
-                if (page + 1) * 20 < notices.len() {
-                    ring.push(Cow::Borrowed("attention.next"));
-                }
-                ring
-            }
             Popup::Notices => {
                 let mut ring = Vec::new();
                 if !self.notices.is_empty() {
@@ -3192,6 +781,9 @@ impl Cagents {
                         ring.extend(self.device_copy_choices(copy).into_iter().map(
                             |(_, _, _, choice)| Cow::Owned(notice_device_copy_id(entry.id, choice)),
                         ));
+                    }
+                    if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
+                        ring.extend(self.update_notice_focus_ids(entry.id, job_id));
                     }
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
@@ -3218,7 +810,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
         }
     }
 
@@ -3246,7 +838,7 @@ impl Cagents {
 
     /// Focuses the control popup `popup`'s keyboard is on again, as once
     /// its surface has opened.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn refocus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         self.focus_chrome_popup(popup)
     }
@@ -3483,11 +1075,6 @@ impl Cagents {
         {
             return Task::none();
         }
-        if matches!(action, Action::ToggleAttention | Action::AttentionPage(_))
-            && self.focused_repository_is_saving()
-        {
-            return Task::none();
-        }
         match action {
             Action::HoverTab(card) => {
                 self.chrome_ui.hovered_tab = card;
@@ -3551,9 +1138,27 @@ impl Cagents {
                         RenameTarget::Channel(id) if self.channel_has_given_name(id) => {
                             self.use_automatic_channel_name(id)
                         }
+                        RenameTarget::Pane(id) if self.chrome_ui.user_titles.contains_key(&id) => {
+                            self.use_automatic_pane_name(id)
+                        }
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
+                // The field opens with the agent's name; submitting it as it
+                // was leaves the name the agent's to change, not the person's.
+                let agents_unchanged = match target {
+                    RenameTarget::Pane(id) => {
+                        !self.chrome_ui.user_titles.contains_key(&id)
+                            && self.chrome_ui.agent_names.get(&id) == Some(&title)
+                    }
+                    RenameTarget::Channel(id) => {
+                        !self.channel_has_given_name(id)
+                            && self.channel_ui.agent_names.get(&id) == Some(&title)
+                    }
+                };
+                if agents_unchanged {
+                    return self.dismiss_rename();
+                }
                 let restore = self.dismiss_rename();
                 let id = match target {
                     RenameTarget::Pane(id) => id,
@@ -3574,10 +1179,8 @@ impl Cagents {
                         return restore;
                     }
                 };
+                // The card keeps its own title, which clearing the name shows.
                 self.chrome_ui.user_titles.insert(id, title.clone());
-                if let Some(card) = self.card_state_mut(id) {
-                    card.title = title.clone();
-                }
                 let presentation = self
                     .card_state(id)
                     .map(|card| self.card_display_title(card).to_owned())
@@ -3602,7 +1205,17 @@ impl Cagents {
                     })
                     .map(|(_, id)| id)
                     .collect();
-                let dirty = self.chrome_ui.closing_group.iter().copied().filter(|id| matches!(self.cards.get(id), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())).collect();
+                let dirty = self
+                    .chrome_ui
+                    .closing_group
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.cards
+                            .get(id)
+                            .is_some_and(CardRuntime::blocks_navigation)
+                    })
+                    .collect();
                 self.begin_dirty_close(DirtyCloseIntent::PaneGroup, dirty)
             }
             Action::Clone(id) => {
@@ -3660,15 +1273,6 @@ impl Cagents {
                 self.sidebar_state.release_list_hold();
                 self.save_settings_task(false)
             }
-            Action::AttentionPage(page) => {
-                if !self.attention_is_open() || !self.attention_backend_current() {
-                    return Task::none();
-                }
-                self.chrome_ui.attention_page =
-                    page.min(self.attention_notices().len().saturating_sub(1) / 20);
-                self.chrome_ui.focus_index = 0;
-                self.focus_popup_control(self.popup_focus_ring(Popup::Attention))
-            }
             Action::MergedWorktreeNoticeVisible(id) => {
                 if self.chrome_ui.popup == Some(Popup::Notices)
                     && self.refresh_ui.focused
@@ -3681,13 +1285,10 @@ impl Cagents {
             }
             Action::ToggleNewTab
             | Action::ToggleNotices
-            | Action::ToggleAttention
             | Action::ToggleUpdate
             | Action::ShowNoticesFor(_) => {
                 let popup = if matches!(action, Action::ToggleNewTab) {
                     Popup::NewTab
-                } else if matches!(action, Action::ToggleAttention) {
-                    Popup::Attention
                 } else if matches!(action, Action::ToggleUpdate) {
                     if self.idle_wait().is_none() {
                         return Task::none();
@@ -3728,12 +1329,7 @@ impl Cagents {
                 if opened_itself {
                     return Task::none();
                 }
-                if popup.is_none()
-                    || (popup == Some(Popup::Attention)
-                        && (self.modal_is_open() || self.focused_repository_is_saving()))
-                {
-                    // A queued dismissal cannot unfocus a dialog/editor that
-                    // acquired the keyboard after this overlay was drawn.
+                if popup.is_none() {
                     return Task::none();
                 }
                 match notices_for {
@@ -3753,6 +1349,7 @@ impl Cagents {
                     NewTab::Thread => self.new_native_thread(),
                     NewTab::Resume => self.update_resume(resume_ui::Action::Open),
                     NewTab::Browser => cosmic::task::message(Message::NewBrowser),
+                    NewTab::Editor => cosmic::task::message(Message::NewEditor),
                 }
             }
             Action::TabsScrolled(offset) => {
@@ -3798,10 +1395,16 @@ impl Cagents {
         let enabled = !self.modal_is_open();
         let control = command(
             Icon::Plus,
-            crate::interaction::RichTip::new("New tab").rows(
+            crate::interaction::RichTip::new(if self.slots_shown() {
+                "New pane in slot"
+            } else {
+                "New tab"
+            })
+            .rows(
                 [
                     ("Thread", workspace_widget::GlobalShortcut::NewThread),
                     ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
+                    ("Editor", workspace_widget::GlobalShortcut::NewEditor),
                 ]
                 .into_iter()
                 .filter_map(|(label, action)| {
@@ -3828,7 +1431,7 @@ impl Cagents {
         anchor: impl Into<Element<'a, Message>>,
         open: bool,
     ) -> Element<'a, Message> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if super::chrome_popup::surfaces() {
             return crate::ui_controls::surface_popover(
                 anchor,
@@ -3881,32 +1484,27 @@ impl Cagents {
     pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         // The palette or a rename in a surface of its own holds the one
         // popup surface and the keyboard, which stays in it.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.window_overlay_holds_surface() {
             return self.refocus_window_overlay();
         }
         // One that opened by itself becomes the reader's, keyboard and all.
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
         self.chrome_ui.close();
-        if popup == Popup::Attention {
-            self.chrome_ui.attention_page = 0;
-        }
         self.chrome_ui.popup = Some(popup);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let adopted = if adopted {
             self.adopt_chrome_popup_surface(popup)
         } else {
             Task::none()
         };
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let _ = adopted;
         // The notices popup opens on its close control, which is not the
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone | Popup::Account(_) => {
-                0
-            }
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -3918,7 +1516,7 @@ impl Cagents {
                 .unwrap_or_default(),
         };
         let focus = self.focus_chrome_popup(popup);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let focus = adopted.chain(focus);
         focus
     }
@@ -3935,7 +1533,7 @@ impl Cagents {
         {
             return false;
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.window_overlay_holds_surface() {
             return false;
         }
@@ -3951,8 +1549,11 @@ impl Cagents {
     /// What chrome popup `popup` shows.
     pub(super) fn chrome_popup_content(&self, popup: Popup) -> Element<'_, Message> {
         match popup {
-            Popup::NewTab => self.new_tab_menu(),
-            Popup::Attention => self.attention_journal(),
+            Popup::NewTab => widget::container(self.new_tab_menu())
+                .id(Popup::NewTab
+                    .focus_scope()
+                    .expect("the new-tab menu has a scope"))
+                .into(),
             Popup::Notices => self.notices_list(),
             Popup::Update => self.idle_wait().map_or_else(
                 || iced::widget::Space::new().into(),
@@ -3979,11 +1580,28 @@ impl Cagents {
 
     /// The new-tab menu's content: a heading and a row for each kind of tab.
     pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
+        // Read once: the row says where an editor would open, so choosing it
+        // is never a surprise, or else what the person has to do first.
+        let editor = match self.editor_worktree() {
+            Some(key) => format!(
+                "Browse and edit files in {}",
+                key.canonical_path.file_name().map_or_else(
+                    || key.canonical_path.to_string_lossy(),
+                    |name| name.to_string_lossy()
+                )
+            ),
+            None => self.editor_unavailable_reason().to_owned(),
+        };
         let items = new_tab_choices().map(|(label, description, kind, id)| {
+            let description: std::borrow::Cow<'_, str> = match kind {
+                NewTab::Editor => editor.clone().into(),
+                _ => description.into(),
+            };
             let icon = match kind {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
                 NewTab::Browser => Icon::Browser.handle(),
+                NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
                 NewTab::Thread => workspace_widget::shortcut_tooltip(
@@ -3996,7 +1614,12 @@ impl Cagents {
                     &self.settings.keyboard_shortcuts,
                 )
                 .into(),
-                NewTab::Browser | NewTab::Resume => description.into(),
+                NewTab::Editor => workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::NewEditor,
+                    &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
                 crate::ui_controls::popover_item(
@@ -4016,9 +1639,9 @@ impl Cagents {
                 .padding([space::XS + space::XXS, space::S])
                 .into(),
             crate::design::horizontal_rule(),
-            widget::column::with_children(items)
-                .spacing(space::XXS)
-                .into(),
+            crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(items).spacing(space::XXS),
+            ),
         ])
         .spacing(space::XS + space::XXS)
         .width(design::COMMAND_POPOVER_WIDTH)
@@ -4174,39 +1797,12 @@ impl Cagents {
         Some(recorded_severity.unwrap_or(NoticeSeverity::Warning))
     }
 
-    pub(super) fn attention_is_open(&self) -> bool {
-        self.chrome_ui.popup == Some(Popup::Attention)
-    }
-
-    /// The journal's own keyboard layer must not veto its explicit action.
-    /// Inspect the unchanged navigation predicate with only that popup absent;
-    /// restore it immediately, without focus operations or event processing.
-    pub(super) fn with_attention_dismissed(&mut self, allowed: impl FnOnce(&Self) -> bool) -> bool {
-        if !self.attention_is_open() {
-            return false;
-        }
-        let popup = self.chrome_ui.popup.take();
-        let admitted = allowed(self);
-        self.chrome_ui.popup = popup;
-        admitted
-    }
-
-    pub(super) fn close_attention(&mut self) {
-        if self.attention_is_open() {
-            self.chrome_ui.close();
-        }
-    }
-
-    fn attention_and_notice_controls(&self) -> Element<'_, Message> {
+    fn header_controls(&self) -> Element<'_, Message> {
         widget::row::with_children(
             self.all_inspectors_control()
                 .into_iter()
-                .chain([
-                    self.commands_control(),
-                    self.worktrees_control(),
-                    self.candidates_control(),
-                    self.attention_control(),
-                ])
+                .chain([self.commands_control(), self.worktrees_control()])
+                .chain(self.candidates_control())
                 .chain(self.notice_control()),
         )
         .spacing(space::XXS)
@@ -4222,18 +1818,38 @@ impl Cagents {
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
+        // Each project's pull requests open from Worktrees, which counts the
+        // ones that need the user's review; so does its control.
+        let reviews = self.review_requests_waiting();
+        let name = match reviews {
+            0 => Cow::Borrowed("Worktrees"),
+            1 => Cow::Borrowed("Worktrees, 1 pull request needs your review"),
+            count => Cow::Owned(format!("Worktrees, {count} pull requests need your review")),
+        };
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::OpenWorktrees,
             &self.settings.keyboard_shortcuts,
-            "Worktrees",
+            name,
         );
-        crate::ui_controls::icon_button(Icon::Worktree, label)
-            .id(widget::Id::new("worktrees.control"))
-            .selected(shown)
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
-                workspace_widget::GlobalShortcut::OpenWorktrees,
-            )))
-            .into()
+        crate::ui_controls::counted(
+            crate::ui_controls::icon_button(Icon::Worktree, label)
+                .id(widget::Id::new("worktrees.control"))
+                .selected(shown)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::OpenWorktrees,
+                ))),
+            reviews,
+        )
+    }
+
+    /// Open pull requests across the projects whose review is requested of
+    /// the user.
+    fn review_requests_waiting(&self) -> usize {
+        self.sidebar_model
+            .projects
+            .iter()
+            .map(|project| project.reviews_requested())
+            .sum()
     }
 
     /// Opens the palette on the saved commands, and says so while it shows
@@ -4254,153 +1870,31 @@ impl Cagents {
     }
 
     /// Opens the work agents filed for review, and says so while it is the
-    /// pane in focus.
-    fn candidates_control(&self) -> Element<'_, Message> {
+    /// pane in focus; none while the window does not offer candidates.
+    pub(super) fn candidates_control(&self) -> Option<Element<'_, Message>> {
+        if !self.candidates_enabled() {
+            return None;
+        }
         let shown = self.work_ui.shows_candidates()
             && self
                 .workspace
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
-        crate::ui_controls::icon_button(Icon::DraftPullRequest, "Candidates")
-            .id(widget::Id::new("candidates.control"))
-            .selected(shown)
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::OpenCandidates))
-            .into()
-    }
-
-    fn attention_control(&self) -> Element<'_, Message> {
-        let control = crate::ui_controls::icon_button(Icon::Inbox, "Attention")
-            .id(widget::Id::new(ATTENTION_CONTROL_ID))
-            .selected(self.attention_is_open())
-            .on_press_maybe(
-                (!self.modal_is_open()).then_some(Message::ChromeUi(Action::ToggleAttention)),
-            );
-        self.chrome_popover(
-            Popup::Attention,
-            control,
-            self.attention_is_open() && !self.modal_is_open(),
+        let label = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::OpenCandidates,
+            &self.settings.keyboard_shortcuts,
+            "Candidates",
+        );
+        Some(
+            crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
+                .id(widget::Id::new("candidates.control"))
+                .selected(shown)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::OpenCandidates,
+                )))
+                .into(),
         )
-    }
-
-    pub(super) fn attention_journal(&self) -> Element<'_, Message> {
-        let notices = if self.attention_backend_current() {
-            self.attention_notices()
-        } else {
-            Vec::new()
-        };
-        let page = self
-            .chrome_ui
-            .attention_page
-            .min(notices.len().saturating_sub(1) / 20);
-        let mut entries = Vec::new();
-        if !self.attention_backend_current() {
-            entries.push(design::caption("The notification backend is not connected. Retained entries cannot be opened until it reconnects.")
-                .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into());
-        } else if notices.is_empty() {
-            entries.push(
-                design::caption("No attention entries.")
-                    .width(Length::Fill)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .into(),
-            );
-        }
-        for (index, notice) in notices.iter().skip(page * 20).take(20).enumerate() {
-            let message = crate::notifications::presentation::message(
-                &notice.event,
-                self.settings.notifications.message_previews,
-            );
-            let mut paragraphs = vec![
-                design::heading(message.title.clone())
-                    .width(Length::Fill)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .into(),
-            ];
-            if !message.body.is_empty() && message.body != message.title {
-                paragraphs.push(
-                    design::body(message.body)
-                        .width(Length::Fill)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .into(),
-                );
-            }
-            paragraphs.push(
-                crate::ui_controls::button::quiet(message.action)
-                    .id(widget::Id::new(format!("attention.open.{}", notice.id)))
-                    .name(format!(
-                        "{} — {} — entry {}",
-                        message.action,
-                        message.title,
-                        page * 20 + index + 1
-                    ))
-                    .on_press(self.attention_notice_action(notice))
-                    .into(),
-            );
-            let body = widget::column::with_children(paragraphs)
-                .spacing(space::XS)
-                .width(Length::Fill);
-            entries.push(crate::ui_controls::owned(
-                self.attention_notice_owner(notice),
-                widget::container(body)
-                    .padding(space::S)
-                    .width(Length::Fill),
-            ));
-        }
-        let mut navigation = Vec::new();
-        if page > 0 {
-            navigation.push(
-                crate::ui_controls::button::quiet("Previous entries")
-                    .id(widget::Id::new("attention.previous"))
-                    .on_press(Message::ChromeUi(Action::AttentionPage(page - 1)))
-                    .into(),
-            );
-        }
-        if (page + 1) * 20 < notices.len() {
-            navigation.push(
-                crate::ui_controls::button::quiet("More entries")
-                    .id(widget::Id::new("attention.next"))
-                    .on_press(Message::ChromeUi(Action::AttentionPage(page + 1)))
-                    .into(),
-            );
-        }
-        let header = widget::row::with_children(vec![
-            design::heading("Attention").width(Length::Fill).into(),
-            command(
-                Icon::Close,
-                "Close Attention",
-                widget::Id::new("attention.close"),
-                Some(Popup::Attention.close().dismiss()),
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(space::S);
-        widget::container(
-            widget::column::with_children(vec![
-                header.into(),
-                // Shrink children are measured in order. Reserve the page
-                // controls before the list can consume the remaining height.
-                widget::row::with_children(navigation)
-                    .spacing(space::S)
-                    .into(),
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(entries)
-                            .spacing(space::XS)
-                            .padding(design::with_vertical_rail(iced::Padding::new(0.0))),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::component_base,
-                ),
-            ])
-            .spacing(space::S),
-        )
-        .padding(space::S)
-        .width((self.window_width - 16.0).clamp(160.0, 420.0))
-        .max_height(408)
-        .into()
     }
 
     fn notice_control(&self) -> Option<Element<'_, Message>> {
@@ -4510,6 +2004,12 @@ impl Cagents {
                     );
                 }
             }
+            let mut has_update_disclosure = false;
+            if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
+                let disclosure = self.update_notice_disclosure_views(entry.id, severity, job_id);
+                has_update_disclosure = !disclosure.is_empty();
+                extra.extend(disclosure);
+            }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
                     severity,
@@ -4526,7 +2026,7 @@ impl Cagents {
                     format!("Repeated {} times", entry.repeats),
                 ));
             }
-            let footer = if trailing.is_some() {
+            let footer = if trailing.is_some() || has_update_disclosure {
                 Some(
                     widget::column::with_children(std::mem::take(&mut extra))
                         .spacing(space::XS)
@@ -4706,7 +2206,7 @@ impl Cagents {
             .into()
     }
 
-    fn workspace_header_width(&self) -> f32 {
+    fn workspace_base_header_width(&self) -> f32 {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
@@ -4722,10 +2222,9 @@ impl Cagents {
         } else {
             0.0
         };
-        let attention = design::PRIMARY_CONTROL_SIZE + 2.0;
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
-        // Same controls `attention_and_notice_controls` mounts.
+        // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same predicate `all_inspectors_control` mounts behind.
         let inspectors = if self.strip_inspectors_state().is_some() {
@@ -4733,20 +2232,159 @@ impl Cagents {
         } else {
             0.0
         };
-        let width = controls
-            + update
-            + notice
-            + attention
-            + worktrees
-            + commands
-            + candidates
-            + inspectors
-            + 16.0;
+        // Same controls `workflow_header` mounts for the workspace view.
+        let slots = if self.slots_enabled() {
+            let toggle = design::PRIMARY_CONTROL_SIZE + 2.0;
+            let add = if self.slots_ui.installed {
+                if self.slots_add_compact() {
+                    design::PRIMARY_CONTROL_SIZE + 2.0
+                } else {
+                    76.0
+                }
+            } else {
+                0.0
+            };
+            // Plus the vertical separator between workspace and global tools.
+            toggle + add + 2.0 * space::XS + design::BORDER_WIDTH
+        } else {
+            0.0
+        };
+        controls + update + notice + worktrees + commands + candidates + inspectors + slots + 16.0
+    }
+
+    fn workspace_header_width(&self) -> f32 {
+        let branch = match (self.channel_branch_budget(), self.active_channel_branch()) {
+            (Some(budget), Some((branch, _, _))) => {
+                // Estimate bounded width for short branch names (e.g. `main`)
+                // so pre-`TabsMeasured` tab sizing does not over-reserve 160px.
+                let estimated = (branch.chars().count() as f32 * 7.2
+                    + 2.0 * space::XS
+                    + f32::from(design::LEADING_ICON_SIZE)
+                    + space::XS)
+                    .min(budget);
+                estimated + Self::workflow_header_divider_width() + 2.0 * space::XXS
+            }
+            _ => 0.0,
+        };
+        let width = self.workspace_base_header_width() + branch;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
             width
         }
+    }
+
+    fn workflow_header_divider_width() -> f32 {
+        2.0 * space::XS + design::BORDER_WIDTH
+    }
+
+    fn workflow_header_divider<'a>() -> Element<'a, Message> {
+        widget::container(
+            widget::container(iced::widget::Space::new())
+                .width(Length::Fixed(design::BORDER_WIDTH))
+                .height(Length::Fixed(18.0))
+                .class(cosmic::theme::Container::custom(|theme| {
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(design::rule(theme))),
+                        ..Default::default()
+                    }
+                })),
+        )
+        .padding([0.0, space::XS])
+        .center_y(Length::Shrink)
+        .into()
+    }
+
+    /// The active channel's Git checkout branch when no on-screen pane
+    /// inspector is showing its Workspace/Source control header, so a person
+    /// knows which branch a channel's agents work on even with worktrees hidden
+    /// in the sidebar and inspectors closed (#8079).
+    fn active_channel_branch(&self) -> Option<(&str, &str, &Path)> {
+        if self.slots_shown() {
+            return None;
+        }
+        let has_viewport = self.workspace.viewport_width() > 0.0;
+        if self.workspace.shown().any(|id| {
+            (!has_viewport || self.workspace.is_in_viewport(id))
+                && self.pane_inspectors.is_visible(id)
+                && self.workspace_open(id)
+        }) {
+            return None;
+        }
+        let active_id = self.durable.active_channel?;
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == active_id)?;
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.id == channel.project_id)?;
+        if project.kind != crate::model::ProjectKind::Git {
+            return None;
+        }
+        let worktree = match channel.checkout.as_deref() {
+            Some(checkout) => std::iter::once(checkout)
+                .chain(
+                    self.known_worktree_roots
+                        .aliases(checkout)
+                        .iter()
+                        .map(PathBuf::as_path),
+                )
+                .find_map(|candidate| project.worktrees.iter().find(|wt| wt.path == candidate))?,
+            None => super::channel_ui::primary_worktree(project)?,
+        };
+        let branch = super::channel_ui::worktree_branch_name(worktree)?;
+        Some((branch, project.name.as_str(), worktree.path.as_path()))
+    }
+
+    /// Maximum horizontal width allowed for the quiet channel-branch caption in
+    /// the top bar while keeping room for at least four tabs at narrow widths.
+    fn channel_branch_budget(&self) -> Option<f32> {
+        const MIN_WIDTH: f32 = 92.0;
+        const MAX_WIDTH: f32 = 160.0;
+        // Room for four narrowest tabs, the `+` button, and strip insets.
+        const MIN_TABS_RESERVE: f32 = 340.0;
+
+        self.active_channel_branch()?;
+        let viewport = self.workspace.viewport_width();
+        if viewport <= 0.0 {
+            return None;
+        }
+        let base = self.workspace_base_header_width()
+            + self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+            + self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+            + Self::workflow_header_divider_width()
+            + 2.0 * space::XXS;
+        let room = viewport - base - MIN_TABS_RESERVE;
+        (room >= MIN_WIDTH).then_some(room.min(MAX_WIDTH))
+    }
+
+    fn channel_branch_caption(&self) -> Option<Element<'_, Message>> {
+        let budget = self.channel_branch_budget()?;
+        let (branch, project, path) = self.active_channel_branch()?;
+        let content = widget::container(
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(Icon::Branch.handle(), design::LEADING_ICON_SIZE),
+                crate::ui_controls::FadeText::caption(branch)
+                    .accessible_name(format!("Channel branch: {branch}"))
+                    .width(Length::Shrink)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+        )
+        .id(widget::Id::new("chrome.channel-branch"))
+        .padding([0.0, space::XS])
+        .max_width(budget)
+        .center_y(design::PRIMARY_CONTROL_SIZE);
+        let note = format!("{project} · {}", crate::ui_controls::display_path(path));
+        Some(tooltip(
+            content,
+            crate::interaction::RichTip::new(branch).note(note),
+        ))
     }
 
     /// Keeps the hovered tab the one under the pointer as tabs close.
@@ -4863,40 +2501,20 @@ impl Cagents {
         if available <= 0.0 {
             return Task::none();
         }
-        // The trailing "new tab" control shares the scrollable row, so a tab
-        // revealed flush against the viewport edge would sit underneath it.
-        let pitch = width + crate::tab_strip::SPACING;
-        let content = self.workspace.shown().count() as f32 * pitch
-            + design::PRIMARY_CONTROL_SIZE
-            + 2.0 * crate::tab_strip::EDGE_INSET;
-        // The strip is `available` and the new tab control.
-        let max_offset = (content - available - design::PRIMARY_CONTROL_SIZE).max(0.0);
-        if max_offset <= 0.0 {
-            // Everything fits; any offset at all would be wrong, except that
-            // a strip under the pointer keeps its room until the pointer
-            // leaves, and then settles by itself.
-            return if self.chrome_ui.tabs_offset > 0.0 && !self.tabs_held() {
-                workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), 0.0)
-                    .map(cosmic::Action::App)
-            } else {
-                Task::none()
-            };
-        }
-        let leading = crate::tab_strip::EDGE_INSET + index as f32 * pitch;
-        let trailing = leading + width;
-        let offset = self.chrome_ui.tabs_offset;
-        let target = if leading < offset {
-            leading
-        } else if trailing > offset + available {
-            trailing - available
-        } else {
+        // The strip's viewport is `available` plus the trailing "new tab"
+        // control that shares the scrollable row.
+        let Some(offset) = crate::tab_strip::reveal_offset(
+            index,
+            self.workspace.shown().count(),
+            width,
+            design::PRIMARY_CONTROL_SIZE,
+            available + design::PRIMARY_CONTROL_SIZE,
+            self.chrome_ui.tabs_offset,
+        ) else {
             return Task::none();
         };
-        workspace_widget::scroll_to(
-            widget::Id::new("workspace.tabs"),
-            target.clamp(0.0, max_offset),
-        )
-        .map(cosmic::Action::App)
+        workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), offset)
+            .map(cosmic::Action::App)
     }
 
     /// One compact navigation strip, independent of pane widths and camera offset.
@@ -4946,7 +2564,7 @@ impl Cagents {
         let header = self.native_header(tabs.into(), Some(actions.into()), true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
         widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
             .width(Length::Fill)
@@ -4954,18 +2572,29 @@ impl Cagents {
             .into()
     }
 
-    /// The header's controls beside the window controls: attention and
-    /// notices, then the update control right of them. The tab strip names
-    /// every pane and marks the focused one, so there is no separate pager,
-    /// and each pane carries its own inspector toggle.
+    /// The header's controls beside the window controls: the workspace
+    /// controls (separated from global tools by a crisp hairline), the pane
+    /// tools and notices, then the update control right of them. The tab strip
+    /// names every pane and marks the focused one, so there is no separate
+    /// pager, and each pane carries its own inspector toggle.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
-        self.slots_control()
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(branch) = self.channel_branch_caption() {
+            items.push(branch);
+            items.push(Self::workflow_header_divider());
+        }
+        let slots: Vec<Element<'_, Message>> = self
+            .slots_add_control()
             .into_iter()
-            .chain([
-                self.attention_and_notice_controls(),
-                widget::row::with_children(self.update_control()).into(),
-            ])
-            .collect()
+            .chain(self.slots_control())
+            .collect();
+        if !slots.is_empty() {
+            items.extend(slots);
+            items.push(Self::workflow_header_divider());
+        }
+        items.push(self.header_controls());
+        items.push(widget::row::with_children(self.update_control()).into());
+        items
     }
 
     /// Whether channel `id` has a name someone gave it, which clearing can
@@ -4990,14 +2619,23 @@ impl Cagents {
         else {
             return restore;
         };
-        // As the registry stores a cleared name: empty, which any automatic
-        // name may fill.
-        channel.title.clear();
+        // As the registry shows a cleared name: the one an agent gave the
+        // channel, or else empty, which any automatic name may fill.
+        let agent = self.channel_ui.agent_names.get(&id).cloned();
+        match &agent {
+            Some(name) => {
+                channel.title.clone_from(name);
+                channel.title_source = crate::model::ChannelTitleSource::Agent;
+            }
+            None => channel.title.clear(),
+        }
         self.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
             id,
             title: String::new(),
         });
-        self.offer_channel_name_again(id);
+        if agent.is_none() {
+            self.offer_channel_name_again(id);
+        }
         self.refresh_sidebar_channels();
         self.persist();
         Task::batch([
@@ -5005,6 +2643,102 @@ impl Cagents {
             self.sync_chrome(),
             self.refresh_channel_title_suggestions(),
         ])
+    }
+
+    /// Gives pane `id` back its own title, which an empty rename asks for:
+    /// what its terminal, page or conversation calls it. Publishing the pane
+    /// without its name clears the name in every window.
+    fn use_automatic_pane_name(&mut self, id: CardId) -> Task<Message> {
+        let restore = self.dismiss_rename();
+        if self.chrome_ui.user_titles.remove(&id).is_none() {
+            return restore;
+        }
+        self.chrome_ui.published_titles.remove(&id);
+        if let Some(card) = self.card_state(id) {
+            let presentation = self.card_display_title(card).to_owned();
+            let _ = self.workspace.rename_card(id, presentation);
+        }
+        self.refresh_attention_card_rows();
+        self.persist();
+        Task::batch([restore, self.sync_chrome(), self.save_settings_task(false)])
+    }
+
+    /// A pane named before a card kept its own title under its name took the
+    /// name as its title too, so clearing the name would show it again. Each
+    /// such card starts over from what its kind is titled before its runtime
+    /// names it, which the runtime's next title replaces. Returns whether any
+    /// card's title was modified.
+    pub(super) fn forget_names_taken_as_titles(&mut self) -> bool {
+        let user_titles = &self.chrome_ui.user_titles;
+        let mut forgotten = HashSet::new();
+        let mut needs_clear = false;
+        for card in &self.durable.cards {
+            let shared_candidate = card.existence.is_open() && !card.kind.is_utility();
+            if user_titles.get(&card.id) == Some(&card.title) {
+                needs_clear = true;
+                if shared_candidate {
+                    forgotten.insert(card.id);
+                }
+            } else if shared_candidate
+                && user_titles.contains_key(&card.id)
+                && card.title == untitled_card_title(&card.kind)
+            {
+                // A previous launch may have cleared and persisted `card.title`
+                // while disconnected before shared views reconciled; keep
+                // tracking it until admission or seed rebase settles.
+                forgotten.insert(card.id);
+            }
+        }
+        if needs_clear {
+            for card in Arc::make_mut(&mut self.durable).cards.iter_mut() {
+                if user_titles.get(&card.id) == Some(&card.title) {
+                    card.title = untitled_card_title(&card.kind).to_owned();
+                }
+            }
+        }
+        self.chrome_ui.forgotten_titles.extend(forgotten);
+        needs_clear
+    }
+
+    /// The rename field's placeholder, its caption, and the label of the
+    /// button that submits it (none while submitting does nothing), for pane
+    /// `id` with a `blank` draft or not. A blank draft gives back the name an
+    /// agent gave the pane, or else its automatic tab title, which the
+    /// placeholder shows.
+    pub(super) fn pane_rename_copy(
+        &self,
+        id: CardId,
+        blank: bool,
+    ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
+        let given = self.chrome_ui.user_titles.get(&id).map(String::as_str);
+        let agent = self.chrome_ui.agent_names.get(&id).map(String::as_str);
+        let revealed = agent.map(Cow::Borrowed).or_else(|| {
+            self.card_state(id)
+                .map(|card| self.card_automatic_title(card))
+                .filter(|own| !own.is_empty() && Some(own.as_ref()) != given)
+        });
+        (
+            revealed.unwrap_or(Cow::Borrowed("Pane name")),
+            match (blank, given.is_some(), agent.is_some()) {
+                (false, true, true) => "Clear the name to use the one an agent gave it.",
+                (false, true, false) => "Clear the name to use the pane's automatic title.",
+                (false, false, true) => "An agent named this pane. A name you give shows instead.",
+                (false, false, false) => "",
+                (true, true, true) => "The pane takes the name an agent gave it.",
+                (true, true, false) => "The pane goes back to its automatic title.",
+                (true, false, true) => {
+                    "Name cannot be blank. An agent named this pane; a name you give shows instead."
+                }
+                (true, false, false) => "Name cannot be blank.",
+            },
+            match (blank, given.is_some(), agent.is_some()) {
+                (false, ..) => Some("Rename"),
+                (true, true, true) => Some("Use agent's name"),
+                (true, true, false) => Some("Use automatic name"),
+                // Nothing to clear: the person gave the pane no name.
+                (true, false, _) => None,
+            },
+        )
     }
 
     /// The rename field's placeholder, its caption, and the label of the
@@ -5017,20 +2751,32 @@ impl Cagents {
         blank: bool,
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
         let given = self.channel_has_given_name(id);
+        let agent = self.channel_ui.agent_names.get(&id).map(String::as_str);
         let automatic = self.automatic_channel_name(id);
         (
-            automatic.map_or("Channel name".into(), Cow::Borrowed),
-            match (blank, given, automatic) {
-                (false, true, _) => "Clear the name to use its conversation's name.",
-                (false, false, _) => "",
-                (true, _, Some(_)) => "The channel takes its conversation's name.",
-                (true, _, None) => "The channel stays unnamed until its conversation names it.",
+            agent
+                .or(automatic)
+                .map_or("Channel name".into(), Cow::Borrowed),
+            match (blank, given, agent, automatic) {
+                (false, true, Some(_), _) => "Clear the name to use the one an agent gave it.",
+                (false, true, None, _) => "Clear the name to use its conversation's name.",
+                (false, false, Some(_), _) => {
+                    "An agent named this channel. A name you give shows instead."
+                }
+                (false, false, None, _) => "",
+                (true, true, Some(_), _) => "The channel takes the name an agent gave it.",
+                (true, false, Some(_), _) => {
+                    "Name cannot be blank. An agent named this channel; a name you give shows instead."
+                }
+                (true, _, _, Some(_)) => "The channel takes its conversation's name.",
+                (true, _, _, None) => "The channel stays unnamed until its conversation names it.",
             },
-            match (blank, given) {
-                (false, _) => Some("Rename"),
-                (true, true) => Some("Use automatic name"),
-                // Nothing to clear: the channel has no given name.
-                (true, false) => None,
+            match (blank, given, agent) {
+                (false, ..) => Some("Rename"),
+                (true, true, Some(_)) => Some("Use agent's name"),
+                (true, true, None) => Some("Use automatic name"),
+                // Nothing to clear: the person gave the channel no name.
+                (true, false, _) => None,
             },
         )
     }
@@ -5038,14 +2784,10 @@ impl Cagents {
     pub(super) fn pane_rename_surface(&self) -> Option<Element<'_, Message>> {
         let (target, draft) = self.chrome_ui.rename.as_ref()?;
         let blank = normalize_card_name(draft).is_none();
-        // A channel's name can be cleared, which gives it back the name its
-        // conversation gives it; a pane's cannot.
-        let (placeholder, caption, submit): (Cow<'_, str>, _, _) = match target {
-            RenameTarget::Pane(_) => (
-                "Pane name".into(),
-                if blank { "Name cannot be blank." } else { "" },
-                (!blank).then_some("Rename"),
-            ),
+        // Clearing a given name gives a channel back the name its
+        // conversation gives it, and a pane its own title.
+        let (placeholder, caption, submit) = match target {
+            RenameTarget::Pane(id) => self.pane_rename_copy(*id, blank),
             RenameTarget::Channel(id) => self.channel_rename_copy(*id, blank),
         };
         let hold = self.workspace_write_hold_reason();
@@ -5152,13 +2894,13 @@ impl Cagents {
                 label: Cow::Borrowed("Unavailable"),
                 mark: TabMark::Warning,
             }),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser))
                 if browser.lifecycle == BrowserLifecycle::Restoring =>
             {
                 Some(busy("Restoring"))
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
                 Some(busy("Loading"))
             }
@@ -5450,7 +3192,7 @@ impl Cagents {
         // The project the pane is shown in keeps its channels at hand; other
         // projects' channels are one picker away rather than lengthening the
         // menu with every project's.
-        let destinations = self.pane_move_destinations(id);
+        let destinations = self.pane_move_labeled_destinations(id, false);
         // A pane shown away from the project it works in can always go back,
         // even when that project has no channel left to take it.
         let back = self.pane_move_back_project(id).and_then(|project| {
@@ -5471,11 +3213,11 @@ impl Cagents {
         let shown_in = self.pane_move_shown_in(id);
         let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
             .into_iter()
-            .partition(|channel| Some(channel.repository.as_path()) == shown_in);
+            .partition(|(channel, _)| Some(channel.repository.as_path()) == shown_in);
         if here.len() <= 5 {
-            entries.extend(here.into_iter().map(|channel| {
+            entries.extend(here.into_iter().map(|(channel, label)| {
                 widget::menu::Item::Button(
-                    format!("Move to {}", self.pane_move_destination_label(id, channel)),
+                    format!("Move to {label}"),
                     None,
                     PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
                 )

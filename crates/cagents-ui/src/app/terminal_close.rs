@@ -7,6 +7,54 @@ use crate::{
     control::ControlClient, terminal::ipc::TerminalCloseResult, upgrade::UnreadableProcess,
 };
 
+/// Active terminal-close dialog, queued closes, hidden-pane restore staging,
+/// and daemon close-proof tracking owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) intent: Option<CloseIntent>,
+    pub(super) queued: close_queue::State,
+    /// The ended pane whose terminal the daemon is being asked to release.
+    pub(super) completed_release: Option<CardId>,
+    /// Terminal panes hidden from the strip while the daemon is asked to
+    /// close their terminals. Each comes back if its close doesn't complete.
+    /// The strip's own record is lost when it is rebuilt; this one is not.
+    pub(super) hidden: HashSet<CardId>,
+    /// The daemon's answer for a hidden pane's close that has something to
+    /// ask or report, held while another dialog is open so the two never
+    /// open together.
+    pub(super) held_answer: Option<HeldCloseAnswer>,
+    /// The strip's change in bringing hidden panes back, applied at the end
+    /// of the update.
+    pub(super) kept_panes: Vec<crate::workspace::ViewportUpdate>,
+    pub(super) attempts: HashSet<TerminalId>,
+    pub(super) generation: u64,
+    pub(super) closed_cards: HashSet<CardId>,
+    /// Closing panes whose terminal the daemon proved gone, which reopening
+    /// must not start again.
+    pub(super) proven_gone_cards: HashSet<CardId>,
+    pub(super) uncertain_proofs: HashMap<CardId, HostSessionProof>,
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn default_state_starts_clear() {
+        let state = State::default();
+        assert!(state.intent.is_none());
+        assert!(state.completed_release.is_none());
+        assert!(state.hidden.is_empty());
+        assert!(state.held_answer.is_none());
+        assert!(state.kept_panes.is_empty());
+        assert!(state.attempts.is_empty());
+        assert_eq!(state.generation, 0);
+        assert!(state.closed_cards.is_empty());
+        assert!(state.proven_gone_cards.is_empty());
+        assert!(state.uncertain_proofs.is_empty());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CloseIntent {
     pub card: CardId,
@@ -194,7 +242,7 @@ impl Cagents {
             .workspace
             .pending_close()
             .map(|pending| pending.unmounting)
-            && self.queued_card_closes.commit_delivered_for(card)
+            && self.terminal_close_state.queued.commit_delivered_for(card)
             && !self.removal_owner_running(card)
         {
             self.abandon_removal(card);
@@ -203,11 +251,13 @@ impl Cagents {
         // A pane hidden for a close that ended some other way, or was
         // dropped, comes back.
         let stranded: Vec<_> = self
-            .hidden_closes
+            .terminal_close_state
+            .hidden
             .iter()
             .copied()
             .filter(|card| {
-                !self.removal_owner_running(*card) && !self.closed_terminal_cards.contains(card)
+                !self.removal_owner_running(*card)
+                    && !self.terminal_close_state.closed_cards.contains(card)
             })
             .collect();
         advanced |= !stranded.is_empty();
@@ -218,7 +268,7 @@ impl Cagents {
         let held = if self.modal_beside_terminal_close_is_open() {
             None
         } else {
-            self.held_close_answer.take()
+            self.terminal_close_state.held_answer.take()
         };
         advanced |= held.is_some();
         let held = held.map_or_else(Task::none, |answer| {
@@ -237,25 +287,26 @@ impl Cagents {
             .pending_close()
             .is_none()
             .then(|| {
-                self.hidden_closes
+                self.terminal_close_state
+                    .hidden
                     .iter()
                     .copied()
-                    .find(|card| self.closed_terminal_cards.contains(card))
+                    .find(|card| self.terminal_close_state.closed_cards.contains(card))
             })
             .flatten();
         advanced |= waiting.is_some();
         let removal = waiting.map_or_else(Task::none, |card| self.request_card_removal(card));
         let (returns, removed_returns) = self.take_away_returns_after_removal();
-        advanced |= removed_returns || !self.kept_panes.is_empty();
+        advanced |= removed_returns || !self.terminal_close_state.kept_panes.is_empty();
         let kept = Task::batch([held, self.return_kept_panes(), removal, returns]);
-        let queued = self.queued_card_closes.len();
+        let queued = self.terminal_close_state.queued.len();
         if queued == 0 {
             (kept, advanced)
         } else {
             let next = self.next_queued_card_close();
             (
                 Task::batch([kept, next]),
-                advanced || queued != self.queued_card_closes.len(),
+                advanced || queued != self.terminal_close_state.queued.len(),
             )
         }
     }
@@ -274,10 +325,11 @@ impl Cagents {
             let _ = self.workspace.cancel_close(card);
         }
         self.bring_back_closing_pane(card);
-        self.queued_card_closes
+        self.terminal_close_state
+            .queued
             .update(Transition::RemovalAbandoned(card));
-        self.closed_terminal_cards.remove(&card);
-        self.proven_gone_cards.remove(&card);
+        self.terminal_close_state.closed_cards.remove(&card);
+        self.terminal_close_state.proven_gone_cards.remove(&card);
         // Asked for again while it was closing, the pane is still here: once
         // given up, the request is answered, and must not bring the pane
         // straight back after the next close that does go through.
@@ -292,7 +344,7 @@ impl Cagents {
     /// Brings the rest of the window up to date with panes that came back:
     /// what they show, the saved focus, and the keyboard.
     pub(super) fn return_kept_panes(&mut self) -> Task<Message> {
-        if self.kept_panes.is_empty() {
+        if self.terminal_close_state.kept_panes.is_empty() {
             return Task::none();
         }
         // A dialog that came back with the pane keeps the keyboard; the pane
@@ -300,7 +352,7 @@ impl Cagents {
         if self.modal_is_open() {
             self.workspace.take_widget_focus_request();
         }
-        let kept = std::mem::take(&mut self.kept_panes);
+        let kept = std::mem::take(&mut self.terminal_close_state.kept_panes);
         let tasks: Vec<_> = kept
             .into_iter()
             .map(|update| self.apply_viewport(update, false, DurableChange::None))
@@ -317,19 +369,19 @@ impl Cagents {
     /// terminal, and come back if it doesn't. Other panes close meanwhile as
     /// they always do.
     fn hide_closing_pane(&mut self, card: CardId) -> Task<Message> {
-        if self.hidden_closes.contains(&card) {
+        if self.terminal_close_state.hidden.contains(&card) {
             return Task::none();
         }
         let Ok(update) = self.workspace.hide_card(card) else {
             return Task::none();
         };
-        self.hidden_closes.insert(card);
+        self.terminal_close_state.hidden.insert(card);
         let viewport = self.apply_viewport(update, false, DurableChange::None);
         match self.workspace.focused() {
             // The keyboard went to the pane beside it, or is owed to a chat
             // still starting there until its input is drawn.
             Some(next) if next != card => {
-                self.keyboard_owed = self.owes_chat_input(next).then_some(next);
+                self.input_focus.keyboard_owed = self.owes_chat_input(next).then_some(next);
                 viewport
             }
             // With no pane left in sight, the toolbar has it.
@@ -346,14 +398,14 @@ impl Cagents {
     /// put back while its conversation stops. As far as the reader knows it
     /// is gone, so nothing may focus it or list it.
     pub(super) fn closes_out_of_sight(&self, card: CardId) -> bool {
-        self.hidden_closes.contains(&card) || self.returned_close_is_hidden(card)
+        self.terminal_close_state.hidden.contains(&card) || self.returned_close_is_hidden(card)
     }
 
     /// Re-hides the panes still closing after the strip was rebuilt, as a
     /// worktree or project switch does.
     pub(super) fn rehide_closing_panes(&mut self) {
         let returned = self.returned_closes();
-        for card in self.hidden_closes.iter().chain(&returned) {
+        for card in self.terminal_close_state.hidden.iter().chain(&returned) {
             // A pane in another strip is hidden again when its strip is built.
             let _ = self.workspace.hide_card(*card);
         }
@@ -363,21 +415,22 @@ impl Cagents {
     /// changes now; the rest of the window catches up at the end of the
     /// update.
     fn bring_back_closing_pane(&mut self, card: CardId) {
-        if !self.hidden_closes.remove(&card) {
+        if !self.terminal_close_state.hidden.remove(&card) {
             return;
         }
         if let Some(update) = self.workspace.show_card(card) {
-            self.kept_panes.push(update);
+            self.terminal_close_state.kept_panes.push(update);
         }
     }
 
     /// Whether something is still working towards removing `card` once its
     /// reservation has reached the commit.
     fn removal_owner_running(&self, card: CardId) -> bool {
-        self.terminal_close
+        self.terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.card == card)
-            || self.completed_release == Some(card)
+            || self.terminal_close_state.completed_release == Some(card)
             || self.chat_close_owned(card)
     }
 
@@ -393,15 +446,20 @@ impl Cagents {
             .workspace
             .pending_close()
             .map(|pending| pending.unmounting);
-        let asking = self.terminal_close.as_ref().map(|intent| intent.card);
+        let asking = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card);
         let dirty = self
+            .dialogs
             .dirty_repository_close
             .iter()
             .flat_map(|close| std::iter::once(close.card).chain(close.remaining.iter().copied()));
         reserved
             .into_iter()
             .chain(asking)
-            .chain(self.completed_release)
+            .chain(self.terminal_close_state.completed_release)
             .chain(dirty)
             .chain(self.chrome_ui.closing_group.iter().copied())
     }
@@ -431,7 +489,9 @@ impl Cagents {
             .map(|pending| pending.unmounting);
         self.closes_under_way().find(|running| {
             *running != card
-                && (terminal || reserved == Some(*running) || !self.hidden_closes.contains(running))
+                && (terminal
+                    || reserved == Some(*running)
+                    || !self.terminal_close_state.hidden.contains(running))
         })
     }
 
@@ -444,9 +504,10 @@ impl Cagents {
             .pending_close()
             .is_some_and(|pending| pending.unmounting == blocker)
             && !self.removal_owner_running(blocker)
-            && !self.hidden_closes.contains(&blocker)
+            && !self.terminal_close_state.hidden.contains(&blocker)
             && !self.chrome_ui.closing_group.contains(&blocker)
             && !self
+                .dialogs
                 .dirty_repository_close
                 .as_ref()
                 .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
@@ -459,6 +520,7 @@ impl Cagents {
         let name = self.pane_name(blocker);
         let me = self.pane_name(card);
         let message = if self
+            .dialogs
             .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
@@ -467,16 +529,18 @@ impl Cagents {
         } else if self.chrome_ui.closing_group.contains(&blocker) {
             format!("{me} closes once the panes already closing have gone.")
         } else if self
-            .terminal_close
+            .terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.card == blocker && !intent.pending)
         {
             format!("{me} closes once you answer the question about {name}.")
         } else if self
-            .terminal_close
+            .terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.card == blocker)
-            || self.completed_release == Some(blocker)
+            || self.terminal_close_state.completed_release == Some(blocker)
         {
             format!(
                 "{me} closes once {name} has finished closing. Cagents is waiting for its terminal to stop."
@@ -506,7 +570,7 @@ impl Cagents {
     /// it says what it waits for, or stops waiting on a stranded removal. A
     /// chat's close has its own question and queue, so it is left out.
     pub(super) fn close_waiting_its_turn(&self, card: CardId) -> bool {
-        self.queued_card_closes.contains(card)
+        self.terminal_close_state.queued.contains(card)
             && !self.closes_under_way().any(|running| running == card)
             && !self.chat_close_owned(card)
             && !self.chat_has_parked_runtime(card)
@@ -520,14 +584,15 @@ impl Cagents {
     /// again once none of them hold.
     fn close_queue_held(&self) -> bool {
         self.closes_under_way().next().is_some()
-            || self.update_prepared
+            || self.window_exit.update_prepared
             || self.modal_is_open()
             || self.chrome_ui.is_open()
     }
 
     pub(super) fn queue_card_close(&mut self, card: CardId, unasked: bool) {
         let preserve_source = self.shared_views.removals.contains_key(&card);
-        self.queued_card_closes
+        self.terminal_close_state
+            .queued
             .update(Transition::Enqueue(QueuedCardClose {
                 card,
                 unasked,
@@ -538,7 +603,12 @@ impl Cagents {
     pub(super) fn next_queued_card_close(&mut self) -> Task<Message> {
         // Starting a pane runs a whole update, which comes back here. This loop
         // already moves on from whatever that update settles.
-        if self.queued_card_closes.update(Transition::BeginDrain) != Effect::DrainQueue {
+        if self
+            .terminal_close_state
+            .queued
+            .update(Transition::BeginDrain)
+            != Effect::DrainQueue
+        {
             return Task::none();
         }
         let mut tasks = Vec::new();
@@ -548,7 +618,10 @@ impl Cagents {
                 card,
                 unasked,
                 preserve_source,
-            }) = self.queued_card_closes.update(Transition::TakeNext)
+            }) = self
+                .terminal_close_state
+                .queued
+                .update(Transition::TakeNext)
             else {
                 break;
             };
@@ -595,7 +668,9 @@ impl Cagents {
                 kept += 1;
             }
         }
-        self.queued_card_closes.update(Transition::EndDrain);
+        self.terminal_close_state
+            .queued
+            .update(Transition::EndDrain);
         // Each turned-away pane's own reason, if it has one, is already a notice.
         if kept > 0 {
             let notice = TransientNotice::warning(if kept == 1 {
@@ -614,10 +689,14 @@ impl Cagents {
     /// so. An answering daemon takes moments, or about five seconds behind a
     /// recovery. One that doesn't answer holds this until its 40 second timeout.
     pub(super) fn terminal_close_in_progress(&self, card: CardId) -> bool {
-        self.terminal_close.as_ref().is_some_and(|intent| {
-            intent.card == card && intent.pending && !intent.active && intent.detail.is_none()
-        }) || self.completed_release == Some(card)
-            || self.queued_card_closes.contains(card)
+        self.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| {
+                intent.card == card && intent.pending && !intent.active && intent.detail.is_none()
+            })
+            || self.terminal_close_state.completed_release == Some(card)
+            || self.terminal_close_state.queued.contains(card)
     }
 
     /// Whether a pane's Close control takes a press. One waiting its turn
@@ -630,7 +709,8 @@ impl Cagents {
     }
 
     pub(super) fn terminal_close_dialog_visible(&self) -> bool {
-        self.terminal_close
+        self.terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(CloseIntent::shows_dialog)
     }
@@ -639,7 +719,7 @@ impl Cagents {
     /// closes, in place of the one it recorded while a popup had suppressed
     /// it. Returns whether a dialog took it.
     pub(super) fn adopt_terminal_close_keyboard_nav(&mut self, restore: bool) -> bool {
-        match self.terminal_close.as_mut() {
+        match self.terminal_close_state.intent.as_mut() {
             Some(intent) if intent.shows_dialog() => {
                 intent.restore_keyboard_nav = restore;
                 true
@@ -653,14 +733,15 @@ impl Cagents {
     pub(super) fn pane_close_owned(&self, card: CardId) -> bool {
         self.closes_under_way().any(|running| running == card)
             || self.chat_close_owned(card)
-            || self.queued_card_closes.contains(card)
+            || self.terminal_close_state.queued.contains(card)
             || self.chat_close_asked(card)
     }
 
     /// The title of the terminal close dialog on screen, if one is.
     #[cfg(test)]
     pub(super) fn terminal_close_dialog_title(&self) -> Option<String> {
-        self.terminal_close
+        self.terminal_close_state
+            .intent
             .as_ref()
             .filter(|_| self.terminal_close_dialog_visible())
             .map(CloseIntent::title)
@@ -669,10 +750,11 @@ impl Cagents {
     /// The daemon has been asked to close this pane's terminal and hasn't said
     /// how that went.
     pub(super) fn terminal_close_pending(&self, card: CardId) -> bool {
-        self.terminal_close
+        self.terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.card == card && intent.pending)
-            || self.completed_release == Some(card)
+            || self.terminal_close_state.completed_release == Some(card)
     }
 
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
@@ -728,12 +810,9 @@ impl Cagents {
         // Read before anything persists the scope, which prunes the closed
         // card from its channel's membership.
         let emptied = self.close_emptied_channels(&[card]);
-        self.retire_lsp_card(card);
-        self.sidebar_state.forget_card_attention(card);
         let kept = self.keep_unsent_on_close(card);
         self.chat_discard(card);
-        self.cards.remove(&card);
-        self.lifecycle.remove(card);
+        self.teardown_removed_card(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
         let operation_id = self.record_detached_close(card);
         if let Some(state) = self.card_state_mut(card) {
@@ -788,7 +867,7 @@ impl Cagents {
             // Asked again while it waits on a reservation nothing will
             // commit, the reader is told they may stop waiting: the stranded
             // pane stays open and this close goes ahead.
-            let asked_again = self.queued_card_closes.contains(card);
+            let asked_again = self.terminal_close_state.queued.contains(card);
             if asked_again && self.removal_stranded(blocker) {
                 tracing::warn!(%blocker, "gave up a pane removal that was never committed");
                 self.abandon_removal(blocker);
@@ -800,16 +879,19 @@ impl Cagents {
         }
         // Starting now, it no longer waits its turn: the queue must not start
         // it a second time.
-        self.queued_card_closes.update(Transition::Withdraw(card));
+        self.terminal_close_state
+            .queued
+            .update(Transition::Withdraw(card));
         self.resolve_notice(NoticeKey::CloseWaiting(card));
         // This pane's own close is already running or asking, or the daemon has
         // answered and only its removal is left.
         if self
-            .terminal_close
+            .terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.card == card)
-            || self.completed_release == Some(card)
-            || self.closed_terminal_cards.contains(&card)
+            || self.terminal_close_state.completed_release == Some(card)
+            || self.terminal_close_state.closed_cards.contains(&card)
         {
             return Task::none();
         }
@@ -822,13 +904,13 @@ impl Cagents {
         // stays for the windows that still show it, or is released once its
         // views have said none does.
         if self.closes_here_only(card) {
-            self.closed_terminal_cards.insert(card);
+            self.terminal_close_state.closed_cards.insert(card);
             return self.request_card_removal(card);
         }
         if let Some(session) = self.ended_terminal(card).cloned() {
             let authority = self.terminal_cleanup_authority(card);
             let endpoint = self.card_endpoint(card);
-            self.completed_release = Some(card);
+            self.terminal_close_state.completed_release = Some(card);
             let out_of_sight = if allow_active {
                 self.hide_closing_pane(card)
             } else {
@@ -844,9 +926,9 @@ impl Cagents {
                 .and_then(|result| result);
                 Message::CompletedTerminalClosed {
                     card,
-                    session,
+                    session: Box::new(session),
                     allow_active,
-                    result,
+                    result: result.map(Box::new),
                 }
             });
             return Task::batch([out_of_sight, release]);
@@ -861,15 +943,20 @@ impl Cagents {
             kind: CardKind::Terminal(session),
             ..
         }) = self.card_state(card)
-            && let Some(proof) = session
-                .continuity
-                .live_proof()
-                .or_else(|| self.uncertain_terminal_proofs.get(&card).cloned())
+            && let Some(proof) = session.continuity.live_proof().or_else(|| {
+                self.terminal_close_state
+                    .uncertain_proofs
+                    .get(&card)
+                    .cloned()
+            })
         {
-            let uncertain = self.uncertain_terminal_proofs.contains_key(&card);
+            let uncertain = self
+                .terminal_close_state
+                .uncertain_proofs
+                .contains_key(&card);
             let probe_only = (uncertain && session.continuity.live_proof().is_some())
                 || self.shared_terminal_removal_needs_receipt(card);
-            self.terminal_close = Some(CloseIntent {
+            self.terminal_close_state.intent = Some(CloseIntent {
                 card,
                 terminal: session.id,
                 proof,
@@ -891,7 +978,13 @@ impl Cagents {
                 detail: None,
                 restore_keyboard_nav: self.core.keyboard_nav(),
             });
-            if self.terminal_close.as_ref().unwrap().unconfirmed {
+            if self
+                .terminal_close_state
+                .intent
+                .as_ref()
+                .unwrap()
+                .unconfirmed
+            {
                 // Someone who chose not to be asked about running terminals
                 // isn't asked about one that may be running either.
                 if allow_active {
@@ -915,8 +1008,8 @@ impl Cagents {
         allow_active: bool,
         result: Result<CompletedCloseOutcome, String>,
     ) -> Task<Message> {
-        if self.completed_release == Some(card) {
-            self.completed_release = None;
+        if self.terminal_close_state.completed_release == Some(card) {
+            self.terminal_close_state.completed_release = None;
         }
         if !self.card_state(card).is_some_and(|state| {
             state.existence.is_open()
@@ -945,13 +1038,13 @@ impl Cagents {
                     return self.close_pane_here(card);
                 }
                 if absent {
-                    self.proven_gone_cards.insert(card);
+                    self.terminal_close_state.proven_gone_cards.insert(card);
                 }
-                self.closed_terminal_cards.insert(card);
+                self.terminal_close_state.closed_cards.insert(card);
                 self.request_card_removal(card)
             }
             Ok(CompletedCloseOutcome::Closed) => {
-                self.closed_terminal_cards.insert(card);
+                self.terminal_close_state.closed_cards.insert(card);
                 self.request_card_removal(card)
             }
             // Another window runs this pane's terminal now. The pane closes
@@ -1010,7 +1103,7 @@ impl Cagents {
         let (detail, unreadable) = kept
             .map(|kept| (Some(kept.reason), kept.unreadable))
             .unwrap_or_default();
-        self.terminal_close = Some(CloseIntent {
+        self.terminal_close_state.intent = Some(CloseIntent {
             card,
             terminal: session.id,
             proof,
@@ -1037,11 +1130,15 @@ impl Cagents {
     /// Nothing it sent is outstanding any more: what is left of it, if
     /// anything, the window's background release owns.
     fn finish_terminal_close_dialog(&mut self) -> CloseIntent {
-        let intent = self.terminal_close.take().expect("a close is under way");
+        let intent = self
+            .terminal_close_state
+            .intent
+            .take()
+            .expect("a close is under way");
         if intent.shows_dialog() {
             self.core.set_keyboard_nav(intent.restore_keyboard_nav);
         }
-        self.terminal_close_attempts.remove(&intent.terminal);
+        self.terminal_close_state.attempts.remove(&intent.terminal);
         intent
     }
 
@@ -1077,29 +1174,38 @@ impl Cagents {
         // The pane still holds the terminal the question was about: as Close
         // found it, which a terminal whose connection was lost may still be
         // with no live proof, or as it is still hosted or has since ended.
-        let matches = self.terminal_close.as_ref().is_some_and(|intent| {
-            let state = self.card_state(intent.card);
-            terminal_session(state).is_some_and(|current| {
-                intent
-                    .saved_source
-                    .as_ref()
-                    .or(intent.completed_source.as_ref())
-                    == Some(current)
-            }) || target_matches(intent, state)
-                || exited_target_matches(intent, state)
-        });
+        let matches = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| {
+                let state = self.card_state(intent.card);
+                terminal_session(state).is_some_and(|current| {
+                    intent
+                        .saved_source
+                        .as_ref()
+                        .or(intent.completed_source.as_ref())
+                        == Some(current)
+                }) || target_matches(intent, state)
+                    || exited_target_matches(intent, state)
+            });
         // Asked as Close found the daemon unreachable, unless it answers
         // again by now, or before asking it, as for a terminal whose
         // connection was lost with no live proof.
         let asked = self.daemon_health_ui.health.unavailable()
             && self
-                .terminal_close
+                .terminal_close_state
+                .intent
                 .as_ref()
-                .is_some_and(|intent| self.terminal_close_attempts.contains(&intent.terminal));
+                .is_some_and(|intent| {
+                    self.terminal_close_state
+                        .attempts
+                        .contains(&intent.terminal)
+                });
         if !matches {
             // The pane holds another terminal now, which the person wasn't
             // asked about: nothing is closed, and the dialog says so.
-            let intent = self.terminal_close.as_mut().unwrap();
+            let intent = self.terminal_close_state.intent.as_mut().unwrap();
             intent.unconfirmed = false;
             intent.leaves_running = false;
             intent.detail = Some(TERMINAL_CHANGED_NOTHING_CLOSED.into());
@@ -1138,7 +1244,7 @@ impl Cagents {
         // A hidden pane whose terminal has closed reserved nothing while it
         // waited, so another pane's removal may hold the strip now. It stays
         // hidden and takes its turn once that one settles.
-        if self.hidden_closes.contains(&card)
+        if self.terminal_close_state.hidden.contains(&card)
             && self
                 .workspace
                 .pending_close()
@@ -1162,7 +1268,9 @@ impl Cagents {
         match reservation {
             Ok(handoff) => {
                 // A fresh commit is on its way to this reservation.
-                self.queued_card_closes.update(Transition::RemovalScheduled);
+                self.terminal_close_state
+                    .queued
+                    .update(Transition::RemovalScheduled);
                 self.card_removal(handoff)
             }
             Err(error) => {
@@ -1185,7 +1293,7 @@ impl Cagents {
         // A neighbour that is a chat still starting has no input to take the
         // keyboard yet; it is owed the keyboard once the input is drawn.
         if let crate::workspace::FocusTarget::Card(next) = handoff.target {
-            self.keyboard_owed = self.owes_chat_input(next).then_some(next);
+            self.input_focus.keyboard_owed = self.owes_chat_input(next).then_some(next);
         }
         workspace_widget::focus_handoff_then(
             handoff,
@@ -1230,7 +1338,7 @@ impl Cagents {
         let home = replacing.then(|| self.slots_home(id)).flatten();
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
-                self.hidden_closes.remove(&id);
+                self.terminal_close_state.hidden.remove(&id);
                 if !replacing {
                     self.forget_stop_of_removed(id);
                 }
@@ -1256,7 +1364,7 @@ impl Cagents {
         let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
             (!replacing || kept)
-                && !self.proven_gone_cards.remove(&id)
+                && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
                 && !matches!(&card.kind, CardKind::Chat(session)
                     if session.launch.session_id.is_some()
@@ -1283,9 +1391,6 @@ impl Cagents {
         // Its daemon's answer was only for this close. A pane the registry
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
-        self.closed_terminal_cards.remove(&id);
-        self.retire_lsp_card(id);
-        self.sidebar_state.forget_card_attention(id);
         self.chat_discard(id);
         if kept {
             self.report_kept_chat_work();
@@ -1301,37 +1406,10 @@ impl Cagents {
             .card_state(id)
             .filter(|card| card.kind.is_utility())
             .map(|card| card.kind.clone());
-        if let Some(runtime) = self.cards.remove(&id) {
-            match runtime {
-                CardRuntime::Terminal(_handle) => {
-                    // Explicit confirmation already obtained the daemon acknowledgement.
-                    // Dropping the surface only detaches; never send a second shutdown.
-                }
-                #[cfg(feature = "integrated-browser")]
-                CardRuntime::Browser(browser) => {
-                    self.begin_browser_teardown(browser.handle);
-                }
-                CardRuntime::Loading
-                | CardRuntime::Failed(_)
-                | CardRuntime::Completed
-                | CardRuntime::Repository(_)
-                | CardRuntime::Chat(_)
-                | CardRuntime::PullRequests(_)
-                | CardRuntime::Settings
-                | CardRuntime::Accounts
-                | CardRuntime::Automations => {}
-                // A reopened board starts from the daemon's, not this one.
-                CardRuntime::Work => {
-                    self.work_ui.reset();
-                    self.worktrees_ui.reset();
-                    self.candidates_ui.reset();
-                }
-            }
-        }
-        self.lifecycle.remove(id);
+        self.teardown_removed_card(id);
         if let Some(CardKind::Terminal(session)) = self.card_state(id).map(|card| &card.kind) {
             let terminal = session.id;
-            self.retained_outputs.remove(&terminal);
+            self.terminal_recovery.retained_outputs.remove(&terminal);
         }
         // A closed card is never reopened, so its filing and admission are spent.
         let durable = Arc::make_mut(&mut self.durable);
@@ -1403,13 +1481,14 @@ impl Cagents {
     pub(super) fn cancel_terminal_close(&mut self) -> Task<Message> {
         // A close already submitted to the owner cannot be recalled safely.
         if self
-            .terminal_close
+            .terminal_close_state
+            .intent
             .as_ref()
             .is_some_and(|intent| intent.pending)
         {
             return Task::none();
         }
-        let Some(intent) = self.terminal_close.take() else {
+        let Some(intent) = self.terminal_close_state.intent.take() else {
             return Task::none();
         };
         self.dismiss_confirmation(QUESTION);
@@ -1422,7 +1501,7 @@ impl Cagents {
         // question about a terminal the daemon couldn't be reached about
         // reports an unanswered close just as a report does.
         if intent.detail.is_some() || intent.unconfirmed {
-            self.terminal_close_attempts.remove(&intent.terminal);
+            self.terminal_close_state.attempts.remove(&intent.terminal);
         }
         self.core.set_keyboard_nav(intent.restore_keyboard_nav);
         let card = resolve_restore_card(intent.restore_card, Some(intent.card), |card| {
@@ -1440,7 +1519,7 @@ impl Cagents {
     }
 
     pub(super) fn confirm_terminal_close(&mut self) -> Task<Message> {
-        let Some(intent) = self.terminal_close.as_ref() else {
+        let Some(intent) = self.terminal_close_state.intent.as_ref() else {
             return Task::none();
         };
         if !intent.pending && intent.offers_leaving() {
@@ -1469,7 +1548,7 @@ impl Cagents {
     /// Close proves everything else again, and passes over exactly the
     /// processes the dialog named. It sends nothing to them, or to anything.
     fn close_leaving_unreadable(&mut self) -> Task<Message> {
-        let Some(intent) = self.terminal_close.as_mut() else {
+        let Some(intent) = self.terminal_close_state.intent.as_mut() else {
             return Task::none();
         };
         let named = std::mem::take(&mut intent.unreadable);
@@ -1481,7 +1560,7 @@ impl Cagents {
     }
 
     fn start_terminal_close(&mut self, allow_active: bool) -> Task<Message> {
-        let Some(intent) = self.terminal_close.as_ref() else {
+        let Some(intent) = self.terminal_close_state.intent.as_ref() else {
             return Task::none();
         };
         if intent.pending || intent.detail.is_some() {
@@ -1490,27 +1569,27 @@ impl Cagents {
         if !target_matches(intent, self.card_state(intent.card))
             && !exited_target_matches(intent, self.card_state(intent.card))
         {
-            self.terminal_close.as_mut().unwrap().detail =
+            self.terminal_close_state.intent.as_mut().unwrap().detail =
                 Some(TERMINAL_CHANGED_NOTHING_CLOSED.into());
             self.core.set_keyboard_nav(false);
             return self.open_terminal_close_question();
         }
-        if !self.terminal_close_attempts.insert(intent.terminal) {
-            self.terminal_close.as_mut().unwrap().detail = Some(
+        if !self.terminal_close_state.attempts.insert(intent.terminal) {
+            self.terminal_close_state.intent.as_mut().unwrap().detail = Some(
                 "A close was already attempted, so the pane was kept until Cagents knows how it ended."
                     .into(),
             );
             self.core.set_keyboard_nav(false);
             return self.open_terminal_close_question();
         }
-        self.terminal_close_generation = self.terminal_close_generation.wrapping_add(1);
-        let intent = self.terminal_close.as_mut().unwrap();
+        self.terminal_close_state.generation = self.terminal_close_state.generation.wrapping_add(1);
+        let intent = self.terminal_close_state.intent.as_mut().unwrap();
         // Exit events may arrive before this request completes. Only the PTY
         // owner's kill receipt identifies an intentional exit; pending intent
         // alone must never suppress a concurrent crash or a rejected close.
         intent.pending = true;
         intent.allow_active = allow_active;
-        intent.generation = self.terminal_close_generation;
+        intent.generation = self.terminal_close_state.generation;
         let intent = intent.clone();
         let authority = self.terminal_cleanup_authority(intent.card);
         let last_worker = self
@@ -1551,7 +1630,7 @@ impl Cagents {
                 terminal,
                 proof,
                 generation,
-                outcome,
+                outcome: Box::new(outcome),
             }
         });
         Task::batch([out_of_sight, close])
@@ -1565,7 +1644,7 @@ impl Cagents {
         generation: u64,
         outcome: CloseOutcome,
     ) -> Task<Message> {
-        let Some(intent) = self.terminal_close.as_ref() else {
+        let Some(intent) = self.terminal_close_state.intent.as_ref() else {
             return Task::none();
         };
         if !intent.pending
@@ -1599,7 +1678,7 @@ impl Cagents {
             outcome => outcome,
         };
         let (identity_matches, still_saved) = {
-            let intent = self.terminal_close.as_ref().unwrap();
+            let intent = self.terminal_close_state.intent.as_ref().unwrap();
             let identity_matches = target_matches(intent, self.card_state(card))
                 || exited_target_matches(intent, self.card_state(card));
             let still_saved = intent
@@ -1620,7 +1699,7 @@ impl Cagents {
         // asked about one that may be running either.
         let unasked = !self.asks(QUESTION);
         let closes_anyway = {
-            let intent = self.terminal_close.as_ref().unwrap();
+            let intent = self.terminal_close_state.intent.as_ref().unwrap();
             identity_matches
                 && match &outcome {
                     CloseOutcome::SourceChanged => self.source_changed_elsewhere(card),
@@ -1662,11 +1741,11 @@ impl Cagents {
         // decides is the outcome once its basis and identity are checked: a
         // close of a terminal another window has replaced since comes back as
         // a report.
-        if self.hidden_closes.contains(&card)
+        if self.terminal_close_state.hidden.contains(&card)
             && self.modal_beside_terminal_close_is_open()
             && !settles_quietly
         {
-            self.held_close_answer = Some(HeldCloseAnswer {
+            self.terminal_close_state.held_answer = Some(HeldCloseAnswer {
                 card,
                 terminal,
                 proof,
@@ -1701,7 +1780,7 @@ impl Cagents {
             }
             self.bring_back_closing_pane(card);
             let shared_probe = self.shared_terminal_removal_needs_receipt(card);
-            let intent = self.terminal_close.as_mut().unwrap();
+            let intent = self.terminal_close_state.intent.as_mut().unwrap();
             intent.restore_card = self.workspace.focused();
             intent.restore_keyboard_nav = self.core.keyboard_nav();
             intent.pending = false;
@@ -1711,36 +1790,36 @@ impl Cagents {
             self.core.set_keyboard_nav(false);
             return self.open_terminal_close_question();
         }
-        let intent = self.terminal_close.as_ref().unwrap();
+        let intent = self.terminal_close_state.intent.as_ref().unwrap();
         match outcome {
             CloseOutcome::NotHosted if identity_matches && still_saved && !starting => {
                 if intent.shows_dialog() {
                     self.core.set_keyboard_nav(intent.restore_keyboard_nav);
                 }
-                self.terminal_close = None;
+                self.terminal_close_state.intent = None;
                 // No request was sent, so nothing is outstanding for the fence.
-                self.terminal_close_attempts.remove(&terminal);
-                self.closed_terminal_cards.insert(card);
-                self.proven_gone_cards.insert(card);
+                self.terminal_close_state.attempts.remove(&terminal);
+                self.terminal_close_state.closed_cards.insert(card);
+                self.terminal_close_state.proven_gone_cards.insert(card);
                 self.request_card_removal(card)
             }
             CloseOutcome::Closed if identity_matches => {
                 if intent.shows_dialog() {
                     self.core.set_keyboard_nav(intent.restore_keyboard_nav);
                 }
-                self.terminal_close = None;
+                self.terminal_close_state.intent = None;
                 // Answered, so nothing is outstanding for the fence to hold. A
                 // pane the workspace then won't remove can be closed again.
-                self.terminal_close_attempts.remove(&terminal);
-                self.closed_terminal_cards.insert(card);
+                self.terminal_close_state.attempts.remove(&terminal);
+                self.terminal_close_state.closed_cards.insert(card);
                 self.request_card_removal(card)
             }
             CloseOutcome::Active if identity_matches => {
                 // The owner positively declined to close: a later explicit Close
                 // may issue a fresh, independently fenced request.
-                self.terminal_close_attempts.remove(&terminal);
+                self.terminal_close_state.attempts.remove(&terminal);
                 self.bring_back_closing_pane(card);
-                let intent = self.terminal_close.as_mut().unwrap();
+                let intent = self.terminal_close_state.intent.as_mut().unwrap();
                 intent.restore_card = self.workspace.focused();
                 intent.restore_keyboard_nav = self.core.keyboard_nav();
                 intent.pending = false;
@@ -1754,10 +1833,10 @@ impl Cagents {
                 // never applied to the card's terminal, so nothing is left
                 // outstanding for the fence to hold.
                 if !matches!(outcome, CloseOutcome::Unreachable(_)) {
-                    self.terminal_close_attempts.remove(&terminal);
+                    self.terminal_close_state.attempts.remove(&terminal);
                 }
                 self.bring_back_closing_pane(card);
-                let intent = self.terminal_close.as_mut().unwrap();
+                let intent = self.terminal_close_state.intent.as_mut().unwrap();
                 intent.restore_card = self.workspace.focused();
                 intent.restore_keyboard_nav = self.core.keyboard_nav();
                 intent.pending = false;
@@ -1800,14 +1879,19 @@ impl Cagents {
     /// Focuses where the terminal close question on screen opens: the
     /// routine one on Close, a report or Close anyway on keeping the pane.
     fn open_terminal_close_question(&mut self) -> Task<Message> {
-        let Some(question) = self.terminal_close.as_ref().map(CloseIntent::question) else {
+        let Some(question) = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .map(CloseIntent::question)
+        else {
             return Task::none();
         };
         self.open_question(question, cancel_id(), confirm_id())
     }
 
     pub(super) fn terminal_close_dialog(&self) -> Option<Element<'_, Message>> {
-        let intent = self.terminal_close.as_ref()?;
+        let intent = self.terminal_close_state.intent.as_ref()?;
         // Idle shells never show an active-process confirmation, even briefly.
         if !self.terminal_close_dialog_visible() {
             return None;
@@ -2696,3052 +2780,7 @@ pub(super) fn close_hosted_terminal(
 }
 
 #[cfg(test)]
-pub(in crate::app) mod tests {
-    use super::*;
-    use crate::model::{BootId, HostIncarnation, HostSessionId};
-
-    /// The dialog asks the question its destructive button answers.
-    #[test]
-    fn leaving_processes_running_is_asked_by_name() {
-        let agent = UnreadableProcess::fixture(1, 10, "ssh-agent");
-        assert_eq!(
-            leave_running_title(std::slice::from_ref(&agent)),
-            "Close pane and leave ssh-agent running?"
-        );
-        assert_eq!(
-            leave_running_title(&[agent, UnreadableProcess::fixture(2, 10, "sshd-session")]),
-            "Close pane and leave 2 processes running?"
-        );
-    }
-
-    fn routing_intent(probe_only: bool, saved: Option<TerminalSession>) -> CloseIntent {
-        CloseIntent {
-            card: CardId::new(),
-            terminal: TerminalId::new(),
-            proof: HostSessionProof {
-                host_session_id: HostSessionId::new("host"),
-                boot_id: BootId::new("boot"),
-                host_incarnation: HostIncarnation::new("incarnation"),
-            },
-            completed_source: None,
-            saved_source: saved,
-            probe_only,
-            generation: 0,
-            restore_card: None,
-            pending: true,
-            active: false,
-            detail: None,
-            unreadable: Vec::new(),
-            leave: Vec::new(),
-            allow_active: false,
-            unconfirmed: false,
-            leaves_running: false,
-            restore_keyboard_nav: false,
-        }
-    }
-
-    #[test]
-    fn close_asks_for_proof_only_after_the_daemon_declines_the_saved_identity() {
-        let app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let session = terminal_source(&app, card);
-        let saved = routing_intent(false, Some(session.clone()));
-        let no_proof = |_: &TerminalSession, _: &[UnreadableProcess]| -> Result<(), KeptPane> {
-            panic!("the daemon answered, so no proof is needed")
-        };
-        assert!(matches!(
-            close_or_prove_gone(&saved, || CloseOutcome::Closed, no_proof),
-            CloseOutcome::Closed
-        ));
-        assert!(matches!(
-            close_or_prove_gone(&saved, || CloseOutcome::Active, no_proof),
-            CloseOutcome::Active
-        ));
-        assert!(matches!(
-            close_or_prove_gone(&saved, || CloseOutcome::Unreachable("x".into()), no_proof),
-            CloseOutcome::Unreachable(_)
-        ));
-        assert!(matches!(
-            close_or_prove_gone(&saved, || CloseOutcome::Stale, |_, _| Ok(())),
-            CloseOutcome::NotHosted
-        ));
-        assert!(matches!(
-            close_or_prove_gone(&saved, || CloseOutcome::Stale, |_, _| Err("why".into())),
-            CloseOutcome::Kept(kept) if kept.reason == "why"
-        ));
-        assert!(matches!(
-            close_or_prove_gone(
-                &routing_intent(false, None),
-                || CloseOutcome::Stale,
-                no_proof
-            ),
-            CloseOutcome::Stale
-        ));
-    }
-
-    #[test]
-    fn a_card_with_a_lost_connection_never_reaches_the_close_request() {
-        let app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let session = terminal_source(&app, card);
-        let probe = routing_intent(true, Some(session));
-        let never = || -> CloseOutcome { panic!("a probe must not send a close") };
-        assert!(matches!(
-            close_or_prove_gone(&probe, never, |_, _| Ok(())),
-            CloseOutcome::NotHosted
-        ));
-        assert!(matches!(
-            close_or_prove_gone(&probe, never, |_, _| Err("still there".into())),
-            CloseOutcome::Kept(_)
-        ));
-    }
-
-    fn channel_close_fixture() -> (Cagents, CardId, crate::workspace_model::ChannelIncarnation) {
-        use crate::workspace_model::{
-            ModelChannel,
-            views::{Pane, Scope, View},
-        };
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let home = crate::workspace_model::ChannelIncarnation {
-            registry: uuid::Uuid::new_v4(),
-            channel: crate::model::ChannelId::new(),
-            creation_ordinal: 4,
-        };
-        let project = ProjectId::new();
-        app.active_workspace = Some("/tmp".into());
-        app.workspace_model.identity = home.registry;
-        app.workspace_model
-            .projects
-            .push(crate::workspace_model::ModelProject {
-                repository: "/tmp".into(),
-                name: "Fixture".into(),
-                kind: Default::default(),
-                ordinal: 1,
-            });
-        app.workspace_model.channels.push(ModelChannel {
-            id: home.channel,
-            repository: "/tmp".into(),
-            title: "Retained Home".into(),
-            title_source: Default::default(),
-            ordinal: home.creation_ordinal,
-            checkout: None,
-            internal: false,
-        });
-        let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
-        app.workspace_model.views.push(View {
-            scope: Scope::Channel(home.channel),
-            revision: 7,
-            panes: vec![pane],
-            retired: vec![],
-            chat_pane_successions: Vec::new(),
-        });
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.active_channel = Some(home.channel);
-        durable.channels.push(crate::model::ProjectChannel {
-            id: home.channel,
-            project_id: project,
-            title: "Retained Home".into(),
-            title_source: Default::default(),
-            ordinal: home.creation_ordinal,
-            shared: true,
-            cards: vec![card],
-            focused: Some(card),
-            checkout: None,
-        });
-        // This reducer fixture has no resident worker. Supply its simulated
-        // positive-absence receipt before testing canonical Home retirement.
-        assert!(app.capture_shared_removal(card));
-        assert!(app.accept_shared_removal_receipt(
-            card,
-            app.terminal_cleanup_authority(card).receipt(
-                crate::workspace_model::views::TerminalRemovalBasis::Absent {
-                    owner: HostSessionProof {
-                        host_session_id: "fixture".into(),
-                        boot_id: "boot".into(),
-                        host_incarnation: "incarnation".into()
-                    },
-                    latest_worker: None,
-                    history_epoch: 0,
-                }
-            )
-        ));
-        (app, card, home)
-    }
-
-    fn assert_deferred_home_close(
-        app: &mut Cagents,
-        card: CardId,
-        home: crate::workspace_model::ChannelIncarnation,
-    ) {
-        use crate::workspace_model::ModelEdit;
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        assert!(
-            app.durable
-                .channels
-                .iter()
-                .any(|channel| channel.id == home.channel)
-        );
-        assert!(
-            !app.channel_ui.is_deleting(home.channel),
-            "closing a pane is not explicit Home deletion"
-        );
-        assert!(
-            app.durable
-                .channels
-                .iter()
-                .find(|channel| channel.id == home.channel)
-                .unwrap()
-                .cards
-                .is_empty(),
-            "persist prunes closed membership after the original Home was captured"
-        );
-        assert!(app.channel_ui.retire_candidates.contains_key(&home));
-        let (send, received) = test_model_channel();
-        app.workspace_model_tx = send;
-        app.retire_settled_empty_channels();
-        assert!(
-            received.try_recv().is_err(),
-            "the old occupied canonical view is insufficient"
-        );
-        app.workspace_model.views[0].panes.clear();
-        app.workspace_model.views[0].revision = 8;
-        app.retire_settled_empty_channels();
-        assert_eq!(
-            received.try_recv().unwrap(),
-            ModelEdit::RetireEmptyChannel {
-                home,
-                expected_view_revision: 8,
-            }
-        );
-        assert!(received.try_recv().is_err());
-    }
-
-    #[test]
-    fn final_pane_commit_defers_home_retirement_to_canonical_work_and_view_proof() {
-        let (mut app, card, home) = channel_close_fixture();
-        app.workspace.request_close(card).unwrap();
-        drop(app.commit_card_removal(card, None).unwrap());
-        assert_deferred_home_close(&mut app, card, home);
-    }
-
-    #[test]
-    fn final_offstrip_pane_close_defers_home_retirement_to_canonical_work_and_view_proof() {
-        let (mut app, card, home) = channel_close_fixture();
-        app.workspace = Cagents::rebuild_workspace(&WorkspaceState::default());
-        drop(app.retire_offstrip_card(card));
-        assert_deferred_home_close(&mut app, card, home);
-    }
-
-    pub(in crate::app) fn retry_close_fixture() -> (Cagents, CardId) {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.set_residency(card, Residency::Hot);
-        let state = app.card_state_mut(card).unwrap();
-        let CardKind::Terminal(session) = &mut state.kind else {
-            unreachable!();
-        };
-        session.continuity = TerminalContinuity::Live {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        (app, card)
-    }
-
-    #[test]
-    fn confirming_close_after_a_device_version_change_keeps_the_update_guidance() {
-        let failure = close_connection_failure(
-            crate::control::ControlError::UnsupportedVersion { actual: 263 },
-            Some("fixture-device"),
-        );
-        assert!(matches!(failure.outcome(), CloseOutcome::Kept(kept)
-            if kept.reason.contains("stop its cagents daemon")));
-    }
-
-    #[test]
-    fn close_anyway_can_only_recheck_absence() {
-        let (app, card) = retry_close_fixture();
-        let mut intent = routing_intent(false, Some(terminal_source(&app, card)));
-        intent
-            .leave
-            .push(UnreadableProcess::fixture(42, 100, "ssh-agent"));
-        assert!(matches!(
-            close_or_prove_gone(
-                &intent,
-                || panic!("Close anyway cannot act on a newly hosted terminal"),
-                |_, leave| {
-                    assert_eq!(leave, &intent.leave);
-                    Ok(())
-                }
-            ),
-            CloseOutcome::NotHosted
-        ));
-    }
-
-    #[test]
-    fn retry_of_a_cached_shared_terminal_waits_for_the_registry() {
-        let (mut app, card) = retry_close_fixture();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let terminal = terminal_source(&app, card);
-        app.shared_views.attached.insert(card);
-        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
-        drop(app.update(Message::RetryCard(card)));
-        assert_eq!(terminal_source(&app, card), terminal);
-        assert!(!app.terminal_start_in_flight(card));
-        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
-    }
-
-    /// What the window owes the terminal `card` held, once its pane is gone.
-    fn owed(app: &Cagents, card: CardId) -> Option<&crate::model::ReleasingTerminal> {
-        app.durable
-            .releasing_terminals
-            .iter()
-            .find(|release| release.card == card)
-    }
-
-    /// A restored ended terminal whose views have not answered yet.
-    fn restored_ended_terminal() -> (Cagents, CardId) {
-        let (mut app, card) = retry_close_fixture();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let identity = uuid::Uuid::new_v4();
-        app.workspace_model.identity = identity;
-        std::sync::Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
-        app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
-        assert!(app.shared_views.held_ended.contains(&card));
-        (app, card)
-    }
-
-    /// A restored window counts every saved terminal as shared until the
-    /// registry answers. An ended one closes at once all the same: it asks
-    /// nothing of the daemon yet, and its release waits for the views to say
-    /// whether another window shows it. Once they have said none does, it is
-    /// released as this window's own.
-    #[test]
-    fn an_ended_terminal_closes_at_once_after_a_restart() {
-        let kept = |app: &Cagents| {
-            app.notices
-                .entries
-                .iter()
-                .any(|entry| entry.notice.message == super::super::shared_views::PANE_KEPT)
-                || app
-                    .status
-                    .as_ref()
-                    .is_some_and(|notice| notice.message == super::super::shared_views::PANE_KEPT)
-        };
-        let (mut app, card) = restored_ended_terminal();
-        drop(app.update(Message::CloseCard(card)));
-        assert!(!kept(&app), "held as shared, it closes all the same");
-        assert_eq!(
-            app.completed_release, None,
-            "nothing is asked of the daemon"
-        );
-        assert!(app.closed_terminal_cards.contains(&card));
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        let release = owed(&app, card).expect("its release is owed");
-        assert_eq!(release.authority, None, "decided once the views answer");
-        assert_eq!(release.proof, None);
-        assert_eq!(app.terminal_release_in_flight(), None);
-        assert!(
-            app.shared_views.pending.is_empty(),
-            "no registry removal is published for it"
-        );
-
-        drop(app.release_held_terminals());
-        assert_eq!(
-            app.terminal_release_in_flight(),
-            Some(card),
-            "no view lists it, so it is released as this window's own"
-        );
-        assert!(owed(&app, card).is_some(), "until the daemon says it is");
-
-        // Closed after the views have answered, it is released as it closes.
-        let (mut app, card) = restored_ended_terminal();
-        drop(app.release_held_terminals());
-        assert!(!app.shared_views.attached.contains(&card));
-        drop(app.update(Message::CloseCard(card)));
-        assert!(!kept(&app));
-        assert_eq!(
-            app.completed_release,
-            Some(card),
-            "its terminal is released and the pane closes"
-        );
-    }
-
-    #[test]
-    fn source_refusal_is_definitive_but_unknown_cleanup_remains_uncertain() {
-        use crate::control::ControlError;
-        let refusal = |retryable| ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceConflict,
-            message: "The source changed before Close".into(),
-            retryable,
-        };
-        assert!(matches!(
-            source_close_outcome(Err(refusal(false))),
-            CloseOutcome::SourceChanged
-        ));
-        assert!(matches!(
-            source_close_outcome(Err(refusal(true))),
-            CloseOutcome::Unreachable(_)
-        ));
-        assert!(matches!(
-            source_close_outcome(Err(ControlError::ConnectionClosed)),
-            CloseOutcome::Unreachable(_)
-        ));
-        assert!(matches!(
-            source_close_outcome(Err(ControlError::Remote {
-                code: crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceAbsent,
-                message: "The source disappeared".into(),
-                retryable: false,
-            })),
-            CloseOutcome::Stale
-        ));
-        assert!(matches!(
-            source_close_outcome(Ok(TerminalCloseResult::Unknown("retained".into()))),
-            CloseOutcome::Unreachable(_)
-        ));
-    }
-
-    /// A close the daemon couldn't answer asks whether to close a terminal
-    /// that may still be running. Its fence holds while the question is open,
-    /// and dismissing it ends the attempt, so a fresh close of the pane's
-    /// replacement reaches the daemon rather than being refused for good.
-    #[test]
-    fn dismissing_an_unconfirmed_close_allows_fresh_close_of_the_replacement() {
-        let (mut app, card) = retry_close_fixture();
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        assert!(app.terminal_close_attempts.contains(&intent.terminal));
-        drop(app.terminal_close_finished(
-            card,
-            intent.terminal,
-            intent.proof,
-            intent.generation,
-            CloseOutcome::Unreachable("reply lost".into()),
-        ));
-        assert!(
-            app.terminal_close_attempts.contains(&intent.terminal),
-            "nothing resends while the question is open"
-        );
-        let question = app.terminal_close.as_ref().unwrap();
-        assert!(question.unconfirmed);
-        assert_eq!(question.title(), "Close a terminal that may be running?");
-        assert_eq!(question.body(), super::UNCONFIRMED_CLOSE);
-        assert!(
-            !question.offers_dont_ask_again(),
-            "it follows the question about active processes"
-        );
-        assert!(app.terminal_close_dialog().is_some());
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        drop(app.cancel_terminal_close());
-        assert!(app.terminal_close_attempts.is_empty());
-        assert!(owed(&app, card).is_none() && !app.closed_terminal_cards.contains(&card));
-        let CardKind::Terminal(source) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        source.launch.arguments.push("replacement".into());
-        let replacement = source.clone();
-        drop(app.begin_card_close(card));
-        let fresh = app.terminal_close.as_ref().unwrap();
-        assert!(fresh.pending);
-        assert_eq!(fresh.saved_source.as_ref(), Some(&replacement));
-    }
-
-    /// A terminal whose connection was lost is only proved gone, never
-    /// stopped, unless the person says otherwise. When the daemon can't be
-    /// reached to prove it, Close asks; closing anyway owes a release that
-    /// may stop it, and keeping the pane owes nothing.
-    #[test]
-    fn a_probe_only_close_stops_its_terminal_only_once_the_person_confirms() {
-        for confirm in [true, false] {
-            let (mut app, card) = retry_close_fixture();
-            app.settings.confirm_terminal_close = true;
-            let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-            app.uncertain_terminal_proofs.insert(card, proof);
-            drop(app.begin_card_close(card));
-            let intent = app.terminal_close.as_ref().unwrap().clone();
-            assert!(intent.probe_only, "it is only proved gone");
-            assert!(!intent.unconfirmed);
-            drop(app.terminal_close_finished(
-                card,
-                intent.terminal,
-                intent.proof,
-                intent.generation,
-                CloseOutcome::Unreachable("reply lost".into()),
-            ));
-            let question = app.terminal_close.as_ref().expect("Close asks");
-            assert!(question.unconfirmed);
-            assert!(app.card_state(card).unwrap().existence.is_open());
-            if confirm {
-                drop(app.update(Message::ConfirmTerminalClose));
-                drop(app.update(Message::CommitClose(card)));
-                assert!(!app.card_state(card).unwrap().existence.is_open());
-                let release = owed(&app, card).expect("its release is owed");
-                assert!(!release.probe_only, "the person chose to stop it");
-                assert!(release.allow_active);
-            } else {
-                drop(app.cancel_terminal_close());
-                assert!(app.card_state(card).unwrap().existence.is_open());
-                assert!(owed(&app, card).is_none(), "nothing is owed");
-            }
-        }
-    }
-
-    /// Someone who chose not to be asked about running terminals isn't
-    /// asked about one Cagents can't reach either: Close closes the pane at
-    /// once and owes a release that stops the terminal, whether its
-    /// connection was lost before Close or the daemon couldn't be reached
-    /// as it closed.
-    #[test]
-    fn a_close_not_to_ask_about_closes_a_terminal_it_cant_reach_at_once() {
-        // The daemon couldn't be reached as it closed.
-        let (mut app, card) = retry_close_fixture();
-        app.settings.confirm_terminal_close = false;
-        let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-        app.uncertain_terminal_proofs.insert(card, proof.clone());
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        assert!(intent.probe_only && intent.pending);
-        drop(app.terminal_close_finished(
-            card,
-            intent.terminal,
-            intent.proof,
-            intent.generation,
-            CloseOutcome::Unreachable("reply lost".into()),
-        ));
-        assert!(app.terminal_close.is_none(), "nothing is asked");
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        let release = owed(&app, card).expect("its release is owed");
-        assert!(release.allow_active && !release.probe_only, "it stops it");
-
-        // Its connection was lost before Close, with no live proof.
-        let (mut app, card) = retry_close_fixture();
-        app.settings.confirm_terminal_close = false;
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        session.continuity = TerminalContinuity::Failed {
-            typed_error: crate::model::RuntimeError {
-                code: "connection-lost".into(),
-                message: "the connection to its daemon was lost".into(),
-            },
-            retryable: true,
-        };
-        app.uncertain_terminal_proofs.insert(card, proof);
-        drop(app.begin_card_close(card));
-        assert!(app.terminal_close.is_none(), "nothing is asked");
-        assert!(app.terminal_close_dialog().is_none());
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        let release = owed(&app, card).expect("its release is owed");
-        assert!(release.allow_active && !release.probe_only);
-        assert_eq!(app.terminal_release_in_flight(), Some(card), "at once");
-    }
-
-    /// A close confirmed after the daemon couldn't be reached waits before
-    /// asking it again while it still can't be, and asks at once if it
-    /// answers again by the time the person confirms.
-    #[test]
-    fn a_confirmed_unreachable_close_asks_at_once_once_the_daemon_answers() {
-        for unavailable in [true, false] {
-            let (mut app, card) = retry_close_fixture();
-            if unavailable {
-                app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
-                    since: std::time::SystemTime::UNIX_EPOCH,
-                };
-            }
-            drop(app.begin_card_close(card));
-            let intent = app.terminal_close.as_ref().unwrap().clone();
-            drop(app.terminal_close_finished(
-                card,
-                intent.terminal,
-                intent.proof,
-                intent.generation,
-                CloseOutcome::Unreachable("reply lost".into()),
-            ));
-            assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
-            drop(app.update(Message::ConfirmTerminalClose));
-            drop(app.update(Message::CommitClose(card)));
-            assert!(owed(&app, card).is_some());
-            assert_eq!(
-                app.terminal_release_in_flight(),
-                (!unavailable).then_some(card),
-                "unavailable: {unavailable}"
-            );
-        }
-    }
-
-    /// Confirming the question about a terminal Cagents couldn't reach
-    /// closes nothing once the pane holds another terminal: the person was
-    /// asked about the one before, and the dialog says so.
-    #[test]
-    fn confirming_an_unconfirmed_close_of_a_changed_terminal_closes_nothing() {
-        let (mut app, card) = retry_close_fixture();
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        drop(app.terminal_close_finished(
-            card,
-            intent.terminal,
-            intent.proof,
-            intent.generation,
-            CloseOutcome::Unreachable("reply lost".into()),
-        ));
-        assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
-        let CardKind::Terminal(source) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        source.id = TerminalId::new();
-        drop(app.update(Message::ConfirmTerminalClose));
-        let report = app.terminal_close.as_ref().expect("the dialog stays");
-        assert!(!report.unconfirmed);
-        assert_eq!(
-            report.detail.as_deref(),
-            Some(super::TERMINAL_CHANGED_NOTHING_CLOSED)
-        );
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(owed(&app, card).is_none(), "nothing is owed");
-        // Confirming the report does nothing more.
-        drop(app.update(Message::ConfirmTerminalClose));
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(owed(&app, card).is_none());
-    }
-
-    /// A confirmed close of an ended shared terminal whose receipt names
-    /// another source than the removal captured still closes the pane,
-    /// without saying it was kept.
-    #[test]
-    fn a_pane_closing_despite_a_refused_receipt_isnt_said_to_be_kept() {
-        let (mut app, card, _) = channel_close_fixture();
-        let proof = HostSessionProof {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        session.continuity = TerminalContinuity::Exited {
-            last_exit: crate::model::TerminalExit {
-                code: Some(0),
-                signal: None,
-                occurred_at_unix_ms: 1,
-            },
-        };
-        let session = session.clone();
-        drop(app.ask_completed_terminal_close(card, session, proof.clone(), None));
-        drop(app.update(Message::ConfirmTerminalClose));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        assert!(intent.pending && intent.allow_active);
-        let mut receipt = app.terminal_cleanup_authority(card).receipt(
-            crate::workspace_model::views::TerminalRemovalBasis::Absent {
-                owner: proof,
-                latest_worker: None,
-                history_epoch: 0,
-            },
-        );
-        receipt.capture.as_mut().unwrap().model_sequence += 1;
-        drop(app.terminal_close_finished(
-            card,
-            intent.terminal,
-            intent.proof,
-            intent.generation,
-            CloseOutcome::ClosedWithBasis(receipt),
-        ));
-        assert!(app.terminal_close.is_none());
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        assert!(
-            app.status
-                .as_ref()
-                .is_none_or(|notice| notice.message != super::super::shared_views::PANE_KEPT),
-            "{:?}",
-            app.status
-        );
-    }
-
-    /// Only a release that may stop its terminal follows it to the daemon
-    /// that adopted it: not one that may only prove it gone, nor one whose
-    /// person chose to leave processes running.
-    #[test]
-    fn only_a_release_that_may_stop_its_terminal_follows_its_adoption() {
-        let (mut app, card) = retry_close_fixture();
-        app.settings.confirm_terminal_close = false;
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        let mut release = app.owed_release_for(&intent);
-        release.probe_only = false;
-        assert!(super::may_follow_adoption(&release));
-        release.probe_only = true;
-        assert!(!super::may_follow_adoption(&release));
-        release.probe_only = false;
-        release.leave = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
-        assert!(!super::may_follow_adoption(&release));
-    }
-
-    /// A close beside processes the person chose to leave running never
-    /// releases a terminal the daemon hosts, in the foreground or as a
-    /// release owed after its pane is gone: it only proves it gone.
-    #[test]
-    fn leaving_processes_running_never_releases_a_hosted_terminal() {
-        use super::super::shared_views::TerminalCleanupAuthority;
-        let basis = crate::workspace_model::views::TerminalRemovalBasis::Worker {
-            owner: HostSessionProof {
-                host_session_id: HostSessionId::new("host"),
-                boot_id: BootId::new("boot"),
-                host_incarnation: HostIncarnation::new("incarnation"),
-            },
-            instance: uuid::Uuid::new_v4(),
-        };
-        let authority = TerminalCleanupAuthority::Local;
-        assert!(super::may_release_hosted(&[], &authority, &basis));
-        let leave = [UnreadableProcess::fixture(7, 70, "ssh-agent")];
-        assert!(!super::may_release_hosted(&leave, &authority, &basis));
-    }
-
-    /// A release follows its terminal's adoption by a restarted daemon only
-    /// when this window alone showed it, or no window shows it any more: a
-    /// shared terminal's adopted source is left to the windows that show it.
-    #[test]
-    fn only_a_terminal_this_window_alone_showed_is_followed_to_its_adoption() {
-        use super::super::shared_views::TerminalCleanupAuthority;
-        use super::super::terminal_release::Shown;
-        let proof = |incarnation: &str| HostSessionProof {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new(incarnation),
-        };
-        let (saved, adopted) = (proof("before"), proof("after"));
-        let local = TerminalCleanupAuthority::Local;
-        let shared = TerminalCleanupAuthority::Shared {
-            basis: Some(
-                crate::workspace_model::views::TerminalRemovalBasis::Worker {
-                    owner: saved.clone(),
-                    instance: uuid::Uuid::new_v4(),
-                },
-            ),
-            capture: None,
-        };
-        let follows = |authority: &TerminalCleanupAuthority,
-                       adopted: Option<HostSessionProof>,
-                       shown: Shown| {
-            super::proof_after_adoption(authority, saved.clone(), adopted, shown)
-        };
-        for shown in [Shown::Elsewhere, Shown::RemovalOnItsWay, Shown::Nowhere] {
-            assert_eq!(
-                follows(&local, None, shown).ok(),
-                Some((saved.clone(), local.clone()))
-            );
-            assert_eq!(
-                follows(&shared, None, shown).ok(),
-                Some((saved.clone(), shared.clone()))
-            );
-            assert_eq!(
-                follows(&local, Some(adopted.clone()), shown).ok(),
-                Some((adopted.clone(), local.clone()))
-            );
-        }
-        assert!(
-            matches!(
-                follows(&shared, Some(adopted.clone()), Shown::Elsewhere),
-                Err(Shown::Elsewhere)
-            ),
-            "the windows that show it hold it"
-        );
-        assert!(
-            matches!(
-                follows(&shared, Some(adopted.clone()), Shown::RemovalOnItsWay),
-                Err(Shown::RemovalOnItsWay)
-            ),
-            "waits for its removal to go"
-        );
-        assert_eq!(
-            follows(&shared, Some(adopted.clone()), Shown::Nowhere).ok(),
-            Some((adopted, local)),
-            "no window shows it any more: it is this window's to release"
-        );
-    }
-
-    /// A release whose terminal couldn't be proved gone waits quietly only
-    /// while it still runs and may only be proved gone, or while the daemon
-    /// is away; one this window can never prove gone can't be made here;
-    /// anything else is told of.
-    #[test]
-    fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() {
-        use super::super::terminal_release::ReleaseOutcome;
-        let quiet = |outcome: ReleaseOutcome| match outcome {
-            ReleaseOutcome::NotYet { quiet, .. } => Some(quiet),
-            _ => None,
-        };
-        let kept = |reason: &str| KeptPane::from(reason);
-        for still_runs in [
-            crate::close_proof::STILL_HOSTED,
-            crate::close_proof::CONTINUED,
-        ] {
-            assert_eq!(
-                quiet(super::kept_release_outcome(kept(still_runs), true)),
-                Some(true)
-            );
-            assert_eq!(
-                quiet(super::kept_release_outcome(kept(still_runs), false)),
-                Some(false)
-            );
-        }
-        for probe_only in [true, false] {
-            assert_eq!(
-                quiet(super::kept_release_outcome(
-                    kept(crate::close_proof::UNREACHABLE),
-                    probe_only
-                )),
-                Some(true)
-            );
-            assert_eq!(
-                quiet(super::kept_release_outcome(
-                    kept("Cagents needs an update to reach this device's daemon."),
-                    probe_only
-                )),
-                Some(false)
-            );
-            use super::super::daemon_recovery::{CANT_PROVE_HERE, OTHER_DEVICE_PROOF, Unprovable};
-            for (reason, unprovable) in [
-                (CANT_PROVE_HERE, Unprovable::Here),
-                (OTHER_DEVICE_PROOF, Unprovable::OnAnotherComputer),
-            ] {
-                assert!(matches!(
-                    super::kept_release_outcome(kept(reason), probe_only),
-                    ReleaseOutcome::Unprovable(found) if found == unprovable
-                ));
-            }
-        }
-        // Processes it can't read are in the way, not the terminal running.
-        let mut unreadable = kept(crate::close_proof::STILL_HOSTED);
-        unreadable.unreadable = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
-        assert_eq!(
-            quiet(super::kept_release_outcome(unreadable, true)),
-            Some(false)
-        );
-    }
-
-    /// A release that couldn't be asked for is quiet only while the daemon
-    /// is away; one that fails while the daemon answers is told of.
-    #[test]
-    fn an_unreachable_release_is_quiet_only_while_the_daemon_is_away() {
-        use super::super::terminal_release::ReleaseOutcome;
-        assert!(matches!(
-            super::unreachable_release_outcome("gone".into(), false),
-            ReleaseOutcome::NotYet { quiet: true, .. }
-        ));
-        assert!(matches!(
-            super::unreachable_release_outcome("refused".into(), true),
-            ReleaseOutcome::NotYet { quiet: false, .. }
-        ));
-    }
-
-    /// The adopted proof of a release's terminal is the live one the
-    /// answering daemon hosts it under, and only that.
-    #[test]
-    fn a_terminal_adopted_after_a_daemon_restart_is_released_under_its_new_proof() {
-        let app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let mut source = terminal_source(&app, card);
-        let current = HostSessionProof {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("next"),
-        };
-        source.continuity = TerminalContinuity::Live {
-            host_session_id: current.host_session_id.clone(),
-            boot_id: current.boot_id.clone(),
-            host_incarnation: current.host_incarnation.clone(),
-        };
-        let mut descriptor = crate::terminal::ipc::TerminalDescriptor::relaunchable(
-            source.id,
-            source.launch.clone(),
-            source.transcript_path.clone(),
-        );
-        descriptor.session = source.clone();
-        let listed = [descriptor];
-        assert_eq!(
-            super::adopted_proof(&listed, &source, &current),
-            Some(current.clone())
-        );
-        let unlisted = TerminalSession {
-            id: TerminalId::new(),
-            ..source.clone()
-        };
-        assert_eq!(
-            super::adopted_proof(&listed, &unlisted, &current),
-            None,
-            "not hosted"
-        );
-        let mut relaunched = source.clone();
-        relaunched.launch.program = "elsewhere".into();
-        assert_eq!(
-            super::adopted_proof(&listed, &relaunched, &current),
-            None,
-            "another terminal listed under its ID"
-        );
-        let mut succeeded = source.clone();
-        succeeded.predecessor = Some(TerminalId::new());
-        assert_eq!(
-            super::adopted_proof(&listed, &succeeded, &current),
-            None,
-            "a different lineage under its ID"
-        );
-        let other = HostSessionProof {
-            host_incarnation: HostIncarnation::new("other"),
-            ..current.clone()
-        };
-        assert_eq!(
-            super::adopted_proof(&listed, &source, &other),
-            None,
-            "hosted by another daemon than the one answering"
-        );
-    }
-
-    /// A terminal whose connection was lost with no live proof is asked
-    /// about before the daemon is. Confirmed, its release is asked for at
-    /// once, not after the wait a failed ask would earn.
-    #[test]
-    fn a_confirmed_close_never_asked_of_the_daemon_releases_at_once() {
-        let (mut app, card) = retry_close_fixture();
-        let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        session.continuity = TerminalContinuity::Failed {
-            typed_error: crate::model::RuntimeError {
-                code: "connection-lost".into(),
-                message: "the connection to its daemon was lost".into(),
-            },
-            retryable: true,
-        };
-        app.uncertain_terminal_proofs.insert(card, proof);
-        drop(app.begin_card_close(card));
-        let question = app.terminal_close.as_ref().expect("Close asks first");
-        assert!(question.unconfirmed && !question.pending);
-        assert!(app.terminal_close_attempts.is_empty(), "nothing was sent");
-        drop(app.update(Message::ConfirmTerminalClose));
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        let release = owed(&app, card).expect("its release is owed");
-        assert!(release.allow_active && !release.probe_only);
-        assert_eq!(
-            app.terminal_release_in_flight(),
-            Some(card),
-            "asked for at once"
-        );
-    }
-
-    /// A shared terminal this window may only prove gone says so when the
-    /// daemon can't be reached: closing leaves it to the windows that show
-    /// it, rather than promising to stop it.
-    #[test]
-    fn the_question_for_a_terminal_only_proved_gone_says_it_keeps_running() {
-        let (mut app, card) = retry_close_fixture();
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_mut().unwrap();
-        intent.pending = false;
-        intent.unconfirmed = true;
-        intent.leaves_running = true;
-        assert_eq!(intent.body(), super::UNCONFIRMED_SHARED_CLOSE);
-        intent.leaves_running = false;
-        assert_eq!(intent.body(), super::UNCONFIRMED_CLOSE);
-        // Nor does one the person chose to leave processes running beside.
-        intent.leave = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
-        assert_eq!(intent.body(), super::UNCONFIRMED_LEAVING_CLOSE);
-    }
-
-    /// The daemon refusing a close as changed means another window runs
-    /// the terminal only for a pane another window may show. A pane only
-    /// this window shows has no one to leave it to: it stays, says why, and
-    /// nothing is owed for it.
-    #[test]
-    fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
-        let (mut app, card) = retry_close_fixture();
-        assert!(!app.source_changed_elsewhere(card));
-        drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        drop(app.terminal_close_finished(
-            card,
-            intent.terminal,
-            intent.proof,
-            intent.generation,
-            CloseOutcome::SourceChanged,
-        ));
-        let report = app.terminal_close.as_ref().expect("it says why");
-        assert_eq!(report.detail.as_deref(), Some(super::TERMINAL_CHANGED));
-        assert!(app.terminal_close_attempts.is_empty());
-        assert!(!app.closes_here_only(card));
-        assert!(!app.closed_terminal_cards.contains(&card));
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(owed(&app, card).is_none(), "nothing is owed for it");
-
-        // An ended terminal's release refused as changed keeps its pane too.
-        let (mut app, card) = retry_close_fixture();
-        app.settings.confirm_terminal_close = false;
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let session = terminal_source(&app, card);
-        drop(app.update(Message::CloseCard(card)));
-        assert_eq!(app.completed_release, Some(card));
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::SourceChanged),
-        }));
-        assert!(!app.workspace.is_hidden(card), "it is back");
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(!app.closes_here_only(card));
-        assert!(owed(&app, card).is_none());
-        assert!(
-            app.notices
-                .entries
-                .iter()
-                .any(|entry| entry.notice.message == super::TERMINAL_CHANGED),
-            "it says why"
-        );
-    }
-
-    fn terminal_source(app: &Cagents, card: CardId) -> TerminalSession {
-        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
-            unreachable!();
-        };
-        session.clone()
-    }
-
-    fn queued_terminal(app: &mut Cagents, like: CardId) -> CardId {
-        let mut state = super::super::tests::terminal_card_state();
-        let card = state.id;
-        let mut session = terminal_source(app, like);
-        session.id = TerminalId::new();
-        state.kind = CardKind::Terminal(session);
-        Arc::make_mut(&mut app.durable).cards.push(state);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        card
-    }
-
-    /// Queued panes show that their close is being checked, so one that is
-    /// turned away can't be allowed to hold up the rest.
-    #[test]
-    fn a_pane_that_refuses_its_turn_does_not_strand_the_queue() {
-        let (mut app, first) = retry_close_fixture();
-        let moving = queued_terminal(&mut app, first);
-        let next = queued_terminal(&mut app, first);
-        app.mark_pane_moving(moving);
-        app.queue_card_close(moving, true);
-        app.queue_card_close(next, true);
-        drop(app.next_queued_card_close());
-        assert!(!app.terminal_close_in_progress(moving));
-        assert!(!app.pane_close_owned(moving));
-        assert!(app.pane_close_owned(next), "the next pane got its turn");
-        assert!(app.queued_card_closes.is_empty());
-        assert!(
-            app.status
-                .as_ref()
-                .is_some_and(|notice| notice.message.starts_with("A pane was kept"))
-        );
-    }
-
-    /// Not every owner reports back: a retained chat's close can fail, or find
-    /// its session changed, with nothing to tell the queue.
-    #[test]
-    fn a_turn_abandoned_without_settling_still_advances_the_queue() {
-        let (mut app, first) = retry_close_fixture();
-        let turn = queued_terminal(&mut app, first);
-        let behind = queued_terminal(&mut app, first);
-        app.queue_card_close(turn, true);
-        app.queue_card_close(behind, true);
-        drop(app.next_queued_card_close());
-        assert!(app.terminal_close_pending(turn));
-
-        drop(app.update(Message::DismissStatus));
-        assert_eq!(app.queued_card_closes.len(), 1, "its owner still has it");
-
-        app.terminal_close = None;
-        drop(app.update(Message::DismissStatus));
-        assert!(app.queued_card_closes.is_empty());
-        assert!(app.terminal_close_pending(behind));
-    }
-
-    /// The exit report can reach the app before the daemon's answer does. By the
-    /// time the removal commits the pane is gone, and nothing about it may still
-    /// count as a close the queue has to wait for.
-    #[test]
-    fn a_live_pane_closed_on_its_turn_hands_the_queue_on_when_its_exit_won_the_race() {
-        let (mut app, first) = retry_close_fixture();
-        let turn = queued_terminal(&mut app, first);
-        let behind = queued_terminal(&mut app, first);
-        app.queue_card_close(turn, true);
-        app.queue_card_close(behind, true);
-        drop(app.next_queued_card_close());
-        let intent = app.terminal_close.clone().expect("the turn is running");
-        assert_eq!(intent.card, turn);
-
-        app.retire_ended_terminal(turn, 0, None, true);
-        drop(app.update(Message::TerminalCloseFinished {
-            card: turn,
-            terminal: intent.terminal,
-            proof: intent.proof.clone(),
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        drop(app.update(Message::CommitClose(turn)));
-
-        assert!(!app.card_state(turn).unwrap().existence.is_open());
-        assert!(!app.pane_close_owned(turn));
-        assert!(
-            !app.terminal_close_attempts.contains(&intent.terminal),
-            "a settled close leaves no fence behind"
-        );
-        assert_eq!(
-            app.terminal_close.as_ref().map(|intent| intent.card),
-            Some(behind),
-            "the pane behind it gets its turn"
-        );
-    }
-
-    /// Between the daemon's answer and the commit there is nothing left to ask.
-    /// A second request could only come back about a pane already gone.
-    #[test]
-    fn a_second_close_while_the_removal_commits_asks_the_daemon_nothing() {
-        let (mut app, first) = retry_close_fixture();
-        drop(app.update(Message::CloseCard(first)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        drop(app.update(Message::TerminalCloseFinished {
-            card: first,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        assert!(app.terminal_close.is_none());
-        drop(app.update(Message::CloseCard(first)));
-        assert!(app.terminal_close.is_none(), "no second request");
-        drop(app.update(Message::CommitClose(first)));
-        assert!(!app.card_state(first).unwrap().existence.is_open());
-    }
-
-    /// Pressing Close again on a pane whose close is running starts nothing, and
-    /// leaves that close as it was.
-    #[test]
-    fn a_second_close_while_its_own_close_runs_starts_nothing() {
-        let (mut app, card) = retry_close_fixture();
-        drop(app.update(Message::CloseCard(card)));
-        let running = app.terminal_close.clone().expect("the close is running");
-        assert_eq!(app.close_card_as(card, false, false).units(), 0);
-        let after = app.terminal_close.clone().expect("the close still runs");
-        assert_eq!(after.generation, running.generation);
-        assert_eq!(after.pending, running.pending);
-    }
-
-    /// The same for an ended terminal, which is released rather than closed.
-    #[test]
-    fn a_second_close_while_its_own_release_runs_starts_nothing() {
-        let (mut app, card) = retry_close_fixture();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        assert!(app.close_card_as(card, false, false).units() > 0);
-        assert_eq!(app.completed_release, Some(card));
-        assert_eq!(app.close_card_as(card, false, false).units(), 0);
-    }
-
-    /// A pane the daemon has closed but the workspace wouldn't remove is still
-    /// there, so its Close and Retry have to keep working.
-    #[test]
-    fn a_pane_refused_after_its_terminal_closed_can_be_closed_again() {
-        let (mut app, first) = retry_close_fixture();
-        let holder = queued_terminal(&mut app, first);
-        drop(app.update(Message::CloseCard(first)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        let _ = app.workspace.request_close(holder).unwrap();
-
-        app.retire_ended_terminal(first, 0, None, true);
-        drop(app.update(Message::TerminalCloseFinished {
-            card: first,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        assert!(app.card_state(first).unwrap().existence.is_open());
-        let _ = app.workspace.cancel_close(holder);
-
-        assert!(!app.pane_close_owned(first));
-        drop(app.update(Message::CloseCard(first)));
-        assert!(
-            app.pane_close_owned(first),
-            "Close runs again instead of doing nothing"
-        );
-    }
-
-    /// Whether `card` is in sight: taking room in the strip and mounted.
-    fn in_sight(app: &Cagents, card: CardId) -> bool {
-        app.workspace
-            .geometry()
-            .card(card)
-            .is_some_and(|geometry| geometry.width() > 0.0)
-            && app
-                .workspace
-                .visibility(card)
-                .is_some_and(crate::workspace::VisibilityClass::is_mounted)
-    }
-
-    /// The app's own fixture of a pane whose close won't stop to ask.
-    fn closing_unasked() -> (Cagents, CardId) {
-        let (mut app, card) = retry_close_fixture();
-        app.settings.confirm_terminal_close = false;
-        (app, card)
-    }
-
-    /// Closing a terminal pane that won't stop to ask takes it away before
-    /// the daemon has answered, and reserves nothing while it waits; the pane
-    /// and its terminal are removed for good only once the daemon has
-    /// answered.
-    #[test]
-    fn a_closed_terminal_pane_leaves_before_the_daemon_answers() {
-        let (mut app, card) = closing_unasked();
-        let neighbour = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        assert!(in_sight(&app, card));
-
-        drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        assert!(intent.pending, "the daemon has not answered");
-        assert!(!in_sight(&app, card), "the pane has gone");
-        assert_eq!(
-            app.workspace.pending_close(),
-            None,
-            "waiting holds no removal another pane needs"
-        );
-        let next = app
-            .workspace
-            .focused()
-            .expect("another pane has the keyboard");
-        assert_ne!(next, card, "with the keyboard");
-        assert_eq!(app.durable.focused, Some(next), "saved with it");
-        assert!(in_sight(&app, next));
-        assert!(in_sight(&app, neighbour));
-        assert!(
-            app.card_state(card).unwrap().existence.is_open(),
-            "nothing is removed until the daemon answers"
-        );
-        assert!(!app.terminal_close_dialog_visible());
-
-        drop(app.update(Message::TerminalCloseFinished {
-            card,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        assert!(app.workspace.card(card).is_none());
-        assert!(app.hidden_closes.is_empty());
-        assert_eq!(app.workspace.focused(), Some(next));
-        assert!(
-            app.notices.entries.is_empty() && app.status.is_none(),
-            "a close is not news"
-        );
-    }
-
-    /// A close that may stop to ask whether to end what still runs keeps its
-    /// pane in sight until the daemon answers, so an active terminal never
-    /// vanishes and comes back with the question (#2068).
-    #[test]
-    fn a_terminal_close_that_may_ask_keeps_its_pane_until_the_daemon_answers() {
-        let (mut app, card) = retry_close_fixture();
-        assert!(app.asks(QUESTION));
-        let _neighbour = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        assert!(intent.pending);
-        assert!(in_sight(&app, card), "the pane stays while it may ask");
-        assert_eq!(app.workspace.focused(), Some(card));
-
-        drop(app.update(Message::TerminalCloseFinished {
-            card,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Active,
-        }));
-        assert!(in_sight(&app, card));
-        assert!(app.terminal_close_dialog_visible(), "it asks");
-        assert_eq!(
-            app.terminal_close.as_ref().unwrap().restore_card,
-            Some(card)
-        );
-    }
-
-    /// A close that won't ask but finds its terminal changed, or kept by
-    /// processes it couldn't read, brings the pane back where it was, with
-    /// the keyboard, and the dialog that says what happened and what can be
-    /// done.
-    #[test]
-    fn a_terminal_close_that_finds_its_terminal_changed_or_unreadable_brings_its_pane_back() {
-        let outcomes: [fn() -> CloseOutcome; 2] = [
-            || CloseOutcome::Stale,
-            || {
-                CloseOutcome::Kept(KeptPane {
-                    reason: "a process could not be read".into(),
-                    unreadable: vec![UnreadableProcess::fixture(42, 100, "ssh-agent")],
-                })
-            },
-        ];
-        for outcome in outcomes {
-            let (mut app, card) = closing_unasked();
-            let neighbour = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            drop(app.update(Message::CloseCard(card)));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            assert!(!in_sight(&app, card));
-
-            let outcome = outcome();
-            let label = format!("{outcome:?}");
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof,
-                generation: intent.generation,
-                outcome,
-            }));
-            assert!(in_sight(&app, card), "{label}: the pane is back");
-            assert_eq!(app.workspace.pending_close(), None, "{label}");
-            assert!(app.hidden_closes.is_empty(), "{label}");
-            assert_eq!(app.workspace.focused(), Some(card), "{label}");
-            assert!(app.terminal_close_dialog_visible(), "{label}: it says why");
-            assert!(app.card_state(card).unwrap().existence.is_open(), "{label}");
-            assert!(app.workspace.card(neighbour).is_some(), "{label}");
-            assert_eq!(
-                app.terminal_close.as_ref().unwrap().restore_card,
-                Some(card),
-                "{label}: dismissing the dialog returns to the pane"
-            );
-        }
-    }
-
-    /// A close that won't ask but the daemon couldn't finish, as when it
-    /// can't be reached or can't yet say the terminal is gone, still closes
-    /// the pane. The release is owed with the workspace, under the authority
-    /// and consent the close had, and nothing is sent again meanwhile.
-    #[test]
-    fn an_unasked_close_the_daemon_cannot_finish_closes_and_owes_its_release() {
-        let outcomes: [fn() -> CloseOutcome; 2] = [
-            || CloseOutcome::Unreachable("reply lost".into()),
-            || {
-                CloseOutcome::Kept(KeptPane {
-                    reason: "the daemon couldn't say yet".into(),
-                    unreadable: Vec::new(),
-                })
-            },
-        ];
-        for outcome in outcomes {
-            let (mut app, card) = closing_unasked();
-            let neighbour = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            drop(app.update(Message::CloseCard(card)));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            let source = terminal_source(&app, card);
-
-            let outcome = outcome();
-            let label = format!("{outcome:?}");
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof.clone(),
-                generation: intent.generation,
-                outcome,
-            }));
-            assert!(!in_sight(&app, card), "{label}: the pane stays gone");
-            assert!(!app.terminal_close_dialog_visible(), "{label}");
-            assert!(app.terminal_close.is_none(), "{label}");
-            assert!(app.terminal_close_attempts.is_empty(), "{label}");
-            assert!(owed(&app, card).is_none(), "{label}: owed once it is gone");
-            drop(app.update(Message::CommitClose(card)));
-            assert!(
-                !app.card_state(card).unwrap().existence.is_open(),
-                "{label}"
-            );
-            assert!(app.workspace.card(neighbour).is_some(), "{label}");
-            let release = owed(&app, card).expect("its release is owed");
-            assert_eq!(release.source, source, "{label}");
-            assert_eq!(release.proof.as_ref(), Some(&intent.proof), "{label}");
-            assert_eq!(
-                release.authority,
-                Some(super::super::shared_views::TerminalCleanupAuthority::Local),
-                "{label}"
-            );
-            assert!(release.allow_active, "{label}");
-            assert!(!release.probe_only, "{label}");
-            assert_eq!(
-                app.terminal_release_in_flight(),
-                None,
-                "{label}: it is asked for again after a while, not at once"
-            );
-        }
-    }
-
-    /// A close given up some other way, with nothing left to answer for it,
-    /// still brings its pane back.
-    #[test]
-    fn a_pane_hidden_for_a_close_that_was_dropped_comes_back() {
-        let (mut app, card) = closing_unasked();
-        let _neighbour = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        drop(app.update(Message::CloseCard(card)));
-        assert!(!in_sight(&app, card));
-        app.terminal_close = None;
-        drop(app.update(Message::DismissStatus));
-        assert!(in_sight(&app, card));
-        assert!(app.hidden_closes.is_empty());
-        assert_eq!(app.workspace.focused(), Some(card));
-    }
-
-    /// An ended terminal's pane goes at once too when its release won't ask,
-    /// and stays gone if the release fails, which is then owed; one that may
-    /// ask stays.
-    #[test]
-    fn an_ended_terminal_pane_leaves_before_its_release_is_confirmed() {
-        for released in [true, false] {
-            let (mut app, card) = closing_unasked();
-            let neighbour = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            app.retire_ended_terminal(card, 0, None, true);
-            drop(app.update(Message::CloseCard(card)));
-            assert_eq!(app.completed_release, Some(card));
-            assert!(!in_sight(&app, card), "the pane has gone");
-            assert_ne!(app.workspace.focused(), Some(card));
-            assert!(in_sight(&app, neighbour));
-
-            let session = terminal_source(&app, card);
-            drop(app.update(Message::CompletedTerminalClosed {
-                card,
-                session: session.clone(),
-                allow_active: true,
-                result: if released {
-                    Ok(CompletedCloseOutcome::Closed)
-                } else {
-                    Err("the daemon went away".into())
-                },
-            }));
-            assert!(!in_sight(&app, card), "the pane stays gone");
-            drop(app.update(Message::CommitClose(card)));
-            assert!(!app.card_state(card).unwrap().existence.is_open());
-            assert!(app.workspace.card(card).is_none());
-            assert_ne!(app.workspace.focused(), Some(card));
-            if released {
-                assert!(owed(&app, card).is_none());
-            } else {
-                let release = owed(&app, card).expect("its release is owed");
-                assert_eq!(release.source, session);
-                assert_eq!(release.proof, None, "an ended terminal is released");
-                assert!(release.allow_active);
-                assert!(
-                    app.notices.entries.is_empty() && app.status.is_none(),
-                    "a release owed is not news"
-                );
-            }
-        }
-
-        let (mut app, card) = retry_close_fixture();
-        let _neighbour = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        app.retire_ended_terminal(card, 0, None, true);
-        drop(app.update(Message::CloseCard(card)));
-        assert_eq!(app.completed_release, Some(card));
-        assert!(
-            in_sight(&app, card),
-            "a release that may ask keeps its pane"
-        );
-    }
-
-    /// A chat closed while a terminal's close waits on the daemon leaves at
-    /// once: the hidden terminal holds no removal the chat has to wait for.
-    /// The terminal's own close still finishes afterwards.
-    #[test]
-    fn a_chat_closed_while_a_terminal_closes_leaves_at_once() {
-        let (mut app, terminal) = closing_unasked();
-        // In the terminal's own strip.
-        let directory = terminal_source(&app, terminal).launch.working_directory;
-        let chat = crate::app::chat_ui::tests::live_chat_in(
-            &mut app,
-            crate::agent::Provider::Codex,
-            &directory,
-            Some("thread-beside-a-closing-terminal"),
-        );
-        assert!(
-            app.workspace.order().any(|id| id == chat),
-            "beside the terminal"
-        );
-        drop(app.update(Message::FocusCard(terminal)));
-        assert!(in_sight(&app, terminal));
-        drop(app.update(Message::CloseCard(terminal)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        assert!(intent.pending);
-        assert!(!in_sight(&app, terminal));
-
-        drop(app.update(Message::CloseCard(chat)));
-        assert!(app.workspace.card(chat).is_none(), "the chat left at once");
-        assert!(!app.card_state(chat).unwrap().existence.is_open());
-        assert!(
-            !app.queued_card_closes.contains(chat),
-            "nothing waits for the terminal"
-        );
-        assert!(!in_sight(&app, terminal), "the terminal is still hidden");
-        assert!(app.workspace.is_hidden(terminal));
-
-        drop(app.update(Message::TerminalCloseFinished {
-            card: terminal,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        drop(app.update(Message::CommitClose(terminal)));
-        assert!(app.workspace.card(terminal).is_none());
-        assert!(!app.card_state(terminal).unwrap().existence.is_open());
-        assert!(app.hidden_closes.is_empty());
-    }
-
-    /// A hidden pane whose terminal closes while another pane's removal holds
-    /// the strip stays hidden, and is removed once that removal settles; it
-    /// never comes back for a refusal of its own making. Once it holds the
-    /// strip's removal itself, other panes wait for it as for any other.
-    #[test]
-    fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
-        let (mut app, card) = closing_unasked();
-        let other = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
-        assert!(app.workspace.is_hidden(card));
-        // Another removal takes the strip meanwhile.
-        app.workspace.request_close(other).unwrap();
-
-        drop(app.update(Message::TerminalCloseFinished {
-            card,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        }));
-        assert!(app.workspace.is_hidden(card), "it stays out of sight");
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(app.status.is_none(), "{:?}", app.status);
-
-        let _ = app.workspace.cancel_close(other);
-        drop(app.settle_close_queue());
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(card),
-            "its removal goes ahead once the strip is free"
-        );
-        assert!(
-            app.another_close_under_way(other),
-            "and is waited for like any other"
-        );
-        drop(app.update(Message::CommitClose(card)));
-        assert!(app.workspace.card(card).is_none());
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        assert!(app.hidden_closes.is_empty());
-    }
-
-    /// A hidden pane whose close comes back with something to say waits for
-    /// a dialog another pane opened meanwhile, so the two never open
-    /// together; it comes back with its own once that one closes. That
-    /// includes a close the daemon carried out on a terminal another window
-    /// has since put in the pane, which keeps the pane and says so.
-    #[test]
-    fn a_hidden_pane_brings_its_report_back_after_another_dialog() {
-        for replaced in [false, true] {
-            let (mut app, card) = closing_unasked();
-            let _other = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            drop(app.update(Message::CloseCard(card)));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            app.resume_ui.open = true;
-            assert!(app.modal_is_open());
-            let outcome = if replaced {
-                if let Some(CardKind::Terminal(session)) =
-                    app.card_state_mut(card).map(|state| &mut state.kind)
-                {
-                    session.id = TerminalId::new();
-                }
-                CloseOutcome::Closed
-            } else {
-                CloseOutcome::Stale
-            };
-
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof,
-                generation: intent.generation,
-                outcome,
-            }));
-            assert!(
-                app.workspace.is_hidden(card),
-                "replaced={replaced}: it waits out of sight"
-            );
-            assert!(!app.terminal_close_dialog_visible(), "replaced={replaced}");
-
-            let while_blocked = crate::app::terminal_output_tests::projections();
-            drop(app.update(Message::ChatUi(chat_ui::Action::Tick)));
-            assert_eq!(
-                crate::app::terminal_output_tests::projections(),
-                while_blocked
-            );
-
-            app.resume_ui.open = false;
-            let before = crate::app::terminal_output_tests::projections();
-            let message = if replaced {
-                Message::Viewport {
-                    generation: app.workspace_view_generation,
-                    event: WorkspaceViewportEvent::Resized(900.0),
-                }
-            } else {
-                Message::ChatUi(chat_ui::Action::Tick)
-            };
-            drop(app.update(message));
-            assert_eq!(crate::app::terminal_output_tests::projections(), before + 1);
-            assert!(
-                !app.workspace.is_hidden(card),
-                "replaced={replaced}: it is back"
-            );
-            assert!(
-                app.terminal_close_dialog_visible(),
-                "replaced={replaced}: with what happened"
-            );
-            assert!(app.held_close_answer.is_none(), "replaced={replaced}");
-        }
-    }
-
-    /// A hidden pane whose close ended as asked has nothing to bring back, so
-    /// it goes while another dialog is open rather than wait behind it. So
-    /// does one the daemon couldn't answer: it closes, owing its release.
-    #[test]
-    fn a_hidden_pane_closed_as_asked_goes_beside_another_dialog() {
-        for outcome in [
-            CloseOutcome::Closed,
-            CloseOutcome::Unreachable("reply lost".into()),
-        ] {
-            let (mut app, card) = closing_unasked();
-            let _other = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            drop(app.update(Message::CloseCard(card)));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            app.resume_ui.open = true;
-            let label = format!("{outcome:?}");
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof,
-                generation: intent.generation,
-                outcome,
-            }));
-            assert!(app.held_close_answer.is_none(), "{label}: nothing waits");
-            assert!(app.terminal_close.is_none(), "{label}: the close is over");
-            assert!(
-                app.closed_terminal_cards.contains(&card),
-                "{label}: and the pane goes"
-            );
-        }
-    }
-
-    /// A pane closed beside an active process, once the person confirmed it,
-    /// leaves while its own dialog shows the close under way. A close that
-    /// then finds its terminal changed brings it back with the report in that
-    /// dialog at once: the dialog it is shown in is not one it waits behind.
-    /// One the daemon couldn't answer stays closed, and owes its terminal the
-    /// stop the person confirmed.
-    #[test]
-    fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
-        for outcome in [
-            CloseOutcome::Unreachable("reply lost".into()),
-            CloseOutcome::Stale,
-        ] {
-            let (mut app, card) = retry_close_fixture();
-            app.settings.confirm_terminal_close = true;
-            let _other = queued_terminal(&mut app, card);
-            drop(app.update(Message::FocusCard(card)));
-            drop(app.update(Message::CloseCard(card)));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            assert!(in_sight(&app, card), "it stays while the daemon checks");
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof,
-                generation: intent.generation,
-                outcome: CloseOutcome::Active,
-            }));
-            assert!(app.terminal_close_dialog_visible(), "it asks");
-
-            drop(app.update(Message::ConfirmTerminalClose));
-            let intent = app.terminal_close.clone().expect("the close is running");
-            assert!(intent.pending);
-            assert!(app.workspace.is_hidden(card), "{outcome:?}: it leaves");
-            assert!(
-                app.terminal_close_dialog_visible(),
-                "with the close under way"
-            );
-            let unreachable = matches!(outcome, CloseOutcome::Unreachable(_));
-            drop(app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof.clone(),
-                generation: intent.generation,
-                outcome: outcome.clone(),
-            }));
-            drop(app.settle_close_queue());
-            assert!(
-                app.held_close_answer.is_none(),
-                "{outcome:?}: nothing waits"
-            );
-            if unreachable {
-                assert!(app.workspace.is_hidden(card), "{outcome:?}: it stays gone");
-                assert!(app.terminal_close.is_none(), "{outcome:?}: nothing to say");
-                assert!(!app.terminal_close_dialog_visible());
-                drop(app.update(Message::CommitClose(card)));
-                assert!(!app.card_state(card).unwrap().existence.is_open());
-                let release = owed(&app, card).expect("its release is owed");
-                assert_eq!(release.proof.as_ref(), Some(&intent.proof));
-                assert!(release.allow_active, "as the person confirmed");
-                assert!(!release.probe_only);
-            } else {
-                assert!(!app.workspace.is_hidden(card), "{outcome:?}: it is back");
-                assert!(app.card_state(card).unwrap().existence.is_open());
-                assert!(
-                    app.terminal_close
-                        .as_ref()
-                        .is_some_and(|intent| !intent.pending && intent.detail.is_some()),
-                    "{outcome:?}: with what happened"
-                );
-                assert!(owed(&app, card).is_none());
-            }
-        }
-    }
-
-    /// Nothing that leads to a pane reaches one hidden while it closes:
-    /// Ctrl+Tab passes over it, and a request to focus it, from the sidebar
-    /// or anywhere else, does nothing and says nothing.
-    #[test]
-    fn a_hidden_pane_is_not_a_place_to_go() {
-        let (mut app, card) = closing_unasked();
-        let other = queued_terminal(&mut app, card);
-        let third = queued_terminal(&mut app, card);
-        drop(app.update(Message::FocusCard(card)));
-        drop(app.update(Message::FocusCard(other)));
-        drop(app.update(Message::FocusCard(card)));
-        drop(app.update(Message::CloseCard(card)));
-        assert!(app.workspace.is_hidden(card));
-        let focused = app.workspace.focused().unwrap();
-        assert_ne!(focused, card);
-
-        let ctrl_tab = keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::CTRL,
-            text: None,
-            repeat: false,
-        };
-        let mut reached = HashSet::new();
-        for _ in 0..4 {
-            drop(app.update(Message::KeyEvent {
-                event: ctrl_tab.clone(),
-                captured: false,
-            }));
-            let now = app.workspace.focused().unwrap();
-            assert_ne!(now, card, "Ctrl+Tab passes over it");
-            reached.insert(now);
-        }
-        assert_eq!(
-            reached,
-            HashSet::from([other, third]),
-            "and every press still goes somewhere"
-        );
-
-        let before = app.workspace.focused();
-        drop(app.update(Message::FocusCard(card)));
-        assert_eq!(app.workspace.focused(), before);
-        drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card })));
-        assert_eq!(app.workspace.focused(), before);
-        assert!(
-            app.status.is_none() && app.notices.entries.is_empty(),
-            "nothing says a closed pane is pending removal"
-        );
-
-        // Shown another strip, as another worktree's, it is still closing and
-        // still no place to go.
-        let _ = app.workspace.remove_cards(&HashSet::from([card]));
-        assert!(!app.workspace.is_hidden(card));
-        let before = app.workspace.focused();
-        drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card })));
-        drop(app.update(Message::FocusCard(card)));
-        assert_eq!(app.workspace.focused(), before);
-        assert!(
-            app.status.is_none() && app.notices.entries.is_empty(),
-            "{:?}",
-            app.status
-        );
-    }
-
-    /// A chat beside a closing terminal that is still starting is owed the
-    /// keyboard the terminal gave up, until its input is drawn.
-    #[test]
-    fn a_hidden_terminal_owes_the_keyboard_to_a_chat_still_starting() {
-        let (mut app, card) = closing_unasked();
-        let directory = terminal_source(&app, card).launch.working_directory;
-        let (chat, _) = crate::app::chat_ui::tests::starting_chat_in(
-            &mut app,
-            crate::agent::Provider::Codex,
-            &directory,
-        );
-        drop(app.update(Message::FocusCard(card)));
-        let order: Vec<_> = app.workspace.shown().collect();
-        let index = order.iter().position(|id| *id == card).unwrap();
-        let neighbour = order
-            .get(index + 1)
-            .or_else(|| order.get(index.wrapping_sub(1)))
-            .copied();
-        assert_eq!(neighbour, Some(chat), "the chat takes over");
-        assert!(app.owes_chat_input(chat));
-        drop(app.update(Message::CloseCard(card)));
-        assert_eq!(app.workspace.focused(), Some(chat));
-        assert_eq!(app.keyboard_owed, Some(chat));
-    }
-
-    /// Each takes the workspace's only removal once the daemon has answered, so
-    /// two asked at once would have one refused.
-    #[test]
-    fn ended_panes_closed_together_each_wait_their_turn() {
-        let (mut app, first) = retry_close_fixture();
-        let second = queued_terminal(&mut app, first);
-        for card in [first, second] {
-            app.retire_ended_terminal(card, 0, None, true);
-        }
-        app.chrome_ui.closing_group = vec![first, second];
-        drop(app.close_pane_group());
-        assert_eq!(app.completed_release, Some(first));
-        assert!(app.terminal_close_in_progress(second));
-
-        let session = terminal_source(&app, first);
-        drop(app.update(Message::CompletedTerminalClosed {
-            card: first,
-            session,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
-        }));
-        drop(app.update(Message::CommitClose(first)));
-        assert!(!app.card_state(first).unwrap().existence.is_open());
-        assert_eq!(app.completed_release, Some(second));
-        assert!(app.status.is_none(), "neither pane was refused");
-    }
-
-    /// The message that starts a pane would be dropped behind a dialog, and the
-    /// pane reported as kept. The queue waits for the dialog instead.
-    #[test]
-    fn an_open_dialog_holds_the_queue_instead_of_turning_panes_away() {
-        let (mut app, first) = retry_close_fixture();
-        let behind = queued_terminal(&mut app, first);
-        app.queue_card_close(behind, false);
-        app.device_ui.open = true;
-        drop(app.next_queued_card_close());
-        assert_eq!(app.queued_card_closes.len(), 1);
-        assert!(app.status.is_none());
-
-        app.device_ui.open = false;
-        drop(app.update(Message::DismissStatus));
-        assert_eq!(
-            app.terminal_close.as_ref().map(|intent| intent.card),
-            Some(behind)
-        );
-    }
-
-    /// An update drops the message that starts the next pane, so the pane stays
-    /// queued until the update lets go.
-    #[test]
-    fn an_update_holds_the_queue_until_it_lets_go() {
-        let (mut app, first) = retry_close_fixture();
-        let behind = queued_terminal(&mut app, first);
-        app.queue_card_close(behind, false);
-        app.update_prepared = true;
-        drop(app.next_queued_card_close());
-        assert_eq!(app.queued_card_closes.len(), 1);
-        assert!(app.terminal_close.is_none());
-
-        app.update_prepared = false;
-        drop(app.next_queued_card_close());
-        assert_eq!(
-            app.terminal_close.as_ref().map(|intent| intent.card),
-            Some(behind)
-        );
-        assert!(app.status.is_none());
-    }
-
-    /// A pane behind a discard dialog or in a group is spoken for, so Retry can't
-    /// replace its terminal and another pane's close has to wait.
-    #[test]
-    fn a_pane_waiting_in_a_dirty_close_or_a_group_is_owned() {
-        let (mut app, first) = retry_close_fixture();
-        let behind = queued_terminal(&mut app, first);
-        let bystander = queued_terminal(&mut app, first);
-        app.cards.insert(
-            first,
-            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(first))),
-        );
-        drop(app.update(Message::CloseCard(first)));
-        app.dirty_repository_close
-            .as_mut()
-            .unwrap()
-            .remaining
-            .push_back(behind);
-        assert!(app.pane_close_owned(first));
-        assert!(app.pane_close_owned(behind));
-        assert!(!app.pane_close_owned(bystander));
-        assert!(app.another_close_under_way(bystander));
-
-        app.dirty_repository_close = None;
-        assert!(!app.pane_close_owned(behind));
-        assert!(!app.another_close_under_way(bystander));
-
-        app.chrome_ui.closing_group = vec![behind];
-        assert!(app.pane_close_owned(behind));
-        assert!(!app.another_close_under_way(behind));
-        assert!(!app.pane_close_owned(bystander));
-        assert!(app.another_close_under_way(bystander));
-    }
-
-    /// The commit reached a pane that's still closing, so nothing has been lost
-    /// until that close finishes without another one.
-    #[test]
-    fn a_delivered_commit_is_given_up_only_once_nothing_is_closing_the_pane() {
-        let (mut app, first) = retry_close_fixture();
-        app.workspace.request_close(first).unwrap();
-        app.queued_card_closes.update(Transition::CommitDelivered {
-            card: first,
-            reserved: Some(first),
-        });
-        app.completed_release = Some(first);
-        drop(app.settle_close_queue());
-        assert!(app.workspace.pending_close().is_some());
-
-        app.completed_release = None;
-        drop(app.settle_close_queue());
-        assert!(app.workspace.pending_close().is_none());
-        assert!(!app.queued_card_closes.commit_delivered_for(first));
-    }
-
-    /// A close finishing after its first commit sends another, which the first
-    /// one's record mustn't cancel while it's on its way.
-    #[test]
-    fn a_fresh_commit_is_not_mistaken_for_the_delivered_one() {
-        let (mut app, first) = retry_close_fixture();
-        app.workspace.request_close(first).unwrap();
-        app.queued_card_closes.update(Transition::CommitDelivered {
-            card: first,
-            reserved: Some(first),
-        });
-        drop(app.request_card_removal(first));
-        drop(app.settle_close_queue());
-        assert!(app.workspace.pending_close().is_some());
-    }
-
-    /// Input stops while an update is being prepared, and a dropped commit is
-    /// never sent again, so its reservation would block every later Close.
-    #[test]
-    fn a_removal_dropped_for_an_update_is_given_up() {
-        let (mut app, first) = retry_close_fixture();
-        app.workspace.request_close(first).unwrap();
-        app.closed_terminal_cards.insert(first);
-        app.update_prepared = true;
-        drop(app.update(Message::CommitClose(first)));
-        assert!(app.workspace.pending_close().is_none());
-        assert!(app.card_state(first).unwrap().existence.is_open());
-        assert!(!app.closed_terminal_cards.contains(&first));
-        assert!(
-            app.status.is_some(),
-            "the pane stays, so the reader is told"
-        );
-    }
-
-    /// Discarding an edit is the close the reader asked for. A pane already
-    /// queued can't take its place while a message is on its way.
-    #[test]
-    fn a_discarded_edit_closes_ahead_of_the_panes_already_queued() {
-        let (mut app, first) = retry_close_fixture();
-        let behind = queued_terminal(&mut app, first);
-        app.cards.insert(
-            first,
-            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(first))),
-        );
-        app.queue_card_close(behind, true);
-        drop(app.update(Message::CloseCard(first)));
-        assert!(app.dirty_repository_close.is_some());
-        drop(app.update(Message::DiscardAndCloseRepository(first)));
-        assert!(app.dirty_repository_close.is_none());
-        assert_eq!(
-            app.terminal_close.as_ref().map(|intent| intent.card),
-            Some(first),
-            "the discarded pane's close starts at once"
-        );
-        assert_eq!(
-            app.queued_card_closes.front().map(|queued| queued.card),
-            Some(behind)
-        );
-    }
-
-    #[test]
-    fn panes_turned_away_together_are_reported_together() {
-        let (mut app, first) = retry_close_fixture();
-        let moving = [
-            queued_terminal(&mut app, first),
-            queued_terminal(&mut app, first),
-        ];
-        for card in moving {
-            app.mark_pane_moving(card);
-            app.queue_card_close(card, true);
-        }
-        drop(app.next_queued_card_close());
-        assert!(app.queued_card_closes.is_empty());
-        assert!(
-            moving
-                .iter()
-                .all(|card| !app.terminal_close_in_progress(*card))
-        );
-        assert!(
-            app.status
-                .as_ref()
-                .is_some_and(|notice| notice.message.starts_with("Some panes")),
-            "the rest would go without a word about them"
-        );
-    }
-
-    #[test]
-    fn panes_turned_away_before_one_that_closes_are_still_reported() {
-        let (mut app, first) = retry_close_fixture();
-        let moving = [
-            queued_terminal(&mut app, first),
-            queued_terminal(&mut app, first),
-        ];
-        let next = queued_terminal(&mut app, first);
-        for card in moving {
-            app.mark_pane_moving(card);
-            app.queue_card_close(card, true);
-        }
-        app.queue_card_close(next, true);
-        drop(app.next_queued_card_close());
-        assert!(app.pane_close_owned(next));
-        assert!(
-            app.status
-                .as_ref()
-                .is_some_and(|notice| notice.message.starts_with("Some panes"))
-        );
-    }
-
-    /// Another pane settling behind a refusal mustn't use up the group: the
-    /// dialog blocks workspace messages, so each pane would be dropped unasked.
-    #[test]
-    fn a_visible_dialog_holds_the_queue_until_it_is_dismissed() {
-        let (mut app, first) = retry_close_fixture();
-        let next = queued_terminal(&mut app, first);
-        drop(app.update(Message::CloseCardUnasked(first)));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        // The terminal changed, so the pane comes back with a report.
-        drop(app.update(Message::TerminalCloseFinished {
-            card: first,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Stale,
-        }));
-        assert!(app.terminal_close_dialog_visible());
-        app.queue_card_close(next, true);
-        drop(app.next_queued_card_close());
-        assert_eq!(app.queued_card_closes.len(), 1);
-        assert!(app.status.is_none());
-        drop(app.update(Message::CancelTerminalClose));
-        assert!(app.queued_card_closes.is_empty());
-        assert!(app.pane_close_owned(next));
-    }
-
-    #[test]
-    fn a_close_with_nothing_to_settle_still_advances_the_queue() {
-        let (mut app, first) = retry_close_fixture();
-        let next = queued_terminal(&mut app, first);
-        let unknown = CardId::new();
-        app.closed_terminal_cards.insert(unknown);
-        app.queue_card_close(next, true);
-        drop(app.request_card_removal(unknown));
-        assert!(!app.closed_terminal_cards.contains(&unknown));
-        assert!(app.status.is_some());
-        assert!(app.pane_close_owned(next), "the next pane got its turn");
-        assert!(app.queued_card_closes.is_empty());
-
-        // A completed terminal's answer that arrives after its pane changed.
-        let (mut app, first) = retry_close_fixture();
-        let next = queued_terminal(&mut app, first);
-        let mut replaced = terminal_source(&app, first);
-        replaced.id = TerminalId::new();
-        app.queue_card_close(next, true);
-        drop(app.completed_terminal_closed(
-            first,
-            replaced.clone(),
-            true,
-            Ok(CompletedCloseOutcome::Closed),
-        ));
-        assert!(app.queued_card_closes.is_empty(), "the queue moved on");
-        assert!(app.pane_close_owned(next));
-
-        // A release the daemon couldn't complete closes its pane all the
-        // same, owing the release, and the rest go on once it has gone.
-        let (mut app, first) = retry_close_fixture();
-        let next = queued_terminal(&mut app, first);
-        let current = terminal_source(&app, first);
-        app.queue_card_close(next, true);
-        let reason = "the daemon closed the connection before responding";
-        drop(app.completed_terminal_closed(first, current, true, Err(reason.into())));
-        assert_eq!(app.completed_release, None);
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(first),
-            "its removal goes ahead"
-        );
-        drop(app.update(Message::CommitClose(first)));
-        assert!(!app.card_state(first).unwrap().existence.is_open());
-        assert!(owed(&app, first).is_some());
-        assert!(app.queued_card_closes.is_empty(), "the queue moved on");
-        assert!(app.pane_close_owned(next));
-    }
-
-    #[test]
-    fn a_removal_refused_at_commit_still_advances_the_queue() {
-        let (mut app, first) = retry_close_fixture();
-        let next = queued_terminal(&mut app, first);
-        app.closed_terminal_cards.insert(first);
-        app.queue_card_close(next, true);
-        // Nothing reserved this removal, so the workspace turns it down.
-        drop(app.update(Message::CommitClose(first)));
-        assert!(app.card_state(first).unwrap().existence.is_open());
-        assert!(!app.closed_terminal_cards.contains(&first));
-        assert!(app.queued_card_closes.is_empty(), "the queue moved on");
-        assert!(app.pane_close_owned(next));
-    }
-
-    /// The dialog's popover keeps widget operations from the strip behind it, so
-    /// moving focus there would highlight one tab over another pane's contents.
-    /// The dialog names the pane instead, and the keyboard goes back on Dismiss.
-    #[test]
-    fn a_refusal_leaves_the_view_where_it_is() {
-        let (mut app, first) = retry_close_fixture();
-        let other = queued_terminal(&mut app, first);
-        let _ = app.workspace.focus(first);
-        app.workspace.take_widget_focus_request();
-        app.set_residency(other, Residency::Hot);
-        let state = app.card_state_mut(other).unwrap();
-        let CardKind::Terminal(session) = &mut state.kind else {
-            unreachable!();
-        };
-        session.continuity = TerminalContinuity::Live {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        drop(app.update(Message::CloseCard(other)));
-        assert_eq!(app.workspace.focused(), Some(first), "still only checking");
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        assert_eq!(intent.card, other);
-        drop(app.update(Message::TerminalCloseFinished {
-            card: other,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Kept("The pane was kept.".into()),
-        }));
-        assert!(app.terminal_close_dialog_visible());
-        assert_eq!(app.workspace.focused(), Some(first));
-        assert_eq!(
-            app.workspace.take_widget_focus_request(),
-            None,
-            "the next frame would take the keyboard from the dialog"
-        );
-        drop(app.update(Message::CancelTerminalClose));
-        assert_eq!(app.workspace.focused(), Some(first));
-    }
-
-    #[test]
-    fn queued_close_keeps_its_original_terminal_when_completion_offers_retry() {
-        let (mut app, first) = retry_close_fixture();
-        let mut second = super::super::tests::terminal_card_state();
-        let queued = second.id;
-        second.kind = CardKind::Terminal(terminal_source(&app, first));
-        let CardKind::Terminal(session) = &mut second.kind else {
-            unreachable!();
-        };
-        session.id = TerminalId::new();
-        Arc::make_mut(&mut app.durable).cards.push(second);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.settings.confirm_terminal_close = true;
-
-        // Tasks stay unpolled: the request is owned, but no daemon is used.
-        drop(app.update(Message::CloseCardUnasked(first)));
-        assert!(app.terminal_close_pending(first));
-        assert!(!app.terminal_close_dialog_visible());
-        drop(app.update(Message::CloseCardUnasked(queued)));
-        let queued_intent = QueuedCardClose {
-            card: queued,
-            unasked: true,
-            preserve_source: false,
-        };
-        assert_eq!(app.queued_card_closes.front(), Some(&queued_intent));
-        // Both clicks were taken, and neither pane has a dialog to say so.
-        assert!(app.terminal_close_in_progress(first));
-        assert!(app.terminal_close_in_progress(queued));
-
-        // This is the same completion transition used by TerminalWake.
-        app.retire_ended_terminal(queued, 0, None, false);
-        app.cards.insert(queued, CardRuntime::Completed);
-        let source = terminal_source(&app, queued);
-        let residency = app.residency(queued).clone();
-        assert!(app.ended_terminal(queued).is_some());
-        assert!(app.pane_close_owned(queued));
-        assert!(!app.terminal_start_in_flight(queued));
-        drop(app.update(Message::RetryCard(queued)));
-        assert_eq!(terminal_source(&app, queued), source);
-        assert_eq!(*app.residency(queued), residency);
-        assert!(matches!(
-            app.cards.get(&queued),
-            Some(CardRuntime::Completed)
-        ));
-        assert!(!app.terminal_start_in_flight(queued));
-        assert_eq!(app.queued_card_closes.front(), Some(&queued_intent));
-        assert!(app.terminal_close_pending(first));
-
-        // A different completed pane still permits an explicit restart.
-        let unrelated = super::super::tests::terminal_card_state();
-        let other = unrelated.id;
-        Arc::make_mut(&mut app.durable).cards.push(unrelated);
-        app.retire_ended_terminal(other, 0, None, false);
-        let old_other = terminal_source(&app, other).id;
-        drop(app.update(Message::RetryCard(other)));
-        assert_ne!(terminal_source(&app, other).id, old_other);
-        assert!(app.terminal_start_in_flight(other));
-        assert_eq!(terminal_source(&app, queued), source);
-    }
-
-    /// Retry can't relaunch a terminal whose release is under way, and a
-    /// release that fails doesn't hand the pane back to Retry either: the pane
-    /// closes, and the original terminal is owed its release.
-    #[test]
-    fn completed_release_owns_retry_through_a_failed_release() {
-        let (mut app, card) = retry_close_fixture();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let source = terminal_source(&app, card);
-        drop(app.update(Message::CloseCard(card)));
-        assert!(app.terminal_close_pending(card));
-        assert!(app.pane_close_owned(card));
-        assert!(app.terminal_close.is_none());
-        drop(app.update(Message::CancelTerminalClose));
-        drop(app.update(Message::RetryCard(card)));
-        assert_eq!(terminal_source(&app, card), source);
-        assert!(!app.terminal_start_in_flight(card));
-        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
-        assert!(app.terminal_close_pending(card));
-
-        // A reported failure closes the pane all the same, which keeps it
-        // from Retry until it has gone.
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source.clone(),
-            allow_active: false,
-            result: Err("fixture release unavailable".into()),
-        }));
-        assert!(!app.terminal_close_pending(card));
-        assert!(app.pane_close_owned(card), "its removal holds it");
-        drop(app.update(Message::RetryCard(card)));
-        assert_eq!(terminal_source(&app, card), source);
-        assert!(!app.terminal_start_in_flight(card));
-        drop(app.update(Message::CommitClose(card)));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        let release = owed(&app, card).expect("the original's release is owed");
-        assert_eq!(release.source, source);
-        assert!(
-            !release.allow_active,
-            "the person never said to stop what it ran"
-        );
-    }
-
-    #[test]
-    fn a_completed_terminal_proven_gone_is_excluded_from_recently_closed() {
-        use crate::workspace_model::views::TerminalRemovalBasis;
-
-        let (mut app, card) = retry_close_fixture();
-        let owner = terminal_source(&app, card).continuity.live_proof().unwrap();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let session = terminal_source(&app, card);
-        drop(app.update(Message::CloseCard(card)));
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::NotHostedWithBasis(
-                super::super::shared_views::TerminalCleanupAuthority::Local.receipt(
-                    TerminalRemovalBasis::Absent {
-                        owner,
-                        latest_worker: None,
-                        history_epoch: 0,
-                    },
-                ),
-            )),
-        }));
-        assert!(app.proven_gone_cards.contains(&card));
-    }
-
-    #[test]
-    fn a_completed_terminal_offers_to_close_beside_unreadable_processes() {
-        let (mut app, card) = retry_close_fixture();
-        let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let source = terminal_source(&app, card);
-        let process = UnreadableProcess::fixture(42, 100, "ssh-agent");
-        drop(app.update(Message::CloseCard(card)));
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source.clone(),
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Kept {
-                proof,
-                kept: KeptPane {
-                    reason: "One process could not be read".into(),
-                    unreadable: vec![process.clone()],
-                },
-            }),
-        }));
-        let intent = app.terminal_close.as_ref().unwrap();
-        assert!(app.terminal_close_dialog_visible());
-        assert!(intent.offers_leaving());
-        assert!(!intent.active);
-        assert!(app.card_state(card).unwrap().existence.is_open());
-
-        drop(app.update(Message::ConfirmTerminalClose));
-        let intent = app.terminal_close.as_ref().unwrap();
-        assert!(intent.pending);
-        assert_eq!(intent.completed_source.as_ref(), Some(&source));
-        assert_eq!(intent.leave, [process]);
-        assert!(!intent.active);
-    }
-
-    #[test]
-    fn completed_close_confirmation_cancel_allows_a_fresh_explicit_retry() {
-        let (mut app, card) = retry_close_fixture();
-        let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-        app.retire_ended_terminal(card, 0, None, false);
-        app.cards.insert(card, CardRuntime::Completed);
-        let source = terminal_source(&app, card);
-        drop(app.update(Message::CloseCard(card)));
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source.clone(),
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
-        }));
-        assert!(app.terminal_close_dialog_visible());
-        assert!(app.pane_close_owned(card));
-        assert!(!app.terminal_close_pending(card));
-        drop(app.update(Message::RetryCard(card)));
-        assert_eq!(terminal_source(&app, card), source);
-        assert!(!app.terminal_start_in_flight(card));
-
-        drop(app.update(Message::CancelTerminalClose));
-        assert!(!app.pane_close_owned(card));
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        drop(app.update(Message::RetryCard(card)));
-        let replacement = terminal_source(&app, card);
-        assert_ne!(replacement.id, source.id);
-        assert_eq!(replacement.predecessor, Some(source.id));
-        assert_eq!(replacement.launch, source.launch);
-        assert!(app.terminal_start_in_flight(card));
-    }
-
-    #[test]
-    fn cancelling_one_close_acquires_the_next_before_a_delayed_retry() {
-        let (mut app, first) = retry_close_fixture();
-        let mut second = super::super::tests::terminal_card_state();
-        let queued = second.id;
-        let CardKind::Terminal(session) = &mut second.kind else {
-            unreachable!();
-        };
-        session.continuity = terminal_source(&app, first).continuity;
-        Arc::make_mut(&mut app.durable).cards.push(second);
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.settings.confirm_terminal_close = true;
-        drop(app.update(Message::CloseCardUnasked(first)));
-        drop(app.update(Message::CloseCardUnasked(queued)));
-        assert_eq!(app.queued_card_closes.front().unwrap().card, queued);
-        app.retire_ended_terminal(queued, 0, None, false);
-        app.cards.insert(queued, CardRuntime::Completed);
-        let source = terminal_source(&app, queued);
-
-        // The first owner declines, allowing its normal confirmation/Cancel.
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        drop(app.update(Message::TerminalCloseFinished {
-            card: first,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Active,
-        }));
-        assert!(app.terminal_close_dialog_visible());
-        drop(app.update(Message::CancelTerminalClose));
-        assert!(app.queued_card_closes.is_empty());
-        assert!(app.terminal_close.is_none());
-        assert!(app.terminal_close_pending(queued));
-        assert!(app.pane_close_owned(queued));
-
-        // The Cancel task is unpolled, so any other input can arrive before
-        // its async release runs. Ownership must already fence this Retry.
-        drop(app.update(Message::RetryCard(queued)));
-        assert_eq!(terminal_source(&app, queued), source);
-        assert!(!app.terminal_start_in_flight(queued));
-        assert!(matches!(
-            app.cards.get(&queued),
-            Some(CardRuntime::Completed)
-        ));
-        drop(app.update(Message::CompletedTerminalClosed {
-            card: queued,
-            session: source.clone(),
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
-        }));
-        assert!(app.closed_terminal_cards.contains(&queued));
-        assert_eq!(terminal_source(&app, queued), source);
-        assert!(!app.terminal_start_in_flight(queued));
-        drop(app.update(Message::CommitClose(queued)));
-        assert!(!app.card_state(queued).unwrap().existence.is_open());
-        assert!(app.card_state(first).unwrap().existence.is_open());
-    }
-
-    /// An ended terminal's release that fails still closes its pane, owing
-    /// the release; one that answers for a terminal the pane no longer holds
-    /// closes nothing.
-    #[test]
-    fn completed_close_owes_a_failed_release_and_ignores_a_replaced_card() {
-        let exited = |app: &mut Cagents, card: CardId| {
-            app.set_residency(card, Residency::Hot);
-            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-                unreachable!();
-            };
-            session.continuity = TerminalContinuity::Exited {
-                last_exit: crate::model::TerminalExit {
-                    code: Some(7),
-                    signal: None,
-                    occurred_at_unix_ms: 0,
-                },
-            };
-            session.clone()
-        };
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let source = exited(&mut app, card);
-        let _pending = app.begin_card_close(card);
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(app.terminal_close_pending(card));
-        let _ = app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source.clone(),
-            allow_active: true,
-            result: Err("holder unavailable".into()),
-        });
-        assert!(!app.terminal_close_pending(card));
-        assert!(app.closed_terminal_cards.contains(&card));
-        let _ = app.update(Message::CommitClose(card));
-        assert!(!app.card_state(card).unwrap().existence.is_open());
-        assert_eq!(
-            owed(&app, card).map(|release| &release.source),
-            Some(&source)
-        );
-
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let source = exited(&mut app, card);
-        let _pending = app.begin_card_close(card);
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!();
-        };
-        session.id = TerminalId::new();
-        let _ = app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
-        });
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(!app.closed_terminal_cards.contains(&card));
-        assert!(owed(&app, card).is_none());
-    }
-
-    #[test]
-    fn completed_terminal_with_live_conversation_uses_fenced_close_confirmation() {
-        for proven_gone in [false, true] {
-            let mut app = super::super::tests::context_inspector_test_app(true);
-            let card = app.workspace.focused().unwrap();
-            app.set_residency(card, Residency::Hot);
-            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-                unreachable!()
-            };
-            session.continuity = TerminalContinuity::Exited {
-                last_exit: crate::model::TerminalExit {
-                    code: Some(0),
-                    signal: None,
-                    occurred_at_unix_ms: 1,
-                },
-            };
-            let source = session.clone();
-            let proof = HostSessionProof {
-                host_session_id: HostSessionId::new("paired"),
-                boot_id: BootId::new("boot"),
-                host_incarnation: HostIncarnation::new("incarnation"),
-            };
-            let _ = app.begin_card_close(card);
-            let opening = app.update(Message::CompletedTerminalClosed {
-                card,
-                session: source.clone(),
-                allow_active: true,
-                result: Ok(CompletedCloseOutcome::Active(proof.clone())),
-            });
-            // A routine question opens on its answer, so Enter closes the pane.
-            assert_eq!(
-                super::super::tests::focused_element(app.terminal_close_dialog().unwrap(), opening),
-                Some(confirm_id())
-            );
-            assert!(matches!(
-                super::super::dialog_ui::tests::enter_control(
-                    app.terminal_close_dialog().unwrap(),
-                    confirm_id()
-                ),
-                Message::ConfirmTerminalClose
-            ));
-            assert!(app.card_state(card).unwrap().existence.is_open());
-            let _ = app.update(Message::ConfirmTerminalClose);
-            let intent = app.terminal_close.as_ref().unwrap().clone();
-            assert!(intent.pending);
-            assert_eq!(intent.completed_source, Some(source));
-            assert_eq!(intent.proof, proof);
-            let outcome = if proven_gone {
-                CloseOutcome::NotHostedWithBasis(app.terminal_cleanup_authority(card).receipt(
-                    crate::workspace_model::views::TerminalRemovalBasis::Absent {
-                        owner: proof,
-                        latest_worker: None,
-                        history_epoch: 0,
-                    },
-                ))
-            } else {
-                CloseOutcome::Closed
-            };
-            let _ = app.update(Message::TerminalCloseFinished {
-                card,
-                terminal: intent.terminal,
-                proof: intent.proof,
-                generation: intent.generation,
-                outcome,
-            });
-            assert!(app.closed_terminal_cards.contains(&card));
-            assert_eq!(app.proven_gone_cards.contains(&card), proven_gone);
-        }
-    }
-
-    #[test]
-    fn close_dialog_over_a_popup_restores_the_readers_keyboard_nav() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.set_residency(card, Residency::Hot);
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        session.continuity = TerminalContinuity::Exited {
-            last_exit: crate::model::TerminalExit {
-                code: Some(0),
-                signal: None,
-                occurred_at_unix_ms: 1,
-            },
-        };
-        let source = session.clone();
-        let proof = HostSessionProof {
-            host_session_id: HostSessionId::new("paired"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        app.notices.record(TransientNotice::warning("first"));
-        app.core.set_keyboard_nav(true);
-        let _ = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices));
-        assert!(app.chrome_ui.is_open());
-        assert!(!app.core.keyboard_nav());
-
-        // The completed close's confirmation arrives while the popup still
-        // holds the shell's traversal aside.
-        let _ = app.begin_card_close(card);
-        let _ = app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
-        });
-        assert!(app.terminal_close_dialog().is_some());
-        assert!(
-            !app.core.keyboard_nav(),
-            "the dialog owns Tab while it is open"
-        );
-
-        let _ = app.update(Message::CancelTerminalClose);
-        assert!(app.terminal_close.is_none());
-        assert!(!app.chrome_ui.is_open());
-        assert!(
-            app.core.keyboard_nav(),
-            "the reader's traversal survives the popup and the dialog"
-        );
-    }
-
-    #[test]
-    fn completed_confirmation_cannot_close_a_relaunched_card() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.set_residency(card, Residency::Hot);
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        let original_continuity = TerminalContinuity::Live {
-            host_session_id: HostSessionId::new("paired"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        let proof = original_continuity.live_proof().unwrap();
-        session.continuity = TerminalContinuity::Exited {
-            last_exit: crate::model::TerminalExit {
-                code: Some(0),
-                signal: None,
-                occurred_at_unix_ms: 1,
-            },
-        };
-        let source = session.clone();
-        let _ = app.begin_card_close(card);
-        let _ = app.update(Message::CompletedTerminalClosed {
-            card,
-            session: source,
-            allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
-        });
-        let _ = app.update(Message::ConfirmTerminalClose);
-        let intent = app.terminal_close.as_ref().unwrap().clone();
-        assert!(intent.pending);
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!()
-        };
-        session.continuity = original_continuity;
-        let _ = app.update(Message::TerminalCloseFinished {
-            card,
-            terminal: intent.terminal,
-            proof: intent.proof,
-            generation: intent.generation,
-            outcome: CloseOutcome::Closed,
-        });
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(!app.closed_terminal_cards.contains(&card));
-        assert!(app.terminal_close.as_ref().unwrap().detail.is_some());
-    }
-
-    #[test]
-    fn an_invisible_pending_close_does_not_block_the_whole_workspace() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            unreachable!();
-        };
-        session.continuity = TerminalContinuity::Live {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        app.core.set_keyboard_nav(true);
-        let _close = app.begin_card_close(card);
-
-        assert!(
-            app.core.keyboard_nav(),
-            "a hidden close keeps keyboard navigation"
-        );
-        assert!(app.terminal_close_pending(card));
-        assert!(!app.modal_is_open());
-        assert!(app.dialog().is_none());
-
-        app.settings_reset_confirm = true;
-        assert!(
-            app.dialog().is_some(),
-            "a hidden close cannot mask another dialog"
-        );
-        app.settings_reset_confirm = false;
-
-        let intent = app.terminal_close.as_ref().unwrap();
-        let (terminal, proof, generation) =
-            (intent.terminal, intent.proof.clone(), intent.generation);
-        app.core.set_keyboard_nav(false);
-        let _dialog =
-            app.terminal_close_finished(card, terminal, proof, generation, CloseOutcome::Active);
-        assert!(app.modal_is_open());
-        assert!(app.dialog().is_some());
-        let _cancel = app.cancel_terminal_close();
-        assert!(
-            !app.core.keyboard_nav(),
-            "dismissal keeps the reader's newer choice"
-        );
-    }
-
-    #[test]
-    fn queued_login_cancellation_keeps_its_unasked_intent() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let first = app.workspace.focused().unwrap();
-        let CardKind::Terminal(session) = &mut app.card_state_mut(first).unwrap().kind else {
-            unreachable!();
-        };
-        session.continuity = TerminalContinuity::Live {
-            host_session_id: HostSessionId::new("host"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
-        app.settings.confirm_terminal_close = true;
-        let _ = app.close_card_unasked(first);
-        assert!(app.terminal_close_pending(first));
-
-        let mut login_state = super::super::tests::terminal_card_state();
-        let login = login_state.id;
-        let CardKind::Terminal(session) = &mut login_state.kind else {
-            unreachable!();
-        };
-        session.continuity = terminal_source(&app, first).continuity;
-        let login_terminal = session.id;
-        Arc::make_mut(&mut app.durable).cards.push(login_state);
-        let _ = app.begin_card_close(login);
-        let _ = app.close_card_unasked(login);
-
-        assert_eq!(
-            app.queued_card_closes.front().copied(),
-            Some(QueuedCardClose {
-                card: login,
-                unasked: true,
-                preserve_source: false,
-            }),
-            "a later explicit cancellation upgrades a queued ordinary close"
-        );
-        app.terminal_close = None;
-        // Its pane comes back, and the queue moves on.
-        drop(app.settle_close_queue());
-        assert!(app.queued_card_closes.is_empty());
-        let next = app.terminal_close.as_ref().unwrap();
-        assert_eq!((next.card, next.terminal), (login, login_terminal));
-        assert_eq!(
-            next.proof,
-            terminal_source(&app, login)
-                .continuity
-                .live_proof()
-                .unwrap()
-        );
-        assert!(next.pending);
-        assert!(!next.active);
-    }
-
-    fn settings_beside(app: &mut Cagents) -> CardId {
-        drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
-        app.utility_card(&CardKind::Settings).unwrap()
-    }
-
-    fn waiting_notice(app: &Cagents, card: CardId) -> Option<String> {
-        let key = Some(NoticeKey::CloseWaiting(card));
-        app.status
-            .iter()
-            .chain(app.notices.recent().map(|entry| &entry.notice))
-            .find(|notice| notice.key == key)
-            .map(|notice| notice.message.clone())
-    }
-
-    /// A Close that has to wait for another pane's says what it waits for,
-    /// and the notice goes once the close starts.
-    #[test]
-    fn a_close_queued_behind_another_says_what_it_waits_for() {
-        let (mut app, first) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.completed_release = Some(first);
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(app.card_state(settings).unwrap().existence.is_open());
-        let title = app.card_state(first).unwrap().title.clone();
-        let notice = waiting_notice(&app, settings).expect("the wait is reported");
-        assert!(notice.contains(&title), "{notice}");
-        assert!(notice.contains("terminal to stop"), "{notice}");
-
-        app.completed_release = None;
-        drop(app.next_queued_card_close());
-        assert!(app.queued_card_closes.is_empty());
-        assert!(!app.close_waiting_its_turn(settings));
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(settings)
-        );
-        assert_eq!(waiting_notice(&app, settings), None);
-        assert!(
-            !app.notices
-                .recent()
-                .any(|entry| entry.notice.key == Some(NoticeKey::CloseWaiting(settings)))
-        );
-    }
-
-    /// A removal reserved for a pane whose commit never arrives would hold
-    /// every later close in the window. The pane waiting behind it says so,
-    /// and closing it again gives the stranded reservation up: that pane
-    /// stays open, and its late commit, if it ever comes, changes nothing.
-    #[test]
-    fn closing_again_stops_waiting_for_a_stranded_removal() {
-        let (mut app, first) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.workspace.request_close(first).unwrap();
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(app.card_state(settings).unwrap().existence.is_open());
-        let notice = waiting_notice(&app, settings).expect("the wait is reported");
-        assert!(notice.contains("again to close it now"), "{notice}");
-        // Every Close control the pane shows stays pressable, its tab's and an
-        // unavailable pane's own button alike, so the advice can be followed.
-        assert!(app.close_waiting_its_turn(settings));
-        assert!(app.terminal_close_in_progress(settings));
-        assert!(app.close_control_enabled(settings));
-        assert!(!app.close_waiting_its_turn(first));
-
-        drop(app.update(Message::CloseCard(settings)));
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(settings)
-        );
-        assert!(app.queued_card_closes.is_empty());
-        // The given-up pane's late commit starts nothing of its own: no
-        // terminal close, and no place in the queue.
-        drop(app.update(Message::CommitClose(first)));
-        assert!(app.card_state(first).unwrap().existence.is_open());
-        assert!(app.terminal_close.is_none());
-        assert!(app.queued_card_closes.is_empty());
-        drop(app.update(Message::CommitClose(settings)));
-        assert!(!app.card_state(settings).unwrap().existence.is_open());
-        assert!(app.card_state(first).unwrap().existence.is_open());
-        assert!(app.workspace.order().any(|card| card == first));
-        assert!(app.terminal_close.is_none());
-        assert!(app.queued_card_closes.is_empty());
-        assert_eq!(waiting_notice(&app, settings), None);
-    }
-
-    /// A pane mid-close for a reason of its own is waited for however often
-    /// Close is pressed: only a stranded reservation is given up.
-    #[test]
-    fn closing_again_still_waits_for_a_close_that_is_running() {
-        let (mut app, first) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.workspace.request_close(first).unwrap();
-        app.completed_release = Some(first);
-        for _ in 0..2 {
-            drop(app.update(Message::CloseCard(settings)));
-            assert_eq!(
-                app.workspace
-                    .pending_close()
-                    .map(|pending| pending.unmounting),
-                Some(first)
-            );
-            let notice = waiting_notice(&app, settings).expect("the wait is reported");
-            assert!(!notice.contains("again to close it now"), "{notice}");
-            assert!(app.close_waiting_its_turn(settings));
-        }
-        assert_eq!(app.queued_card_closes.len(), 1);
-    }
-
-    /// A Close turned away by an update being prepared says why.
-    #[test]
-    fn a_close_during_update_preparation_says_why_it_waits() {
-        let (mut app, _) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.update_prepared = true;
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(app.card_state(settings).unwrap().existence.is_open());
-        let notice = app.status.as_ref().expect("the refusal is reported");
-        assert!(
-            notice.message.contains("update is being prepared"),
-            "{notice:?}"
-        );
-    }
-
-    /// A Close behind a dialog says the dialog comes first.
-    #[test]
-    fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
-        let (mut app, _) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.settings_reset_confirm = true;
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(app.card_state(settings).unwrap().existence.is_open());
-        assert!(app.workspace.pending_close().is_none());
-        let notice = app.status.as_ref().expect("the refusal is reported");
-        assert!(notice.message.contains("open dialog first"), "{notice:?}");
-    }
-
-    /// A pane's Close pressed while a menu is open closes the menu and the
-    /// pane, rather than being swallowed by the menu.
-    #[test]
-    fn a_close_under_an_open_menu_closes_the_menu_and_the_pane() {
-        let (mut app, _) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.notices.record(TransientNotice::warning("first"));
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
-        assert!(app.chrome_ui.is_open());
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(!app.chrome_ui.is_open());
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(settings)
-        );
-        drop(app.update(Message::CommitClose(settings)));
-        assert!(!app.card_state(settings).unwrap().existence.is_open());
-    }
-    /// Closing the pane being renamed drops the rename and closes it.
-    #[test]
-    fn closing_the_pane_being_renamed_closes_it() {
-        let (mut app, _) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::Rename(settings))));
-        assert!(app.chrome_ui.is_open());
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(!app.chrome_ui.is_open());
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(settings)
-        );
-    }
-
-    /// Closing a pane while another is being renamed keeps that rename and
-    /// says, naming the pane, why it stays.
-    #[test]
-    fn a_close_during_another_rename_says_to_finish_it() {
-        let (mut app, first) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        drop(app.update(Message::ChromeUi(chrome_ui::Action::Rename(first))));
-        drop(app.update(Message::CloseCard(settings)));
-        assert!(app.chrome_ui.is_open());
-        assert!(app.workspace.pending_close().is_none());
-        let notice = app.status.as_ref().expect("the refusal is reported");
-        assert!(notice.message.contains("rename first"), "{notice:?}");
-        assert!(notice.message.contains("“Settings”"), "{notice:?}");
-    }
-
-    /// Given up while Settings was asked for again, the close's pending
-    /// reopen goes too: the next close that lands does not bring it back.
-    #[test]
-    fn a_given_up_close_forgets_its_reopen_request() {
-        let (mut app, _) = retry_close_fixture();
-        let settings = settings_beside(&mut app);
-        app.workspace.request_close(settings).unwrap();
-        drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
-        assert_eq!(app.reopen_utility, Some(CardKind::Settings));
-        app.abandon_removal(settings);
-        assert_eq!(app.reopen_utility, None);
-    }
-}
+pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod device_tests {
-    use super::*;
-
-    fn away() -> crate::device::DeviceUnavailable {
-        crate::device::DeviceUnavailable(super::super::device_keys::away())
-    }
-
-    fn session() -> TerminalSession {
-        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
-    }
-
-    /// Closing a pane whose device isn't connected says so and reaches no
-    /// daemon, and its terminal is never proved gone by another device.
-    #[test]
-    fn a_pane_whose_device_is_away_is_not_closed_elsewhere() {
-        let failure = connect_for_terminal_close(Err(away())).err().unwrap();
-        assert_eq!(failure.reason, away().to_string());
-        assert!(!failure.update_needed);
-        let kept = super::super::daemon_recovery::prove_not_hosted_for(
-            Err(away()),
-            &session(),
-            &[],
-            &super::super::shared_views::TerminalCleanupAuthority::Local,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(kept.reason, away().to_string());
-    }
-
-    /// A closed pane's release keeps the device the pane was on, which the
-    /// pane no longer says once it is gone, and while that device isn't
-    /// connected it waits quietly rather than asking another device.
-    #[test]
-    fn a_release_goes_only_to_its_pane_s_device() {
-        use super::super::device_keys::place_card_on;
-        use super::super::terminal_release::{ReleaseOutcome, Shown};
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = CardId::new();
-        place_card_on(&mut app, card, away().0);
-        let crate::device::DeviceKey::Device(device) = away().0 else {
-            unreachable!()
-        };
-        let proof = HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host"),
-            boot_id: crate::model::BootId::new("boot"),
-            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-        };
-        for proof in [None, Some(proof)] {
-            let mut release = app.owed_release(card, session(), proof, true, Vec::new());
-            assert_eq!(release.device, Some(device));
-            for probe_only in [false, true] {
-                release.probe_only = probe_only;
-                let outcome = release_owed_terminal(
-                    app.card_endpoint(card),
-                    &release,
-                    &super::super::shared_views::TerminalCleanupAuthority::Local,
-                    Shown::Nowhere,
-                );
-                assert!(
-                    matches!(
-                        &outcome,
-                        ReleaseOutcome::NotYet { reason, quiet: true } if *reason == away().to_string()
-                    ),
-                    "{outcome:?}"
-                );
-            }
-        }
-        // One on the window's own device names none.
-        let own = CardId::new();
-        assert_eq!(
-            app.owed_release(own, session(), None, false, Vec::new())
-                .device,
-            None
-        );
-    }
-}
+mod device_tests;

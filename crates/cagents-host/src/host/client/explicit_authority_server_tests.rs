@@ -436,10 +436,13 @@ fn live_hosted_reset_has_an_exact_submitter_and_cannot_change_account_lifecycle(
         .authenticate(server.issued_authority(caller.id))
         .unwrap();
     let host = &server.host;
-    let id = {
-        let state = host.lock().unwrap();
-        *state.agent_clients.keys().next().unwrap()
-    };
+    let id = *host
+        .client_standing()
+        .lock()
+        .agent_clients
+        .keys()
+        .next()
+        .unwrap();
     let actor = crate::host::agent_execution::terminals::reset_actor(host, id)
         .unwrap()
         .unwrap();
@@ -509,14 +512,7 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
     });
     handle.input(SECOND).unwrap();
     assert!(handle.wait_until_attached(Duration::ZERO).is_err());
-    assert!(
-        !server
-            .host
-            .lock()
-            .unwrap()
-            .agent_clients
-            .contains_key(&reconnect)
-    );
+    assert!(!server.host.client_standing().is_agent(reconnect));
     assert!(
         server
             .operations()
@@ -572,8 +568,8 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
     });
     assert!(server.worker(child.id).same_worker(&original));
     assert_eq!(
-        server.host.lock().unwrap().agent_clients.get(&reconnect),
-        Some(&Lineage(caller.id))
+        server.host.client_standing().acting_for(reconnect),
+        Some(Lineage(caller.id))
     );
     let operations = server.operations();
     let resumed = operations
@@ -1007,13 +1003,12 @@ fn reserved_window_id_remains_unclaimable_after_losing_shell_authority() {
     scoped
         .authenticate(server.issued_authority(caller.id))
         .unwrap();
-    assert!(matches!(
-        scoped.reserve_terminal_ids(),
-        Err(ControlError::Remote {
-            code: ProtocolErrorCode::PermissionDenied,
-            ..
-        })
-    ));
+    // An agent with Full approvals may reserve its own terminal IDs (#7705).
+    // That grants nothing over the ID the window reserved, which follows.
+    assert_eq!(
+        scoped.reserve_terminal_ids().unwrap().len(),
+        crate::terminal_ipc::TERMINAL_ID_BATCH_SIZE
+    );
     assert!(matches!(
         scoped.spawn(saved.clone(), Default::default()),
         Err(ControlError::Remote {

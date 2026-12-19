@@ -321,6 +321,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap()
@@ -884,11 +885,22 @@ mod tests {
                     ]
                     .contains(&table.as_str())
             }) {
-                assert_eq!(
-                    &rows(&registry.db, table),
-                    expected,
-                    "published20 payload changed in {table}"
-                );
+                let mut after = rows(&registry.db, table);
+                // Schema 56 shows every agent of an older store in the
+                // workspace, as its daemon did.
+                if table == "agents" {
+                    for agent in &mut after {
+                        assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
+                    }
+                }
+                // Schema 60 adds the built-in an automation is, which none of
+                // these is. Firings are read by their published columns.
+                if table == "automations" {
+                    for row in &mut after {
+                        assert_eq!(row.pop(), Some(rusqlite::types::Value::Null));
+                    }
+                }
+                assert_eq!(&after, expected, "published20 payload changed in {table}");
             }
         }
     }

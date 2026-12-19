@@ -318,9 +318,9 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
     state.install_model(super::super::model::Registry::at(&store).unwrap());
     let evidence = root.join("evidence");
     fs::create_dir_all(&evidence).unwrap();
-    state.upgrade_evidence = Some(Arc::new(
+    state.upgrade_evidence.replace(Some(Arc::new(
         crate::upgrade::handoff::Store::open(&evidence).unwrap(),
-    ));
+    )));
     let host: SharedHost = Arc::new(HostLock::new(state));
     let registry = super::super::agent_execution::registry(&host).unwrap();
     let model = registry.lock().unwrap().execution_connection().unwrap();

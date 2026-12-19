@@ -188,6 +188,32 @@ pub fn appearance(
     appearance
 }
 
+/// How strongly a menu row the pointer or keyboard is on, the one a click or
+/// Enter takes, is tinted with the accent over the menu's own hover or
+/// pressed state (cagents: `design::CURRENT_ROW_ACCENT`, which the
+/// application's own menus and lists use over their neutral selected fill).
+/// COSMIC's neutral hover alone sat, in a light theme, a shade from a plain
+/// row and from a row hovered elsewhere.
+const MENU_CURRENT_ROW_ACCENT: f32 = 0.12;
+
+/// `state`, one of a menu's component states, under the accent at
+/// [`MENU_CURRENT_ROW_ACCENT`], for the row a click or Enter takes.
+pub(crate) fn menu_row_tint(theme: &crate::Theme, state: impl Into<Color>) -> Color {
+    let state: Color = state.into();
+    let accent = Color::from(theme.cosmic().accent.base);
+    let mix = |under: f32, over: f32| under + (over - under) * MENU_CURRENT_ROW_ACCENT;
+    Color {
+        r: mix(state.r, accent.r),
+        g: mix(state.g, accent.g),
+        b: mix(state.b, accent.b),
+        a: state.a,
+    }
+}
+
+fn is_menu_row(style: &Button) -> bool {
+    matches!(style, Button::MenuItem | Button::MenuFolder)
+}
+
 impl Catalog for crate::Theme {
     type Class = Button;
 
@@ -258,7 +284,12 @@ impl Catalog for crate::Theme {
                     Some(component.on.into())
                 };
 
-                (component.hover.into(), text_color, text_color)
+                let background = if is_menu_row(style) {
+                    menu_row_tint(self, component.hover)
+                } else {
+                    component.hover.into()
+                };
+                (background, text_color, text_color)
             },
         )
     }
@@ -279,7 +310,12 @@ impl Catalog for crate::Theme {
                 Some(component.on.into())
             };
 
-            (component.pressed.into(), text_color, text_color)
+            let background = if is_menu_row(style) {
+                menu_row_tint(self, component.pressed)
+            } else {
+                component.pressed.into()
+            };
+            (background, text_color, text_color)
         })
     }
 

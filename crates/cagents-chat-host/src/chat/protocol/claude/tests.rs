@@ -1753,6 +1753,132 @@ fn legacy_initialize_retries_optional_suggestions_once_without_weakening_other_o
     );
 }
 
+/// The window reads an open picker's settings again when it is returned
+/// to, which may meet a read or change still on its way: that one reports
+/// the settings as they are, so the new read is not sent, and not refused.
+#[test]
+fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_nothing() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
+    let again = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(again.writes.is_empty() && again.events.is_empty());
+    let update = Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddEnvironment {
+            text: "This is a disposable checkout.".into(),
+        },
+    };
+    // A change made while the settings are being read is made to what the
+    // read reports, once it does.
+    let deferred = adapter.command(update.clone()).unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    assert_eq!(
+        adapter.command(update.clone()).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(matches!(
+        reported.events.as_slice(),
+        [Event::PermissionSettings(_)]
+    ));
+    assert_eq!(
+        reported.writes[0]["request"],
+        json!({"subtype":"apply_flag_settings","settings":{
+            "autoMode":{"environment":["$defaults","This is a disposable checkout."]}
+        }})
+    );
+    let during = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(during.writes.is_empty() && during.events.is_empty());
+    assert_eq!(
+        adapter.command(update).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+}
+
+/// A permission settings reply that never comes holds nothing back for
+/// good: past the grace, asking again sends a fresh read, and the lost
+/// reply, should it come after all, changes nothing.
+#[test]
+fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
+    let mut adapter = Claude::default();
+    let lost = adapter.command(Command::RefreshPermissions).unwrap();
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    let fresh = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(fresh.writes[0]["request"]["subtype"], "get_settings");
+    assert_ne!(fresh.writes[0]["request_id"], lost.writes[0]["request_id"]);
+    let late = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":lost.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(late.events.is_empty() && late.writes.is_empty());
+    assert!(adapter.permissions.is_none());
+
+    // A change that goes unconfirmed as long is said to, not dropped unsaid.
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddEnvironment {
+                text: "This is a disposable checkout.".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    let retried = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(retried.writes[0]["request"]["subtype"], "get_settings");
+    assert!(matches!(
+        retried.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message.starts_with("Claude didn't confirm the permission settings change")
+    ));
+}
+
+/// A read that fails says so plainly and leaves the settings last reported
+/// for the panel and the next change, without holding later reads back.
+#[test]
+fn a_failed_permission_settings_read_keeps_the_last_reported_settings() {
+    let mut adapter = Claude::default();
+    let first = adapter.command(Command::RefreshPermissions).unwrap();
+    adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":first.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    let second = adapter.command(Command::RefreshPermissions).unwrap();
+    let failed = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"error","request_id":second.writes[0]["request_id"],
+            "error":"settings file is not valid JSON"
+        }}))
+        .unwrap();
+    assert!(matches!(
+        failed.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message == "Claude couldn't report its permission settings: settings file is not valid JSON"
+    ));
+    assert!(adapter.permissions.is_some());
+    let change = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddEnvironment {
+                text: "This is a disposable checkout.".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        change.writes[0]["request"]["subtype"],
+        "apply_flag_settings"
+    );
+}
+
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {
@@ -1767,7 +1893,6 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
     assert!(adapter.command(update.clone()).is_err());
     let read = adapter.command(Command::RefreshPermissions).unwrap();
     assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
-    assert!(adapter.command(update.clone()).is_err());
     let confirmed = adapter
         .receive(json!({"type":"control_response","response":{
             "subtype":"success","request_id":read.writes[0]["request_id"],
@@ -4147,8 +4272,10 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
         matches!(&items[0].content, ItemContent::Text { text: delivered, .. } if delivered == &text)
     );
     assert!(
-        matches!(&items[1].content, ItemContent::Image { description, .. } if description.contains("notes.txt"))
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "notes.txt")
     );
+    // The chip of a document sent inline opens the file it came from.
+    assert_eq!(items[1].content.attached_file(), attachment.to_str());
     assert!(adapter.queued.is_empty());
     // Replays upsert the same stable identities, and repeated lifecycle
     // notifications cannot publish the deferred input a second time.
@@ -5422,6 +5549,7 @@ fn an_edit_is_a_file_change_that_its_result_completes() {
             path: "/workspace/src/app.rs".into(),
             kind: ChangeKind::Updated,
             diff: "@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n".into(),
+            patch_too_large: false,
         }],
         status: ToolStatus::Running,
     };
@@ -5436,6 +5564,7 @@ fn an_edit_is_a_file_change_that_its_result_completes() {
             path: "/workspace/src/app.rs".into(),
             kind: ChangeKind::Updated,
             diff: "@@ -41,3 +41,3 @@\n fn main() {\n-    let a = 1;\n+    let a = 2;\n }\n".into(),
+            patch_too_large: false,
         }],
         status: ToolStatus::Succeeded,
     };
@@ -5539,6 +5668,7 @@ fn a_write_is_an_addition_until_its_result_says_it_overwrote() {
                     path: "notes.md".into(),
                     kind,
                     diff: diff.into(),
+                    patch_too_large: false,
                 }],
                 status: ToolStatus::Succeeded,
             }]
@@ -12567,7 +12697,11 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
     assert_eq!(adapter.selected.as_deref(), Some("launch-model"));
     assert!(adapter.initialization_pending());
     assert_eq!(
-        adapter.stopped_claude_settings().unwrap().controls(),
+        adapter
+            .stopped_continuity()
+            .claude_settings()
+            .unwrap()
+            .controls(),
         saved.controls()
     );
 
@@ -12594,7 +12728,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         title: None,
     }));
     assert!(!adapter.initialization_pending());
-    let applied = adapter.stopped_claude_settings().unwrap();
+    let applied = adapter.stopped_continuity().claude_settings().unwrap();
     assert_eq!(applied.model, None);
     assert_eq!(applied.flags, saved.flags);
     assert_eq!(applied.permission_mode, saved.permission_mode);
@@ -12666,7 +12800,8 @@ fn default_effort_clears_override_only_after_settings_success() {
     assert_eq!(adapter.reasoning.as_deref(), Some("high"));
     assert!(
         !adapter
-            .stopped_claude_settings()
+            .stopped_continuity()
+            .claude_settings()
             .unwrap()
             .flags
             .contains_key("effortLevel"),
@@ -12694,7 +12829,8 @@ fn default_effort_clears_override_only_after_settings_success() {
     assert_eq!(adapter.reasoning, None);
     assert_eq!(
         adapter
-            .stopped_claude_settings()
+            .stopped_continuity()
+            .claude_settings()
             .unwrap()
             .flags
             .get("effortLevel"),
@@ -13544,6 +13680,13 @@ fn background_tasks_past_the_bound_evict_the_oldest() {
     );
 }
 
+fn inline(route: Route) -> Value {
+    match route {
+        Route::Inline(block) => block,
+        Route::Path => panic!("expected an inline block"),
+    }
+}
+
 #[test]
 fn attachment_paths_are_exact_and_relative_to_the_provider_cwd() {
     let directory = tempfile::tempdir().unwrap();
@@ -13554,48 +13697,275 @@ fn attachment_paths_are_exact_and_relative_to_the_provider_cwd() {
         "wrong root",
     )
     .unwrap();
-    std::fs::write(
-        provider_cwd.join("tree-real-expanded.png"),
-        b"\x89PNG\r\n\x1a\nchild image",
-    )
-    .unwrap();
-    let concrete = attachment_block(&provider_cwd, Path::new("tree-real-expanded.png")).unwrap();
+    let child = [
+        crate::chat::protocol::file_references::tests::PIXEL,
+        b"child image",
+    ]
+    .concat();
+    std::fs::write(provider_cwd.join("tree-real-expanded.png"), &child).unwrap();
+    let block = |name: &str| {
+        attachment_block(&crate::chat::protocol::file_references::absolute(
+            &provider_cwd,
+            Path::new(name),
+        ))
+    };
+    let concrete = inline(block("tree-real-expanded.png").unwrap());
     assert_eq!(concrete["type"], "image");
     assert_eq!(
         concrete["source"]["data"],
-        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nchild image")
+        base64::engine::general_purpose::STANDARD.encode(&child)
     );
     for shorthand in ["tree-real-*.png", "tree-real-{expanded,collapsed}.png"] {
-        let error = attachment_block(&provider_cwd, Path::new(shorthand)).unwrap_err();
+        let error = block(shorthand).err().unwrap();
         assert!(error.contains(&provider_cwd.join(shorthand).display().to_string()));
     }
     // Pattern characters can be valid literal filenames. Do not reject or
     // expand them when an explicitly selected attachment exists verbatim.
-    std::fs::write(
-        provider_cwd.join("tree-real-*.png"),
-        b"\x89PNG\r\n\x1a\nliteral image",
-    )
-    .unwrap();
-    let literal = attachment_block(&provider_cwd, Path::new("tree-real-*.png")).unwrap();
+    let literal_image = [
+        crate::chat::protocol::file_references::tests::PIXEL,
+        b"literal image",
+    ]
+    .concat();
+    std::fs::write(provider_cwd.join("tree-real-*.png"), &literal_image).unwrap();
+    let literal = inline(block("tree-real-*.png").unwrap());
     assert_eq!(
         literal["source"]["data"],
-        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nliteral image")
+        base64::engine::general_purpose::STANDARD.encode(&literal_image)
     );
 }
 
+/// What Claude's API takes as a content block goes inline within its limit;
+/// any other file, and one past the limit, goes by its path instead of
+/// being refused.
 #[test]
-fn documents_exceeding_the_old_frame_limit_are_supported() {
+fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    let text = "a".repeat(2 * 1024 * 1024);
-    std::fs::write(&path, &text).unwrap();
-    let block = attachment_block(directory.path(), &path).unwrap();
+    let file = |name: &str, bytes: &[u8], size: u64| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size.max(bytes.len() as u64)).unwrap();
+        path
+    };
+    let text = "a".repeat(64 * 1024);
+    let notes = file("notes.txt", text.as_bytes(), 0);
+    let block = inline(attachment_block(&notes).unwrap());
     assert_eq!(block["type"], "document");
     assert_eq!(block["source"]["media_type"], "text/plain");
     assert_eq!(block["source"]["data"].as_str(), Some(text.as_str()));
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(MAX_DOCUMENT + 1).unwrap();
-    assert!(attachment_block(directory.path(), &path).is_err());
+    // A document's title is its path, for the agent and the transcript.
+    assert_eq!(block["title"].as_str(), notes.to_str());
+    let paper = file("paper.pdf", b"%PDF-1.7\n", 0);
+    let pdf = inline(attachment_block(&paper).unwrap());
+    assert_eq!(pdf["source"]["media_type"], "application/pdf");
+    assert_eq!(pdf["title"].as_str(), paper.to_str());
+    let png = inline(
+        attachment_block(&file(
+            "shot.png",
+            crate::chat::protocol::file_references::tests::PIXEL,
+            0,
+        ))
+        .unwrap(),
+    );
+    assert_eq!(png["type"], "image");
+
+    for path in [
+        // A spreadsheet is a zip archive, which no content block takes.
+        file(
+            "10Gmail121226B (2) (1).xlsx",
+            b"PK\x03\x04\x14\x00\x06\x00",
+            0,
+        ),
+        // Bytes that aren't UTF-8 text, whatever the name.
+        file("dump.txt", b"\xff\xfe\x00binary", 0),
+        file("empty.csv", b"", 0),
+        // Past what Claude takes inline.
+        file("large.txt", b"a", MAX_INLINE_TEXT + 1),
+        file("large.pdf", b"%PDF-1.7\n", MAX_INLINE_PDF + 1),
+        file(
+            "large.png",
+            crate::chat::protocol::file_references::tests::PIXEL,
+            MAX_IMAGE + 1,
+        ),
+        // An image whose header doesn't read, which would fail the turn.
+        file("damaged.png", b"\x89PNG\r\n\x1a\n\x00\x00", 0),
+    ] {
+        assert!(
+            matches!(attachment_block(&path), Ok(Route::Path)),
+            "{}",
+            path.display()
+        );
+    }
+    // Only something that isn't a file is refused.
+    assert!(attachment_block(directory.path()).is_err());
+}
+
+/// An .xlsx goes to Claude as its exact absolute path, which Claude reads
+/// without asking the reader again; reading back the message shows the file
+/// the reader attached, not the sentence naming it.
+#[test]
+fn a_file_sent_by_its_path_is_read_without_asking_and_replays_as_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("Q3 budget.xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04\x14\x00\x06\x00").unwrap();
+    let mut adapter = Claude {
+        ready: true,
+        cwd: directory.path().to_owned(),
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt(
+            "Total the budget".into(),
+            vec![crate::chat::Attachment::file("Q3 budget.xlsx")],
+            PromptMode::Send,
+        )
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["text"], "Total the budget");
+    assert_eq!(
+        content[1],
+        json!({"type":"text", "text":format!("Attached file (read this exact path): {}", serde_json::to_string(sheet.to_str().unwrap()).unwrap())})
+    );
+
+    // Reading the attached file is granted at once.
+    let read = adapter
+        .receive(approval(
+            "read",
+            "Read",
+            json!({"file_path":sheet, "limit":100}),
+        ))
+        .unwrap();
+    assert!(read.events.is_empty());
+    assert_eq!(read.writes[0]["response"]["request_id"], "read");
+    assert_eq!(read.writes[0]["response"]["response"]["behavior"], "allow");
+    assert!(adapter.pending.is_empty());
+    // Any other path, a path that only resolves there, or another tool on
+    // the same file still asks.
+    let elsewhere = directory.path().join("other.xlsx");
+    let dotted = directory.path().join("x/../Q3 budget.xlsx");
+    for (id, tool, input) in [
+        ("other", "Read", json!({"file_path":elsewhere})),
+        ("dotted", "Read", json!({"file_path":dotted})),
+        ("relative", "Read", json!({"file_path":"Q3 budget.xlsx"})),
+        (
+            "bash",
+            "Bash",
+            json!({"command":format!("cat {}", sheet.display())}),
+        ),
+    ] {
+        let asked = adapter.receive(approval(id, tool, input)).unwrap();
+        assert!(asked.writes.is_empty(), "{id}");
+        assert!(
+            matches!(asked.events.as_slice(), [Event::Request(_)]),
+            "{id}: {:?}",
+            asked.events
+        );
+    }
+
+    let mut restored = Step::default();
+    Claude::default()
+        .message(&submitted.writes[0], &mut restored)
+        .unwrap();
+    let items = restored
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => Some(item),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(
+        matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Total the budget")
+    );
+    assert_eq!(items[1].content.attached_file(), sheet.to_str());
+    assert!(
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "Q3 budget.xlsx")
+    );
+}
+
+/// Attachments that together outgrow one prompt go by their paths rather
+/// than failing it.
+#[test]
+fn attachments_past_the_prompt_limit_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let attachments = (0..4)
+        .map(|index| {
+            let path = directory.path().join(format!("paper-{index}.pdf"));
+            let mut bytes = b"%PDF-1.7\n".to_vec();
+            bytes.resize(MAX_INLINE_PDF as usize, b'a');
+            std::fs::write(&path, bytes).unwrap();
+            crate::chat::Attachment::file(path)
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt("Compare".into(), attachments, PromptMode::Send)
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    let kinds = content
+        .iter()
+        .skip(1)
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["document", "document", "text", "text"]);
+    assert!(
+        adapter
+            .attached_files
+            .iter()
+            .any(|path| path.ends_with("paper-3.pdf"))
+    );
+}
+
+/// A prompt takes any number of files. Past the images and documents one
+/// prompt carries inline, the rest go by their paths, in order.
+#[test]
+fn any_number_of_attachments_go_inline_up_to_the_media_limit_then_by_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = MAX_INLINE_MEDIA + 15;
+    let attachments = (0..count)
+        .map(|index| {
+            let path = directory.path().join(format!("note-{index}.txt"));
+            std::fs::write(&path, format!("note {index}")).unwrap();
+            crate::chat::Attachment::file(path)
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt("Read them all".into(), attachments, PromptMode::Send)
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content.len(), 1 + count);
+    let kinds = content
+        .iter()
+        .skip(1)
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        kinds[..MAX_INLINE_MEDIA]
+            .iter()
+            .all(|kind| *kind == "document")
+    );
+    assert!(kinds[MAX_INLINE_MEDIA..].iter().all(|kind| *kind == "text"));
+    let last = directory.path().join(format!("note-{}.txt", count - 1));
+    assert_eq!(
+        content[count]["text"],
+        crate::chat::protocol::file_references::caption(&last).unwrap()
+    );
+    assert!(adapter.attached_files.iter().any(|path| *path == last));
 }
 
 /// A root compaction invalidates the context figure. Its summary marks the
@@ -14485,6 +14855,61 @@ fn an_agent_that_completes_with_its_own_work_still_live_is_waiting_on_it() {
 }
 
 #[test]
+fn foreground_agents_settle_after_their_tools_fill_the_cache() {
+    let mut lead = Lead::default();
+    for (id, name) in [("one", "Agent"), ("two", "Task")] {
+        lead.receive(scoped_call(None, id, id, name, json!({"description":id})));
+    }
+    for n in 0..=MAX_TOOLS {
+        let id = format!("read-{n}");
+        lead.receive(scoped_call(
+            Some("one"),
+            &id,
+            &id,
+            "Read",
+            json!({"file_path":"a"}),
+        ));
+    }
+    assert_eq!(agent_counts(&lead.snapshot), (2, 0, 0, 0));
+    lead.receive(scoped_result(None, "first-result", "one", false));
+    assert_eq!(agent_counts(&lead.snapshot), (1, 0, 0, 0));
+    lead.receive(scoped_result(None, "second-result", "two", true));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 0, 1));
+}
+
+#[test]
+fn agent_cache_retires_a_running_call_only_if_all_are_running() {
+    let mut adapter = Claude::default();
+    let call = |n| {
+        let id = format!("agent-{n}");
+        scoped_call(None, &id, &id, "Agent", json!({"description":id}))
+    };
+    for n in 0..MAX_TOOLS {
+        adapter.receive(call(n)).unwrap();
+    }
+    adapter
+        .receive(scoped_result(None, "result", "agent-1", false))
+        .unwrap();
+    let added = adapter.receive(call(MAX_TOOLS)).unwrap();
+    assert!(notification_agent_statuses(&added, "agent-0").is_empty());
+    assert!(!adapter.tools.contains_key(&ScopedId::new(None, "agent-1")));
+    let overflow = adapter.receive(call(MAX_TOOLS + 1)).unwrap();
+    assert_eq!(
+        notification_agent_statuses(&overflow, "agent-0"),
+        [ToolStatus::Ended]
+    );
+    assert!(overflow.events.iter().any(|event| matches!(event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Ended, .. } if id == "agent-0"
+    )));
+    assert_eq!(adapter.tools.len(), MAX_TOOLS);
+    let newest = format!("agent-{}", MAX_TOOLS + 1);
+    assert_eq!(
+        adapter.carrier_items[&newest],
+        std::slice::from_ref(&newest)
+    );
+}
+
+#[test]
 fn helpers_stay_nested_after_the_tool_cache_turns_over() {
     let mut lead = Lead::default();
     lead.receive(
@@ -14622,6 +15047,212 @@ fn work_that_leaves_the_background_level_without_a_notice_stops_running() {
     let agent = &lead.snapshot.subagents[0];
     assert_eq!(agent.status, ToolStatus::Succeeded);
     assert_eq!(agent.detail, "");
+}
+
+/// A background agent that completes while a command of its own still runs,
+/// as `Lead`'s conversation reports it, with its own task `a-worker`.
+fn lead_with_agent_waiting_on_its_command() -> Lead {
+    let mut lead = Lead::default();
+    lead.receive(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Review","prompt":"Review","run_in_background":true}}]}}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    lead.receive(
+        json!({"type":"user","uuid":"r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent",
+        "content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-worker"}]}]},
+        "tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-worker"}}),
+    );
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    lead.receive(background_level(json!([
+        {"task_id":"a-worker","task_type":"local_agent","description":"Review"},
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI","parent_task_id":"a-worker"}
+    ])));
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"c","session_id":"00000000-0000-4000-8000-000000000001","task_id":"b-cmd",
+        "tool_use_id":"inner","task_type":"local_bash","description":"Watch CI","is_backgrounded":true,
+        "owned_by_subagent":true,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o","summary":"I'll report once CI finishes."}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI","parent_task_id":"a-worker"}
+    ])));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    lead
+}
+
+fn background_level(tasks: Value) -> Value {
+    json!({"type":"system","subtype":"background_tasks_changed","uuid":"l","session_id":"00000000-0000-4000-8000-000000000001","tasks":tasks})
+}
+
+fn agent_task_started() -> Value {
+    json!({"type":"system","subtype":"task_started","uuid":"s","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+    "tool_use_id":"agent","task_type":"local_agent","description":"Review","is_backgrounded":true,"spawn_depth":1})
+}
+
+/// The reported defect: an agent waiting on its own work, which then ended
+/// without Claude Code resuming the agent, kept its conversation listed as
+/// working for hours after everything had finished.
+#[test]
+fn an_agent_whose_work_ends_without_resuming_it_stops_waiting() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    assert!(lead.snapshot.is_working());
+    // Its command still runs, so nothing is due.
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    lead.receive(background_level(json!([])));
+    let deadline = lead.adapter.outcome_deadline().unwrap();
+    // Claude Code has its grace to resume the agent.
+    assert!(
+        lead.adapter
+            .expire_outcome(deadline - Duration::from_millis(1))
+            .is_none()
+    );
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    let step = lead.adapter.expire_outcome(deadline).unwrap();
+    lead.snapshot.apply(step.events);
+    let agent = &lead.snapshot.subagents[0];
+    assert_eq!(agent.status, ToolStatus::Ended);
+    assert_eq!(agent.detail, STRANDED);
+    assert!(!lead.snapshot.is_working());
+    assert_eq!(lead.snapshot.activity(), crate::agent::ActivityState::Idle);
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    // A notice that arrives late still says how it went.
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n2","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o","summary":"CI passed."}),
+    );
+    let agent = &lead.snapshot.subagents[0];
+    assert_eq!(agent.status, ToolStatus::Succeeded);
+    assert_eq!(agent.detail, "");
+}
+
+#[test]
+fn an_agent_resumed_after_its_grace_works_again() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(background_level(json!([])));
+    let step = lead
+        .adapter
+        .expire_outcome(lead.adapter.outcome_deadline().unwrap())
+        .unwrap();
+    lead.snapshot.apply(step.events);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 0, 0));
+
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    assert_eq!(agent_counts(&lead.snapshot), (1, 0, 0, 0));
+    assert!(lead.snapshot.is_working());
+}
+
+/// Work started by a helper of the waiting agent, which has itself paused on
+/// that work, is still the agent's: the level lists it under the helper.
+#[test]
+fn an_agent_waiting_through_its_helper_is_not_stranded() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"h","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-helper",
+        "tool_use_id":"helper","task_type":"local_agent","description":"Helper","is_backgrounded":true,
+        "spawn_depth":2,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-deep","task_type":"local_bash","description":"Build","parent_task_id":"a-helper"}
+    ])));
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+
+    // A watcher is not work an agent waits on.
+    lead.receive(background_level(json!([
+        {"task_id":"b-watch","task_type":"monitor","description":"Watch","parent_task_id":"a-helper","ambient":true}
+    ])));
+    assert!(lead.adapter.outcome_deadline().is_some());
+}
+
+/// A version of Claude Code that names no task's parent says nothing of
+/// whose work is left, so an agent it reports waiting is not ended for its
+/// work's absence.
+#[test]
+fn an_agent_whose_work_is_never_attributed_is_not_stranded() {
+    let mut lead = Lead::default();
+    lead.receive(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Review","prompt":"Review","run_in_background":true}}]}}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    lead.receive(
+        json!({"type":"user","uuid":"r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent",
+        "content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-worker"}]}]},
+        "tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-worker"}}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"a-worker","task_type":"local_agent","description":"Review"},
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI"}
+    ])));
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o",
+        "summary":"I'll report once CI finishes. This agent is waiting on its own background work."}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI"}]),
+    ));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    lead.receive(background_level(json!([])));
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+}
+
+/// A paused helper reports nothing, so its link to the agent it serves must
+/// outlast any number of other tasks' links while its work still runs.
+#[test]
+fn a_link_live_work_leads_through_outlasts_newer_links() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"h","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-helper",
+        "tool_use_id":"helper","task_type":"local_agent","description":"Helper","is_backgrounded":true,
+        "spawn_depth":2,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-deep","task_type":"local_bash","description":"Build","parent_task_id":"a-helper"}
+    ])));
+    for n in 0..MAX_TOOLS + 8 {
+        lead.adapter.task_parent(&format!("other-{n}"), "elsewhere");
+    }
+    assert_eq!(lead.adapter.task_parents.len(), MAX_TOOLS);
+    lead.adapter.review_stranded_agents(Instant::now());
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+}
+
+/// An agent that Claude Code resumes as its work reports back is never at
+/// risk of ending: in a recorded session, through two pauses and resumes, no
+/// waiting agent is ever left with nothing to wait on.
+#[test]
+fn a_recorded_resume_never_strands_its_agent() {
+    let mut adapter = Claude::default();
+    let mut snapshot = HistoryHarness::default();
+    let mut paused = 0;
+    for line in NESTED_AGENTS.lines() {
+        snapshot.apply(
+            adapter
+                .receive(serde_json::from_str(line).unwrap())
+                .unwrap()
+                .events,
+        );
+        paused += usize::from(adapter.waiting_agents.contains(LEVEL_ONE));
+        assert!(adapter.stranded_agents.is_empty(), "{line}");
+    }
+    assert!(paused > 0, "the recording pauses level one");
+    assert_eq!(snapshot.subagents[0].status, ToolStatus::Succeeded);
 }
 
 /// A background shell outlives the turn that started it without holding the
@@ -18571,6 +19202,102 @@ fn tracked_compaction_requires_a_manual_boundary_in_its_root_result() {
     }
 }
 
+/// A reset leaves no compaction pending: the runtime refuses courier
+/// messages, scheduled and agent runs, and further compaction while one is.
+#[test]
+fn a_reset_settles_a_compaction_it_interrupts() {
+    use crate::agent_execution::CompactionOutcome;
+    let mut adapter = Claude {
+        ready: true,
+        commands: vec![SlashCommand {
+            name: "compact".into(),
+            description: String::new(),
+        }],
+        ..Claude::default()
+    };
+    adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(matches!(
+        reset.compaction,
+        Some(CompactionOutcome::Unconfirmed(_))
+    ));
+    assert!(!adapter.compaction_pending());
+    // The old conversation's result cannot report the compaction again.
+    let result = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"result"}))
+        .unwrap();
+    assert!(result.compaction.is_none());
+    // Nor does it hold up the next one.
+    assert!(adapter.tracked_compaction().unwrap().compaction.is_none());
+    assert!(adapter.compaction_pending());
+}
+
+/// A summary due from the discarded conversation does not label the new
+/// conversation's first provider context, such as a SessionStart hook's.
+#[test]
+fn context_after_a_reset_is_not_taken_for_a_compaction_summary() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    adapter
+        .receive(json!({"type":"system","subtype":"compact_boundary","uuid":"c1","compact_metadata":{"trigger":"auto"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    let body = "Hook context";
+    let context = adapter
+        .receive(json!({"type":"user","uuid":"hook","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":body}]}}))
+        .unwrap();
+    assert_eq!(
+        deliveries(&context),
+        vec![(
+            Role::Assistant,
+            context_item("hook:0".into(), body.into()).content
+        )]
+    );
+}
+
+#[test]
+fn a_reset_forgets_the_discarded_conversations_correlations() {
+    let mut adapter = Claude {
+        ready: true,
+        awaiting_courier: true,
+        compaction_failed: true,
+        history_error: Some("unreadable".into()),
+        refused_calls: vec![ScopedId::new(None, "call")],
+        addressed_agents: HashSet::from(["agent-call".into()]),
+        command_task_calls: VecDeque::from([("task".into(), "call".into())]),
+        carrier_parent: HashMap::from([("carrier".into(), "agent-call".into())]),
+        ..Claude::default()
+    };
+    adapter.carrier_order.push_back("carrier".into());
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(
+        reset
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Reset { .. }))
+    );
+    // Nothing the courier sent is held, so the conversation is not kept
+    // busy waiting for it.
+    assert!(!adapter.awaiting_courier);
+    assert!(!adapter.busy_only_for_courier());
+    assert!(!adapter.compaction_failed);
+    assert!(adapter.history_error.is_none());
+    assert!(adapter.refused_calls.is_empty());
+    assert!(adapter.addressed_agents.is_empty());
+    assert!(adapter.command_task_calls.is_empty());
+    assert!(adapter.carrier_parent.is_empty());
+    assert!(adapter.carrier_order.is_empty());
+}
+
 #[test]
 fn cached_tool_bodies_stay_bounded_and_late_updates_keep_their_scope() {
     use tool_bodies::RESIDENT_BYTES;
@@ -19299,4 +20026,987 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     // Without its saved root, the same conversation has nothing to read back.
     let history = History::open(&config, &cwd, SESSION, None).unwrap();
     assert!(history.blocked_calls.is_empty());
+}
+
+fn plans_in(step: &Step) -> Vec<Vec<chat::PlanStep>> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn plan_step(text: &str, status: chat::PlanState) -> chat::PlanStep {
+    chat::PlanStep {
+        text: text.into(),
+        status,
+    }
+}
+
+#[test]
+fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
+    use chat::PlanState::{Active, Done, Pending};
+    let mut adapter = Claude::default();
+    let todos = json!({"todos":[
+        {"content":"Reproduce the race","status":"completed","activeForm":"Reproducing"},
+        {"content":"  ","status":"pending","activeForm":""},
+        {"content":"Hold the lock","status":"in_progress","activeForm":"Holding"},
+        {"content":"Run the tests","status":"pending","activeForm":"Running"}
+    ]});
+    let call = adapter
+        .receive(scoped_call(
+            None,
+            "todo-carrier",
+            "todo",
+            "TodoWrite",
+            todos.clone(),
+        ))
+        .unwrap();
+    assert!(
+        plans_in(&call).is_empty(),
+        "the list is the plan once it is taken"
+    );
+    let taken = adapter
+        .receive(scoped_result(None, "todo-result", "todo", false))
+        .unwrap();
+    assert_eq!(
+        plans_in(&taken),
+        [vec![
+            plan_step("Reproduce the race", Done),
+            plan_step("Hold the lock", Active),
+            plan_step("Run the tests", Pending),
+        ]]
+    );
+    // A list Claude Code refused changed nothing.
+    adapter
+        .receive(scoped_call(
+            None,
+            "refused-carrier",
+            "refused",
+            "TodoWrite",
+            json!({"todos":[{"content":"Other","status":"pending"}]}),
+        ))
+        .unwrap();
+    let refused = adapter
+        .receive(scoped_result(None, "refused-result", "refused", true))
+        .unwrap();
+    assert!(plans_in(&refused).is_empty());
+    adapter.receive(json!({"type":"assistant","uuid":"launch","message":{"id":"launch","content":[{"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Helper"}}]}})).unwrap();
+    adapter
+        .receive(scoped_call(
+            Some("agent"),
+            "child-todo-carrier",
+            "child-todo",
+            "TodoWrite",
+            todos,
+        ))
+        .unwrap();
+    let child = adapter
+        .receive(scoped_result(
+            Some("agent"),
+            "child-todo-result",
+            "child-todo",
+            false,
+        ))
+        .unwrap();
+    assert!(plans_in(&child).is_empty(), "a subagent's list is its own");
+    // Any other tool publishes no plan.
+    adapter
+        .receive(scoped_call(
+            None,
+            "read-carrier",
+            "read",
+            "Read",
+            json!({"file_path":"a.rs"}),
+        ))
+        .unwrap();
+    let other = adapter
+        .receive(scoped_result(None, "read-result", "read", false))
+        .unwrap();
+    assert!(plans_in(&other).is_empty());
+}
+
+/// Claude Code 2.1's task tools, as it streams them: each `TaskCreate` is
+/// numbered in its result, and each `TaskUpdate` names the task it changes.
+#[test]
+fn claude_codes_task_tools_keep_the_conversations_plan() {
+    use chat::PlanState::{Active, Done, Pending};
+    let mut adapter = Claude::default();
+    let mut run = |id: &str, name: &str, input: Value, result: Value| {
+        adapter
+            .receive(scoped_call(None, &format!("{id}-call"), id, name, input))
+            .unwrap();
+        let mut frame = scoped_result(None, &format!("{id}-result"), id, false);
+        frame["message"]["content"][0]["content"] = result["text"].clone();
+        frame["tool_use_result"] = result["structured"].clone();
+        plans_in(&adapter.receive(frame).unwrap())
+    };
+    let create = |subject: &str, id: &str| {
+        json!({
+            "text": format!("Task #{id} created successfully: {subject}"),
+            "structured": {"task": {"id": id, "subject": subject, "description": subject}},
+        })
+    };
+    let updated = |id: &str| json!({"text": format!("Updated task #{id} status"), "structured": {"success": true, "taskId": id}});
+    run(
+        "a",
+        "TaskCreate",
+        json!({"subject":"Write a haiku","description":"Write a haiku."}),
+        create("Write a haiku", "1"),
+    );
+    run(
+        "b",
+        "TaskCreate",
+        json!({"subject":"Count to three","description":"Count."}),
+        create("Count to three", "2"),
+    );
+    // The text alone numbers a task whose structured result is missing.
+    let created = run(
+        "c",
+        "TaskCreate",
+        json!({"subject":"Say goodbye","description":"Bye."}),
+        json!({"text": "Task #3 created successfully: Say goodbye", "structured": null}),
+    );
+    assert_eq!(
+        created,
+        [vec![
+            plan_step("Write a haiku", Pending),
+            plan_step("Count to three", Pending),
+            plan_step("Say goodbye", Pending),
+        ]]
+    );
+    run(
+        "d",
+        "TaskUpdate",
+        json!({"taskId":"1","status":"completed"}),
+        updated("1"),
+    );
+    let started = run(
+        "e",
+        "TaskUpdate",
+        json!({"taskId":"2","status":"in_progress","subject":"Count to four"}),
+        updated("2"),
+    );
+    assert_eq!(
+        started,
+        [vec![
+            plan_step("Write a haiku", Done),
+            plan_step("Count to four", Active),
+            plan_step("Say goodbye", Pending),
+        ]]
+    );
+    let deleted = run(
+        "f",
+        "TaskUpdate",
+        json!({"taskId":"3","status":"deleted"}),
+        updated("3"),
+    );
+    assert_eq!(
+        deleted,
+        [vec![
+            plan_step("Write a haiku", Done),
+            plan_step("Count to four", Active),
+        ]]
+    );
+    // A task the plan doesn't know changes nothing until TaskList resyncs it.
+    assert!(
+        run(
+            "g",
+            "TaskUpdate",
+            json!({"taskId":"9","status":"completed"}),
+            updated("9")
+        )
+        .is_empty()
+    );
+    // TaskList with structured tasks resyncs the plan, including tasks that
+    // were created earlier, so subsequent TaskUpdate calls apply to them.
+    let resynced = run(
+        "h",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "#9 [pending] Restore older task\n#10 [in_progress] Verify resync",
+            "structured": {
+                "tasks": [
+                    {"id": "9", "subject": "Restore older task", "status": "pending"},
+                    {"id": "10", "subject": "Verify resync", "status": "in_progress"},
+                    {"id": "11", "subject": "Already deleted", "status": "deleted"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(
+        resynced,
+        [vec![
+            plan_step("Restore older task", Pending),
+            plan_step("Verify resync", Active),
+        ]]
+    );
+    let updated_after_resync = run(
+        "i",
+        "TaskUpdate",
+        json!({"taskId":"9","status":"completed"}),
+        updated("9"),
+    );
+    assert_eq!(
+        updated_after_resync,
+        [vec![
+            plan_step("Restore older task", Done),
+            plan_step("Verify resync", Active),
+        ]]
+    );
+    // Text-only TaskList results also resync, strip trailing metadata without
+    // corrupting subject parentheses, and ignore harness framing.
+    let text_resynced = run(
+        "j",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "#12 [completed] Fix CI (blocked by upstream) (v2)\n#13 [pending] Ship fix (blocked by upstream) (owner: lead) (blocked by #12)\n<system-reminder>Internal note</system-reminder>",
+            "structured": null
+        }),
+    );
+    assert_eq!(
+        text_resynced,
+        [vec![
+            plan_step("Fix CI (blocked by upstream) (v2)", Done),
+            plan_step("Ship fix (blocked by upstream)", Pending),
+        ]]
+    );
+    // Unrecognized TaskList output leaves the current plan intact.
+    assert!(
+        run(
+            "k",
+            "TaskList",
+            json!({}),
+            json!({"text": "Unexpected output", "structured": null})
+        )
+        .is_empty()
+    );
+    // TodoWrite clears prior TaskCreate/TaskList tasks so stale TaskUpdate
+    // cannot resurrect them.
+    let replaced = run(
+        "tw",
+        "TodoWrite",
+        json!({"todos": [{"content": "Fresh list", "status": "in_progress"}]}),
+        json!({"text": "Todos modified", "structured": null}),
+    );
+    assert_eq!(replaced, [vec![plan_step("Fresh list", Active)]]);
+    assert!(
+        run(
+            "stale-tu",
+            "TaskUpdate",
+            json!({"taskId": "12", "status": "pending"}),
+            updated("12"),
+        )
+        .is_empty()
+    );
+    // Text-only "No tasks found." with harness framing clears the plan.
+    let cleared = run(
+        "l",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "No tasks found.\n<system-reminder>Done</system-reminder>",
+            "structured": null
+        }),
+    );
+    assert_eq!(cleared, [Vec::<chat::PlanStep>::new()]);
+    // Failed TaskList leaves the current plan intact.
+    run(
+        "m",
+        "TaskCreate",
+        json!({"subject": "Keep on error", "description": "Keep."}),
+        create("Keep on error", "20"),
+    );
+    adapter
+        .receive(scoped_call(
+            None,
+            "err-call",
+            "err-tl",
+            "TaskList",
+            json!({}),
+        ))
+        .unwrap();
+    let mut failed_frame = scoped_result(None, "err-result", "err-tl", true);
+    failed_frame["message"]["content"][0]["content"] = json!("No tasks found");
+    assert!(plans_in(&adapter.receive(failed_frame).unwrap()).is_empty());
+}
+
+/// A queued message whose attachment no longer fits beside those already
+/// waiting sends it by path instead of being refused.
+#[test]
+fn a_queued_attachment_past_the_retained_room_goes_by_path() {
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        async_input: true,
+        ..Default::default()
+    };
+    let room = |adapter: &Claude| MAX_PAYLOAD - adapter.retained_bytes();
+    while room(&adapter) > MAX_TEXT + 512 * 1024 {
+        adapter
+            .send_prompt("x".repeat(MAX_TEXT), vec![], PromptMode::Queue)
+            .unwrap();
+    }
+    let filler = room(&adapter) - 200 * 1024;
+    adapter
+        .send_prompt("x".repeat(filler), vec![], PromptMode::Queue)
+        .unwrap();
+    assert!(room(&adapter) < 200 * 1024);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    std::fs::write(&path, "n".repeat(150 * 1024)).unwrap();
+    let queued = adapter
+        .send_prompt(
+            "Read it".into(),
+            vec![crate::chat::Attachment::file(path.clone())],
+            PromptMode::Queue,
+        )
+        .unwrap();
+    let content = queued.writes[0]["message"]["content"].as_array().unwrap();
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(
+        content[1]["text"],
+        crate::chat::protocol::file_references::caption(&path).unwrap()
+    );
+    assert!(
+        adapter
+            .attached_files
+            .iter()
+            .any(|attached| *attached == path)
+    );
+}
+
+/// A path longer than Claude takes as a document's title gives the title
+/// the file's name instead, so the request stays valid.
+#[test]
+fn a_document_in_a_deep_folder_is_titled_with_its_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut deep = directory.path().to_path_buf();
+    while deep.as_os_str().len() <= MAX_DOCUMENT_TITLE {
+        deep.push("a".repeat(100));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let path = deep.join("notes.txt");
+    std::fs::write(&path, "notes").unwrap();
+    let block = inline(attachment_block(&path).unwrap());
+    assert_eq!(block["title"], "notes.txt");
+}
+
+/// However many files a prompt hands over by path, the agent may read
+/// every one without asking.
+#[test]
+fn every_file_of_a_large_prompt_keeps_its_read_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = MAX_ATTACHED_FILES + 44;
+    let paths = (0..count)
+        .map(|index| {
+            let path = directory.path().join(format!("data-{index}.xlsx"));
+            std::fs::write(&path, b"PK\x03\x04\x14\x00").unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    adapter
+        .send_prompt(
+            "Read them all".into(),
+            paths
+                .iter()
+                .cloned()
+                .map(crate::chat::Attachment::file)
+                .collect(),
+            PromptMode::Send,
+        )
+        .unwrap();
+    assert_eq!(adapter.attached_files.len(), count);
+    assert!(
+        paths
+            .iter()
+            .all(|path| adapter.attached_files.contains(path))
+    );
+}
+
+/// An image larger than Claude's API takes in a request of many images is
+/// scaled to fit inline, so a conversation of any number of images stays
+/// valid; one past what the API takes at all goes by its path.
+#[test]
+fn a_large_image_is_scaled_to_fit_inline() {
+    let directory = tempfile::tempdir().unwrap();
+    let wide = directory.path().join("wide.png");
+    image::RgbaImage::new(INLINE_IMAGE_SIDE * 2, 10)
+        .save(&wide)
+        .unwrap();
+    let block = inline(attachment_block(&wide).unwrap());
+    assert_eq!(block["type"], "image");
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (INLINE_IMAGE_SIDE, 5));
+    let huge = directory.path().join("huge.png");
+    image::GrayImage::new(MAX_IMAGE_SIDE + 1, 1)
+        .save(&huge)
+        .unwrap();
+    assert!(matches!(attachment_block(&huge), Ok(Route::Path)));
+}
+
+/// A phone photo stored sideways, with an EXIF orientation that turns it
+/// upright, arrives upright once scaled to fit.
+#[test]
+fn a_scaled_photo_is_turned_upright_as_its_orientation_says() {
+    use image::ImageEncoder as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("portrait.jpg");
+    // Stored landscape; orientation 6 turns it a quarter clockwise.
+    let stored = image::RgbImage::new(INLINE_IMAGE_SIDE * 2, 100);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+    encoder
+        .set_exif_metadata(vec![
+            0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap();
+    encoder
+        .write_image(
+            stored.as_raw(),
+            stored.width(),
+            stored.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let block = inline(attachment_block(&path).unwrap());
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (50, INLINE_IMAGE_SIDE));
+}
+
+#[test]
+fn surviving_background_agents_stay_visible_and_settle_cleanly_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    // Start a finished foreground agent, a finished background agent, and a
+    // live background agent before clearing the conversation.
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-launch","message":{"id":"m-launch","role":"assistant","content":[
+            {"type":"tool_use","id":"fg-done","name":"Agent","input":{"name":"Quick","description":"Quick check","prompt":"Check"}},
+            {"type":"tool_use","id":"bg-done","name":"Agent","input":{"name":"Finisher","description":"Old bg","prompt":"Finish","run_in_background":true}},
+            {"type":"tool_use","id":"bg-live","name":"Agent","input":{"name":"Scout","subagent_type":"Explore","description":"Audit auth","model":"haiku","prompt":"Audit","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-fg","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"fg-done","content":"All clear"}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","task_type":"local_agent",
+        "description":"Old bg","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-bg-done","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-done","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-done"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-done"}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","status":"completed","output_file":"/tmp/done",
+        "summary":"Finished before clear"
+    }));
+    lead.receive(background_level(json!([
+        {"task_id":"a-live","task_type":"local_agent","description":"Audit auth"}
+    ])));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-live","session_id":session,
+        "task_id":"a-live","tool_use_id":"bg-live","task_type":"local_agent",
+        "description":"Audit auth","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-bg-live","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-live","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-live"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-live"}
+    }));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn-1"}));
+    assert_eq!(
+        subagent_ids(&lead.snapshot),
+        ["fg-done", "bg-done", "bg-live"]
+    );
+
+    // /clear resets the conversation: finished and foreground agents leave,
+    // while the surviving background agent stays visible with its profile.
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-live"]);
+    assert!(lead.snapshot.items.is_empty());
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.kind, "Scout");
+    assert_eq!(live.description, "Audit auth");
+    assert_eq!(live.model.as_deref(), Some("haiku"));
+    assert_eq!(live.status, ToolStatus::Running);
+    assert!(live.background);
+    assert!(live.items.is_empty());
+    assert_eq!(lead.snapshot.background_tasks, 1);
+    assert!(lead.snapshot.holds_work());
+
+    // Post-clear child activity preserves the agent's real name.
+    lead.receive(json!({
+        "type":"assistant","uuid":"child-post","parent_tool_use_id":"bg-live",
+        "message":{"id":"m-child-post","role":"assistant","content":[{"type":"text","text":"Checking token store"}]}
+    }));
+    assert_eq!(lead.snapshot.subagents[0].kind, "Scout");
+    assert_eq!(lead.snapshot.subagents[0].items.len(), 1);
+
+    // Post-clear task_notification + replayed <task-notification> settle the
+    // surviving agent cleanly into one deduplicated Report and no synthetic
+    // claude-task row.
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-live","session_id":session,
+        "task_id":"a-live","tool_use_id":"bg-live","status":"completed","output_file":"/tmp/live",
+        "summary":"Audit found zero issues"
+    }));
+    let mut replay = real_notification(
+        "bg-live",
+        "a-live",
+        "completed",
+        "Audit found zero issues",
+        "",
+        "All checks green.",
+    );
+    replay["isReplay"] = json!(true);
+    lead.receive(replay);
+    lead.receive(background_level(json!([])));
+
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.status, ToolStatus::Succeeded);
+    assert_eq!(lead.snapshot.background_tasks, 0);
+    assert!(!lead.snapshot.holds_work());
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:")),
+        "surviving background agent must not emit a synthetic claude-task row"
+    );
+    let reports: Vec<_> = lead
+        .snapshot
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.content,
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(reports.len(), 1);
+    match &reports[0].content {
+        ItemContent::Delivery { summary, .. } => {
+            assert!(summary.contains("Audit auth"), "{summary}")
+        }
+        other => panic!("expected report delivery, got {other:?}"),
+    }
+}
+
+#[test]
+fn surviving_background_agent_known_only_from_task_started_can_stop_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.adapter.ready = true;
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-early","message":{"id":"m-early","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-early","name":"Agent","input":{"name":"Early","description":"Scan repo","prompt":"Scan","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-early","session_id":session,
+        "task_id":"a-early","tool_use_id":"bg-early","task_type":"local_agent",
+        "description":"Scan repo","is_backgrounded":true,"spawn_depth":1
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-early"]);
+    assert_eq!(lead.snapshot.subagents[0].kind, "Early");
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Running);
+    assert!(lead.snapshot.subagents[0].background);
+
+    let stop = lead
+        .adapter
+        .command(Command::StopSubagent {
+            id: "bg-early".into(),
+        })
+        .unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["request"]["subtype"], "stop_task");
+    assert_eq!(stop.writes[0]["request"]["task_id"], "a-early");
+
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-early","session_id":session,
+        "task_id":"a-early","tool_use_id":"bg-early","status":"stopped","output_file":"/tmp/early",
+        "summary":"Stopped"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Stopped);
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:"))
+    );
+}
+
+#[test]
+fn waiting_agent_survives_clear_and_expires_if_its_work_disappears() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({"type":"conversation_reset"}));
+
+    assert_eq!(subagent_ids(&lead.snapshot), ["agent"]);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Waiting);
+    assert_eq!(lead.snapshot.subagents[0].detail, WAITING_ON_BACKGROUND);
+    assert!(lead.snapshot.subagents[0].background);
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    // The waiting agent's own inner background command stays attributed to the
+    // subagent across the clear and does not deliver a notice into the lead
+    // transcript.
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-inner","session_id":session,
+        "task_id":"b-cmd","tool_use_id":"inner","status":"completed","output_file":"/tmp/inner",
+        "summary":"CI done"
+    }));
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-notification:b-cmd:")),
+        "subagent-owned command notification must stay out of the lead transcript"
+    );
+
+    lead.receive(background_level(json!([])));
+    let deadline = lead.adapter.outcome_deadline().unwrap();
+    let step = lead.adapter.expire_outcome(deadline).unwrap();
+    lead.snapshot.apply(step.events);
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Ended);
+    assert_eq!(lead.snapshot.subagents[0].detail, STRANDED);
+}
+
+#[test]
+fn ended_and_superseded_pre_clear_agents_do_not_reopen_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-all","message":{"id":"m-all","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-stopped","name":"Agent","input":{"name":"Stopped","description":"Stop me","prompt":"Go","run_in_background":true}},
+            {"type":"tool_use","id":"bg-done","name":"Agent","input":{"name":"Done","description":"Finish me","prompt":"Go","run_in_background":true}},
+            {"type":"tool_use","id":"bg-old","name":"Agent","input":{"name":"Old","description":"Supersede me","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-stop","session_id":session,
+        "task_id":"a-stop","tool_use_id":"bg-stopped","task_type":"local_agent",
+        "description":"Stop me","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-stop","session_id":session,
+        "task_id":"a-stop","tool_use_id":"bg-stopped","status":"stopped","output_file":"/tmp/stop",
+        "summary":"Stopped"
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","task_type":"local_agent",
+        "description":"Finish me","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","status":"completed","output_file":"/tmp/done",
+        "summary":"Done"
+    }));
+    // Supersede bg-old by binding the same agentId to bg-new, then finish bg-new.
+    lead.receive(json!({
+        "type":"user","uuid":"r-old","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-old","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-shared"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-shared"}
+    }));
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-new","message":{"id":"m-new","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-new","name":"Agent","input":{"name":"New","description":"Replacement","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-new","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-new","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-shared"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-shared"}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-new","session_id":session,
+        "task_id":"a-shared","tool_use_id":"bg-new","status":"completed","output_file":"/tmp/new",
+        "summary":"Replaced done"
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+
+    // Late async_launched results, progress, and notifications for pre-clear
+    // ended or superseded agents must neither reopen subagents nor fabricate
+    // claude-task rows.
+    for (tool_id, task_id) in [("bg-stopped", "a-stop"), ("bg-done", "a-done")] {
+        lead.receive(json!({
+            "type":"user","uuid":format!("late-launch-{tool_id}"),"message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":tool_id,"content":[{"type":"text","text":format!("Async agent launched successfully.\nagentId: {task_id}")}]}
+            ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":task_id}
+        }));
+    }
+    for (tool_id, task_id) in [
+        ("bg-stopped", "a-stop"),
+        ("bg-done", "a-done"),
+        ("bg-old", "a-shared"),
+    ] {
+        lead.receive(json!({
+            "type":"system","subtype":"task_progress","uuid":format!("tp-{tool_id}"),"session_id":session,
+            "task_id":task_id,"tool_use_id":tool_id,"description":"Late progress"
+        }));
+        lead.receive(json!({
+            "type":"system","subtype":"task_notification","uuid":format!("tn-late-{tool_id}"),"session_id":session,
+            "task_id":task_id,"tool_use_id":tool_id,"status":"failed","output_file":"/tmp/late",
+            "summary":"Late notice"
+        }));
+        lead.receive(json!({
+            "type":"result","uuid":format!("res-late-{tool_id}"),"parent_tool_use_id":tool_id,
+            "subtype":"error_during_execution","is_error":true,"result":"late error"
+        }));
+    }
+    // Even a stray task_started for a superseded pre-clear agent cannot resurrect it.
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-superseded","session_id":session,
+        "task_id":"a-shared","tool_use_id":"bg-old","task_type":"local_agent",
+        "description":"Superseded","is_backgrounded":true,"spawn_depth":1
+    }));
+    assert!(lead.snapshot.subagents.is_empty());
+    assert!(
+        lead.snapshot
+            .items
+            .iter()
+            .all(|item| !item.id.starts_with("claude-task:")
+                && item.id != "bg-stopped"
+                && item.id != "bg-done"),
+        "late receipts for ended/superseded pre-clear agents must not leak Tool or claude-task rows: {:?}",
+        lead.snapshot
+            .items
+            .iter()
+            .map(|i| &i.id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn surviving_agent_failure_diagnostic_is_preserved_across_task_notification_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-fail","message":{"id":"m-fail","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-fail","name":"Agent","input":{"name":"Failing","description":"Deploy","prompt":"Deploy","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-fail","session_id":session,
+        "task_id":"a-fail","tool_use_id":"bg-fail","task_type":"local_agent",
+        "description":"Deploy","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-fail"]);
+
+    lead.receive(json!({
+        "type":"result","uuid":"child-res","parent_tool_use_id":"bg-fail",
+        "subtype":"error_during_execution","is_error":true,"result":"permission denied"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    assert_eq!(lead.snapshot.subagents[0].detail, "permission denied");
+
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-fail","session_id":session,
+        "task_id":"a-fail","tool_use_id":"bg-fail","status":"failed","output_file":"/tmp/fail",
+        "summary":"generic failure"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    assert_eq!(lead.snapshot.subagents[0].detail, "permission denied");
+}
+
+#[test]
+fn fallback_background_tasks_prunes_pre_clear_foreground_commands_on_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-fg","session_id":session,
+        "task_id":"fg-cmd","tool_use_id":"call-fg","task_type":"local_bash",
+        "description":"Foreground build","is_backgrounded":false
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-bg","session_id":session,
+        "task_id":"bg-cmd","tool_use_id":"call-bg","task_type":"local_bash",
+        "description":"Background watcher","is_backgrounded":true
+    }));
+    assert_eq!(lead.snapshot.background_tasks, 1);
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(lead.snapshot.background_tasks, 1);
+}
+
+#[test]
+fn pre_clear_ended_agent_restarted_after_clear_restores_its_profile() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-reopen","message":{"id":"m-reopen","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-reopen","name":"Agent","input":{
+                "name":"Analyst","subagent_type":"Plan","description":"Review PR","model":"sonnet",
+                "prompt":"Review","run_in_background":true
+            }}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-reopen-1","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","task_type":"local_agent",
+        "description":"Review PR","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-reopen-1","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","status":"completed","output_file":"/tmp/r1",
+        "summary":"First pass done"
+    }));
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+
+    // Restarting the pre-clear agent (e.g. via SendMessage) re-enters the
+    // cleared conversation with its saved profile and Running status.
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-reopen-2","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","task_type":"local_agent",
+        "description":"Review PR","is_backgrounded":true,"spawn_depth":1
+    }));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-reopen"]);
+    let reopened = &lead.snapshot.subagents[0];
+    assert_eq!(reopened.status, ToolStatus::Running);
+    assert_eq!(reopened.kind, "Analyst");
+    assert_eq!(reopened.description, "Review PR");
+    assert_eq!(reopened.model.as_deref(), Some("sonnet"));
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:"))
+    );
+}
+
+#[test]
+fn synchronously_failed_background_agent_does_not_survive_clear() {
+    let mut lead = Lead::default();
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-sync-fail","message":{"id":"m-sync-fail","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-sync-fail","name":"Agent","input":{"name":"BadType","description":"Invalid","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-sync-fail","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-sync-fail","is_error":true,"content":"Unknown subagent type"}
+        ]}
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+}
+
+#[test]
+fn surviving_agent_in_flight_child_tool_keeps_its_kind_across_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-live","message":{"id":"m-live","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-tool","name":"Agent","input":{"name":"Reader","description":"Read files","prompt":"Read","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-tool","session_id":session,
+        "task_id":"a-tool","tool_use_id":"bg-tool","task_type":"local_agent",
+        "description":"Read files","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"assistant","uuid":"c-call","parent_tool_use_id":"bg-tool",
+        "message":{"id":"m-child","role":"assistant","content":[
+            {"type":"tool_use","id":"child-read","name":"Read","input":{"file_path":"/repo/lib.rs"}}
+        ]}
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-tool"]);
+
+    lead.receive(json!({
+        "type":"user","uuid":"c-res","parent_tool_use_id":"bg-tool",
+        "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"child-read","content":"fn main() {}"}
+        ]}
+    }));
+    assert!(lead.snapshot.subagents[0].items.iter().any(|item| matches!(
+        &item.content,
+        ItemContent::Command {
+            action: CommandAction::Read,
+            command,
+            output,
+            status: ToolStatus::Succeeded,
+            ..
+        } if command == "/repo/lib.rs" && output == "fn main() {}"
+    )));
+}
+
+#[test]
+fn live_background_agent_profile_survives_many_short_lived_agents_before_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-long","message":{"id":"m-long","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-long","name":"Agent","input":{
+                "name":"LongRunner","description":"Long audit","model":"opus",
+                "prompt":"Audit","run_in_background":true
+            }}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-long","session_id":session,
+        "task_id":"a-long","tool_use_id":"bg-long","task_type":"local_agent",
+        "description":"Long audit","is_backgrounded":true,"spawn_depth":1
+    }));
+    for index in 0..MAX_TOOLS + 8 {
+        let id = format!("short-{index}");
+        lead.receive(json!({
+            "type":"assistant","uuid":format!("a-{id}"),"message":{"id":format!("m-{id}"),"role":"assistant","content":[
+                {"type":"tool_use","id":id,"name":"Agent","input":{"name":format!("Short{index}"),"description":"Quick","prompt":"Go"}}
+            ]}
+        }));
+        lead.receive(json!({
+            "type":"user","uuid":format!("r-{id}"),"message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":id,"content":"Done"}
+            ]}
+        }));
+    }
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-long"]);
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.kind, "LongRunner");
+    assert_eq!(live.description, "Long audit");
+    assert_eq!(live.model.as_deref(), Some("opus"));
 }

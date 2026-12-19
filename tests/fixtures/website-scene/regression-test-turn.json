@@ -21,7 +21,7 @@
      "kind": {
       "type": "add"
      },
-     "diff": "@@ -0,0 +1,21 @@\n+use std::sync::atomic::Ordering;\n+use std::time::Duration;\n+\n+use acme_api::auth::refresh::Refresher;\n+use acme_api::test_support::{expiring_token, FakeOAuth};\n+\n+#[tokio::test]\n+async fn concurrent_requests_share_one_refresh() {\n+    let oauth = FakeOAuth::with_latency(Duration::from_millis(40));\n+    let refresher = Refresher::new(oauth.client(), expiring_token());\n+\n+    let requests = (0..50).map(|_| {\n+        let refresher = refresher.clone();\n+        tokio::spawn(async move { refresher.current_token().await })\n+    });\n+    for request in requests {\n+        request.await.unwrap().unwrap();\n+    }\n+\n+    assert_eq!(oauth.refresh_calls.load(Ordering::SeqCst), 1);\n+}\n"
+     "diff": "use std::sync::atomic::Ordering;\nuse std::time::Duration;\n\nuse acme_api::auth::refresh::Refresher;\nuse acme_api::test_support::{expiring_token, FakeOAuth};\n\n#[tokio::test]\nasync fn concurrent_requests_share_one_refresh() {\n    let oauth = FakeOAuth::with_latency(Duration::from_millis(40));\n    let refresher = Refresher::new(oauth.client(), expiring_token());\n\n    let requests = (0..50).map(|_| {\n        let refresher = refresher.clone();\n        tokio::spawn(async move { refresher.current_token().await })\n    });\n    for request in requests {\n        request.await.unwrap().unwrap();\n    }\n\n    assert_eq!(oauth.refresh_calls.load(Ordering::SeqCst), 1);\n}\n"
     }
    ]
   },

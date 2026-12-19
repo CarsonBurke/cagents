@@ -18,7 +18,6 @@ const FILES = {
     files: [
       { name: () => "cagents-x86_64.AppImage", label: "AppImage", action: "Download the AppImage", detail: "Open it and it installs cagents for your account. Updates arrive in the app." },
       { name: (v) => `cagents_${v}_amd64.deb`, label: "Debian package", detail: "For Debian and Ubuntu. Install it, and each later release, with apt; it doesn't update in the app." },
-      { name: (v) => `cagents-browserless_${v}_amd64.deb`, label: "Debian package without the browser", detail: "The same app without the integrated browser; links open in your default browser." },
       { name: (v) => `cagents-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Portable archive", detail: "Unpack it and run bin/cagents, or hand it to the verified installer." },
       { name: (v) => `ceditor-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Ceditor on its own", detail: "The editor without cagents. cagents already includes it." },
     ],
@@ -83,7 +82,7 @@ export function commandsFromGuide(guide, release) {
 
 // A command keeps its lines, so its box scrolls sideways; it takes keyboard
 // focus so it can, and the page's script adds a copy button beside it.
-const code = (text, label) =>
+export const code = (text, label) =>
   `<div class="code-block"><pre tabindex="0" role="region" aria-label="${escapeHtml(label)}"><code>${escapeHtml(text)}</code></pre></div>`;
 
 function fileRow(file) {

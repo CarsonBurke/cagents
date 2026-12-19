@@ -8,6 +8,7 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::Path,
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -214,6 +215,176 @@ fn archive_entry(
     Ok(())
 }
 
+const KNOWN_WINDOW_DB_FILES: &[&str] = &[
+    "sessions.sqlite3",
+    "sessions.sqlite3-wal",
+    "sessions.sqlite3-shm",
+    "sessions.sqlite3-journal",
+];
+
+/// Safely reap empty `device-*` window directories and stale, closed fresh
+/// (`device-w*`) window directories that are unheld and older than their
+/// respective grace periods. Never touches active windows, named device
+/// windows that still hold a database, symlinks, foreign-owned entries, or
+/// directories containing unexpected files.
+pub(crate) fn reap_stale_device_windows(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    empty_min_age: Duration,
+    fresh_min_age: Duration,
+) -> io::Result<usize> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let windows_dir = data_dir.join("windows");
+    let windows_meta = match fs::symlink_metadata(&windows_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if !windows_meta.is_dir() || windows_meta.uid() != uid {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(&windows_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let now = SystemTime::now();
+    let claims_dir = data_dir.join(CLAIMS_DIRECTORY);
+    let mut reaped = 0;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(slot) = name.to_str() else { continue };
+        if !slot.starts_with("device-") || crate::instance::validate_window_slot(slot).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+            continue;
+        }
+        // Hold the runtime slot lock exclusively (non-blocking) if present, and
+        // never reap while a window holds its runtime lease or .device file.
+        let slot_lock_path = runtime_dir.join(crate::instance::slot_lock_name(slot));
+        let _runtime_lock = match try_lock_if_exists(&slot_lock_path, uid) {
+            Ok(lock) => lock,
+            Err(_) => continue,
+        };
+        let claim_path = claims_dir.join(format!("window.{slot}.lock"));
+        let _claim_lock = match try_lock_if_exists(&claim_path, uid) {
+            Ok(lock) => lock,
+            Err(_) => continue,
+        };
+        let mut child_names = Vec::new();
+        let Ok(children) = fs::read_dir(&path) else {
+            continue;
+        };
+        let mut safe_children = true;
+        for child in children {
+            let Ok(child) = child else {
+                safe_children = false;
+                break;
+            };
+            let Ok(child_meta) = fs::symlink_metadata(child.path()) else {
+                safe_children = false;
+                break;
+            };
+            let child_name = child.file_name();
+            let Some(child_str) = child_name.to_str() else {
+                safe_children = false;
+                break;
+            };
+            if !child_meta.is_file()
+                || child_meta.uid() != uid
+                || !KNOWN_WINDOW_DB_FILES.contains(&child_str)
+            {
+                safe_children = false;
+                break;
+            }
+            child_names.push((child.path(), child_meta.modified().ok()));
+        }
+        if !safe_children {
+            continue;
+        }
+        let device_file_present = fs::symlink_metadata(
+            runtime_dir.join(crate::instance::device_identity_file_name(slot)),
+        )
+        .is_ok();
+        if device_file_present {
+            continue;
+        }
+        if child_names.is_empty() {
+            if !is_older_than(metadata.modified().ok(), now, empty_min_age) {
+                continue;
+            }
+            if fs::remove_dir(&path).is_ok() {
+                reaped += 1;
+            }
+            continue;
+        }
+        // Only single-use fresh device slots (`device-w*`) are auto-reaped when
+        // populated; named scoped device slots can be reopened by name later.
+        if !super::is_fresh_window_slot(slot) {
+            continue;
+        }
+        let newest = child_names
+            .iter()
+            .filter_map(|(_, modified)| *modified)
+            .chain(metadata.modified().ok())
+            .max();
+        if !is_older_than(newest, now, fresh_min_age) {
+            continue;
+        }
+        let mut removed_all = true;
+        for (child_path, _) in &child_names {
+            if let Err(error) = fs::remove_file(child_path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                removed_all = false;
+                break;
+            }
+        }
+        if removed_all && fs::remove_dir(&path).is_ok() {
+            reaped += 1;
+        }
+    }
+    Ok(reaped)
+}
+
+fn is_older_than(modified: Option<SystemTime>, now: SystemTime, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    modified
+        .and_then(|time| now.duration_since(time).ok())
+        .is_some_and(|age| age >= min_age)
+}
+
+fn try_lock_if_exists(
+    path: &Path,
+    uid: libc::uid_t,
+) -> io::Result<Option<crate::instance::OwnedLock>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("unsafe window lock file"));
+    }
+    crate::instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +537,71 @@ mod tests {
         assert!(retire(data.path(), &slot, true, false).is_err());
         assert!(!data.path().join(ARCHIVE_DIRECTORY).exists());
         assert!(data.path().join("windows").join(slot).is_dir());
+    }
+
+    #[test]
+    fn reaps_empty_and_stale_fresh_device_dirs_while_preserving_active_and_named() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let windows = data.path().join("windows");
+        fs::create_dir_all(&windows).unwrap();
+
+        // 1. Empty device-* dir -> reaped.
+        let empty_slot = super::super::scoped_window_slot("build-host", "empty");
+        let empty_dir = windows.join(&empty_slot);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&empty_dir)
+            .unwrap();
+
+        // 2. Stale closed fresh device-w* dir with sqlite files -> reaped.
+        let fresh_stale = super::super::fresh_window_slot();
+        seed(data.path(), &fresh_stale);
+        fs::set_permissions(
+            windows.join(&fresh_stale),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // 3. Active locked fresh device-w* dir -> preserved.
+        let fresh_active = super::super::fresh_window_slot();
+        seed(data.path(), &fresh_active);
+        fs::set_permissions(
+            windows.join(&fresh_active),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let _active_lock = crate::instance::owned_lock(
+            &runtime
+                .path()
+                .join(crate::instance::slot_lock_name(&fresh_active)),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+
+        // 4. Named scoped device-<hex> dir with sqlite files -> preserved.
+        let named = super::super::scoped_window_slot("build-host", "primary");
+        seed(data.path(), &named);
+        fs::set_permissions(windows.join(&named), fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 5. Fresh device-w* dir with an unexpected user file -> preserved.
+        let fresh_extra = super::super::fresh_window_slot();
+        seed(data.path(), &fresh_extra);
+        fs::set_permissions(
+            windows.join(&fresh_extra),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(windows.join(&fresh_extra).join("notes.txt"), b"keep").unwrap();
+
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
+                .unwrap();
+        assert_eq!(reaped, 2);
+        assert!(!empty_dir.exists());
+        assert!(!windows.join(&fresh_stale).exists());
+        assert!(windows.join(&fresh_active).is_dir());
+        assert!(windows.join(&named).is_dir());
+        assert!(windows.join(&fresh_extra).is_dir());
     }
 }

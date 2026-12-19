@@ -21,6 +21,7 @@ use std::{
 };
 
 mod delta_delivery_tests;
+mod dormant_title_tests;
 mod removal_tests;
 
 type BusyGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -80,8 +81,8 @@ fn watching_distinguishes_a_missing_registry_from_a_missing_writer() {
 
     let (_directory, partial, _delivery) = fixture();
     {
-        let mut state = partial.lock().unwrap();
-        state.workspace_registry = None;
+        partial.services().set_workspace_registry(None);
+        let state = partial.lock().unwrap();
         assert!(state.model_path().is_some());
     }
     let refusal = process_request(&partial, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();
@@ -206,21 +207,25 @@ fn install_title_chat(
     )
     .unwrap();
     let mut state = host.lock().unwrap();
-    state.chats.insert(
-        id,
+    state.chats.insert(id, {
+        let __exec_instance = instance;
+        let __session = session.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         crate::host::chat::Record {
-            execution_instance: instance,
             console_recipe: None,
             paired_terminal: None,
-            session: session.clone(),
-            handle: handle.clone(),
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     state.chat_added(id);
     (session, handle)
 }
@@ -331,6 +336,7 @@ fn hidden_primary_chat_names_its_channel_and_follows_provider_renames() {
             id: CardId::new(),
             title: "Chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.,
             scope: Some(directory.path().into()),
@@ -419,6 +425,7 @@ fn title_suggestion_sqlite_contention_keeps_the_host_lock_available() {
                     id: card,
                     title: "Chat".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.,
                     scope: Some(directory.path().to_owned()),
@@ -493,7 +500,7 @@ fn title_suggestion_sqlite_contention_keeps_the_host_lock_available() {
         ServerResponse::WorkspaceEdit(_)
     ));
     let record = host.lock().unwrap().chats.remove(&session.id).unwrap();
-    record.handle.close().unwrap();
+    record.handle().close().unwrap();
 }
 
 #[test]
@@ -525,6 +532,7 @@ fn assert_sqlite_progress(removing: bool) {
             id: CardId::new(),
             title: "Contention fixture".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Terminal(source),
@@ -704,6 +712,7 @@ fn shared_view_publication_preserves_the_exact_worker_retirement_fence() {
             id: CardId::new(),
             title: "terminal".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: None,
@@ -724,9 +733,10 @@ fn shared_view_publication_preserves_the_exact_worker_retirement_fence() {
     host.lock()
         .unwrap()
         .terminal_retirements
-        .get_mut(&session.id)
-        .unwrap()
-        .failure = Some("retained worker".into());
+        .mutate(&session.id, |entry| {
+            entry.failure = Some("retained worker".into());
+        })
+        .unwrap();
     process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit }).unwrap();
     assert_eq!(snapshot(&host, None).unwrap().views.len(), 1);
 }

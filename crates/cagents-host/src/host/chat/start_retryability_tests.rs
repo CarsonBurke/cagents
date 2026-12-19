@@ -136,7 +136,7 @@ fn refused(session: &Session) -> chat::StartFailure {
 fn wait_for_ready(host: &SharedHost, source: &Session, client: &ClientHandle) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let snapshot = handle.attachment_snapshot();
         assert!(!snapshot.exited, "provider exited: {:?}", snapshot.error);
         if snapshot.ready {
@@ -1033,7 +1033,7 @@ fn missing_claude_history_repair_restores_the_same_read_only_card_without_launch
     assert_eq!(client.session(), source);
     assert!(
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .is_read_only_history()
     );
     assert!(!root.join("launches").exists());
@@ -1141,7 +1141,7 @@ fn connect_shutdown_can_retry_but_an_exact_other_host_is_blocked() {
         .err()
         .expect("Connect must refuse before any Start")
     };
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let failure = attempt(None);
     assert_eq!(
         failure.recovery,
@@ -1154,7 +1154,7 @@ fn connect_shutdown_can_retry_but_an_exact_other_host_is_blocked() {
         "{}",
         failure.message
     );
-    host.lock().unwrap().shutting_down = false;
+    host.lock().unwrap().set_shutting_down(false);
     let mut other = proof;
     other.host_incarnation = "different-exact-daemon".into();
     let failure = attempt(Some(other));
@@ -1208,9 +1208,9 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
         "an unchanged start publishes"
     );
 
-    state.shutting_down = true;
+    state.set_shutting_down(true);
     assert!(retryable(refusal(&state, &proof), "shutdown"));
-    state.shutting_down = false;
+    state.set_shutting_down(false);
 
     let mut restarted = proof.clone();
     restarted.host_incarnation = HostIncarnation::new("publication-restarted");
@@ -1218,21 +1218,25 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
 
     let (owner, _replacement) = chat::runtime::Handle::fixture_remote_attachment_pair();
     assert!(owner.owns_work(), "the fixture owner must hold live work");
-    state.chats.insert(
-        source.id,
+    state.chats.insert(source.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = source.clone();
+        let __handle = owner;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         Record {
-            execution_instance: uuid::Uuid::new_v4(),
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: owner,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     assert!(retryable(refusal(&state, &proof), "a new live owner"));
     drop(state.chats.remove(&source.id));
 

@@ -43,6 +43,11 @@ pub enum Capability {
     ChatChildren,
     ChatAutomations,
     AgentSchedule,
+    DeviceRelay,
+    AutomationJson,
+    SessionListing,
+    PersonStanding,
+    ChatAccountRoute,
 }
 
 impl Capability {
@@ -77,6 +82,11 @@ impl Capability {
         Self::ChatChildren,
         Self::ChatAutomations,
         Self::AgentSchedule,
+        Self::DeviceRelay,
+        Self::AutomationJson,
+        Self::SessionListing,
+        Self::PersonStanding,
+        Self::ChatAccountRoute,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -111,6 +121,11 @@ impl Capability {
             Self::ChatChildren => "agent.chat_children.v1",
             Self::ChatAutomations => "automation.chat_related.v1",
             Self::AgentSchedule => "agent.schedule.v1",
+            Self::DeviceRelay => "device.relay.v1",
+            Self::AutomationJson => "automation.json.v1",
+            Self::SessionListing => "agent.session_listing.v1",
+            Self::PersonStanding => "connection.person_standing.v1",
+            Self::ChatAccountRoute => "chat.account_route.v1",
         }
     }
 

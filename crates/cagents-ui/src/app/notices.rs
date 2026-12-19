@@ -1,0 +1,1181 @@
+//! Transient notice surfaces, notice log, and session save-health banners.
+
+use super::*;
+
+pub(super) const STATUS_SURFACE_MAX_WIDTH: f32 = 360.0;
+
+/// Variants are ordered by escalation, so `max` picks the severity a combined
+/// surface must present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum NoticeSeverity {
+    Success,
+    /// Work the person started that is still under way, such as copying a
+    /// device file here to open it. It ranks above a confirmation, since it
+    /// is still going on and the person is waiting for it, and below anything
+    /// that needs them.
+    Progress,
+    Warning,
+    Error,
+}
+
+impl NoticeSeverity {
+    /// The mark a notice surface of this severity leads with, `size` pixels
+    /// across. A static icon takes the surface's foreground from its
+    /// container. Work under way turns instead, in that same foreground, on
+    /// the spinner's own clock, so it asks no redraws of the application.
+    pub(super) fn mark<'a>(self, size: u16) -> Element<'a, Message> {
+        match self.icon() {
+            Some(icon) => icon.handle().icon().size(size).into(),
+            None => crate::ui_controls::activity_spinner(f32::from(size), |theme| {
+                NoticeSeverity::Progress.on(theme)
+            }),
+        }
+    }
+
+    /// The severity's static glyph. Work under way has none: it turns.
+    pub(super) fn icon(self) -> Option<Icon> {
+        match self {
+            Self::Success => Some(Icon::Check),
+            Self::Progress => None,
+            Self::Warning => Some(Icon::Warning),
+            Self::Error => Some(Icon::Error),
+        }
+    }
+
+    /// The component whose filled `base` a notice surface paints itself with.
+    /// Work under way takes the accent, as the rest of the shell draws work
+    /// the person started (`design::activity_color`).
+    pub(super) fn component(
+        self,
+        theme: &cosmic::theme::CosmicTheme,
+    ) -> &cosmic::cosmic_theme::Component {
+        match self {
+            Self::Success => &theme.success,
+            Self::Progress => &theme.accent,
+            Self::Warning => &theme.warning,
+            Self::Error => &theme.destructive,
+        }
+    }
+
+    /// The foreground of this severity's filled surface.
+    pub(super) fn on(self, theme: &cosmic::Theme) -> iced::Color {
+        self.component(theme.cosmic()).on.into()
+    }
+
+    /// Subordinate text on that filled surface: the surface's own foreground,
+    /// dimmed, so the hierarchy reads without losing legibility.
+    pub(super) fn detail_color(self) -> iced::Color {
+        let cosmic = cosmic::theme::active();
+        let on: iced::Color = self.component(cosmic.cosmic()).on.into();
+        on.scale_alpha(0.75)
+    }
+}
+
+/// The operation, and the object it acted on, that a notice reports on.
+///
+/// A notice raised under a key takes the place of whatever that key last
+/// raised: a retry that fails again does not stack a second report, and one
+/// that succeeds replaces the failure with its confirmation. Resolving a key
+/// withdraws its notice without announcing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NoticeKey {
+    /// Opening the conversation in this card, or switching its terminal to one.
+    ChatAttach(CardId),
+    /// Saving the account that one sign-in produced.
+    SignIn(uuid::Uuid),
+    /// Adding an existing account home from the accounts table.
+    AccountLink,
+    /// Removing or forgetting this account.
+    AccountRemove(crate::account::AccountId),
+    /// Telling panes whether they are on screen.
+    SurfaceVisibility,
+    /// Committing this exact project/worktree/path identity.
+    GitCommit(ActiveWorktreeKey),
+    /// Returning this chat to a terminal, or saving that it did.
+    ChatReturn(CardId),
+    /// Closing this chat, which the daemon refused.
+    ChatClose(CardId),
+    /// Finding the integrated browser, which the last check could not.
+    #[cfg(target_os = "linux")]
+    BrowserUnavailable,
+    /// Browser pages running outside Chromium's sandbox, said once.
+    #[cfg(target_os = "linux")]
+    BrowserSandbox,
+    /// Browser profile storing cookies without a system keyring, said once.
+    #[cfg(target_os = "linux")]
+    BrowserKeyring,
+    /// Saving the reservation for this already running terminal.
+    TerminalSave(CardId, TerminalId),
+    /// Starting or restoring the terminal in this card.
+    TerminalStart(CardId),
+    /// Restoring this card from the window's saved state at startup.
+    CardRestore(CardId),
+    /// Sending a pasted image or dropped files to a terminal's device: one
+    /// key per transfer, so the first to finish withdraws only its own.
+    TerminalTransfer(uuid::Uuid),
+    /// An incoming shared change held behind this editor's unsaved work.
+    SharedEditorChange(CardId),
+    /// A locally closed worktree pane whose shared close can be retried.
+    SharedWorktreeClose(CardId),
+    /// Closing this pane, which waits for another pane's close to finish.
+    CloseWaiting(CardId),
+    /// Closed panes' terminals the window couldn't release yet: one entry,
+    /// however many fail at once.
+    TerminalRelease,
+    /// Putting the conversations that lost their connection back on it.
+    ChatReattach,
+    /// A window whose first startup could not verify its recovered workspace.
+    StartupRecovery,
+    /// Saved panes that still need attention after the window opens.
+    StartupPaneRecovery,
+    ClipboardRead,
+    /// A slot the workspace has no room for, past Panes side by side.
+    SlotLimit,
+    WindowCloseSave,
+    /// A job whose update could not be verified.
+    UpdateVerification(String),
+    /// Deleting this channel, which stopped short.
+    ChannelDelete(crate::model::ChannelId),
+    /// Opening this device file in this computer's app.
+    DeviceFileOpen(uuid::Uuid),
+    /// Saving this copy of a device file, open in this computer's app, back
+    /// to the device.
+    DeviceCopy(uuid::Uuid),
+    /// Watching this copy for new edits to save back to the device.
+    DeviceCopyWatch(uuid::Uuid),
+    /// Opening the image the app stores itself with this digest, read
+    /// from the device, in another app.
+    StoredImageOpen(String),
+    /// Reviewing a merged checkout before removing it.
+    MergedWorktree(crate::model::WorktreeId),
+    /// Preparing to check out the pull request reviewed in this card.
+    PrCheckout(CardId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TransientNotice {
+    pub(super) severity: NoticeSeverity,
+    /// What happened, in the reader's terms.
+    pub(super) message: String,
+    /// The underlying reason as the failing component reported it, for a
+    /// bug report or a search; drawn beneath the message.
+    pub(super) details: Option<String>,
+    pub(super) key: Option<NoticeKey>,
+    pub(super) merged_worktree_fingerprint: Option<String>,
+    /// Whether this is the only answer to something the reader asked for. The
+    /// daemon's health banner stands in for reports nobody asked for, but it
+    /// can't say that this request failed, and goes once the daemon answers.
+    pub(super) answers_request: bool,
+    /// Whether this answers a gesture on the spot, as a paste that could not
+    /// read the clipboard does: drawn over the status bar, and gone as a
+    /// confirmation goes.
+    pub(super) answers_gesture: bool,
+}
+
+/// Notices retained for review. Bounded because nothing else bounds them: the
+/// shell raises a notice from almost a hundred call sites, several of them on
+/// per-frame or per-poll paths.
+pub(super) const NOTICE_LOG_CAPACITY: usize = 24;
+
+/// How long a confirmation stays before it retires on its own: long enough to
+/// read one sentence, short enough that a success glyph in the header still
+/// means something just happened.
+pub(super) const NOTICE_SUCCESS_LIFETIME: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LoggedNotice {
+    pub(super) id: u64,
+    pub(super) notice: TransientNotice,
+    /// Repeats of an identical message collapse onto one entry rather than
+    /// flooding the log; a failing poll would otherwise evict everything else.
+    pub(super) repeats: u32,
+    /// When a short-lived notice retires. Other notices stay until they
+    /// resolve or the reader dismisses them.
+    pub(super) expires_at: Option<Instant>,
+}
+
+impl LoggedNotice {
+    pub(super) fn worktree_close_retry(&self) -> Option<CardId> {
+        match self.notice.key {
+            Some(NoticeKey::SharedWorktreeClose(card))
+                if self.notice.severity == NoticeSeverity::Warning =>
+            {
+                Some(card)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The shell's notice history: a bounded ring plus the identity counter that
+/// lets a dismiss request name exactly one entry.
+#[derive(Debug, Default)]
+pub(super) struct NoticeLog {
+    pub(super) entries: VecDeque<LoggedNotice>,
+    pub(super) next_id: u64,
+    /// Since when confirmations have stopped counting down, because nobody
+    /// could be reading them: the window is in the background, or the reader
+    /// has the notices open. A confirmation gets its whole lifetime in front
+    /// of someone who can see it.
+    pub(super) paused_at: Option<Instant>,
+}
+
+impl NoticeLog {
+    pub(super) fn record(&mut self, notice: TransientNotice) {
+        self.record_at(notice, Instant::now());
+    }
+
+    pub(super) fn record_at(&mut self, notice: TransientNotice, now: Instant) {
+        // Recorded while paused, a confirmation's countdown starts with the
+        // resume: `resume` moves every deadline on by the pause's length.
+        let counted_from = self.paused_at.unwrap_or(now);
+        // Work under way stays until its operation resolves it, however long
+        // it takes: the person is waiting on it.
+        let expires_at = (notice.severity == NoticeSeverity::Success || notice.answers_gesture)
+            .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
+        // A keyed notice takes over its key's entry, whatever either says, so
+        // a key never holds more than one. An unkeyed one only collapses onto
+        // an identical message. Scanning the whole log rather than only its
+        // tail is what makes that survive interleaving: a poll that raises two
+        // failures in turn would otherwise alternate them forever and fill the
+        // log with copies. The repeat moves to the back because the user cares
+        // that it is happening now, and `recent` reads newest first.
+        let previous = self
+            .entries
+            .iter()
+            .position(|entry| match notice.key.as_ref() {
+                Some(key) => entry.notice.key.as_ref() == Some(key),
+                None => entry.notice == notice,
+            });
+        if let Some(index) = previous {
+            let mut entry = self.entries.remove(index).expect("index came from the log");
+            if entry.notice == notice {
+                // Work under way raised again is the same work, not a repeat:
+                // "Repeated 2 times" would read as a second copy running.
+                if notice.severity != NoticeSeverity::Progress {
+                    entry.repeats = entry.repeats.saturating_add(1);
+                }
+                entry.expires_at = expires_at;
+                self.entries.push_back(entry);
+                return;
+            }
+            // Replaced: the new report gets an identity of its own, so a
+            // Dismiss aimed at the old one cannot remove it.
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        self.entries.push_back(LoggedNotice {
+            id: self.next_id,
+            notice,
+            repeats: 1,
+            expires_at,
+        });
+        while self.entries.len() > NOTICE_LOG_CAPACITY {
+            // The notice just recorded always stays: it is what the reader is
+            // being told now. Among the rest the oldest entry of the lowest
+            // severity goes first, so a run of confirmations or warnings
+            // cannot push out a failure that nothing has resolved. Work under
+            // way goes last of all: its operation is still running and will
+            // resolve it, and running operations are few.
+            let earlier = self.entries.len() - 1;
+            let index = self
+                .entries
+                .iter()
+                .take(earlier)
+                .enumerate()
+                .min_by_key(|(_, entry)| {
+                    let severity = entry.notice.severity;
+                    (severity == NoticeSeverity::Progress, severity)
+                })
+                .map(|(index, _)| index)
+                .expect("an overflowing log holds more than the new entry");
+            self.entries.remove(index);
+        }
+    }
+
+    /// Stops confirmations counting down from `now`; see `paused_at`.
+    pub(super) fn pause(&mut self, now: Instant) {
+        self.paused_at.get_or_insert(now);
+    }
+
+    /// Lets confirmations count down again from where they stopped.
+    pub(super) fn resume(&mut self, now: Instant) {
+        let Some(since) = self.paused_at.take() else {
+            return;
+        };
+        let paused = now.saturating_duration_since(since);
+        for expiry in self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.expires_at.as_mut())
+        {
+            *expiry += paused;
+        }
+    }
+
+    /// Whether `key` has a report standing.
+    pub(super) fn has(&self, key: NoticeKey) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    }
+
+    /// Withdraws whatever `key` last reported, because its condition no
+    /// longer holds.
+    pub(super) fn resolve(&mut self, key: NoticeKey) {
+        self.entries
+            .retain(|entry| entry.notice.key.as_ref() != Some(&key));
+    }
+
+    /// Retires every confirmation due by `now`. Nothing is due while paused,
+    /// which also discards a timer that fired just before the pause began.
+    pub(super) fn expire(&mut self, now: Instant) {
+        if self.paused_at.is_some() {
+            return;
+        }
+        self.entries
+            .retain(|entry| entry.expires_at.is_none_or(|expiry| expiry > now));
+    }
+
+    /// When the next confirmation is due to retire: never while paused, and
+    /// never with no confirmation waiting, so neither arms a timer.
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        if self.paused_at.is_some() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.expires_at)
+            .min()
+    }
+
+    pub(super) fn dismiss(&mut self, id: u64) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Newest first: the log reads downward from the most recent event.
+    ///
+    /// Confirmations and the inline clipboard error expire once shown. Other
+    /// errors stay until the operation resolves them or the reader dismisses them.
+    pub(super) fn recent(&self) -> impl Iterator<Item = &LoggedNotice> {
+        self.entries.iter().rev()
+    }
+
+    pub(super) fn severity(&self) -> Option<NoticeSeverity> {
+        self.entries.iter().map(|entry| entry.notice.severity).max()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SaveHealthState {
+    pub(super) database_path: Option<PathBuf>,
+    pub(super) revision: u64,
+    pub(super) health: SessionSaveHealth,
+    pub(super) last_successful_flush_at_unix_ms: Option<i64>,
+    pub(super) quarantined: Vec<QuarantinedWrite>,
+    pub(super) retry_requested: bool,
+}
+
+impl SaveHealthState {
+    pub(super) fn new(database_path: PathBuf) -> Self {
+        Self {
+            database_path: Some(database_path),
+            revision: 0,
+            health: SessionSaveHealth::Healthy,
+            last_successful_flush_at_unix_ms: None,
+            quarantined: Vec::new(),
+            retry_requested: false,
+        }
+    }
+
+    pub(super) fn writer_unavailable(database_path: Option<PathBuf>) -> Self {
+        Self {
+            database_path,
+            revision: 1,
+            health: SessionSaveHealth::WriterUnavailable,
+            last_successful_flush_at_unix_ms: None,
+            quarantined: Vec::new(),
+            retry_requested: false,
+        }
+    }
+
+    pub(super) fn apply(&mut self, event: SessionSaveHealthEvent) -> bool {
+        if event.revision <= self.revision {
+            return false;
+        }
+        self.revision = event.revision;
+        if event.last_successful_flush_at_unix_ms.is_some() {
+            self.last_successful_flush_at_unix_ms = event.last_successful_flush_at_unix_ms;
+        }
+        // Recovery is a user-visible fact, not a transient edge. A later
+        // healthy flush updates its timestamp but cannot erase it before the
+        // person has acknowledged that persistence resumed.
+        if !matches!(
+            (&self.health, &event.health),
+            (
+                SessionSaveHealth::Recovered { .. },
+                SessionSaveHealth::Healthy
+            )
+        ) {
+            self.health = event.health;
+        }
+        self.quarantined = event.quarantined;
+        self.retry_requested = false;
+        true
+    }
+
+    /// Whether a retry can do anything the lane will not do on its own: after
+    /// its automatic attempts ran out, or for a write storage refused. A
+    /// writer that stopped would take the request and never answer it, leaving
+    /// the notice waiting for good.
+    pub(super) fn offers_retry(&self) -> bool {
+        !self.retry_requested
+            && match self.health {
+                SessionSaveHealth::RetryExhausted { .. } => true,
+                SessionSaveHealth::WriterUnavailable => false,
+                _ => !self.quarantined.is_empty(),
+            }
+    }
+
+    pub(super) fn request_retry(&mut self, session: &SessionRuntime) -> bool {
+        if !self.offers_retry() {
+            return false;
+        }
+        self.retry_requested = session.retry_save();
+        self.retry_requested
+    }
+
+    pub(super) fn acknowledge_recovery(&mut self) -> bool {
+        if matches!(self.health, SessionSaveHealth::Recovered { .. }) {
+            self.health = SessionSaveHealth::Healthy;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_visible(&self) -> bool {
+        !matches!(self.health, SessionSaveHealth::Healthy) || !self.quarantined.is_empty()
+    }
+
+    /// Whether storage refused part of the window's own state, which a
+    /// terminal handoff has to be committed in.
+    pub(super) fn window_state_refused(&self) -> bool {
+        self.quarantined
+            .iter()
+            .any(|write| write.subject.is_window_state())
+    }
+}
+
+pub(super) fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
+    TransientNotice::error(format!(
+        "Terminal handoff acknowledgement is pending; it will retry after saving recovers or the window refreshes: {error}"
+    ))
+}
+
+/// A card the window's saved state could not restore. The notice stands until
+/// the card opens here anyway, as a pane another window or the daemon still
+/// holds does, and then the copy that arrived replaces the unreadable one.
+pub(super) fn card_restore_notice(
+    warning: &cagents_window_store::RestoreWarning,
+) -> TransientNotice {
+    use cagents_window_store::RestoreProblem;
+    let title = &warning.title;
+    match &warning.problem {
+        RestoreProblem::Missing => TransientNotice::warning(format!(
+            "Could not restore “{title}”: its saved record is missing."
+        )),
+        RestoreProblem::Unreadable(reason) => TransientNotice::warning(format!(
+            "Could not restore “{title}”. Its saved data is kept."
+        ))
+        .with_details(reason.clone()),
+    }
+    .with_key(NoticeKey::CardRestore(warning.card))
+}
+
+/// Says that panes this window showed of other devices are missing from it,
+/// if `unread` layouts of theirs could not be restored. Not a count of
+/// devices: a damaged value may have held any number of them.
+pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNotice> {
+    (unread > 0).then(|| {
+        TransientNotice::warning(
+            "Could not restore some panes this window showed from other devices.",
+        )
+        .with_details(
+            "Those devices still have their terminals and chats; only where this window showed them is missing.",
+        )
+    })
+}
+
+pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
+    TransientNotice::error("Return to terminal is not saved")
+        .with_details(
+            "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
+        )
+        .with_key(NoticeKey::ChatReturn(card))
+}
+
+impl TransientNotice {
+    pub(super) fn new(severity: NoticeSeverity, message: impl Into<String>) -> Self {
+        Self {
+            severity,
+            message: message.into(),
+            details: None,
+            key: None,
+            merged_worktree_fingerprint: None,
+            answers_request: false,
+            answers_gesture: false,
+        }
+    }
+
+    /// Shows the notice over the status bar, briefly; see
+    /// [`Self::answers_gesture`].
+    pub(super) fn answering_gesture(mut self) -> Self {
+        self.answers_gesture = true;
+        self
+    }
+
+    /// Keeps the notice when the daemon's health banner is showing.
+    pub(super) fn answering_request(self) -> Self {
+        self.answering_request_if(true)
+    }
+
+    pub(super) fn answering_request_if(mut self, requested: bool) -> Self {
+        self.answers_request = requested;
+        self
+    }
+
+    pub(super) fn with_workspace_error(self, error: String) -> Self {
+        let details = if crate::daemon_health::is_transport_failure(&error) {
+            format!("Try again once cagents reconnects.\n{error}")
+        } else {
+            error
+        };
+        self.with_details(details)
+    }
+
+    /// Whether the daemon's health banner, showing `health`, says all this
+    /// notice would.
+    pub(super) fn replaced_by(&self, health: &crate::daemon_health::State) -> bool {
+        !self.answers_request
+            && std::iter::once(&self.message)
+                .chain(&self.details)
+                .any(|text| crate::daemon_health::replaces_notice(health, text))
+    }
+
+    /// Ties the notice to the operation that raised it; see [`NoticeKey`].
+    pub(super) fn with_key(mut self, key: NoticeKey) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    pub(super) fn merged_worktree_acknowledgement(
+        &self,
+    ) -> Option<(crate::model::WorktreeId, &str)> {
+        let Some(NoticeKey::MergedWorktree(worktree)) = self.key else {
+            return None;
+        };
+        Some((worktree, self.merged_worktree_fingerprint.as_deref()?))
+    }
+
+    pub(super) fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+
+    pub(super) fn success(message: impl Into<String>) -> Self {
+        Self::new(NoticeSeverity::Success, message)
+    }
+
+    /// Work under way, reported under `key`. It never expires, so the key is
+    /// what withdraws it, or replaces it with the outcome, once the work ends.
+    pub(super) fn progress(key: NoticeKey, message: impl Into<String>) -> Self {
+        Self::new(NoticeSeverity::Progress, message).with_key(key)
+    }
+
+    pub(super) fn warning(message: impl Into<String>) -> Self {
+        Self::new(NoticeSeverity::Warning, message)
+    }
+
+    pub(super) fn error(message: impl Into<String>) -> Self {
+        Self::new(NoticeSeverity::Error, message)
+    }
+}
+
+pub(super) fn unix_time_label(value: i64) -> String {
+    let seconds = value.div_euclid(1_000);
+    let milliseconds = value.rem_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_date_from_unix_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{milliseconds:03} UTC")
+}
+
+/// Converts days since 1970-01-01 to the proleptic Gregorian calendar.
+pub(super) fn civil_date_from_unix_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month, day)
+}
+
+pub(super) fn last_success_label(value: Option<i64>) -> String {
+    value.map_or_else(|| "none in this run".to_owned(), unix_time_label)
+}
+
+pub(super) fn notice_surface<'a>(
+    severity: NoticeSeverity,
+    body: Element<'a, Message>,
+    action: Option<Element<'a, Message>>,
+    compact: bool,
+) -> Element<'a, Message> {
+    notice_surface_with_footer(severity, body, action, None, compact)
+}
+
+/// [`notice_surface`], with `footer` beneath the body and its action, as wide
+/// as both, for what the action beside the body would leave too little room.
+pub(super) fn notice_surface_with_footer<'a>(
+    severity: NoticeSeverity,
+    body: Element<'a, Message>,
+    action: Option<Element<'a, Message>>,
+    footer: Option<Element<'a, Message>>,
+    compact: bool,
+) -> Element<'a, Message> {
+    const ICON_SIZE: u16 = 16;
+    let mut children = vec![severity.mark(ICON_SIZE), body];
+    if let Some(action) = action {
+        children.push(action);
+    }
+    let row: Element<'a, Message> = widget::row::with_children(children)
+        .align_y(Alignment::Center)
+        .spacing(space::S)
+        .into();
+    let content = match footer {
+        // Aligned with the body, past the severity icon. A row rather than
+        // a padded container, whose default style would replace the
+        // severity's text colour with the window's.
+        Some(footer) => widget::column::with_children(vec![
+            row,
+            widget::row::with_children(vec![
+                iced::widget::Space::new()
+                    .width(f32::from(ICON_SIZE) + space::S)
+                    .into(),
+                footer,
+            ])
+            .width(Length::Fill)
+            .into(),
+        ])
+        .spacing(space::XS)
+        .into(),
+        None => row,
+    };
+    let mut surface = widget::container(content)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            let component = severity.component(theme.cosmic());
+            cosmic::iced::widget::container::Style {
+                icon_color: Some(component.on.into()),
+                text_color: Some(component.on.into()),
+                background: Some(iced::Background::Color(component.base.into())),
+                border: iced::Border {
+                    width: 1.0,
+                    color: component.border.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .padding(if compact {
+            Padding::from([0.0, space::M])
+        } else {
+            Padding::from(space::M)
+        })
+        .width(Length::Fill);
+    if compact {
+        surface = surface
+            .height(Length::Fixed(NOTICE_ROW_HEIGHT))
+            .align_y(Alignment::Center);
+    }
+    surface.into()
+}
+
+/// Notice text the user has to read and often copy.
+///
+/// Two reasons this is not `design::body`/`design::caption`. Notice bodies
+/// carry database paths, URLs and error strings, so they must be selectable —
+/// the chat transcript already uses `selectable_text` for exactly that. And
+/// `design::caption` attaches its own muted text class, which resolves against
+/// the *ambient* container and therefore overrides the `text_color` that
+/// `notice_surface` sets for the severity, leaving the title in the severity
+/// foreground and the detail lines in the ambient one.
+pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::selectable_text(text)
+        .size(design::TEXT_BODY)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+/// The command a notice ends with, on its own line across the notice's
+/// whole width, with a control, `copy_id`, that copies it (see
+/// [`command_text`]).
+pub(super) fn notice_command<'a>(
+    severity: NoticeSeverity,
+    command: &'a str,
+    copy_id: widget::Id,
+) -> Element<'a, Message> {
+    command_text::command_row(
+        command,
+        crate::interaction::tooltip(
+            widget::button::icon(Icon::Copy)
+                .id(copy_id)
+                .name(format!("Copy the command {command}"))
+                .width(ICON_CONTROL_SIZE)
+                .height(ICON_CONTROL_SIZE)
+                .class(notice_surface_button(severity))
+                .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
+                    command.to_owned(),
+                ))),
+            "Copy command",
+        ),
+        move |theme| severity.component(theme.cosmic()).base.into(),
+    )
+}
+/// Selectable equivalent of `design::caption`: diagnostic detail the user
+/// needs to copy into a bug report, a shell, or a search. For a plain dialog
+/// surface; subordinate text on a filled severity surface belongs in
+/// `notice_surface_detail`.
+pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::selectable_text(text)
+        .size(design::TEXT_CAPTION)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .into()
+}
+
+/// Subordinate text inside a `notice_surface`.
+///
+/// The tone comes from the surface's own foreground rather than
+/// `design::muted_text`, which resolves against the window background: on a
+/// filled severity surface that produced a near-illegible grey on pink.
+pub(super) fn notice_surface_detail<'a>(
+    severity: NoticeSeverity,
+    text: impl Into<Cow<'a, str>> + 'a,
+) -> Element<'a, Message> {
+    notice_detail_text(severity, text).into()
+}
+
+/// A notice's underlying reason, kept to a few lines so one long error chain
+/// cannot crowd the rest of the notices out of the popup. The whole of it is
+/// in the log, which records every warning and error with its details.
+pub(super) fn notice_surface_details<'a>(
+    severity: NoticeSeverity,
+    text: impl Into<Cow<'a, str>> + 'a,
+) -> Element<'a, Message> {
+    notice_detail_text(severity, text)
+        .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+            EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES),
+        ))
+        .into()
+}
+
+pub(super) const NOTICE_DETAIL_LINES: usize = 4;
+
+pub(super) fn notice_detail_text<'a>(
+    severity: NoticeSeverity,
+    text: impl Into<Cow<'a, str>> + 'a,
+) -> widget::SelectableText<'a> {
+    widget::selectable_text(text)
+        .size(design::TEXT_CAPTION)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .class(cosmic::theme::Text::Color(severity.detail_color()))
+}
+
+/// Button styling for a control inside a `notice_surface`.
+///
+/// The default button classes resolve their text and hover fills against the
+/// window background, so on a filled severity surface they rendered close to
+/// invisible — a pink label on a pink error surface. Every colour here comes
+/// from the surface's own component instead.
+pub(super) fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
+    notice_surface_button_class(severity, true)
+}
+
+/// Button styling for a notice's lesser action: the surface's own colours
+/// as `notice_surface_button`, without the resting outline, so it reads as
+/// the quieter choice. Focus still draws the outline.
+pub(super) fn notice_surface_quiet_button(severity: NoticeSeverity) -> cosmic::theme::Button {
+    notice_surface_button_class(severity, false)
+}
+
+pub(super) fn notice_surface_button_class(
+    severity: NoticeSeverity,
+    outlined: bool,
+) -> cosmic::theme::Button {
+    // Keyboard focus draws the outline at full strength and wider: the
+    // shell's accent focus ring would vanish against a severity fill.
+    let appearance = move |focused: bool, theme: &cosmic::Theme| {
+        let component = severity.component(theme.cosmic());
+        let on: iced::Color = component.on.into();
+        widget::button::Style {
+            background: None,
+            text_color: Some(on),
+            icon_color: Some(on),
+            border_radius: theme.cosmic().corner_radii.radius_s.into(),
+            border_width: match (focused, outlined) {
+                (true, _) => 2.0,
+                (false, true) => 1.0,
+                (false, false) => 0.0,
+            },
+            border_color: if focused { on } else { on.scale_alpha(0.4) },
+            ..widget::button::Style::new()
+        }
+    };
+    // A wash of the surface's own foreground: the only fill guaranteed to read
+    // as raised whichever severity colour is underneath it.
+    let wash = move |theme: &cosmic::Theme, alpha: f32| {
+        let on: iced::Color = severity.component(theme.cosmic()).on.into();
+        iced::Background::Color(on.scale_alpha(alpha))
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(focused, theme)),
+        disabled: Box::new(move |theme| widget::button::Style {
+            text_color: Some(severity.detail_color()),
+            icon_color: Some(severity.detail_color()),
+            ..appearance(false, theme)
+        }),
+        hovered: Box::new(move |focused, theme| widget::button::Style {
+            background: Some(wash(theme, 0.12)),
+            ..appearance(focused, theme)
+        }),
+        pressed: Box::new(move |focused, theme| widget::button::Style {
+            background: Some(wash(theme, 0.2)),
+            ..appearance(focused, theme)
+        }),
+    }
+}
+
+pub(super) fn notice_surface_action<'a>(
+    severity: NoticeSeverity,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    accessible_name: impl Into<std::borrow::Cow<'a, str>>,
+    id: widget::Id,
+    message: Message,
+) -> Element<'a, Message> {
+    widget::button::text(label)
+        .id(id)
+        .name(accessible_name)
+        .class(notice_surface_button(severity))
+        .on_press(message)
+        .into()
+}
+
+/// A notice's lesser action, as `notice_surface_action` without its outline.
+pub(super) fn notice_surface_quiet_action<'a>(
+    severity: NoticeSeverity,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    accessible_name: impl Into<std::borrow::Cow<'a, str>>,
+    id: widget::Id,
+    message: Message,
+) -> Element<'a, Message> {
+    widget::button::text(label)
+        .id(id)
+        .name(accessible_name)
+        .class(notice_surface_quiet_button(severity))
+        .on_press(message)
+        .into()
+}
+
+/// A notice's action that is busy while its work runs: it then shows
+/// `busy_label` and can't be pressed again. It keeps the room of the wider
+/// label throughout, so the notice's other controls stay where they are.
+pub(super) fn notice_surface_busy_action<'a>(
+    severity: NoticeSeverity,
+    label: &'a str,
+    busy_label: &'a str,
+    busy: bool,
+    accessible_name: &'a str,
+    id: widget::Id,
+    message: Message,
+) -> Element<'a, Message> {
+    crate::ui_controls::button::stock_instead(label, busy_label, busy)
+        .id(id)
+        .name(if busy { busy_label } else { accessible_name })
+        .class(notice_surface_button(severity))
+        .on_press_maybe((!busy).then_some(message))
+        .into()
+}
+
+/// The save-health notices: the writer lane's state, and the writes storage
+/// refused, which the lane reports beside its state rather than as one.
+/// `card_title` names the card a refused terminal identity belongs to.
+pub(super) fn save_health_views<'a>(
+    health: &'a SaveHealthState,
+    card_title: impl Fn(CardId) -> Option<&'a str>,
+    recovery: Option<Element<'a, Message>>,
+) -> Vec<Element<'a, Message>> {
+    let path = health.database_path.as_deref().map_or_else(
+        || "unavailable (the data directory could not be resolved)".to_owned(),
+        |path| path.display().to_string(),
+    );
+    let refused = save_quarantine_view(health, &path, card_title, recovery);
+    save_lane_view(health, path)
+        .into_iter()
+        .chain(refused)
+        .collect()
+}
+
+/// One refused write as the save-health notice lists it.
+pub(super) fn quarantined_write_line<'a>(
+    write: &QuarantinedWrite,
+    card_title: &impl Fn(CardId) -> Option<&'a str>,
+) -> String {
+    let subject = match &write.subject {
+        WriteSubject::Workspace { card: None } => "Window layout and panes".to_owned(),
+        WriteSubject::Workspace { card: Some(card) } => card_title(*card).map_or_else(
+            || "Window layout and panes (one pane was refused)".to_owned(),
+            |title| format!("Window layout and panes (pane “{title}” was refused)"),
+        ),
+        WriteSubject::Pane { card } => card_title(*card).map_or_else(
+            || "Latest changes to a pane (storage keeps its last saved state)".to_owned(),
+            |title| {
+                format!("Latest changes to pane “{title}” (storage keeps its last saved state)")
+            },
+        ),
+        WriteSubject::CardIdentity {
+            card,
+            kind: ReplacedIdentity::Terminal,
+        } => card_title(*card).map_or_else(
+            || "A relaunched terminal's new identity".to_owned(),
+            |title| format!("Relaunched terminal “{title}”"),
+        ),
+        WriteSubject::CardIdentity {
+            card,
+            kind: ReplacedIdentity::Chat,
+        } => card_title(*card).map_or_else(
+            || "A chat pane's new conversation".to_owned(),
+            |title| format!("New conversation in “{title}”"),
+        ),
+        WriteSubject::Project { name, .. } => format!("Project “{name}”"),
+        WriteSubject::Worktree { path, branch, .. } => match branch {
+            Some(branch) => format!("Worktree {} ({branch})", path.display()),
+            None => format!("Worktree {}", path.display()),
+        },
+    };
+    let mut line = format!(
+        "{subject} — {} · since {}",
+        write.category.label(),
+        unix_time_label(write.refused_at_unix_ms),
+    );
+    // Changing the card cannot supersede a refusal of the card
+    // itself, so name the remedy the generic guidance only implies.
+    if matches!(
+        write.subject,
+        WriteSubject::CardIdentity { .. }
+            | WriteSubject::Workspace { card: Some(_) }
+            | WriteSubject::Pane { .. }
+    ) {
+        line.push_str(" · closing the pane clears it");
+    }
+    match write.held_back {
+        0 => {}
+        1 => line.push_str(" · 1 worktree waits on it"),
+        count => line.push_str(&format!(" · {count} worktrees wait on it")),
+    }
+    // The rule is what to report; on its own line it stays apart from the
+    // remedies above, and from the next write's subject below.
+    line.push_str(&format!("\nRule: {}", write.check));
+    line
+}
+
+pub(super) fn save_quarantine_view<'a>(
+    health: &'a SaveHealthState,
+    path: &str,
+    card_title: impl Fn(CardId) -> Option<&'a str>,
+    recovery: Option<Element<'a, Message>>,
+) -> Option<Element<'a, Message>> {
+    if health.quarantined.is_empty() {
+        return None;
+    }
+    let title = match health.quarantined.len() {
+        1 => "A change cannot be saved — storage refused it".to_owned(),
+        count => format!("{count} changes cannot be saved — storage refused them"),
+    };
+    let mut detail = health
+        .quarantined
+        .iter()
+        .map(|write| quarantined_write_line(write, &card_title))
+        .collect::<Vec<_>>();
+    detail.push(format!("Database: {path}"));
+    // An exhausted lane offers the one retry on its own notice; a retry
+    // re-offers these writes too, so a second button would only repeat it.
+    let lane_offers_retry = matches!(health.health, SessionSaveHealth::RetryExhausted { .. });
+    // A requested retry keeps its button, busy, so the recovery action
+    // beside it stays put and the button itself says the retry is under
+    // way; with the retry on the lane's notice, this one says so.
+    let guidance = if health.retry_requested && lane_offers_retry {
+        "Retry requested; waiting for the session writer."
+    } else {
+        QUARANTINE_GUIDANCE
+    };
+    let action =
+        ((health.offers_retry() || health.retry_requested) && !lane_offers_retry).then(|| {
+            notice_surface_busy_action(
+                NoticeSeverity::Error,
+                "Retry save",
+                "Retrying save…",
+                health.retry_requested,
+                "Offer the refused changes to storage again",
+                widget::Id::new("session-save.retry"),
+                Message::RetrySessionSave,
+            )
+        });
+    let actions: Vec<_> = action.into_iter().chain(recovery).collect();
+    let action = (!actions.is_empty()).then(|| {
+        widget::row::with_children(actions)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
+    });
+    let mut body = vec![
+        notice_body(title),
+        notice_surface_detail(NoticeSeverity::Error, detail.join("\n")),
+        notice_surface_detail(NoticeSeverity::Error, guidance),
+    ];
+    // Keep the explanation readable in the bounded Notices popover. Multiple
+    // actions alongside it would reserve almost the entire text width.
+    if let Some(action) = action {
+        body.push(action);
+    }
+    Some(notice_surface(
+        NoticeSeverity::Error,
+        widget::column::with_children(body)
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into(),
+        None,
+        false,
+    ))
+}
+
+pub(super) fn save_lane_view(
+    health: &SaveHealthState,
+    path: String,
+) -> Option<Element<'_, Message>> {
+    let last_success = last_success_label(health.last_successful_flush_at_unix_ms);
+    let (severity, title, detail, guidance, action): (
+        _,
+        String,
+        String,
+        &'static str,
+        Option<Element<'_, Message>>,
+    ) = match &health.health {
+        SessionSaveHealth::Healthy => return None,
+        SessionSaveHealth::Retrying {
+            category,
+            first_failed_at_unix_ms,
+            attempts,
+        } => (
+            NoticeSeverity::Warning,
+            format!("Session changes are not saved — {}", category.label()),
+            format!(
+                "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                unix_time_label(*first_failed_at_unix_ms),
+            ),
+            "Automatic retries are still running; cagents remains usable.",
+            None,
+        ),
+        SessionSaveHealth::RetryExhausted {
+            category,
+            first_failed_at_unix_ms,
+            attempts,
+        } => {
+            // A requested retry keeps its button, busy, so the notice
+            // doesn't jump while the writer works, and the button says
+            // the retry is under way.
+            let guidance = category.guidance();
+            let action = Some(notice_surface_busy_action(
+                NoticeSeverity::Error,
+                "Retry save",
+                "Retrying save…",
+                health.retry_requested,
+                "Retry saving the session",
+                widget::Id::new("session-save.retry"),
+                Message::RetrySessionSave,
+            ));
+            (
+                NoticeSeverity::Error,
+                format!("Session changes are not saved — {}", category.label()),
+                format!(
+                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                    unix_time_label(*first_failed_at_unix_ms),
+                ),
+                guidance,
+                action,
+            )
+        }
+        SessionSaveHealth::Recovered {
+            recovered_at_unix_ms,
+        } => (
+            NoticeSeverity::Success,
+            "Session saving recovered".to_owned(),
+            format!(
+                "Database: {path}\nRecovered: {}\nLast successful flush: {last_success}",
+                unix_time_label(*recovered_at_unix_ms),
+            ),
+            "Changes are being saved again.",
+            Some(crate::interaction::tooltip(
+                widget::button::icon(Icon::Close)
+                    .id(widget::Id::new("session-save.acknowledge-recovery"))
+                    .name("Acknowledge session save recovery")
+                    .width(ICON_CONTROL_SIZE)
+                    .height(ICON_CONTROL_SIZE)
+                    .class(notice_surface_button(NoticeSeverity::Success))
+                    .on_press(Message::AcknowledgeSessionRecovery),
+                "Acknowledge recovery",
+            )),
+        ),
+        SessionSaveHealth::WriterUnavailable => (
+            NoticeSeverity::Error,
+            "Session changes cannot be saved — writer unavailable".to_owned(),
+            format!("Database: {path}\nLast successful flush: {last_success}"),
+            "Keep cagents open if you need the running terminals, then restart it to restore session saving.",
+            None,
+        ),
+    };
+    Some(notice_surface(
+        severity,
+        widget::column::with_children(vec![
+            notice_body(title),
+            notice_surface_detail(severity, detail),
+            notice_surface_detail(severity, guidance),
+        ])
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .into(),
+        action,
+        false,
+    ))
+}

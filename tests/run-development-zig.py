@@ -145,7 +145,7 @@ exit 83
         environment = self.env.copy()
         environment.update(changes)
         result = subprocess.run(
-            [str(self.runner), "--browserless"], cwd=self.root,
+            [str(self.runner)], cwd=self.root,
             env=environment, capture_output=True, text=True, timeout=HANG_GUARD,
         )
         calls = self.cargo_calls.read_text().splitlines() if self.cargo_calls.exists() else []
@@ -287,6 +287,10 @@ class LaunchFreshness(unittest.TestCase):
     def setUp(self):
         ZigDiscovery.setUp(self)
         checkout = self.runner.parents[1]
+        self.cef_dist_calls = self.root / "cef-dist-calls"
+        cef_dist = checkout / "scripts/cef-dist"
+        cef_dist.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CEF_DIST_CALLS"\nexit 0\n')
+        cef_dist.chmod(0o755)
         self.source = checkout / "src/main.rs"
         self.source.parent.mkdir()
         self.source.write_text("fn main() {}\n")
@@ -356,6 +360,7 @@ exit 83
             FAKE_GIT_INDEX=str(self.git_index),
             FAKE_WATCHED_DIRECTORY=str(self.root / "shared/assets"),
             FAKE_BUILD_BOUND=str(2 * HANG_GUARD * 20),
+            CEF_DIST_CALLS=str(self.cef_dist_calls),
         )
         for name in ("FAKE_WATCHED", "FAKE_COMPILED", "FAKE_BUILD_SECONDS", "FAKE_BUILD_RELEASE",
                      "FAKE_CARGO_LAYOUT"):
@@ -376,8 +381,10 @@ exit 83
 
     def assert_built(self, *arguments, **changes):
         result, calls = self.launch(*arguments, **changes)
-        # The CLI, daemon and UI are always required.
-        self.assertEqual(len(calls), 3 + ("--dictation" in arguments), result.stderr)
+        # The CLI, daemon and UI are always required; --browser / --cef builds
+        # the CEF browser host too.
+        cef_host = "--browser" in arguments or "--cef" in arguments
+        self.assertEqual(len(calls), 3 + ("--dictation" in arguments) + cef_host, result.stderr)
         self.assertNotIn("skipping the build", result.stderr)
 
     def assert_skipped(self, *arguments, **changes):
@@ -391,7 +398,7 @@ exit 83
         lock.touch()
         environment = self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock)} | changes
         return subprocess.run(
-            [*holder, str(lock), str(self.runner), "--browserless"], cwd=self.root,
+            [*holder, str(lock), str(self.runner)], cwd=self.root,
             env=environment, capture_output=True, text=True, timeout=HANG_GUARD,
         )
 
@@ -427,7 +434,7 @@ exit 83
         harness.write_text(f'#!/bin/sh\nprintf called >> "{harness_calls}"\nexit 99\n')
         harness.chmod(0o755)
         log = self.root / "ui.log"
-        self.launch("--browserless", "--instance", "review2571", "--in-session",
+        self.launch("--instance", "review2571", "--in-session",
                     "--log-file", str(log),
                     XDG_RUNTIME_DIR=str(self.root / "nh-evidence"),
                     DISPLAY="", NIRI_SOCKET="private-niri.sock", APP_ENV=str(app_environment))
@@ -443,7 +450,7 @@ exit 83
         harness = self.root / "bin/niri-harness"
         harness.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{harness_calls}"\nexit 1\n')
         harness.chmod(0o755)
-        result, _ = self.launch("--browserless", "--instance", "review2571", "--in-session", "--fresh-daemon",
+        result, _ = self.launch("--instance", "review2571", "--in-session", "--fresh-daemon",
                     XDG_RUNTIME_DIR=str(self.root / "nh-evidence"),
                     DISPLAY="", NIRI_SOCKET="private-niri.sock", APP_ENV=str(app_environment))
         self.assertIn("CAGENTS_DEVELOPMENT_INSTANCE=review2571", app_environment.read_text())
@@ -467,7 +474,7 @@ exit 83
         lock = self.root / "native-lock"
         lock.touch()
         result = subprocess.run(
-            ["flock", "--close", str(lock), "sh", "-c", f'"{self.runner}" --browserless; exit $?'],
+            ["flock", "--close", str(lock), "sh", "-c", f'"{self.runner}"; exit $?'],
             cwd=self.root, env=self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock)},
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
@@ -480,7 +487,7 @@ exit 83
         slot = self.root / "native-lock.2"
         slot.touch()
         result = subprocess.run(
-            ["flock", "--close", str(slot), "sh", "-c", f'"{self.runner}" --browserless; exit $?'],
+            ["flock", "--close", str(slot), "sh", "-c", f'"{self.runner}"; exit $?'],
             cwd=self.root, env=self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock)},
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
@@ -493,7 +500,7 @@ exit 83
         link = self.root / "linked-lock"
         link.symlink_to(lock)
         result = subprocess.run(
-            ["flock", "--close", str(lock), str(self.runner), "--browserless"],
+            ["flock", "--close", str(lock), str(self.runner)],
             cwd=self.root, env=self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(link)},
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
@@ -536,7 +543,7 @@ exit 83
             with self.subTest(route=name):
                 environment = self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock)} | changes
                 result = subprocess.run(
-                    [str(self.runner), "--browserless"], cwd=self.root, env=environment,
+                    [str(self.runner)], cwd=self.root, env=environment,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )
                 self.assert_compiling_is_forbidden(result, guard_calls)
@@ -568,7 +575,7 @@ exit 83
             cases.append(("unreadable lock", {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(unreadable)} | session))
         for name, changes in cases:
             with self.subTest(case=name):
-                result, _calls = self.launch("--browserless", **changes)
+                result, _calls = self.launch(**changes)
                 self.assertNotIn("may only confirm", result.stderr)
                 self.assertIn(f"lock={self.env['CAGENTS_BUILD_LOCK']} ", guard_calls.read_text().splitlines()[0])
                 self.assertIn("wrapper= ", guard_calls.read_text().splitlines()[0])
@@ -599,7 +606,7 @@ exit 83
         self.cargo_calls.unlink()
         result = self.under_native_lock("flock", "--close")
         self.assertIn("skipping the build", result.stderr)
-        self.assert_skipped("--browserless")
+        self.assert_skipped()
 
     def test_a_guarded_build_that_outlasts_its_bound_gives_up_with_everything_it_started(self):
         # capture_output returns only once nothing below the launch keeps its
@@ -624,7 +631,7 @@ exit 83
         ):
             with self.subTest(signal=name):
                 holder = subprocess.Popen(
-                    ["flock", str(lock), str(self.runner), "--browserless"], cwd=self.root,
+                    ["flock", str(lock), str(self.runner)], cwd=self.root,
                     env=self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock), "FAKE_BUILD_SECONDS": OUTLASTING_BUILD},
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
@@ -653,7 +660,7 @@ exit 83
         lock = self.root / "native-lock"
         lock.touch()
         holder = subprocess.Popen(
-            ["flock", str(lock), str(self.runner), "--browserless"], cwd=self.root,
+            ["flock", str(lock), str(self.runner)], cwd=self.root,
             env=self.env | {"CAGENTS_EVIDENCE_NATIVE_LOCK": str(lock), "FAKE_BUILD_SECONDS": OUTLASTING_BUILD},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
@@ -687,7 +694,7 @@ exit 83
         self.assertFalse(self.cargo_calls.exists())
 
     def test_a_current_launch_holding_the_lock_starts_without_cargo(self):
-        self.assert_built("--browserless")
+        self.assert_built()
         result = self.under_native_lock("flock", "--close")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("skipping the build", result.stderr)
@@ -712,16 +719,16 @@ exit 83
         self.assertIn("hot reload always builds", result.stderr)
 
     def test_up_to_date_launch_skips_the_build(self):
-        self.assert_built("--browserless")
-        self.assert_skipped("--browserless")
-        self.assert_skipped("--browserless")
+        self.assert_built()
+        self.assert_skipped()
+        self.assert_skipped()
 
     def test_the_app_runs_under_a_memory_limit(self):
         ran = self.root / "limited"
         limit = self.runner.with_name("memory-capped")
         limit.write_text(f'#!/bin/sh\necho "$2" >"{ran}"\nshift 2\necho "$1" >>"{ran}"\nexec "$@"\n')
         limit.chmod(0o755)
-        self.assert_built("--browserless")
+        self.assert_built()
         name, program = ran.read_text().splitlines()
         self.assertEqual(name, "cagents-ui")
         self.assertTrue(program.endswith("/cagents-ui"))
@@ -731,7 +738,7 @@ exit 83
         harness.write_text('#!/bin/sh\ncase "$1" in start) exit 2 ;; esac\nexit 1\n')
         harness.chmod(0o755)
         result = subprocess.run(
-            [str(self.runner), "--browserless", "--instance", "old"], cwd=self.root,
+            [str(self.runner), "--instance", "old"], cwd=self.root,
             env=self.env, capture_output=True, text=True, timeout=HANG_GUARD,
         )
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -747,7 +754,7 @@ exit 83
         harness = self.root / "bin/niri-harness"
         harness.write_text(f'#!/bin/sh\ncase " $* " in *" start --help "*) exit 0 ;; *" start "*) printf "%s\\n" "$@" >"{started}" ;; *) exit 1 ;; esac\n')
         harness.chmod(0o755)
-        self.launch("--browserless", "--instance", "capped")
+        self.launch("--instance", "capped")
         words = started.read_text().splitlines()
         program = words.index(str(limit))
         self.assertEqual(words[program + 1:program + 3], ["--name", "cagents-ui"])
@@ -765,12 +772,12 @@ exit 83
         caller = self.root / "caller"
         caller.mkdir()
         result = subprocess.run(
-            [str(self.runner), "--browserless", "--instance", "logged", "--daemon-log", "daemon.log"],
+            [str(self.runner), "--instance", "logged", "--daemon-log", "daemon.log"],
             cwd=caller, env=self.env, capture_output=True, text=True, timeout=HANG_GUARD,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(started.read_text(), f"{caller / 'daemon.log'}|1\n")
-        self.launch("--browserless", "--instance", "unlogged",
+        self.launch("--instance", "unlogged",
                     CAGENTS_DEVELOPMENT_DAEMON_LOG="/inherited.log")
         self.assertEqual(started.read_text(), "unset|unset\n")
 
@@ -780,7 +787,7 @@ exit 83
         limit.chmod(0o755)
         log = self.root / "ui.log"
         log.write_text("previous window\n")
-        result, _ = self.launch("--browserless", "--log-file", str(log))
+        result, _ = self.launch("--log-file", str(log))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("limit-message", result.stderr)
         self.assertEqual(log.read_text(), "previous window\n")
@@ -797,7 +804,7 @@ exit 83
         for options, call_count in (((), 4), (("--dictation",), 5)):
             with self.subTest(options=options):
                 for _ in range(2):
-                    result, calls = self.launch("--browserless", *options)
+                    result, calls = self.launch(*options)
                     self.assertEqual(calls[0], "hold", result.stderr)
                     self.assertEqual(len(calls), call_count, calls)
                     self.assertNotIn("skipping the build", result.stderr)
@@ -813,7 +820,7 @@ exit 83
         }
         previous_umask = os.umask(0)
         try:
-            self.assert_built("--browserless", **values)
+            self.assert_built(**values)
         finally:
             os.umask(previous_umask)
         record = self.target / "dev-runtime/.run-development-ui"
@@ -822,30 +829,30 @@ exit 83
             self.assertNotIn(value, content)
         self.assertRegex(content.splitlines()[0], r"^identity-sha256 [0-9a-f]{64}$")
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
-        self.assert_skipped("--browserless", **values)
+        self.assert_skipped(**values)
         for name in values:
             with self.subTest(variable=name):
                 changed = {**values, name: values[name] + "-changed"}
-                self.assert_built("--browserless", **changed)
-                self.assert_skipped("--browserless", **changed)
-                self.assert_built("--browserless", **values)
+                self.assert_built(**changed)
+                self.assert_skipped(**changed)
+                self.assert_built(**values)
         self.assertEqual(
             sorted(path.name for path in record.parent.glob(".run-development-*")),
             [".run-development-ui"],
         )
 
     def test_legacy_plaintext_record_is_replaced_privately(self):
-        self.assert_built("--browserless")
+        self.assert_built()
         record = self.target / "dev-runtime/.run-development-ui"
         record.write_text("legacy plaintext identity\n")
         record.chmod(0o644)
-        self.assert_built("--browserless")
+        self.assert_built()
         self.assertRegex(record.read_text().splitlines()[0], r"^identity-sha256 [0-9a-f]{64}$")
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
-        self.assert_skipped("--browserless")
+        self.assert_skipped()
 
     def test_identity_producer_and_hasher_fail_closed(self):
-        self.assert_built("--browserless")
+        self.assert_built()
         fake_bin = self.root / "bin"
         for command in ("rustc", "sha256sum"):
             with self.subTest(command=command):
@@ -854,7 +861,7 @@ exit 83
                 tool.write_text("#!/bin/sh\nprintf 'incomplete identity\\n'\nexit 77\n")
                 tool.chmod(0o755)
                 try:
-                    self.assert_built("--browserless")
+                    self.assert_built()
                     self.assertFalse((self.target / "dev-runtime/.run-development-ui").exists())
                     self.assertEqual(list(self.target.glob("dev-runtime/.run-development-started*")), [])
                     self.assertEqual(list(self.target.glob("dev-runtime/.run-development-record*")), [])
@@ -863,11 +870,11 @@ exit 83
                         tool.unlink()
                     else:
                         tool.write_bytes(original)
-                self.assert_built("--browserless")
-                self.assert_skipped("--browserless")
+                self.assert_built()
+                self.assert_skipped()
 
     def test_changes_send_the_launch_through_the_build(self):
-        self.assert_built("--browserless")
+        self.assert_built()
         for name, change in (
             ("source edit", lambda: self.source.write_text("fn main() { }\n")),
             ("new file", lambda: (self.source.parent / "new.rs").write_text("")),
@@ -879,54 +886,54 @@ exit 83
         ):
             with self.subTest(change=name):
                 change()
-                self.assert_built("--browserless")
-                self.assert_skipped("--browserless")
+                self.assert_built()
+                self.assert_skipped()
         for name, changes in (
             ("toolchain", {"FAKE_RUSTC": "1.94.0"}),
             ("compiler flags", {"RUSTFLAGS": "-Ctarget-cpu=native"}),
         ):
             with self.subTest(change=name):
-                self.assert_built("--browserless", **changes)
-                self.assert_skipped("--browserless", **changes)
-                self.assert_built("--browserless")
+                self.assert_built(**changes)
+                self.assert_skipped(**changes)
+                self.assert_built()
         self.assert_what_the_build_watches_sends_the_launch_through_the_build()
 
     def test_unknown_layout_disables_the_freshness_shortcut(self):
-        self.assert_built("--browserless")
-        self.assert_skipped("--browserless")
+        self.assert_built()
+        self.assert_skipped()
         (self.root / "build/dev-runtime/unknown-units").mkdir()
-        self.assert_built("--browserless")
-        self.assert_built("--browserless")
+        self.assert_built()
+        self.assert_built()
 
     def test_cargo_1_100s_layout_is_read_for_what_the_build_watches(self):
         """From Cargo 1.100 each unit keeps rustc's dependency list in
         build/<package>/<hash>/out/ and what a build script printed in
         build/<package>/<hash>/run/stdout."""
         self.env["FAKE_CARGO_LAYOUT"] = "units"
-        self.assert_built("--browserless")
+        self.assert_built()
         self.assertFalse((self.root / "build/dev-runtime/deps").exists())
         self.assert_what_the_build_watches_sends_the_launch_through_the_build()
 
     def assert_what_the_build_watches_sends_the_launch_through_the_build(self):
         """After a build: the files and variables its build scripts asked
         Cargo to watch, and the variables rustc read, each count."""
-        self.assert_skipped("--browserless")
+        self.assert_skipped()
         for name, change in (
             ("path a build script watches", lambda: self.git_index.write_text("staged")),
             ("file in a directory a build script watches", lambda: self.watched_asset.write_text("<svg/>")),
         ):
             with self.subTest(change=name):
                 change()
-                self.assert_built("--browserless")
-                self.assert_skipped("--browserless")
+                self.assert_built()
+                self.assert_skipped()
         for name, changes in (
             ("variable a build script watches", {"FAKE_WATCHED": "1"}),
             ("variable read at compile time", {"FAKE_COMPILED": "1"}),
         ):
             with self.subTest(change=name):
-                self.assert_built("--browserless", **changes)
-                self.assert_skipped("--browserless", **changes)
-                self.assert_built("--browserless")
+                self.assert_built(**changes)
+                self.assert_skipped(**changes)
+                self.assert_built()
 
     def write_ancestor_config(self):
         self.ancestor_config.parent.mkdir(exist_ok=True)
@@ -941,7 +948,7 @@ exit 83
                     environment["FAKE_BUILD_RELEASE"] = str(release)
                 # A launch can span more than one of the test's waits.
                 return workers.submit(
-                    subprocess.run, [str(self.runner), "--browserless"], cwd=self.root,
+                    subprocess.run, [str(self.runner)], cwd=self.root,
                     env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     text=True, timeout=3 * HANG_GUARD,
                 )
@@ -959,7 +966,7 @@ exit 83
     def test_overlapping_launches_record_their_own_start(self):
         """An edit made while one launch builds is not hidden by a second
         launch that started later."""
-        self.assert_built("--browserless")
+        self.assert_built()
         self.source.write_text("fn main() { first }\n")
         # Each build waits for its release, so the edit lands during the first
         # and the second has recorded nothing when the third decides.
@@ -986,7 +993,7 @@ exit 83
             result = second.result(timeout=HANG_GUARD)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.cargo_calls.unlink()
-        self.assert_skipped("--browserless")
+        self.assert_skipped()
 
     def test_overlapping_launches_finish_when_the_test_exits_early(self):
         first_release = self.root / "release-first"
@@ -1004,16 +1011,16 @@ exit 83
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_failed_build_leaves_no_record(self):
-        self.assert_built("--browserless")
+        self.assert_built()
         self.source.write_text("fn main() { broken }\n")
         result = subprocess.run(
-            [str(self.runner), "--browserless"], cwd=self.root,
+            [str(self.runner)], cwd=self.root,
             env=dict(self.env, FAKE_FAIL_BINARY="cagents-ui"),
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
         self.assertEqual(result.returncode, 101, result.stderr)
         self.cargo_calls.unlink()
-        self.assert_built("--browserless")
+        self.assert_built()
         leftovers = [path.name for path in (self.target / "dev-runtime").iterdir()
                      if path.name.startswith((".run-development-started", ".run-development-record"))]
         self.assertEqual(leftovers, [])
@@ -1224,7 +1231,7 @@ exit 1
         app_environment = self.root / "app-environment"
         elsewhere = self.root / "elsewhere"
         result = self.below_daemon(
-            ["--browserless"],
+            [],
             [f"XDG_RUNTIME_DIR={elsewhere}", "CAGENTS_DEVELOPMENT_INSTANCE=parent",
              f"CAGENTS_DEVELOPMENT_HOSTED_BY={elsewhere}/first\n{elsewhere}/second"],
             APP_ENV=str(app_environment))
@@ -1243,7 +1250,7 @@ exit 1
             with self.subTest(hosted=hosted):
                 changes = {} if hosted else {"CAGENTS_AGENT_AUTHORITY": None}
                 result = self.below_daemon(
-                    ["--browserless"], [f"XDG_RUNTIME_DIR={elsewhere}"],
+                    [], [f"XDG_RUNTIME_DIR={elsewhere}"],
                     ["XDG_RUNTIME_DIR=relative"], APP_ENV=str(app_environment), **changes)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual("can't all be told" in result.stderr, hosted, result.stderr)
@@ -1268,21 +1275,21 @@ exit 1
         ):
             with self.subTest(desktop=name):
                 result = subprocess.run(
-                    [str(self.runner), "--browserless"], cwd=self.root,
+                    [str(self.runner)], cwd=self.root,
                     env={**self.env, **guarded, **changes},
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("not a niri-harness session", result.stderr)
                 self.assertFalse(self.cargo_calls.exists(), "the refused launch built")
-        self.assert_built("--browserless", **guarded)
+        self.assert_built(**guarded)
 
     def test_a_terminated_launch_leaves_no_stamps(self):
         # The build waits for its release, so the signal always arrives during it.
         release = self.root / "release-build"
         self.addCleanup(release.touch)
         launch = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root,
+            [str(self.runner)], cwd=self.root,
             env=dict(self.env, FAKE_BUILD_RELEASE=str(release)),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -1296,67 +1303,87 @@ exit 1
                      if path.name.startswith((".run-development-started", ".run-development-record"))]
         self.assertEqual(leftovers, [])
 
-    def test_both_lanes_build_one_cli_and_daemon_and_differ_only_in_the_ui(self):
-        _, browserless = self.launch("--browserless")
-        _, integrated = self.launch()
+    def test_unified_ui_builds_cef_only_on_request(self):
+        self.fake_cargo_reports_its_guard()
+        _, default_calls = self.launch()
+        self.assertFalse(self.cef_dist_calls.exists())
+
+        _, with_browser = self.launch("--browser")
         # Through scripts/cargo-lane, which reads Cargo's messages as JSON.
         common = "build --message-format=json --locked --profile dev-runtime"
-        self.assertEqual(browserless[:2], [
+        self.assertEqual(default_calls, [
             f"{common} --no-default-features -p cagents-cli --features development --bin cagents",
             f"{common} --no-default-features -p cagents-host --features development --bin cagentsd",
+            f"{common} --no-default-features -p cagents-ui --features development --bin cagents-ui",
         ])
-        self.assertEqual(integrated[:2], browserless[:2])
-        self.assertEqual(browserless[2:], [
-            f"{common} -p cagents-ui --features development --bin cagents-ui",
+        self.assertEqual(with_browser, [
+            *default_calls,
+            f"{common} --no-default-features -p cagents-browser --features engine --bin cagents-browser",
         ])
-        self.assertEqual(integrated[2:], [
-            f"{common} -p cagents-ui --features development,integrated-browser --bin cagents-ui",
-        ])
+        self.assertEqual(self.cef_dist_calls.read_text().splitlines(), ["ensure"])
+        # --cef is an alias for --browser and reuses its build record.
+        self.assert_skipped("--cef")
 
-    def test_both_lanes_build_the_dictation_engine_only_on_request(self):
-        for lane in (("--browserless",), ()):
-            with self.subTest(lane=lane):
-                _, calls = self.launch(*lane, "--dictation")
-                self.assertEqual(len(calls), 4)
-                self.assertEqual(
-                    calls[-1],
-                    "build --message-format=json --locked --profile dev-runtime "
-                    "-p cagents-dictate --features engine --bin cagents-dictate",
-                )
-                self.assert_skipped(*lane, "--dictation")
-
-    def test_dictation_build_record_requires_the_helper_only_when_requested(self):
-        self.assert_built("--browserless")
-        self.assert_skipped("--browserless")
-        self.assert_built("--browserless", "--dictation")
-        self.assert_skipped("--browserless", "--dictation")
-        helper = self.target / "dev-runtime/cagents-dictate"
-        Path(f"{helper}.d").unlink()
-        self.assert_built("--browserless", "--dictation")
-
-        self.assert_built("--browserless")
-        self.assertTrue(helper.is_file())
-        helper.unlink()
-        Path(f"{helper}.d").unlink()
-        self.assert_skipped("--browserless")
-        self.assert_built("--browserless", "--dictation")
-
-    def test_hot_reload_rejects_dictation_before_building(self):
-        for mode in ("--hot", "--hot-integrated"):
-            with self.subTest(mode=mode):
+    def test_browser_engine_flags_reject_conflicting_or_incompatible_modes(self):
+        cases = [
+            (["--hot", "--browser"], "--browser is unavailable with hot reload"),
+            (["--hot", "--cef"], "--browser is unavailable with hot reload"),
+            (["--browserless"], "unknown option: --browserless"),
+            (["--hot-integrated"], "unknown option: --hot-integrated"),
+            (["--servo"], "unknown option: --servo"),
+        ]
+        for flags, message in cases:
+            with self.subTest(flags=flags):
                 result = subprocess.run(
-                    [str(self.runner), mode, "--dictation"], cwd=self.root,
+                    [str(self.runner), *flags], cwd=self.root,
                     env=self.env, capture_output=True, text=True, timeout=HANG_GUARD,
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("--dictation is unavailable with hot reload", result.stderr)
+                self.assertIn(message, result.stderr)
                 self.assertFalse(self.cargo_calls.exists())
 
-    def test_the_other_lane_rebuilds_and_invalidates_this_one(self):
-        self.assert_built("--browserless")
+    def test_both_modes_build_the_dictation_engine_only_on_request(self):
+        for flags, expected_count in (((), 4), (("--browser",), 5)):
+            with self.subTest(flags=flags):
+                _, calls = self.launch(*flags, "--dictation")
+                self.assertEqual(len(calls), expected_count)
+                self.assertIn(
+                    "build --message-format=json --locked --profile dev-runtime "
+                    "-p cagents-dictate --features engine --bin cagents-dictate",
+                    calls,
+                )
+                self.assert_skipped(*flags, "--dictation")
+
+    def test_dictation_build_record_requires_the_helper_only_when_requested(self):
         self.assert_built()
         self.assert_skipped()
-        self.assert_built("--browserless")
+        self.assert_built("--dictation")
+        self.assert_skipped("--dictation")
+        helper = self.target / "dev-runtime/cagents-dictate"
+        Path(f"{helper}.d").unlink()
+        self.assert_built("--dictation")
+
+        self.assert_built()
+        self.assertTrue(helper.is_file())
+        helper.unlink()
+        Path(f"{helper}.d").unlink()
+        self.assert_skipped()
+        self.assert_built("--dictation")
+
+    def test_hot_reload_rejects_dictation_before_building(self):
+        result = subprocess.run(
+            [str(self.runner), "--hot", "--dictation"], cwd=self.root,
+            env=self.env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--dictation is unavailable with hot reload", result.stderr)
+        self.assertFalse(self.cargo_calls.exists())
+
+    def test_switching_browser_host_mode_rebuilds_only_when_missing(self):
+        self.assert_built()
+        self.assert_built("--browser")
+        self.assert_skipped("--browser")
+        self.assert_built()
 
 
 def process_start(pid):
@@ -1602,7 +1629,7 @@ exit 1
         limit.chmod(0o755)
         # Keep the replacement watcher-free so fixture teardown can remove
         # its directory without racing a write to the owner record.
-        result = self.run_runner("--browserless", "--instance", "again", "--keep")
+        result = self.run_runner("--instance", "again", "--keep")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("start --backend headless --name cagents-again", self.harness_calls.read_text())
         self.assertIn("instance again: its session had ended without being stopped", result.stderr)
@@ -1610,7 +1637,7 @@ exit 1
         self.assert_stopped(runtime, process)
 
     def test_a_launch_records_its_lifetime_and_leaves_a_watcher(self):
-        result = self.run_runner("--browserless", "--instance", "kept", "--keep", "--ttl", "600",
+        result = self.run_runner("--instance", "kept", "--keep", "--ttl", "600",
                                  CAGENTS_INSTANCE_WATCH_SECONDS="0.2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Instance kept is running in niri-harness session cagents-kept; it runs until "
@@ -1636,7 +1663,7 @@ exit 1
             self.assertFalse(process_stopped(123))
 
     def test_a_kept_launch_without_a_ttl_leaves_no_watcher(self):
-        result = self.run_runner("--browserless", "--instance", "forever", "--keep")
+        result = self.run_runner("--instance", "forever", "--keep")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("it runs until you stop it.", result.stdout)
         time.sleep(0.5)
@@ -1668,7 +1695,7 @@ exit 1
     def test_a_refused_stop_keeps_the_live_session_and_blocks_replacement(self):
         runtime, process = self.session("refused", state="live")
         for flags in (["--stop-instance", "refused"],
-                      ["--browserless", "--instance", "refused", "--fresh-daemon", "--keep"]):
+                      ["--instance", "refused", "--fresh-daemon", "--keep"]):
             with self.subTest(flags=flags):
                 result = self.run_runner(*flags, FAKE_HARNESS_STOP="refuse")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -1687,7 +1714,7 @@ exit 1
 
     def test_a_missing_session_listing_does_not_prove_a_failed_stop(self):
         runtime, process = self.session("unverified", state="live")
-        result = self.run_runner("--browserless", "--instance", "unverified", "--fresh-daemon", "--keep",
+        result = self.run_runner("--instance", "unverified", "--fresh-daemon", "--keep",
                                  FAKE_HARNESS_STOP="record-unreadable")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("fixture harness cannot read the session record", result.stderr)
@@ -1697,7 +1724,7 @@ exit 1
 
     def test_a_missing_compositor_socket_does_not_prove_a_failed_stop(self):
         runtime, process = self.session("disconnected", state="live")
-        result = self.run_runner("--browserless", "--instance", "disconnected", "--fresh-daemon", "--keep",
+        result = self.run_runner("--instance", "disconnected", "--fresh-daemon", "--keep",
                                  FAKE_HARNESS_STOP="socket-lost")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("fixture harness lost the compositor socket", result.stderr)
@@ -1716,7 +1743,7 @@ exit 1
 
         for flags in ([], ["--fresh-daemon"]):
             with self.subTest(flags=flags):
-                result = self.run_runner("--browserless", "--instance", "aged", "--keep", *flags,
+                result = self.run_runner("--instance", "aged", "--keep", *flags,
                                          FAKE_HARNESS_STOP="socket-lost")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertTrue(runtime.is_dir())
@@ -1769,7 +1796,7 @@ exit 1
         # of the processes that stopping that session ends.
         caller = self.runtime_root / "nh-caller"
         caller.mkdir()
-        result = self.run_runner("--browserless", "--instance", "inner",
+        result = self.run_runner("--instance", "inner",
                                  XDG_RUNTIME_DIR=str(caller), CAGENTS_INSTANCE_WATCH_SECONDS="0.2")
         self.assertEqual(result.returncode, 0, result.stderr)
         record = self.sessions / "cagents-inner.runtime/cagents-run-development.owner"
@@ -1783,7 +1810,7 @@ exit 1
     def test_a_live_session_still_refuses_a_second_launch(self):
         self.session("busy", record=self.living_owner() | {"lifetime": "owner", "grace": 600,
                                                              "started_at": int(time.time())})
-        result = self.run_runner("--browserless", "--instance", "busy")
+        result = self.run_runner("--instance", "busy")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("instance busy already has a running session; relaunch it with --fresh-daemon "
                       "or stop it with --stop-instance busy", result.stderr)
@@ -1941,7 +1968,7 @@ exit 1
 
     def test_named_launch_sweeps_old_cache_even_before_any_runner_logs_exist(self):
         file = self.storage_file(self.root / "cache/cagents-development-old", "prompt-cache.json")
-        result = self.run_runner("--browserless", "--instance", "new", "--keep", CHECK_STORAGE_LOCK="yes")
+        result = self.run_runner("--instance", "new", "--keep", CHECK_STORAGE_LOCK="yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(file.parent.exists())
 

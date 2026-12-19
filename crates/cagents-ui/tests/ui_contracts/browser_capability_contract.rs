@@ -51,7 +51,7 @@ fn persisted_browser_keeps_navigation_authority_but_presents_a_sanitized_locatio
         "https://example.test:8443/private%20path"
     );
 
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     assert!(matches!(
         browser_restore_action(&session),
         BrowserRestoreAction::OfferExternal(full) if full.as_str() == raw
@@ -66,13 +66,13 @@ fn persisted_browser_handling_matches_the_compiled_capability_without_mutation()
 
     assert_eq!(session, before, "capability inspection must be lossless");
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     {
         assert_eq!(BrowserCapability::current(), BrowserCapability::Integrated);
         assert_eq!(action, BrowserRestoreAction::HydrateIntegrated);
     }
 
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     {
         assert_eq!(
             BrowserCapability::current(),
@@ -162,9 +162,9 @@ fn durable_browser_urls_keep_navigation_authority_across_store_reopen() {
     );
 
     let action = browser_restore_action(browser);
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     assert_eq!(action, BrowserRestoreAction::HydrateIntegrated);
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(
         action,
         BrowserRestoreAction::OfferExternal(&expected.current_url)
@@ -252,7 +252,7 @@ fn durable_browser_same_location_navigation_rewrites_hidden_url_components() {
         };
         assert_eq!(browser.current_url, changed);
         assert_eq!(browser.history, vec![changed.clone()]);
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             browser_restore_action(browser),
             BrowserRestoreAction::OfferExternal(&changed)

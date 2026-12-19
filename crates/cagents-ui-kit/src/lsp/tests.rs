@@ -5913,3 +5913,24 @@ fn root_pin_retains_original_directory_identity_after_path_replacement() {
         assert!(identity != RootIdentity::from_metadata(&std::fs::metadata(&root).unwrap()));
     });
 }
+
+#[test]
+fn settings_lifecycle_helpers_clamp_and_replace_manager() {
+    let mut settings = crate::settings::AppSettings {
+        lsp_idle_timeout_seconds: 999_999,
+        lsp_max_sessions: 128,
+        ..Default::default()
+    };
+    let mut manager = LspManager::from_settings(&settings);
+    assert_eq!(manager.lifecycle(), (604_800, 64));
+    assert!(manager.matches_settings(&settings));
+
+    settings.lsp_idle_timeout_seconds = 120;
+    assert!(!manager.matches_settings(&settings));
+
+    let before_generation = manager.generation();
+    manager.replace_from_settings(&settings);
+    assert_ne!(manager.generation(), before_generation);
+    assert!(manager.matches_settings(&settings));
+    assert_eq!(manager.lifecycle(), (120, 64));
+}

@@ -1077,7 +1077,9 @@ impl Handle {
         conversation: TerminalId,
         delivery: Weak<DeliveryQueue>,
     ) -> Result<(u64, ConversationPullRequests), ProtocolError> {
-        let proof = {
+        let proof = if host.chat_presentation().contains(conversation) {
+            host.proof_arc()
+        } else {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if !state.chats.contains_key(&conversation) {
                 // A reservation can precede registration in `chats`.
@@ -1197,13 +1199,8 @@ impl Handle {
         // A recorded conversation is followed from startup even when no
         // window shows it, but its SQLite store is read only after a change.
         let followed = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .iter()
-            .filter(|(_, record)| recorded_provider(record.session.launch.provider))
-            .map(|(conversation, _)| *conversation)
-            .collect::<BTreeSet<_>>();
+            .chat_presentation()
+            .ids_matching_provider(recorded_provider);
         let (conversations, read, was_watching) = {
             let mut state = self.conversations();
             let now = Instant::now();
@@ -1434,10 +1431,7 @@ impl Handle {
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) {
-        let proof = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof_handle();
+        let proof = host.proof_arc();
         let mut state = self.conversations();
         let State {
             watched,
@@ -1527,16 +1521,7 @@ impl Handle {
     /// shows is not read that way: it takes what the board already knows of
     /// its project, if the board tracks it, and adds no forge poll.
     fn facts(&self, host: &SharedHost, conversation: TerminalId, read: bool) -> Option<Facts> {
-        let directory = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .get(&conversation)?
-            .session
-            .launch
-            .recipe
-            .working_directory
-            .clone();
+        let directory = host.chat_presentation().working_directory(conversation)?;
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
         let resolved = self.trackable_projects(read, || {
             let projects = super::open_projects(host)?;
@@ -2860,19 +2845,9 @@ fn locate(
     known: Option<&str>,
     search_due: bool,
 ) -> Location {
-    let (provider, recipe, session_id) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = state.chats.get(&conversation) else {
-            return Location::Unchanged;
-        };
-        (
-            record.session.launch.provider,
-            record.session.launch.recipe.clone(),
-            record
-                .handle
-                .session_id()
-                .or_else(|| record.session.launch.session_id.clone()),
-        )
+    let Some((provider, recipe, session_id)) = host.chat_presentation().locate_info(conversation)
+    else {
+        return Location::Unchanged;
     };
     // cagents is the client of these providers, so its own record of the
     // conversation is read, from before the provider names its ID.
@@ -2992,7 +2967,7 @@ fn recorded(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&conversation)
-        .map(|record| record.handle.clone());
+        .map(|record| record.handle());
     let mut found = Vec::new();
     let mut caught_up = false;
     let read = match handle.map(|handle| handle.unread(&items.again())) {

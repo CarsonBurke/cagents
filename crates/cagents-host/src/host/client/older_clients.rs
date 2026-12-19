@@ -54,19 +54,23 @@ pub struct OlderClient {
     /// Variants of `device_service::Reply`. A later one answers only an
     /// operation the older client cannot encode.
     device_replies: u32,
+    /// Variants of `automations::Response`. A later one answers only a
+    /// request that travels on a capability the older client lacks.
+    automation_responses: u32,
 }
 
 /// The install candidate line, 0.1.3+local.c68275e94. Its chats are carried
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 303,
+    proven_at: 311,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
     work_responses: 6,
     agent_replies: 11,
     device_replies: 15,
+    automation_responses: 10,
 };
 
 const OLDER_CLIENTS: &[OlderClient] = &[CANDIDATE_LINE];
@@ -78,6 +82,12 @@ const FIRING_WITH_SKIPPED_OCCURRENCES: u16 = 156;
 /// The `automations::Response` variants holding a `Firing`. The wire format
 /// proof skips exactly these, so a variant here is one no older client gets.
 const FIRING_REPLIES: &[&str] = &["Firing", "History", "Detail"];
+
+/// The first protocol whose `automations::LifecycleCause` carries `Moved`.
+/// Postcard is positional, so a client before this one cannot read an audit
+/// listing carrying lifecycle causes.
+const AUDIT_WITH_MOVED_CAUSE: u16 = 308;
+const AUDIT_REPLIES: &[&str] = &["Audit"];
 
 /// The first protocol whose `WorkspaceModelEdited` carries the edit's effects.
 /// A client before it cannot read the edge, so it may not watch the model.
@@ -121,6 +131,7 @@ impl OlderClient {
             work_responses: u32::MAX,
             agent_replies: u32::MAX,
             device_replies: u32::MAX,
+            automation_responses: u32::MAX,
         }
     }
 
@@ -130,6 +141,7 @@ impl OlderClient {
         variant_index(request).is_some_and(|index| index < self.client_requests)
             && !changes_the_daemon(request)
             && !self.cannot_read_the_firing_for(request)
+            && !self.cannot_read_audit_for(request)
             && !self.cannot_read_model_edges_for(request)
             && !self.cannot_read_work_checks_for(request)
             && !matches!(
@@ -185,6 +197,18 @@ impl OlderClient {
             )
     }
 
+    fn cannot_read_audit_for(&self, request: &ClientRequest) -> bool {
+        use crate::automations::Request;
+        self.protocol < AUDIT_WITH_MOVED_CAUSE
+            && matches!(
+                request,
+                ClientRequest::Automation {
+                    operation: Request::Audit { .. },
+                    ..
+                }
+            )
+    }
+
     /// Whether the client can decode this message.
     pub fn admits_message(&self, message: &ServerMessage) -> bool {
         let Some(index) = variant_index(message) else {
@@ -203,8 +227,13 @@ impl OlderClient {
                                     .is_some_and(|name| WORK_CHECK_REPLIES.contains(&name)))
                     }
                     ServerResponse::Automation(automation) => {
-                        self.protocol >= FIRING_WITH_SKIPPED_OCCURRENCES
-                            || !holds_a_firing(automation)
+                        variant_index(automation)
+                            .is_some_and(|index| index < self.automation_responses)
+                            && (self.protocol >= FIRING_WITH_SKIPPED_OCCURRENCES
+                                || !holds_a_firing(automation))
+                            && (self.protocol >= AUDIT_WITH_MOVED_CAUSE
+                                || !variant_name(automation)
+                                    .is_some_and(|name| AUDIT_REPLIES.contains(&name)))
                     }
                     ServerResponse::Agent(reply) => {
                         variant_index(reply).is_some_and(|index| index < self.agent_replies)

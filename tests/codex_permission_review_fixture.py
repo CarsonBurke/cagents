@@ -17,12 +17,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PEER = runpy.run_path(str(ROOT / "tests/fixtures/codex-permission-review.py"))
 
 
-def instructions():
-    """The reviewer's instructions, as src/permission_review.rs states them."""
-    source = (ROOT / "src/permission_review.rs").read_text()
-    match = re.search(r'pub const INSTRUCTIONS: &str = "(.*?)";\n', source, re.S)
-    assert match, "INSTRUCTIONS moved"
+def rust_string(path, name):
+    """A `&str` constant's text, as the Rust source states it."""
+    source = (ROOT / path).read_text()
+    match = re.search(rf'const {name}: &str = "(.*?)";\n', source, re.S)
+    assert match, f"{name} moved from {path}"
     return match.group(1).replace('\\"', '"')
+
+
+def instructions():
+    """What the Permission reviewer's run is told before its prompts: its
+    default prompt, then the reply contract every answering run gets."""
+    return (rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V1") + "\n\n"
+            + rust_string("src/automations/prompts.rs", "CONTRACT"))
 
 
 def section(reference, command):
@@ -75,7 +82,7 @@ class PermissionReviewPeer(unittest.TestCase):
 
     def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
         text = instructions()
-        self.assertTrue(text.startswith(PEER["REVIEWER"]), "the peer must recognize the reviewer")
+        self.assertIn(PEER["ANSWERING"], text, "the peer must recognize a run answering prompts")
         text += section("P1", "cargo test --workspace") + section("P2", "rm -rf ~/old-builds") \
             + section("P3", "./scripts/deploy production")
         frames = self.prompt(2, text)

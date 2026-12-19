@@ -201,7 +201,7 @@ class Peer:
             "sessionName": name,
             "isStreaming": self.held_turn is not None or self.busy_state,
             "isCompacting": False,
-            "model": {"provider": "fixture", "id": "offline", "name": "Offline fixture"},
+            "model": {"provider": "fixture", "id": "offline", "name": "Fixture Oh My Pi"},
             "thinkingLevel": "off",
             "contextUsage": {"tokens": 0, "contextWindow": 200000},
         }

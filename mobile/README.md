@@ -52,13 +52,16 @@ What it does:
   being made again, each screen says when it was last updated, and answers,
   messages and Stop wait until the app has caught up.
 
-The app lists terminal agents. The API supports a read-only terminal view
-that the app does not yet display.
-
 ## Install on Android
 
-Open the [Android APK download](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
-on your phone and tap the downloaded file. On Android 14 and later, if the
+Some cagents releases include the app as an APK; it isn't in an app store.
+The [Android app page](https://cagents.carsonburke.com/mobile/#install) links
+the APK from the newest release that has one, which may be older than the
+latest release. You can also [build the preview](#build): `mise run
+mobile:install` builds it and installs it on the connected phone.
+
+Open the release's `cagents-android-VERSION.apk` on your phone and tap the
+downloaded file. On Android 14 and later, if the
 installer asks for permission, tap **Settings**, enable **Allow from this
 source**, then go back and tap **Install**. You can also find that permission
 under **Settings → Apps → Special app access → Install unknown apps**. Select
@@ -123,11 +126,14 @@ by hand instead**:
    and append it to `~/.ssh/authorized_keys` there:
 
    ```text
-   command="/home/you/.local/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA... cagents-phone
+   command="/home/you/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... cagents-phone
    ```
 
    The command must be the absolute path of the installed `cagents`. With
    `command=` and `restrict`, the key can run the bridge and nothing else.
+   `--start-work` also lets the phone start agents in your projects, in new
+   channels and worktrees; leave it out for a phone that only reads, answers
+   and sends messages.
 3. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.

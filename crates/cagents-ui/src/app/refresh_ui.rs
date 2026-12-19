@@ -134,6 +134,10 @@ pub(super) struct State {
     pub(super) git: git_ui::State,
     pub(super) review_requests: review_request_ui::State,
     pub(super) focused: bool,
+    /// Platform-reported occlusion/hidden state for the main window.
+    /// `None` when the compositor gives no occlusion signal (older Wayland
+    /// compositors), in which case live panes fall back to `focused`.
+    pub(super) occluded: Option<bool>,
     pub(super) source_generation: u64,
     pub(super) source_cancel: Option<CancellationToken>,
     pub(super) source_reload: SourceReload,
@@ -147,8 +151,68 @@ pub(super) struct State {
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
+    /// Cached `(projects_rev, listed_rev, checked_at, lapse_at)` for the
+    /// project-list half of [`Cagents::hold_pull_requests`], avoiding a full
+    /// project/PR/worktree scan on every unrelated UI message.
+    pub(super) projects_hold_cache: Option<(u64, u64, u64, Option<u64>)>,
+    /// Cached `(projects_rev, listed_rev, github_rev, checked_at, board_lapses_at)`
+    /// for [`Cagents::sync_pull_request_labels`], skipping `pull_request_board.refresh`
+    /// in O(1) when neither projects, GitHub availability, poll times, nor
+    /// hold expiry moved.
+    pub(super) board_refresh_cache: Option<(u64, u64, u64, u64, Option<u64>)>,
+    /// Cached key and next lapse deadline for the per-chat label scan in
+    /// [`Cagents::sync_pull_request_labels`], skipping the full `self.cards`
+    /// scan in O(1) on steady-state updates.
+    pub(super) labels_cards_cache: Option<LabelsCardsCache>,
+    #[cfg(test)]
+    pub(super) labels_card_scans: u64,
+    /// The pull request panes on screen when the window last could read,
+    /// so one that comes into view catches up then rather than at the
+    /// next tick.
+    shown_reviews: Vec<CardId>,
+    /// Whether a Work pane listing candidates was on screen then.
+    shown_candidates: bool,
+    /// Whether the Accounts pane was on screen then.
+    pub(super) shown_accounts: bool,
 }
 
+impl State {
+    /// Whether the main window is watching live panes and background feeds.
+    ///
+    /// When the platform reports occlusion or hidden state (macOS, X11, and
+    /// Wayland `xdg_toplevel` v6+ `SUSPENDED`), an unoccluded window keeps
+    /// watching even while unfocused, and an occluded window stops even if
+    /// focus is stale. When the compositor supplies no occlusion signal, this
+    /// falls back to window focus.
+    pub(super) fn watching(&self) -> bool {
+        match self.occluded {
+            Some(occluded) => !occluded,
+            None => self.focused,
+        }
+    }
+
+    /// Whether the platform has explicitly reported the main window as
+    /// occluded or hidden.
+    pub(super) fn is_occluded(&self) -> bool {
+        self.occluded == Some(true)
+    }
+}
+
+/// Cached key and next lapse deadline for the per-chat label scan in
+/// [`Cagents::sync_pull_request_labels`].
+pub(super) struct LabelsCardsCache {
+    pub(super) board: u64,
+    pub(super) worktrees: u64,
+    pub(super) memory: (u64, usize),
+    pub(super) tooled: u64,
+    pub(super) inspected: u64,
+    pub(super) chat_runtime: u64,
+    pub(super) cards_len: usize,
+    pub(super) durable_ptr: usize,
+    pub(super) watched: pull_request_ui::ListedWatched,
+    pub(super) checked_at: u64,
+    pub(super) cards_lapse_at: Option<u64>,
+}
 /// When each project was last read, which ones something has made worth
 /// reading before their interval is up, and how many reads in a row failed.
 #[derive(Debug, Default)]
@@ -166,6 +230,7 @@ struct ProjectSchedule {
     /// When GitHub last answered with each project's pull requests, or that
     /// they are unchanged, in Unix milliseconds, which count sleep.
     listed: HashMap<ProjectId, u64>,
+    listed_revision: u64,
 }
 
 impl ProjectSchedule {
@@ -189,7 +254,11 @@ impl ProjectSchedule {
         self.host_ready.retain(|&project, _| open(project));
         self.stale.retain(|&project| open(project));
         self.failures.retain(|&project, _| open(project));
+        let before = self.listed.len();
         self.listed.retain(|&project, _| open(project));
+        if self.listed.len() != before {
+            self.listed_revision = self.listed_revision.wrapping_add(1);
+        }
     }
 
     fn forget(&mut self, project: ProjectId) {
@@ -198,7 +267,9 @@ impl ProjectSchedule {
         self.host_ready.remove(&project);
         self.stale.remove(&project);
         self.failures.remove(&project);
-        self.listed.remove(&project);
+        if self.listed.remove(&project).is_some() {
+            self.listed_revision = self.listed_revision.wrapping_add(1);
+        }
     }
 
     fn mark_stale(&mut self, project: ProjectId) {
@@ -357,6 +428,7 @@ impl State {
     /// A read answered with `project`'s pull requests as they are now.
     pub(super) fn listed(&mut self, project: ProjectId) {
         self.schedule.listed.insert(project, unix_ms());
+        self.schedule.listed_revision = self.schedule.listed_revision.wrapping_add(1);
     }
 
     /// When a read last did.
@@ -364,9 +436,16 @@ impl State {
         self.schedule.listed.get(&project).copied()
     }
 
+    /// Monotonic revision bumped whenever any project's [`Self::listed_at`]
+    /// entry changes.
+    pub(super) fn listed_revision(&self) -> u64 {
+        self.schedule.listed_revision
+    }
+
     #[cfg(test)]
     pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
         self.schedule.listed.insert(project, at);
+        self.schedule.listed_revision = self.schedule.listed_revision.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -390,6 +469,7 @@ impl Drop for State {
 pub enum Action {
     Tick,
     Focused(window::Id, bool),
+    Occluded(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
     /// A device project that lost the connection is due to be read again.
@@ -515,7 +595,7 @@ impl Cagents {
         // background, where its rows may still be in view.
         let probe = self
             .lost_probe_deadline()
-            .filter(|_| !self.update_prepared)
+            .filter(|_| !self.window_exit.update_prepared)
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(LostProbeDeadline(deadline), lost_probe_stream)
             });
@@ -527,7 +607,7 @@ impl Cagents {
             .map_or_else(Subscription::none, |at| {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
-        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             return Subscription::batch([source, probe, lapse]);
         }
         let refresh = self
@@ -565,23 +645,61 @@ impl Cagents {
         }
     }
 
+    /// Marks any open secondary inspector's worktree in `project` whose
+    /// watched state changed so the next reload tick refreshes it once.
+    pub(super) fn mark_secondary_inspector_watch_changes(
+        &mut self,
+        project: ProjectId,
+        change: &crate::git_watch::Change,
+    ) -> Option<bool> {
+        self.workspace_view_shown()?;
+        let mut untracked_only: Option<bool> = None;
+        for (key, entry) in &mut self.inspector_sources.entries {
+            if key.project_id != project {
+                continue;
+            }
+            let worktree = key.worktree_id;
+            let hit = if change.worktrees.contains(&worktree)
+                || change.references
+                || change.configuration
+                || change.rescan
+            {
+                Some(false)
+            } else {
+                change.untracked.contains(&worktree).then_some(true)
+            };
+            if let Some(only_untracked) = hit {
+                entry.dirty = true;
+                untracked_only =
+                    Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
+            }
+        }
+        untracked_only
+    }
+
     /// Whether the panel's read lists untracked files, and so whether their
     /// changes are worth watching for.
     pub(super) fn source_control_reads_untracked(&self) -> bool {
         self.sidebar_state.section_expanded(PanelSection::Untracked)
-            || self.workspace_view_shown() == Some(super::context_sections::WorkspaceView::Files)
+            || self.any_inspector_shows_files()
     }
 
     fn source_reload_fired(&mut self, deadline: Instant) -> Task<Message> {
         // A queued wake may be superseded by focus, a new binding, or a
         // read in flight. Only the still-pending wake can start a read.
-        if self.refresh_ui.source_reload.due() != Some(deadline)
-            || self.refresh_ui.source_cancel.is_some()
-        {
+        if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
         let remote = crate::device::is_remote();
         let shown = self.workspace_view_shown();
+        let secondary = if shown.is_some() {
+            self.reload_dirty_secondary_sources()
+        } else {
+            Task::none()
+        };
+        if self.refresh_ui.source_cancel.is_some() {
+            return secondary;
+        }
         let key = self
             .sidebar_model
             .source_control
@@ -590,7 +708,7 @@ impl Cagents {
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
             .filter(|_| shown.is_some());
-        match key {
+        let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
@@ -609,7 +727,8 @@ impl Cagents {
                 }
                 Task::none()
             }
-        }
+        };
+        Task::batch([primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of
@@ -642,8 +761,8 @@ impl Cagents {
     /// Their cadence is visible-work-only; chats and terminals do not enter
     /// this set once their handoff has settled.
     fn reconciliation_refresh_needed(&self) -> bool {
-        self.document_tone_stale
-            || !self.pending_terminal_handoffs.is_empty()
+        self.document_tone.is_stale()
+            || !self.terminal_recovery.pending_handoffs.is_empty()
             || self.shared_views.blocked.iter().any(|scope| {
                 !self
                     .shared_views
@@ -682,7 +801,8 @@ impl Cagents {
         // otherwise a GitHub backoff continually changes the one-shot id.
         let wall_now = crate::github::polling::now();
         self.refresh_ui.schedule.observe_host_ready(
-            self.review_repositories
+            self.repository_load
+                .review_repositories
                 .iter()
                 .map(|(&project, repository)| {
                     (
@@ -712,7 +832,7 @@ impl Cagents {
     pub(super) fn read_in_flight(&self) -> bool {
         !self.project_ui.resolving_picks.is_empty()
             || self.refresh_ui.projects.iter().any(|(id, cancellation)| {
-                self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+                self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
             })
     }
 
@@ -772,7 +892,19 @@ impl Cagents {
             Action::Focused(window, focused) if self.core.main_window_id() == Some(window) => {
                 self.main_window_focus_changed(focused)
             }
+            // The palette drawn as a surface of its own has the keyboard
+            // while it is open, and closes once it loses it for good.
+            #[cfg(target_os = "linux")]
+            Action::Focused(window, focused) => match self.note_overlay_keyboard(window, focused) {
+                Some(true) if !focused => self.palette_may_have_lost_keyboard(),
+                _ => Task::none(),
+            },
+            #[cfg(not(target_os = "linux"))]
             Action::Focused(..) => Task::none(),
+            Action::Occluded(window, occluded) if self.core.main_window_id() == Some(window) => {
+                self.main_window_occlusion_changed(occluded)
+            }
+            Action::Occluded(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
             Action::ProbeLost => self
                 .probe_lost_projects(Instant::now())
@@ -781,12 +913,23 @@ impl Cagents {
         }
     }
 
-    /// Everything that follows the main window's focus. Regaining it catches
-    /// up on whatever only polls, or polls quickly, while it is focused.
+    /// Everything that follows the main window's focus. Keyboard-bound state
+    /// always tracks focus; live-pane catch-up runs when [`State::watching`]
+    /// transitions from inactive to active (which is focus regain on
+    /// compositors that supply no occlusion signal).
     fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
-        let regained = focused && !self.refresh_ui.focused;
+        let regained_focus = focused && !self.refresh_ui.focused;
+        let was_watching = self.refresh_ui.watching();
         let mut dictation = Task::none();
+        let mut palette = Task::none();
         if !focused {
+            // Opening the palette as a surface of its own takes the keyboard
+            // from the window, which the surface is told of a moment later;
+            // a compositor that never gives the surface the keyboard leaves
+            // it with the window, until the reader goes elsewhere.
+            #[cfg(target_os = "linux")]
+            self.overlay_keyboard_on_its_way();
+            palette = self.palette_may_have_lost_keyboard();
             self.tab_history.finish(self.workspace.focused());
             // Losing the window is not a choice of workspace, and the
             // release that would have made one never arrives.
@@ -795,33 +938,160 @@ impl Cagents {
             dictation = self.dictation_unfocused();
         }
         self.refresh_ui.focused = focused;
-        crate::ui_controls::animate_activity(focused);
-        if !regained {
-            return Task::batch([dictation, self.accounts_focus_changed(focused, false)]);
+        let now_watching = self.refresh_ui.watching();
+        let regained_watching = now_watching && !was_watching;
+        crate::ui_controls::animate_activity(now_watching);
+        let mut tasks = Vec::new();
+        if !focused {
+            tasks.push(palette);
+            tasks.push(dictation);
+            tasks.push(self.accounts_focus_changed(false, false));
         }
-        self.pane_follow_focus_regained();
+        if regained_focus {
+            self.pane_follow_focus_regained();
+            // Coming back to the window is coming back to the pane in use.
+            tasks.push(self.focus_pane_keyboard_on_activation());
+            // Settings files edited while away show in an open permissions
+            // picker.
+            tasks.push(self.reread_open_permission_settings());
+        }
+        if regained_watching {
+            tasks.push(self.catch_up_watching());
+        }
+        Task::batch(tasks)
+    }
+
+    /// Everything that follows the main window's occlusion or hidden state.
+    /// Keeps live panes watching while visible on screen even if unfocused,
+    /// stops watching when covered/minimized/suspended, and catches up when
+    /// the window becomes visible again.
+    fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
+        let was_watching = self.refresh_ui.watching();
+        self.refresh_ui.occluded = Some(occluded);
+        let now_watching = self.refresh_ui.watching();
+        crate::ui_controls::animate_activity(now_watching);
+        if now_watching && !was_watching {
+            self.catch_up_watching()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Catches up panes and feeds that watch or poll only while the window
+    /// can be seen.
+    fn catch_up_watching(&mut self) -> Task<Message> {
         self.device_source_activity(true);
         // Someone is back to look: a project the device lost is read now.
         self.device_ui.probe.wake(Instant::now());
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
-            // Coming back to the window is coming back to the pane in use.
-            self.focus_pane_keyboard_on_activation(),
             self.refresh(true),
-            self.accounts_focus_changed(focused, true),
+            self.accounts_watching_regained(),
             self.installation_focus_regained(),
             self.review_requests_focus_regained(),
-            // What the Permission reviewer did while away shows on the
-            // prompts it left at once, not at its next poll.
-            self.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            self.candidates_caught_up(),
+            // What automations did about prompts while away shows on the
+            // prompts they left at once, not at the next poll.
+            self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
         ])
+    }
+
+    /// Panes that read themselves again only while on screen in a visible
+    /// window catch up as soon as one comes into view, by scrolling, a
+    /// change of channel or workspace, or a dialog closing, rather than at
+    /// their next tick. They read only what is due, so this adds no reads
+    /// the tick would not have made. Becoming visible again catches every pane
+    /// up through [`Self::refresh`] instead.
+    pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
+            // Nothing is read meanwhile, so every pane on screen counts as
+            // shown again once reading resumes, and reads what fell due.
+            self.refresh_ui.shown_reviews.clear();
+            self.refresh_ui.shown_candidates = false;
+            self.refresh_ui.shown_accounts = false;
+            return None;
+        }
+        let mut shown = 0;
+        let mut newly = Vec::new();
+        for (&card, runtime) in &self.cards {
+            if matches!(runtime, CardRuntime::PullRequests(_))
+                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            {
+                shown += 1;
+                if !self.refresh_ui.shown_reviews.contains(&card) {
+                    newly.push(card);
+                }
+            }
+        }
+        if !newly.is_empty() || shown != self.refresh_ui.shown_reviews.len() {
+            let cards = &self.cards;
+            let workspace = &self.workspace;
+            self.refresh_ui.shown_reviews.retain(|card| {
+                matches!(cards.get(card), Some(CardRuntime::PullRequests(_)))
+                    && workspace.visibility(*card) == Some(VisibilityClass::Visible)
+            });
+            self.refresh_ui.shown_reviews.extend_from_slice(&newly);
+        }
+        let candidates = self.candidates_on_screen();
+        let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
+        self.refresh_ui.shown_candidates = candidates;
+        let accounts = self.accounts_pane_on_screen();
+        let accounts_newly = accounts && !self.refresh_ui.shown_accounts;
+        self.refresh_ui.shown_accounts = accounts;
+        if newly.is_empty() && !candidates_newly && !accounts_newly {
+            return None;
+        }
+        let now = Instant::now();
+        let mut tasks = newly
+            .into_iter()
+            .map(|card| {
+                self.apply_pull_request_review(card, pull_request_review::Action::RefreshIfDue(now))
+            })
+            .collect::<Vec<_>>();
+        if candidates_newly {
+            tasks.push(self.candidates_caught_up());
+        }
+        if accounts_newly {
+            tasks.push(self.accounts_pane_shown_again());
+        }
+        Some(Task::batch(tasks))
+    }
+
+    /// Asks each pull request list and review on screen whether it is due a
+    /// read: at once on a return to the window, otherwise on their cadence.
+    /// Each answers through the host's shared GitHub pacing.
+    fn refresh_shown_pull_requests(&mut self, regained_focus: bool, now: Instant) -> Task<Message> {
+        let shown = self
+            .cards
+            .iter()
+            .filter_map(|(&card, runtime)| {
+                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && matches!(runtime, CardRuntime::PullRequests(_)))
+                .then_some(card)
+            })
+            .collect::<Vec<_>>();
+        Task::batch(
+            shown
+                .into_iter()
+                .map(|card| {
+                    self.apply_pull_request_review(
+                        card,
+                        if regained_focus {
+                            pull_request_review::Action::BrowserFocused
+                        } else {
+                            pull_request_review::Action::RefreshIfDue(now)
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             return Task::none();
         }
         // Focus return may race a deadline which became due while unfocused.
@@ -830,7 +1100,7 @@ impl Cagents {
         self.refresh_ui.reconciliation_tick_fired();
         if crate::device::is_remote() {
             self.refresh_ui.projects.retain(|id, cancellation| {
-                self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+                self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
             });
             let projects = &self.sidebar_model.projects;
             self.refresh_ui
@@ -852,12 +1122,18 @@ impl Cagents {
                 regained_focus,
                 Instant::now(),
             );
-            return target
+            let project = target
                 .and_then(|id| self.sidebar_model.project(id))
                 .map(|project| (project.id, project.repository.clone(), project.kind))
                 .map_or_else(Task::none, |(id, repository, kind)| {
                     self.project_load_task(repository, Some(id), false, Some(kind))
                 });
+            // A device window's pull request panes read GitHub here, through
+            // the same pacing, so they keep current as a local window's do.
+            return Task::batch([
+                project,
+                self.refresh_shown_pull_requests(regained_focus, Instant::now()),
+            ]);
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
@@ -881,31 +1157,13 @@ impl Cagents {
         {
             tasks.push(self.reload_source_control(&key));
         }
-        let browsers = self
-            .cards
-            .iter()
-            .filter_map(|(&card, runtime)| {
-                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && matches!(runtime, CardRuntime::PullRequests(_)))
-                .then_some(card)
-            })
-            .collect::<Vec<_>>();
-        for card in browsers {
-            tasks.push(self.apply_pull_request_review(
-                card,
-                if regained_focus {
-                    pull_request_review::Action::BrowserFocused
-                } else {
-                    pull_request_review::Action::RefreshIfDue(now)
-                },
-            ));
-        }
+        tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
         let projects = &self.sidebar_model.projects;
         self.refresh_ui
             .schedule
             .retain(|id| projects.iter().any(|project| project.id == id));
         self.refresh_ui.projects.retain(|id, cancellation| {
-            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+            self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
         });
         // A focus-regain poll of the existing row must not supersede a
         // picker read under another ID. Wait through discovery and the read,
@@ -1100,7 +1358,9 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.pending_terminal_handoffs.insert(terminal.id, terminal);
+        app.terminal_recovery
+            .pending_handoffs
+            .insert(terminal.id, terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }
@@ -1109,7 +1369,8 @@ mod tests {
     fn stale_document_tone_arms_a_one_shot_refresh_deadline() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         app.refresh_ui.focused = true;
-        app.document_tone_stale = true;
+        app.document_tone
+            .mark_stale_for(crate::settings::AppTheme::System);
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);
@@ -1133,7 +1394,7 @@ mod tests {
         // the visible repository consumer or its stored refresh deadline.
         drop(app.update(Message::WindowScaleFactorChanged(
             cosmic::iced::window::Id::unique(),
-            app.window_scale_factor,
+            app.window_geometry.scale_factor,
         )));
         assert_eq!(recipe_identities(app.refresh_subscription()), before);
     }
@@ -1869,7 +2130,7 @@ mod tests {
                 crate::github::polling::now() + 120,
             ),
         };
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.update(Message::GitUi(git_ui::Action::Remote {
             project,
             generation: 1,
@@ -1896,6 +2157,7 @@ mod tests {
                 },
                 repository: None,
                 worktrees: Vec::new(),
+                canonical_paths: HashMap::new(),
                 github: availability(),
                 review_binding: None,
                 head_repositories: HashMap::new(),
@@ -1909,7 +2171,9 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
         let key = GitHubRepoKey::new("review-project-backoff.invalid", None, "o", "r").unwrap();
-        app.review_repositories.insert(project, key.clone());
+        app.repository_load
+            .review_repositories
+            .insert(project, key.clone());
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -1922,10 +2186,10 @@ mod tests {
             &key.authority(),
             &crate::github::GitHubError::Inspection("offline".into()),
         );
-        let sequence = app.repository_load_sequence;
+        let sequence = app.repository_load.sequence;
         drop(app.github_read_task(project));
-        assert_eq!(app.repository_load_sequence, sequence);
-        assert!(app.repository_generations.is_empty());
+        assert_eq!(app.repository_load.sequence, sequence);
+        assert!(app.repository_load.generations.is_empty());
         assert!(app.refresh_ui.projects.is_empty());
     }
 
@@ -1935,7 +2199,9 @@ mod tests {
         app.refresh_ui.focused = true;
         let project = ProjectId::new();
         let key = GitHubRepoKey::new("refresh-deadline-backoff.invalid", None, "o", "r").unwrap();
-        app.review_repositories.insert(project, key.clone());
+        app.repository_load
+            .review_repositories
+            .insert(project, key.clone());
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -2039,7 +2305,7 @@ mod tests {
     fn stale_repository_completion_preserves_the_current_poll_fence() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
-        app.repository_generations.insert(project, 2);
+        app.repository_load.generations.insert(project, 2);
         app.refresh_ui
             .projects
             .insert(project, CancellationToken::new());
@@ -2060,7 +2326,8 @@ mod tests {
             (paused, "review-scheduler-paused.invalid"),
             (ready, "review-scheduler-ready.invalid"),
         ] {
-            app.review_repositories
+            app.repository_load
+                .review_repositories
                 .insert(project, GitHubRepoKey::new(host, None, "o", "r").unwrap());
             app.sidebar_model.projects.push(SidebarProject::new(
                 project,
@@ -2087,5 +2354,82 @@ mod tests {
         assert_eq!(app.next_github_project(None, false, now), Some(ready));
         app.refresh_ui.schedule.started(ready, now);
         assert_eq!(app.next_github_project(Some(paused), false, now), None);
+    }
+
+    #[test]
+    fn occlusion_keeps_unfocused_visible_refresh_active_and_pauses_when_occluded() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        let other = window::Id::unique();
+        let project = ProjectId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            PathBuf::from("/project"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        app.sidebar_state
+            .apply(&sidebar::SidebarAction::OpenRepository {
+                project_id: project,
+                repository: PathBuf::from("/project"),
+            });
+        // Mark the project freshly read so regaining visibility arms its next
+        // periodic refresh deadline rather than leaving an immediate read in flight.
+        app.refresh_ui.schedule.started(project, Instant::now());
+
+        // Without an occlusion report, watching tracks focus and non-main windows are ignored.
+        drop(app.update(Message::RefreshUi(Action::Occluded(other, false))));
+        assert_eq!(app.refresh_ui.occluded, None);
+        assert!(!app.refresh_ui.watching());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            0
+        );
+
+        drop(app.update(Message::RefreshUi(Action::Focused(main, true))));
+        assert!(app.refresh_ui.watching());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
+
+        // Once the platform reports the main window visible (not occluded),
+        // losing focus keeps periodic refresh and activity animations running,
+        // while `focused` itself still drops so notification unread state stays
+        // focus-driven.
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, false))));
+        drop(app.update(Message::RefreshUi(Action::Focused(main, false))));
+        assert!(!app.refresh_ui.focused);
+        assert!(app.refresh_ui.watching());
+        assert!(crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
+
+        // Occluding stops periodic refresh and animations even if focused.
+        drop(app.update(Message::RefreshUi(Action::Focused(main, true))));
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, true))));
+        assert!(app.refresh_ui.focused);
+        assert!(!app.refresh_ui.watching());
+        assert!(!crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            0
+        );
+
+        // Unoccluding resumes watching even while unfocused.
+        drop(app.update(Message::RefreshUi(Action::Focused(main, false))));
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, false))));
+        assert!(!app.refresh_ui.focused);
+        assert!(app.refresh_ui.watching());
+        assert!(crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
     }
 }

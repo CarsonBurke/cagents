@@ -50,8 +50,6 @@ pub use cagents_os::descriptor_frame;
 /// The open-descriptor limit of a process that holds many daemon connections:
 /// the daemon, and any process connected to a device through SSH.
 pub mod descriptor_limit;
-#[cfg(feature = "ui")]
-pub mod design;
 pub mod device;
 use cagents_os::device_selection;
 pub mod device_service;
@@ -83,8 +81,6 @@ pub use cagents_os::git_marker;
 pub mod github;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
-#[cfg(feature = "ui")]
-pub mod input_trace;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -98,11 +94,12 @@ pub mod location;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
+/// What a new agent starts with, wherever it starts.
+pub mod new_agents;
 pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
-pub mod permission_review;
 // UI unit tests that exercise private repository and review-cache paths use
 // the window store source directly to avoid a dependency back to this crate.
 #[cfg(all(test, feature = "ui"))]
@@ -113,6 +110,7 @@ pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
+pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;
@@ -124,13 +122,9 @@ pub mod revision;
 #[doc(hidden)]
 pub use cagents_os::secure_file;
 mod selected_file_path;
-#[cfg(feature = "ui")]
-mod separator;
 #[cfg(feature = "host")]
 pub mod session_environment;
 pub mod settings;
-#[cfg(feature = "ui")]
-pub mod splitter;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -151,11 +145,11 @@ pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 use cagents_os::user_runtime;
+pub mod git_lock;
 pub mod work;
 pub mod worktree_cleanup;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the

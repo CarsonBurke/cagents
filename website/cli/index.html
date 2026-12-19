@@ -27,7 +27,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="spawn-title">
+      <section class="section" aria-labelledby="spawn-title">
         <header class="section-head">
           <h2 id="spawn-title">Agents as commands</h2>
           <p class="section-lede">
@@ -36,15 +36,15 @@
             conversation is there, in the project it ran in.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Every provider, one interface.</strong> <code>--model</code>, <code>--permission-mode</code> and <code>--reasoning-effort</code> map to each provider's own options.</span></li>
-          <li><span><strong>Made for scripts.</strong> <code>--json</code> gives a stable envelope, and <code>wait</code> exits 0 when done, 3 on a timeout, 4 on failure and 5 when the agent needs you.</span></li>
-          <li><span><strong>Safe to retry.</strong> A repeated request with the same key never sends the prompt twice.</span></li>
-          <li><span><strong>Named handles.</strong> <code>--name reviewer</code>, then <code>cagents agent send reviewer 'Check the tests too'</code>.</span></li>
+        <ul class="points">
+          <li><h3>One set of flags for every provider</h3><p><code>--model</code>, <code>--permission-mode</code> and <code>--reasoning-effort</code> map to each provider's own options.</p></li>
+          <li><h3>JSON output and exit codes</h3><p><code>--json</code> gives a stable envelope, and <code>wait</code> exits 0 when done, 3 on a timeout, 4 on failure and 5 when the agent needs you.</p></li>
+          <li><h3>Safe retries</h3><p>A repeated request with the same key never sends the prompt twice.</p></li>
+          <li><h3>Named agents</h3><p><code>--name reviewer</code>, then <code>cagents agent send reviewer 'Check the tests too'</code>.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="delegate-title">
+      <section class="section" aria-labelledby="delegate-title">
         <header class="section-head">
           <h2 id="delegate-title">Agents that start agents, within limits</h2>
           <p class="section-lede">
@@ -53,14 +53,14 @@
             provider, and wait for its result.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>No more permission than its parent.</strong> An agent can never start a child that may do more without asking than it may itself.</span></li>
-          <li><span><strong>A cap on how many.</strong> Up to 8 runs per caller and 32 in all by default, and only you can raise them, from the CLI.</span></li>
-          <li><span><strong>Messages between sessions.</strong> <code>cagents send</code>, <code>ask</code> and <code>reply</code> pass notes between agents, delivered when the chat is idle.</span></li>
+        <ul class="points">
+          <li><h3>No more permission than its parent</h3><p>An agent can't start a child that may do more without asking than it may itself.</p></li>
+          <li><h3>Concurrency limits</h3><p>By default, 8 runs per caller and 32 in total. Only you can raise them, from the CLI.</p></li>
+          <li><h3>Messages between sessions</h3><p><code>cagents send</code>, <code>ask</code> and <code>reply</code> pass notes between agents, delivered when the chat is idle.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="schedule-title">
+      <section class="section" aria-labelledby="schedule-title">
         <header class="section-head">
           <h2 id="schedule-title">Automations run on a schedule</h2>
           <p class="section-lede">
@@ -69,10 +69,10 @@
             not a window is open.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Skip runs with nothing to do.</strong> An optional shell check decides whether a run starts.</span></li>
-          <li><span><strong>Nothing runs until you say so.</strong> A new automation starts paused, and an agent can only propose one for you to approve.</span></li>
-          <li><span><strong>Results in a conversation.</strong> Each run is a chat you can open, read and continue.</span></li>
+        <ul class="points">
+          <li><h3>Conditional runs</h3><p>An optional shell check decides whether a run starts.</p></li>
+          <li><h3>Starts paused</h3><p>A new automation waits for you to turn it on, and an agent can only propose one for you to approve.</p></li>
+          <li><h3>Each run is a conversation</h3><p>Open it, read it and continue it like any other chat.</p></li>
         </ul>
       </section>
 

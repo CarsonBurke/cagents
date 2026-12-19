@@ -1,0 +1,1846 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct UpgradeRestart<'a> {
+    pub(super) launch: &'a chat::Launch,
+    pub(super) queue_budget: &'a UpgradeRestoreQueueBudget,
+}
+
+pub(super) fn start_with_execution(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+) -> Result<ServerResponse, ProtocolError> {
+    let id = session.id;
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        None,
+        None,
+    )?;
+    // Keep the startup reservation while clearing its receipt. A provider can
+    // exit immediately after attachment, and the pane may then be replaced.
+    let (response, _published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    Ok(response)
+}
+
+pub(super) fn finish_start(host: &SharedHost, id: TerminalId, response: &ServerResponse) {
+    // An update that stopped this conversation's failed restart reported it
+    // as needing a reopen. Starting it again is that reopen.
+    if matches!(response, ServerResponse::ChatAttached { session, .. } if session.id == id) {
+        pane_start::finish_prepared_resume(host, id);
+        super::super::state::retire_stopped_upgrade_chat(host, id);
+    }
+}
+
+// The normal response is already assembled for IPC. Keep it inline.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum StartPublication {
+    Attached(ServerResponse, Option<PublishedStart>),
+    Confirming(Box<RetainedStart>),
+}
+
+impl StartPublication {
+    pub(super) fn into_response(
+        self,
+        host: &SharedHost,
+    ) -> Result<(ServerResponse, Option<PublishedStart>), ProtocolError> {
+        match self {
+            Self::Attached(response, published) => Ok((response, published)),
+            Self::Confirming(mut pending) => pending.wait(host).map(|response| (response, None)),
+        }
+    }
+}
+
+pub(super) fn start_publishing(
+    host: &SharedHost,
+    client: ClientId,
+    mut session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+) -> Result<StartPublication, ProtocolError> {
+    let restart_launch = upgrade_restart.map(|restart| restart.launch);
+    let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
+    let parked_resume =
+        direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
+    let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
+    let replacing_login =
+        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    if let Some((original, _, _)) = direct_resume {
+        original.require_current(host)?;
+        direct_resume_account(&original.handle)?;
+    }
+    let antigravity_policy = if (login_resume || parked_resume)
+        && session.launch.provider == Provider::Antigravity
+    {
+        Some(direct_resume
+                .and_then(|(original, _, _)| original.handle.stopped_antigravity_policy())
+            .ok_or_else(|| retryable_unavailable(
+                "The stopped Antigravity conversation's original permission policy could not be verified. Its input is kept."
+            ))?)
+    } else {
+        None
+    };
+    // Reading the floor can fail transiently. The client routes an ordinary
+    // start of a fenced conversation through its update resume, so a start
+    // that still reaches the fence cannot pass it by repeating itself. Name no
+    // action here: the pane shows the recovery it actually offers.
+    if crate::upgrade::floor::load()
+        .map_err(retryable_unavailable)?
+        .blocks_id(session.id)
+    {
+        return Err(unavailable(
+            "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
+        ));
+    }
+    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+        && super::super::agent_execution::mailbox::defers_for_update(host)
+    {
+        return Err(retryable_unavailable(
+            super::super::agent_execution::NEW_WORK_HELD,
+        ));
+    }
+    let login_registry = direct_resume
+        .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
+        .transpose()?;
+    // A helper may have committed installation before host publication failed.
+    // Recover its durable outbox through authenticated adoption before asking
+    // an unexposed startup guard to retire it without a semantic consumer.
+    let pending = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        require_unreserved_terminals(&state, &session)?;
+        state
+            .native_actor_startups
+            .get(&session.id)
+            .filter(|pending| {
+                !pending.local
+                    && pending.matches(&session)
+                    && !state.chats.contains_key(&session.id)
+                    && !state.chat_spawning.contains_key(&session.id)
+            })
+            .cloned()
+    };
+    if direct_resume.is_none()
+        && let Some(pending) = pending
+        && has_native_owner(&pending.source)?
+    {
+        let response = native_recovery::restore_for_start(host, client, &pending.source)?;
+        pending.context.installed();
+        retained_actor::forget_startup(host, &pending.source, &pending.context);
+        return Ok(StartPublication::Attached(response, None));
+    }
+    // A failed pre-discovery helper still owns its exact cleanup context.
+    let reconciled =
+        retained_actor::reconcile_startup_for_start(host, &session).map_err(setup_error)?;
+    let retrying = match &reconciled {
+        retained_actor::ReconciledStartup::Retained(startup) => Some(startup.as_ref()),
+        _ => None,
+    };
+    // A named Start in place of a retained owner an earlier boot left runs
+    // under the account home that owner used.
+    if chat::runtime::supports_retained_json_lines(session.launch.provider)
+        && session.launch.session_id.is_some()
+        && !session.native_continuity.retains_provider()
+        && super::super::agent_execution::registry(host).is_ok()
+    {
+        retained_resume::ensure_prior_boot_account_for_start(host, &session)
+            .map_err(setup_error)?;
+    }
+    // Reserve before provider/account initialization. Pending owners recovered above
+    // use their own exact reservation through restore.
+    if pane.is_none() {
+        // A request that has already lost its pane should not stop an idle
+        // provider to make room. Recheck after reserving to fence a concurrent edit.
+        pane_start::reject_stale_prepared_resume(host, session.id)?;
+    }
+    let mut admission = capacity::Reservation::new_with_source(
+        host,
+        &session,
+        source.as_ref(),
+        retrying,
+        replacing_login,
+    )?;
+    if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
+        require_direct_resume_pane(host, pane)?;
+    }
+    if let Some((_, resume, _)) = direct_resume
+        && let Some(pane) = &resume.pane
+    {
+        require_direct_resume_pane(host, pane)?;
+    }
+    if pane.is_none() {
+        pane_start::validate_known_allocation(host, &session)?;
+    }
+    let _pane_start = pane
+        .as_ref()
+        .map(|pane| pane_start::Reservation::new(host, pane, &session))
+        .transpose()?;
+    let reservation_id = session.id;
+    super::super::account_lifecycle::ensure_antigravity_launch(host, &session.launch.recipe)?;
+    super::super::account_lifecycle::ensure_launch(
+        host,
+        &session.launch.recipe.working_directory,
+        &session.launch.recipe.environment,
+        &crate::account::launch_credential_overrides(&session.launch.recipe),
+        true,
+    )?;
+    // Main has no immutable captured-home authority for legacy/native
+    // reattachment. Refuse that path during mutation rather than infer it.
+    let already_hosted = host.chat_presentation().contains(session.id);
+    if already_hosted
+        || source.is_some()
+        || session.terminal.is_some()
+        || !matches!(
+            session.native_continuity,
+            chat::NativeContinuity::ReconnectOnly
+        )
+    {
+        super::super::account_lifecycle::ensure_idle(host)?;
+    }
+    // A managed CLI is a second view of the thread that this daemon owns.
+    // Reattach that proven pair before trying to infer anything from argv or
+    // the account-wide list of conversations.
+    if source.is_some() || session.owns_codex_listener() {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(proof) = source.as_ref() {
+            validate_proof(Some(proof), state.proof())?;
+        }
+        let paired = state.chats.get(&session.id).is_some_and(|record| {
+            record.handle().owns_work()
+                && session.launch.provider == Provider::Codex
+                && record.session().launch.provider == Provider::Codex
+                && record.handle().session_id() == session.launch.session_id
+                && record.session().terminal.as_ref().is_some_and(|terminal| {
+                    session.terminal.as_ref().is_some_and(|source| {
+                        terminal.id == source.id && terminal.launch == source.launch
+                    }) && state
+                        .terminals
+                        .get(&terminal.id)
+                        .is_some_and(|live| live.session.launch == terminal.launch)
+                })
+        });
+        if paired {
+            if source.is_none() {
+                validate_proof(session.proof.as_ref(), state.proof())?;
+            }
+            let record = state
+                .chats
+                .get_mut(&session.id)
+                .expect("checked managed pair");
+            let attachment = {
+                let mut stream = record.stream();
+                stream.subscribers.entry(client).or_insert(false);
+                if !stream.observations.contains_key(&client) {
+                    let after_generation = stream.handle.observe_next_update();
+                    stream.observations.insert(
+                        client,
+                        Observation {
+                            after_generation,
+                            ..Observation::default()
+                        },
+                    );
+                }
+                (
+                    stream.session.clone(),
+                    stream.handle.clone(),
+                    stream.execution_instance,
+                )
+            };
+            drop(state);
+            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
+                .map(|response| StartPublication::Attached(response, None));
+        }
+    }
+    if !execution_environment.0.is_empty() && (source.is_some() || session.terminal.is_some()) {
+        return Err(error(
+            "A terminal handoff must use the proven source environment, not a client override",
+        ));
+    }
+    if session.native_continuity.retains_provider() || has_native_owner(&session)? {
+        if direct_resume.is_some() {
+            return Err(retryable_unavailable(
+                "The old provider still has a holder. Reopen the saved conversation from Resume.",
+            ));
+        }
+        return native_recovery::restore_with_admission_for_start(
+            host, client, &session, admission,
+        )
+        .map(|response| StartPublication::Attached(response, None));
+    }
+    if reconnect.is_none() && source.is_none() && restart_launch.is_none() {
+        codex_reconnect::require_current_binding(host, client, &session)?;
+    }
+    let mut source_process = None;
+    let mut resolved_restart_recipe = None;
+    let mut source_fresh = None;
+    let mut source_environment = BTreeMap::new();
+    let mut source_transient = None;
+    let requested_source = session.clone();
+    let mut source_execution = None;
+    let mut selection_authorized = selection.is_some();
+    if let Some(proof) = source.as_ref() {
+        let handle = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            validate_proof(Some(proof), state.proof())?;
+            if let Some(record) = state.chats.get(&session.id) {
+                selection_authorized |= record.handle().owns_work()
+                    && record.session().launch == session.launch
+                    && record
+                        .session()
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.id == session.id);
+            }
+            let record = state
+                .terminals
+                .get(&session.id)
+                .ok_or_else(|| error("The proven source terminal no longer exists"))?;
+            if record.handle.is_completed() {
+                return Err(retryable_unavailable(
+                    "The source agent has exited; resume its exact conversation in the terminal first",
+                ));
+            }
+            source_environment = record.session.launch.environment.clone();
+            source_transient = record.execution_environment.clone();
+            record.handle.clone()
+        };
+        let (process, recipe, id, hint, fresh, execution) = resolve_source(
+            &handle,
+            session.launch.provider,
+            if session.launch.provider == Provider::Codex {
+                session.launch.session_id.as_deref()
+            } else {
+                None
+            },
+            selection_authorized,
+            &source_environment,
+            source_transient.as_ref().map(|environment| &environment.0),
+        )?;
+        source_execution = execution;
+        if let Some(binding) = &selection {
+            if !binding.authorizes(&process, &id, Instant::now()) {
+                return Err(error(
+                    "Conversation preview expired or its source changed; preview the intended conversation again",
+                ));
+            }
+            let (title, cwd) = crate::agent::observe::codex_preview(&process.recovery, &id)
+                .map_err(retryable_unavailable)?;
+            if cwd != binding.preview.working_directory || title != binding.preview.title {
+                return Err(error(
+                    "Conversation metadata changed; review a fresh preview before attaching",
+                ));
+            }
+        }
+        source_process = Some(process);
+        if let Some(restart) = restart_launch {
+            if fresh.is_some()
+                || restart.provider != session.launch.provider
+                || restart.session_id.as_deref() != Some(id.as_str())
+                || restart.terminal_recipe().as_ref() != Some(&recipe)
+            {
+                return Err(error(
+                    "Restored source differs from its exact confirmed restart recipe",
+                ));
+            }
+            resolved_restart_recipe = Some(recipe);
+        } else {
+            session.launch.recipe = recipe;
+            session.launch.session_id = fresh.is_none().then_some(id);
+        }
+        source_fresh = fresh;
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        validate_proof(Some(proof), state.proof())?;
+        let record = state
+            .terminals
+            .get_mut(&session.id)
+            .ok_or_else(|| error("The proven source terminal no longer exists"))?;
+        if record.set_resume_hint(hint.as_deref()) {
+            let handle = record.handle.clone();
+            state
+                .presentation
+                .set_resume_hint(session.id, &handle, hint.clone());
+            state.inventory_generation += 1;
+        }
+    }
+    // A Codex TUI remains live while its native view is detached. Switching
+    // that proven source back is an attachment, never a second daemon writer.
+    if source.is_some() && !terminate_source && session.launch.provider == Provider::Codex {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() {
+            return Err(retryable_unavailable("Daemon is shutting down"));
+        }
+        validate_proof(source.as_ref(), state.proof())?;
+        if let Some(record) = state.chats.get_mut(&session.id)
+            && record.handle().owns_work()
+        {
+            if record.session().launch.provider != session.launch.provider
+                || record.session().launch.recipe != session.launch.recipe
+                || record.handle().session_id() != session.launch.session_id
+                || record
+                    .session()
+                    .terminal
+                    .as_ref()
+                    .map(|terminal| terminal.id)
+                    != Some(session.id)
+            {
+                return Err(error(
+                    "Retained chat does not match this exact Codex source",
+                ));
+            }
+            record.stream().subscribe(client);
+            let attachment = (
+                record.session(),
+                record.handle(),
+                record.execution_instance(),
+            );
+            drop(state);
+            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
+                .map(|response| StartPublication::Attached(response, None));
+        }
+    }
+    // All adapter validation happens before a source terminal can be changed.
+    // Claude reads the selected home's transcript while building its adapter.
+    // Classify a removed account before that read can mask it as missing
+    // history. Codex also supports a live socket attachment, whose account is
+    // deliberately not reauthorized; its transport is checked below instead.
+    let saved_history_only = session.launch.needs_read_only_history();
+    let parked_codex = if !saved_history_only
+        && source.is_none()
+        && session.launch.provider == Provider::Codex
+        && session.proof.is_none()
+        && session.launch.session_id.is_some()
+    {
+        parked_codex_predecessor(host, &session)?
+    } else {
+        None
+    };
+    if session.launch.provider != Provider::Codex && !saved_history_only {
+        check_launch_account(&session.launch)?;
+    }
+    let allocator = host.proof().clone();
+    let listeners = host.codex_listeners();
+    let lost_daemon_reopen = source.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && native_recovery::lost_daemon_chat(host, &requested_source, &allocator);
+    let owned = source.is_none() && listeners.claim(&mut session, &allocator);
+    let owned_socket = owned.then(|| {
+        session
+            .owned_codex_listener
+            .as_ref()
+            .unwrap()
+            .socket
+            .clone()
+    });
+    // An authenticated checkpoint may need different resume argv from the
+    // immutable recipe issued to windows. Keep that execution detail out of
+    // the descriptor, authority registry and runtime's installed identity.
+    if let Some(restart) = restart_launch
+        && (session.launch.provider != restart.provider
+            || session.launch.session_id != restart.session_id
+            || session
+                .launch
+                .terminal_recipe()
+                .is_none_or(|recipe| Some(recipe) != restart.terminal_recipe()))
+    {
+        return Err(error(
+            "Native restart launch differs from its issued conversation",
+        ));
+    }
+    let recorded_process_launch = restart_launch.unwrap_or(&session.launch);
+    // Retain the original recorded-selector admission independently of the
+    // private environment used by constructors and the eventual process.
+    super::super::account_lifecycle::ensure_launch(
+        host,
+        &recorded_process_launch.recipe.working_directory,
+        &recorded_process_launch.recipe.environment,
+        &Default::default(),
+        true,
+    )?;
+    // History/title/account-root construction must see the same effective
+    // environment as the process. Keep this launch private: neither transient
+    // values nor normalized restart arguments rewrite the issued descriptor.
+    // Saved read-only history receives recorded removals, never fresh defaults
+    // or transient execution credentials.
+    let empty_execution_environment = BTreeMap::new();
+    let mut resume_launch = None;
+    let mut resume_environment = None;
+    if let Some((original, resume, _)) = direct_resume
+        && (resume.permission_mode.is_some() || resume.login_refusal || parked_resume)
+    {
+        let mut launch = recorded_process_launch.clone();
+        if let Some(mode) = &resume.permission_mode
+            && !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode)
+        {
+            return Err(unavailable(
+                "The stopped conversation's permission mode cannot be restored.",
+            ));
+        }
+        if let Some(settings) = &resume.parked_settings
+            && session.launch.provider == Provider::Antigravity
+        {
+            if let Some(model) = &settings.model {
+                launch.recipe.arguments.push(format!("--model={model}"));
+            }
+            if let Some(reasoning) = &settings.reasoning {
+                launch
+                    .recipe
+                    .arguments
+                    .push(format!("--effort={reasoning}"));
+            }
+        }
+        // Use the stopped provider's environment on the device that ran it.
+        // Do not put execution credentials or late policy in the pane descriptor.
+        let mut environment = original.handle.recovery_environment();
+        // The recovery baseline omits login-shell PATH discovery. Keep the
+        // PATH that found this provider without copying transient authority.
+        if let Some(path) = original.handle.execution_environment().0.remove("PATH") {
+            environment.insert("PATH".into(), path);
+        }
+        resume_environment = Some(environment);
+        resume_launch = Some(launch);
+    }
+    let mut process_launch = prepare_native_process_launch(
+        resume_launch.as_ref().unwrap_or(recorded_process_launch),
+        (!saved_history_only && source.is_none() && resume_environment.is_none()).then(|| {
+            crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
+        }),
+        // A parked Codex chat was eligible only under this saved recipe and
+        // daemon defaults. The window can belong to a different account.
+        if saved_history_only || parked_codex.is_some() {
+            &empty_execution_environment
+        } else {
+            &execution_environment.0
+        },
+        if saved_history_only {
+            None
+        } else {
+            resume_environment.as_ref().or(source_execution.as_ref())
+        },
+    )?;
+    if !saved_history_only && source.is_none() {
+        take_current_session(
+            &mut process_launch.recipe,
+            &recorded_process_launch.recipe,
+            &execution_environment.0,
+            crate::session_environment::from_user_manager().unwrap_or_default(),
+            &crate::instance::GRAPHICAL_SESSION_VARIABLES
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .collect(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    let ambient_path = if source.is_none()
+        && session.terminal.is_none()
+        && reconnect.is_none()
+        && execution.is_none()
+        && resume_environment.is_none()
+        && !saved_history_only
+        && !process_launch.recipe.unset_environment.contains("PATH")
+    {
+        // The same refresh Accounts uses, on the connection's worker and
+        // before constructors or preflight inspect the provider executable.
+        // A checkpoint batch can share its successor's first shell read.
+        // Use the request's user-scoped launcher settings here. A saved or
+        // project recipe can set provider environment, but cannot select the
+        // profile the daemon's discovery shell runs.
+        let caller = if parked_codex.is_some() {
+            &empty_execution_environment
+        } else {
+            &execution_environment.0
+        };
+        daemon_shell_search_path(Some(caller), restart_launch.is_none()).and_then(|shell_path| {
+            let selected = recorded_process_launch
+                .recipe
+                .environment
+                .get("PATH")
+                .map(String::as_str);
+            let launcher = caller.get("PATH").map(String::as_str);
+            resolve_provider_path(&mut process_launch.recipe, selected, launcher, &shell_path)
+        })
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    if source.is_none()
+        && restart_launch.is_none()
+        && !saved_history_only
+        && session.launch.session_id.is_none()
+        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
+    {
+        process_launch
+            .recipe
+            .environment
+            .insert("PATH".into(), path);
+    }
+    // A begun thread's bare remote joins the account's shared daemon, which
+    // owns the thread while it runs. With nothing serving that daemon, the
+    // thread is reopened from its history on a listener of its own instead of
+    // failing to join a daemon that is absent.
+    let owned_socket = match owned_socket {
+        None if !owned
+            && source.is_none()
+            && restart_launch.is_none()
+            && direct_resume.is_none()
+            && !saved_history_only
+            && process_launch.provider == Provider::Codex
+            && matches!(
+                shared_codex_service(&process_launch, || Ok(()))?,
+                SharedCodexService::Missing | SharedCodexService::Stopped
+            )
+            && listeners.claim_for_unserved_thread(&mut session, &allocator) =>
+        {
+            process_launch.recipe.arguments = session.launch.recipe.arguments.clone();
+            let socket = session
+                .owned_codex_listener
+                .as_ref()
+                .unwrap()
+                .socket
+                .clone();
+            Some(socket)
+        }
+        owned_socket => owned_socket,
+    };
+    // Join a served listener. Before replacing a saved conversation's server,
+    // prove its old execution ended and no outside process writes the thread.
+    // Inspect the original descriptor before retiring any endpoint: assigning
+    // a listener above grants no evidence about the execution that served it.
+    let owned_socket = match owned_socket {
+        Some(socket)
+            if !owned_listener::served_before_retire(&socket, || {
+                prepare_codex_restart(host, &requested_source, &allocator.boot_id, &process_launch)
+            })
+            .map_err(|failure| {
+                ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    format!("Cannot restart Codex: {failure}"),
+                    true,
+                )
+            })? =>
+        {
+            Some(socket)
+        }
+        _ => None,
+    };
+    if (reconnect.is_some() || parked_codex_direct) && owned_socket.is_none() {
+        return Err(retryable_unavailable(
+            "The agent's Codex listener is still serving or cannot be restarted",
+        ));
+    }
+    if process_launch.provider != Provider::Codex && !saved_history_only {
+        check_launch_account(&process_launch)?;
+    }
+    // This map is fully materialized. Match env_clear: absent selectors stay
+    // absent, and constructor admission uses the same captured removals.
+    super::super::account_lifecycle::ensure_launch_at_directory(
+        host,
+        &process_launch.recipe.working_directory,
+        &process_launch.recipe.environment,
+        &process_launch.recipe.unset_environment,
+        false,
+        execution
+            .as_ref()
+            .and_then(|context| context.directory.as_deref()),
+    )?;
+    super::super::account_lifecycle::ensure_launch(
+        host,
+        &process_launch.recipe.working_directory,
+        &process_launch.recipe.environment,
+        &process_launch.recipe.unset_environment,
+        false,
+    )?;
+    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+        retained_resume::settings_for_successor(
+            host,
+            &requested_source,
+            &process_launch,
+            &allocator,
+        )
+        .map_err(setup_error)?
+    } else {
+        None
+    };
+    let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
+        chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
+    } else if source.is_some() {
+        chat::protocol::create_for_terminal_handoff(&process_launch)
+    } else if let Some(policy) = &antigravity_policy {
+        chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if let Some(settings) = claude_settings {
+        chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
+    } else if process_launch.provider == Provider::Antigravity
+        && direct_resume.is_none()
+        && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
+    {
+        // A saved card still carries its immutable original launch. An
+        // exact restart uses its later confirmed permission mode instead.
+        chat::protocol::create_for_antigravity_restart(&process_launch)
+    } else {
+        chat::protocol::create_for_start(&process_launch)
+    }
+    .map_err(|message| {
+        // Removal may have won after the early check while the adapter
+        // was reading history. Do not hold the lifecycle lease across
+        // those reads, but preserve the actionable account classification.
+        check_launch_account(&session.launch)
+            .err()
+            .unwrap_or_else(|| setup_error(message))
+    })?;
+    let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
+    if direct_resume.is_some()
+        && (remote
+            || !matches!(
+                spec.transport,
+                chat::protocol::TransportSpec::JsonLines
+                    | chat::protocol::TransportSpec::OwnedUnixWebSocket { .. }
+            ))
+    {
+        return Err(retryable_unavailable(
+            "The original provider cannot be restarted directly. Reopen the saved conversation from Resume.",
+        ));
+    }
+    // An agent's conversation keeps its checked directory when switching
+    // from a terminal. A socket attachment also needs its pin for dispatch.
+    let agent_directory = if execution.is_none()
+        && !matches!(spec.transport, chat::protocol::TransportSpec::History)
+        && let Ok(registry) = super::super::agent_execution::registry(host)
+    {
+        super::super::agent_execution::working_directory::for_conversation(&registry, &session)
+            .map_err(unavailable)?
+            .map(|opened| (registry, opened))
+    } else {
+        None
+    };
+    let execution = match (execution, &agent_directory) {
+        (Some(context), _) => Some(context),
+        (None, Some((_, opened))) => Some(Arc::new(chat::protocol::ExecutionContext::new(Some(
+            opened.directory.clone(),
+        )))),
+        (None, None) if remote || login_resume => Some(Arc::new(
+            chat::protocol::ExecutionContext::capture_for_start(&spec.working_directory)
+                .map_err(setup_error)?,
+        )),
+        (None, None) => None,
+    };
+    if matches!(spec.transport, chat::protocol::TransportSpec::History)
+        && (source.is_some()
+            || terminate_source
+            || execution.is_some()
+            || selection.is_some()
+            || restart_launch.is_some())
+    {
+        return Err(error(
+            "Read-only history cannot take over a provider or execute an agent run",
+        ));
+    }
+    if !matches!(
+        &spec.transport,
+        chat::protocol::TransportSpec::History
+            | chat::protocol::TransportSpec::UnixWebSocket { .. }
+    ) {
+        check_launch_account(&session.launch)?;
+    }
+    // Provider-specific process fields derive from the prepared launch.
+    // No environment overlay may follow constructor history/title reads.
+    spec.withhold_environment();
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
+    super::super::account_lifecycle::ensure_launch_at_directory(
+        host,
+        &spec.working_directory,
+        &spec.environment,
+        &spec.unset_environment,
+        false,
+        agent_directory
+            .as_ref()
+            .map(|(_, opened)| opened.directory.as_ref()),
+    )?;
+    let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
+    let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
+    if terminate_source && source.is_none() {
+        return Err(error("Source termination requires an exact host proof"));
+    }
+    let (source_handle, replacing) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        require_unreserved_terminals(&state, &session)?;
+        if state.shutting_down() {
+            return Err(retryable_unavailable("Daemon is shutting down"));
+        }
+        if let Some(receipt) = state.chat_handoffs.get(&session.id) {
+            receipt.validate_source(&session)?;
+            return Err(retryable_unavailable(
+                "This chat already returned to terminal; reattach and complete that handoff instead of starting another writer",
+            ));
+        }
+        let mut replacing = None;
+        let recovering = if let Some(record) = state.chats.get(&session.id) {
+            if record.returning_terminal() {
+                if record.session().launch.provider != session.launch.provider
+                    || record.session().launch.recipe != session.launch.recipe
+                    || record.handle().session_id() != session.launch.session_id
+                {
+                    return Err(error(
+                        "Explicit recovery must retain the exact closed chat identity",
+                    ));
+                }
+                return Err(retryable_unavailable(
+                    "Retry the pending terminal handoff or explicitly close it before starting another native writer",
+                ));
+            }
+            if record.handle().owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+            {
+                if record.session().launch.provider != session.launch.provider
+                    || record.session().launch.recipe != session.launch.recipe
+                    || record.handle().session_id() != session.launch.session_id
+                {
+                    return Err(error(
+                        "Explicit recovery must retain the exact closed chat identity",
+                    ));
+                }
+                return Err(retryable_unavailable(
+                    "Chat already owns work; attach instead of starting another writer",
+                ));
+            }
+            validate_proof(session.proof.as_ref(), state.proof())?;
+            if record.session().launch.provider != session.launch.provider
+                || record.session().launch.recipe != session.launch.recipe
+                || record.handle().session_id() != session.launch.session_id
+            {
+                return Err(error(
+                    "Explicit recovery must retain the exact closed chat identity",
+                ));
+            }
+            if record.handle().is_completed()
+                && record.handle().actor_identity().is_none()
+                && !record.handle().is_read_only_history()
+            {
+                replacing = Some((CloseTarget::from_record(record), record.current_session()));
+            }
+            true
+        } else {
+            false
+        };
+        if !recovering && admission.is_none() {
+            capacity::require_available(&state)?;
+        }
+        if (state.chat_spawning.contains_key(&session.id) && admission.is_none())
+            || state.native_closing.contains_key(&session.id)
+        {
+            return Err(retryable_unavailable("Chat is already starting"));
+        }
+        for record in state.chats.values() {
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().session_id();
+            if same_conversation(&launch, &session.launch)
+                && record.handle().owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+            {
+                return Err(retryable_unavailable(
+                    "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
+                ));
+            }
+        }
+        if state.chat_spawning.iter().any(|(id, pending)| {
+            *id != session.id && same_conversation(&pending.launch, &session.launch)
+        }) || retained_actor::local_startup_conflicts(&state, &session, retrying)
+        {
+            return Err(retryable_unavailable(
+                "This exact conversation is already starting",
+            ));
+        }
+        if let Some(id) = &session.launch.session_id {
+            for (&terminal_id, record) in &state.terminals {
+                if record.handle.is_completed() || (source.is_some() && terminal_id == session.id) {
+                    continue;
+                }
+                let hint = record
+                    .session
+                    .resume_hint
+                    .as_deref()
+                    .and_then(crate::model::agent_recovery::observed_launch_from_hint);
+                let recipe = hint.as_ref().unwrap_or(&record.session.launch);
+                if recipe.arguments.iter().any(|arg| {
+                    arg == id || arg.split_once('=').is_some_and(|(_, value)| value == id)
+                }) {
+                    return Err(retryable_unavailable(format!(
+                        "The exact conversation is already owned by CLI terminal {terminal_id}; convert that proven source rather than launching another writer"
+                    )));
+                }
+            }
+        }
+        let source_handle = if let Some(source) = source.as_ref() {
+            validate_proof(Some(source), state.proof())?;
+            let record = state.terminals.get(&session.id).ok_or_else(|| {
+                error("Exact source terminal does not exist on the proven daemon")
+            })?;
+            if session.launch.provider != Provider::Codex
+                && !terminate_source
+                && !record.handle.is_completed()
+            {
+                return Err(error(
+                    "This provider requires stopping the CLI before exact native resume",
+                ));
+            }
+            let handle = record.handle.clone();
+            // Capture this worker's current daemon proof, not the raw launch
+            // continuity retained before it was first attached.
+            let current = state.descriptor(client, session.id)?.session;
+            session.terminal = Some(Box::new(if restart_launch.is_some() {
+                restored_terminal_source(
+                    session
+                        .terminal
+                        .as_ref()
+                        .ok_or_else(|| error("Upgrade pair source is missing"))?,
+                    &current,
+                )
+                .map_err(error)?
+            } else {
+                current
+            }));
+            Some(handle)
+        } else {
+            if state.terminals.contains_key(&session.id) && !recovering {
+                return Err(error(
+                    "Existing source terminal requires exact host proof; it will not be replaced implicitly",
+                ));
+            }
+            None
+        };
+        session.proof = Some(state.proof().clone());
+        capacity::Reservation::install(&mut admission, host, &mut state, &session)?;
+        state.inventory_changed();
+        (source_handle, replacing)
+    };
+    let mut managed_startup = None;
+    let result = (|| {
+        if let Some((original, _, _)) = direct_resume {
+            original.require_current(host)?;
+            require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
+        }
+        if let Some((previous, current)) = &replacing {
+            previous.require_current(host)?;
+            super::super::agent_execution::flush_observations(
+                host,
+                previous.source.id,
+                previous.instance,
+            )
+            .map_err(retryable_unavailable)?;
+            archive_completed_queue(
+                host,
+                &previous.source,
+                current.clone(),
+                previous.instance,
+                &previous.handle,
+            )?;
+        }
+        let mut pending_fresh = None;
+        let mut managed_handoff = None;
+        if let Some(handle) = source_handle {
+            let (current_process, current_recipe, _, _, current_fresh, current_execution) =
+                resolve_source(
+                    &handle,
+                    session.launch.provider,
+                    session.launch.session_id.as_deref(),
+                    selection_authorized,
+                    &source_environment,
+                    source_transient.as_ref().map(|environment| &environment.0),
+                )?;
+            if source_process.as_ref() != Some(&current_process)
+                || &current_recipe
+                    != resolved_restart_recipe
+                        .as_ref()
+                        .unwrap_or(&session.launch.recipe)
+                || current_fresh != source_fresh
+                || current_execution != source_execution
+            {
+                return Err(error(
+                    "The foreground conversation changed during handoff; no native writer was started",
+                ));
+            }
+            if session.launch.provider != Provider::Codex && !handle.is_completed() {
+                // Freeze the exact source family before the final identity check.
+                // Dropping the guard on any error resumes it without losing work.
+                let mut frozen = handle
+                    .prepare_upgrade()
+                    .map_err(|error| retryable_unavailable(error.to_string()))?;
+                if !frozen.only_agent_tree(current_process.pid) {
+                    return Err(retryable_unavailable(
+                        "This terminal also owns unrelated jobs. Finish or move those jobs before converting the agent.",
+                    ));
+                }
+                let (frozen_process, frozen_recipe, _, _, frozen_fresh, frozen_execution) =
+                    resolve_source(
+                        &handle,
+                        session.launch.provider,
+                        session.launch.session_id.as_deref(),
+                        false,
+                        &source_environment,
+                        source_transient.as_ref().map(|environment| &environment.0),
+                    )?;
+                if frozen_process != current_process
+                    || frozen_recipe != current_recipe
+                    || frozen_fresh != current_fresh
+                    || frozen_execution != current_execution
+                {
+                    return Err(error(
+                        "The source changed before it was frozen; no native writer was started",
+                    ));
+                }
+                if source_fresh.is_some() {
+                    // A fresh boundary has no existing conversation to resume.
+                    // Keep its exact source frozen but reversible until the new
+                    // actor proves the identity needed by the durable checkpoint.
+                    pending_fresh = Some((handle.clone(), frozen));
+                } else {
+                    let source = session.terminal.as_deref().expect("proved terminal");
+                    let terminal = HostedSession::Terminal(source.clone());
+                    if let Ok(registry) = super::super::agent_execution::registry(host) {
+                        let managed = registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .agent_for_session(terminal.id())
+                            .map_err(retryable_unavailable)?
+                            .and_then(|agent| agent.session)
+                            .is_some_and(|current| current.same_process(&terminal));
+                        if managed {
+                            if !super::super::model::Registry::terminal_resumes_chat(
+                                source, &session,
+                            ) {
+                                return Err(unavailable(
+                                    "The managed terminal does not name this chat's exact resume ID",
+                                ));
+                            }
+                            managed_handoff = Some((registry, terminal));
+                        }
+                    }
+                    stop_source(&handle, &mut frozen)?;
+                    if let Some((registry, terminal)) = &managed_handoff {
+                        registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stop_agent_process(terminal, super::super::agent_execution::now())
+                            .map_err(retryable_unavailable)?;
+                    }
+                }
+            }
+        }
+        if source_fresh.is_some() && pending_fresh.is_none() {
+            return Err(unavailable(
+                "The fresh source exited before it could be frozen; no replacement was started",
+            ));
+        }
+        {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down() {
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start; exact source/session evidence remains recoverable",
+                ));
+            }
+        }
+        spec.execution = execution.clone();
+        if !matches!(spec.transport, chat::protocol::TransportSpec::History)
+            && let Some(context) = &spec.execution
+        {
+            context
+                .verify_directory_for_start(&spec.working_directory)
+                .map_err(setup_error)?;
+        }
+        spec.withhold_environment();
+        let recovery_environment = spec.environment.clone();
+        #[cfg(target_os = "linux")]
+        let recovery_environment = {
+            let mut environment = recovery_environment;
+            // A successor resolves its own ambient shell PATH. Continue to
+            // compare exact recorded/client selections and account settings.
+            if let Some(before_resolution) = ambient_path {
+                match before_resolution {
+                    Some(path) => {
+                        environment.insert("PATH".into(), path);
+                    }
+                    None => {
+                        environment.remove("PATH");
+                    }
+                }
+            }
+            environment
+        };
+        if let Some(original) = &parked_codex {
+            require_codex_resume_environment(original, &spec, &recovery_environment)?;
+        }
+        if let Some(reconnect) = reconnect {
+            if let Some(parked) = &reconnect.parked {
+                parked
+                    .validate_launch(&spec, &recovery_environment)
+                    .map_err(retryable_unavailable)?;
+            }
+            // The owned-listener admission above proved the old execution
+            // ended while this start held its reservation. Never replay its work.
+            reconnect.stop_previous()?;
+        }
+        let delegated_source = session.clone();
+        // Capability is transient process context, never a public launch
+        // recipe. A fresh provider may delegate only as its real session.
+        if !matches!(
+            spec.transport,
+            chat::protocol::TransportSpec::History
+                | chat::protocol::TransportSpec::UnixWebSocket { .. }
+        ) && let Ok(registry) = super::super::agent_execution::registry(host)
+        {
+            let authority = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .fresh_agent_authority(&crate::agent_execution::HostedSession::Chat(
+                    session.clone(),
+                ))
+                .map_err(retryable_unavailable)?;
+            if let Some(token) = authority.token() {
+                spec.environment
+                    .insert(crate::agent_execution::AUTHORITY_ENV.into(), token.into());
+            }
+        }
+        // Equally transient: the provider's own `cagents` must reach this
+        // development instance's daemon.
+        if let Some(instance) = crate::instance::development_instance() {
+            spec.environment.insert(
+                crate::instance::DEVELOPMENT_INSTANCE_ENV.into(),
+                instance.into(),
+            );
+        }
+        // Like the capability, transient: a cagents process the provider
+        // starts must not take this conversation's account for the system
+        // account.
+        let home_of = |name: &str| spec.environment.get(name).cloned();
+        let selection = crate::account::registry::selection_marker(home_of);
+        // It must keep the Claude home the reader started cagents with,
+        // though, rather than take it for the default earlier cagents
+        // exported to every launch.
+        let system = crate::account::system_home_marker(home_of, selection.as_deref(), |name| {
+            std::env::var(name).ok()
+        });
+        for (marker, value) in [
+            (crate::account::SELECTION_MARKER, selection),
+            (crate::account::SYSTEM_HOME_MARKER, system),
+        ] {
+            match value {
+                Some(value) => {
+                    spec.environment.insert(marker.into(), value);
+                }
+                None => {
+                    spec.environment.remove(marker);
+                }
+            }
+        }
+        let execution_instance = uuid::Uuid::new_v4();
+        if !matches!(
+            spec.transport,
+            chat::protocol::TransportSpec::History
+                | chat::protocol::TransportSpec::UnixWebSocket { .. }
+        ) {
+            let _account = crate::account::registry::authorize_spawn(
+                &spec.environment,
+                None,
+                &spec.program,
+                &spec.arguments,
+            )
+            .map_err(launch_account_error)?;
+            crate::agent_execution::bundled::install(
+                Some(session.launch.provider),
+                &spec.arguments,
+                &spec.environment,
+                &spec.working_directory,
+            );
+            if !spec.unset_environment.contains("PATH")
+                && let Some(path) = crate::agent_execution::bundled::matched_path(
+                    spec.environment.get("PATH").map(String::as_str),
+                )
+            {
+                spec.environment.insert("PATH".into(), path);
+            }
+            // Transient like the capability: a later start reads the setting
+            // again, and removes the hook an earlier start registered when it
+            // has been turned off since.
+            crate::agent::coauthor::apply_to_map(
+                crate::agent::coauthor::enabled(),
+                &mut spec.environment,
+            );
+        }
+        // Installation and process creation each validate the selected account
+        // under their own lease. Release the installation lease before startup:
+        // the native holder synchronously acquires the same non-reentrant lock.
+        // If removal wins between them, startup's validation refuses the launch.
+        let weak = Arc::downgrade(host);
+        let id = session.id;
+        let owner_instance = Arc::new(std::sync::OnceLock::<uuid::Uuid>::new());
+        let notified_instance = owner_instance.clone();
+        let notify = move |update| {
+            if let Some(instance) = notified_instance.get() {
+                changed_owned(&weak, id, *instance, update);
+            }
+        };
+        let startup_source = session.clone();
+        // Validate typed bootstrap admission before reserving a retained startup.
+        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
+            Some(
+                adapter
+                    .provider_metadata()
+                    .prepared_claude_identity()
+                    .ok_or_else(|| {
+                        unavailable("Retained Claude adapter lacks its prepared launch identity")
+                    })?,
+            )
+        } else {
+            None
+        };
+        if remote {
+            let context = execution
+                .clone()
+                .ok_or_else(|| unavailable("Retained startup lost its pinned execution context"))?;
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down() {
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start",
+                ));
+            }
+            require_unreserved_terminals(&state, &session)?;
+            if state.native_actor_startups.contains_key(&id) {
+                return Err(retryable_unavailable(
+                    "An exact retained startup still owns cleanup; no second helper was started",
+                ));
+            }
+            state.native_actor_startups.insert(
+                id,
+                retained_actor::Startup {
+                    source: startup_source.clone(),
+                    requested: requested_source.clone(),
+                    context,
+                    local: false,
+                    owned_codex: None,
+                    failed_close: None,
+                },
+            );
+        } else if let Some(context) = execution
+            .as_ref()
+            .filter(|_| agent_directory.is_some() || login_resume)
+        {
+            managed_startup = Some(retained_actor::Startup {
+                source: startup_source.clone(),
+                requested: requested_source.clone(),
+                context: context.clone(),
+                local: true,
+                owned_codex: (session.terminal.is_none()
+                    && matches!(
+                        spec.transport,
+                        chat::protocol::TransportSpec::OwnedUnixWebSocket { .. }
+                    ))
+                .then(|| retained_actor::OwnedCodexStartup {
+                    writer_lock: process_launch.session_id.as_deref().and_then(|thread| {
+                        chat::protocol::codex::thread_writer_lock(&process_launch, thread)
+                    }),
+                }),
+                failed_close: None,
+            });
+        }
+        // Capture Claude Code's sandbox.enabled state before spawning the
+        // provider process and off `HostMutex<HostState>`, closing both the
+        // launch-time TOCTOU window and any HostMutex I/O stall (#7865).
+        let launched_sandbox =
+            crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+                session.launch.provider,
+                &session.launch.recipe,
+            );
+        let handle = if remote {
+            // The helper creates and owns the sole live reducer and Store.
+            drop((adapter, initial, store));
+            Handle::start_remote_owned(
+                spec,
+                session.clone(),
+                prepared_identity,
+                recovery_environment,
+                notify,
+            )
+        } else {
+            let handle = Handle::start_owned(
+                spec,
+                adapter,
+                initial,
+                store,
+                session.clone(),
+                recovery_environment,
+                upgrade_restart.map(|restart| restart.queue_budget.clone()),
+                notify,
+            );
+            #[cfg(test)]
+            let handle = startup_tests::fail_managed_start_after_spawn(&execution, handle);
+            handle
+        }
+        .map_err(|message| {
+            check_launch_account(&session.launch)
+                .err()
+                .unwrap_or_else(|| retryable_unavailable(message))
+        })?;
+        if let Some(reconnect) = reconnect {
+            let confirmed = confirm_saved_conversation(
+                &handle,
+                reconnect.thread(),
+                true,
+                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                || {
+                    crate::daemon::termination_requested()
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
+                },
+            );
+            let confirmed = confirmed.and_then(|()| {
+                reconnect
+                    .parked
+                    .as_ref()
+                    .map_or(Ok(()), |parked| parked.validate_successor(&handle))
+            });
+            if let Err(failure) = confirmed {
+                if reconnect.parked.is_some() {
+                    handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{failure}. Provider cleanup failed: {cleanup}"
+                        ))
+                    })?;
+                }
+                return Err(retryable_unavailable(failure));
+            }
+        }
+        if managed_handoff.is_some()
+            && let Err(failure) = confirm_saved_conversation(
+                &handle,
+                session.launch.session_id.as_deref().expect("named source"),
+                true,
+                Instant::now() + Duration::from_secs(15),
+                || {
+                    crate::daemon::termination_requested()
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
+                },
+            )
+        {
+            let _ = handle.close();
+            return Err(retryable_unavailable(failure));
+        }
+        if let Some((source, mut frozen)) = pending_fresh {
+            let committed = confirm_fresh_session(
+                &handle,
+                &mut session.launch,
+                Instant::now() + Duration::from_secs(10),
+                || {
+                    crate::daemon::termination_requested()
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
+                },
+            )
+            .and_then(|()| {
+                if host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .shutting_down()
+                {
+                    return Err(retryable_unavailable(
+                        "Daemon shutdown cancelled fresh chat handoff",
+                    ));
+                }
+                stop_source(&source, &mut frozen)
+            });
+            if let Err(failure) = committed {
+                let _ = handle.close();
+                // The still-uncommitted pidfd guard resumes the source on drop.
+                return Err(failure);
+            }
+        }
+        if !remote {
+            let confirmation = if let Some((original, resume, _)) = direct_resume {
+                direct_resume_account(&original.handle)
+                    .and_then(|captured| {
+                        require_same_resume_account(captured, direct_resume_account(&handle)?)
+                    })
+                    .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
+                    .and_then(|()| {
+                        if parked_codex_direct {
+                            require_codex_idle_policy(&original.handle, &handle)?;
+                        }
+                        if (resume.login_refusal || resume.parked_settings.is_some())
+                            && let Some(mode) = &resume.permission_mode
+                            && handle.permission_mode().as_ref() != Some(mode)
+                        {
+                            return Err(retryable_unavailable(
+                                "The provider did not confirm the stopped conversation's permission mode",
+                            ));
+                        }
+                        Ok(())
+                    })
+            } else if let Some(original) = &parked_codex {
+                confirm_reopened_conversation(host, &handle, &session)
+                    .and_then(|()| require_codex_idle_policy(original, &handle))
+            } else if lost_daemon_reopen {
+                // Publish neither the replacement nor its prior descriptor
+                // until the provider has answered for the exact conversation.
+                confirm_reopened_conversation(host, &handle, &session)
+            } else {
+                Ok(())
+            };
+            if let Err(failure) = confirmation {
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!(
+                        "{}. Provider cleanup failed: {cleanup}",
+                        failure.message
+                    ))
+                })?;
+                return Err(failure);
+            }
+            handle
+                .commit_native_installation()
+                .map_err(retryable_unavailable)?;
+        }
+        if remote {
+            // A converted Claude source has been positively stopped above; it
+            // remains a historical alias rather than a live helper-owned view.
+            if source.is_some() {
+                session.terminal = None;
+                handle
+                    .update_native_source(session.clone(), None, None)
+                    .map_err(retryable_unavailable)?;
+            }
+            let mut aliases = vec![
+                crate::agent_execution::HostedSession::Chat(requested_source.clone()),
+                crate::agent_execution::HostedSession::Chat(delegated_source.clone()),
+                crate::agent_execution::HostedSession::Chat(session.clone()),
+            ];
+            if source.is_some()
+                && let Some(terminal) = &delegated_source.terminal
+            {
+                aliases.push(crate::agent_execution::HostedSession::Terminal(
+                    (**terminal).clone(),
+                ));
+            }
+            session = retained_actor::publish_authenticated_source_for_start(
+                host,
+                &handle,
+                session,
+                &aliases,
+                None,
+                None,
+                if upgrade_restart.is_some() {
+                    retained_actor::Publication::UpgradeRestart
+                } else if managed_handoff.is_some() {
+                    retained_actor::Publication::TerminalHandoff
+                } else {
+                    retained_actor::Publication::Install
+                },
+            )
+            .map_err(setup_error)?;
+        }
+        let execution_instance = handle
+            .actor_identity()
+            .map_or(execution_instance, |identity| identity.instance);
+        let _ = owner_instance.set(execution_instance);
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
+            drop(state);
+            if !retain {
+                let _ = handle.close();
+            }
+            return Err(retryable_unavailable(
+                "Daemon shutdown cancelled chat start",
+            ));
+        }
+        let observation = Observation {
+            after_generation: handle.observe_next_update(),
+            ..Observation::default()
+        };
+        let paired_terminal = session
+            .terminal
+            .as_ref()
+            .and_then(|source| state.terminals.get(&source.id))
+            .map(|record| record.handle.clone());
+        let stream = super::presentation::ChatStream::shared_with_sandbox(
+            handle.clone(),
+            execution_instance,
+            &session,
+            launched_sandbox,
+            BTreeMap::from([(client, false)]),
+            BTreeMap::from([(client, observation)]),
+        );
+        let record = Record {
+            console_recipe: None,
+            paired_terminal,
+            source_process,
+            stream,
+            completion_observed: false,
+        };
+        let reservation = state
+            .chat_spawning
+            .get(&reservation_id)
+            .cloned()
+            .ok_or_else(|| unavailable("Native startup lost its exact reservation"))?;
+        let proof = state.proof().clone();
+        drop(state);
+        let expected_saved = if remote
+            && (upgrade_restart.is_some()
+                || (source.is_none()
+                    && requested_source.terminal.is_none()
+                    && !requested_source.native_continuity.retains_provider()))
+        {
+            requested_source.launch.session_id.as_deref()
+        } else {
+            None
+        };
+        // A fast named SDK failure may already prevent a snapshot. Install
+        // its exact cleanup owner before observing confirmation or that error.
+        let response = if expected_saved.is_some() {
+            Ok(None)
+        } else {
+            session_snapshot(&record.session(), &record.handle())
+                .map(Some)
+                .map_err(retryable_unavailable)
+        };
+        let login_limit = direct_resume
+            .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
+            .and_then(|_| {
+                super::super::agent_execution::current_chat_limit(
+                    record.session().launch.provider,
+                    &record.handle(),
+                )
+            });
+
+        // Agent and pane must follow the new provider before it becomes
+        // attachable, so the store is written under the host lock. The
+        // registry lock and its write turn precede the host lock.
+        let mut publication_store = reconnect
+            .map(|reconnect| &reconnect.registry)
+            .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
+            .or(login_registry.as_ref())
+            .map(|registry| super::super::model::Registry::lock_for_host_writes(registry));
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(refusal) = publication_refusal(
+            &state,
+            &record.session(),
+            &proof,
+            reservation_id,
+            &reservation,
+            replacing_login,
+        ) {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
+            drop(state);
+            drop(publication_store);
+            if !retain {
+                let _ = record.handle().close();
+            }
+            return Err(refusal);
+        }
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(state);
+                drop(publication_store);
+                return Err(error);
+            }
+        };
+        if let Some((previous, _)) = &replacing
+            && state
+                .chats
+                .get(&id)
+                .is_none_or(|record| !previous.matches(record))
+        {
+            drop(state);
+            drop(publication_store);
+            let _ = record.handle().close();
+            return Err(retryable_unavailable(
+                "The completed chat changed before its exact replacement was installed",
+            ));
+        }
+        if let Some((reconnect, store)) = reconnect.zip(publication_store.as_mut()) {
+            let ServerResponse::ChatAttached { session, .. } =
+                response.as_ref().expect("confirmed Codex snapshot")
+            else {
+                unreachable!("session_snapshot returns ChatAttached");
+            };
+            if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
+                drop(state);
+                drop(publication_store);
+                if reconnect.parked.is_some() {
+                    record.handle().close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{failure}. Provider cleanup failed: {cleanup}"
+                        ))
+                    })?;
+                }
+                return Err(retryable_unavailable(failure));
+            }
+        }
+        let installed_handle = record.handle();
+        let mut learned_login_identity = false;
+        let mut accepted_login_prompt = None;
+        if let Some((original, requested, retry_origin)) = direct_resume {
+            if requested.login_refusal || requested.parked_settings.is_some() {
+                let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                if snapshot.exited || !snapshot.ready || record.handle().is_completed() {
+                    let failure = record.handle().failure().unwrap_or_else(|| {
+                        "The provider stopped before the reopened conversation could attach".into()
+                    });
+                    drop(state);
+                    drop(publication_store);
+                    let _ = record.handle().close();
+                    return Err(retryable_unavailable(failure));
+                }
+                if requested
+                    .parked_settings
+                    .as_ref()
+                    .is_some_and(|settings| !settings.matches(snapshot))
+                {
+                    drop(state);
+                    drop(publication_store);
+                    let _ = record.handle().close();
+                    return Err(retryable_unavailable(
+                        "The provider did not confirm the paused conversation's model settings",
+                    ));
+                }
+            }
+            if !requested.login_refusal
+                && requested.permission_mode.is_some()
+                && original.source.terminal.is_some()
+            {
+                let pair = state
+                    .chats
+                    .get(&id)
+                    .ok_or_else(|| retryable_unavailable("The stopped chat disappeared"))
+                    .and_then(|previous| paired_close::Owners::capture(&state, previous))
+                    .and_then(|owners| {
+                        owners.require_stopped_pair(record.paired_terminal.as_ref())
+                    });
+                if let Err(failure) = pair {
+                    drop(state);
+                    drop(publication_store);
+                    let _ = record.handle().close();
+                    return Err(failure);
+                }
+            }
+            let Some(resume) = state
+                .direct_chat_resumes
+                .get_mut(&id)
+                .filter(|resume| resume.execution == ResumeExecution::Stopped(original.instance))
+            else {
+                drop(state);
+                drop(publication_store);
+                let _ = record.handle().close();
+                return Err(retryable_unavailable(
+                    "The stopped conversation changed before its replacement was installed",
+                ));
+            };
+            if let Some(store) = publication_store
+                .as_mut()
+                .filter(|_| login_registry.is_some())
+            {
+                let Some(ServerResponse::ChatAttached { session, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                let mut persist = || {
+                    if let Some(origin) = retry_origin
+                        && let Some(accepted) =
+                            super::super::agent_execution::stage_stopped_login_prompt(
+                                store,
+                                &requested.source,
+                                session,
+                                origin,
+                                login_limit.as_ref(),
+                                antigravity_policy
+                                    .as_ref()
+                                    .is_none_or(|policy| policy.preserves_tool_rules()),
+                            )?
+                    {
+                        return Ok((true, Some(accepted)));
+                    }
+                    stopped_login::persist_identity(store, &requested.source, session)
+                        .map(|changed| (changed, None))
+                };
+                match persist() {
+                    Ok((learned, accepted)) => {
+                        learned_login_identity = learned;
+                        accepted_login_prompt = accepted;
+                    }
+                    Err(failure) => {
+                        drop(state);
+                        drop(publication_store);
+                        let _ = record.handle().close();
+                        return Err(retryable_unavailable(failure));
+                    }
+                }
+            }
+            resume.execution = ResumeExecution::Reopened(execution_instance);
+        } else {
+            state.direct_chat_resumes.remove(&id);
+        }
+        if let Some(((_, terminal), store)) =
+            managed_handoff.as_ref().zip(publication_store.as_mut())
+            && let Err(failure) =
+                store.handoff_agent_session(terminal, &HostedSession::Chat(record.session()))
+        {
+            drop(state);
+            drop(publication_store);
+            let _ = record.handle().close();
+            return Err(retryable_unavailable(failure));
+        }
+        let retired = state.chats.insert(id, record);
+        if let Some(previous) = &retired {
+            host.exited_queue_archive()
+                .forget_resident(previous.execution_instance());
+        }
+        state.chat_added(id);
+        if retrying.is_some_and(|retrying| {
+            state
+                .native_actor_startups
+                .get(&id)
+                .is_some_and(|pending| pending.same_launch(retrying))
+        }) {
+            state.native_actor_startups.remove(&id);
+        }
+        if let Some(context) = &execution {
+            context.installed();
+        }
+        state.inventory_changed();
+        drop(state);
+        drop(retired);
+        drop(publication_store);
+        // Reopening a previously stopped/parked conversation withdraws any
+        // deliberate-close record so a later unexpected loss is still caught (#8051).
+        let mut extra = Vec::new();
+        if let Some((original, _, _)) = direct_resume
+            && original.source.id != id
+        {
+            extra.push(original.source.id);
+        }
+        if let Some(reconnect) = reconnect
+            && reconnect.previous_id() != id
+        {
+            extra.push(reconnect.previous_id());
+        }
+        super::super::state::forget_deliberate_close_for_reopened(host, id, extra);
+        let previous_park = if parked_codex_direct {
+            direct_resume.map(|(original, _, _)| &original.source)
+        } else {
+            reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
+        };
+        if let Some(previous) = previous_park
+            && let Err(error) =
+                crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+        {
+            tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
+        }
+        if let Some((registry, _)) = &managed_handoff {
+            super::super::agent_execution::announce(host, registry);
+        }
+        if let Some(reconnect) = reconnect {
+            super::super::agent_execution::announce(host, &reconnect.registry);
+        }
+        if learned_login_identity && let Some(registry) = &login_registry {
+            super::super::agent_execution::announce(host, registry);
+        }
+        if let Some(accepted) = accepted_login_prompt
+            && !super::super::agent_execution::mailbox::defers_for_update(host)
+        {
+            // The transaction admitted this as the next run. Its claim still
+            // serializes with the courier, which can also start it if deferred.
+            if let Err(error) = super::super::agent_execution::dispatch_accepted(host, accepted) {
+                tracing::warn!(%id, %error, "Could not start the recovered ACP prompt");
+            }
+        }
+        // The agent's provider now runs in the directory judged for it.
+        if let Some((registry, opened)) = &agent_directory
+            && let Err(error) = opened.started(registry)
+        {
+            tracing::warn!(chat=%id, %error, "The agent's directory was not recorded");
+        }
+        if remote {
+            installed_handle.wake_retained_outcomes();
+            retained_actor::wake(host, id);
+            if let Some(expected) = expected_saved {
+                return Ok(StartPublication::Confirming(Box::new(RetainedStart {
+                    source: startup_source,
+                    handle: installed_handle,
+                    expected: expected.to_owned(),
+                    instance: execution_instance,
+                    context: execution
+                        .clone()
+                        .expect("retained startup has its execution context"),
+                    admission: admission.take(),
+                    upgrade_restart: upgrade_restart.is_some(),
+                })));
+            }
+            if let Some(context) = &execution {
+                retained_actor::forget_startup(host, &startup_source, context);
+            }
+        }
+        response
+            .map(|response| {
+                let worker = PublishedStart {
+                    handle: installed_handle,
+                    admission: admission.take(),
+                };
+                StartPublication::Attached(response, Some(worker))
+            })
+            .ok_or_else(|| {
+                unavailable("The saved conversation did not publish its confirmed attachment")
+            })
+    })();
+    let result = result.map_err(|mut failure| {
+        if let Some(pending) = managed_startup {
+            let cleanup = pending.context.reconcile_cleanup();
+            if !matches!(
+                cleanup,
+                Ok(chat::protocol::LaunchOutcome::NoProvider
+                    | chat::protocol::LaunchOutcome::TeardownProved)
+            ) {
+                // Keep ownership before releasing admission, including when
+                // startup failed after returning a handle but before publication.
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.native_actor_startups.insert(pending.source.id, pending);
+                state.inventory_changed();
+                failure.message.push_str(&format!(
+                    ". The provider may still be starting ({cleanup:?}); close the conversation before starting it again"
+                ));
+            }
+        }
+        failure
+    });
+    drop(admission);
+    result
+}

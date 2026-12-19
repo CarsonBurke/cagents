@@ -116,6 +116,14 @@ struct CanonicalRoots {
     /// Each resolved root under its canonical form, and each unresolved root
     /// under its own path. Aliases of one directory share an entry.
     roots: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Forward lookup from each resolved known root to its canonical form, so
+    /// already-known roots never canonicalize again on selection or reload.
+    canonical_of: HashMap<PathBuf, PathBuf>,
+    /// Cached canonical forms for non-root directories (open pane directories
+    /// and selected paths). Cleared under rebound roots or remote toggles;
+    /// unresolved entries are cleared when new roots arrive so newly created
+    /// paths can resolve.
+    directory_aliases: HashMap<PathBuf, Option<PathBuf>>,
     /// Roots known since the last resolution.
     pending: Vec<PathBuf>,
     /// Roots that could not be resolved.
@@ -125,6 +133,16 @@ struct CanonicalRoots {
     listed: Vec<PathBuf>,
     /// The [`WorktreePathIndex::generation`] that `listed` was taken from.
     checked_rows: Option<u64>,
+    /// `(known_roots_generation, worktree_paths_generation)` at the last full
+    /// owner reconciliation.
+    synced_owners: Option<(u64, u64)>,
+    /// Forms a repository load's worker read for paths that are not roots
+    /// yet. A load must not make its paths roots itself: panes this window
+    /// alone kept in a strip are adopted right after the load, against the
+    /// roots they were shown under, and a newly opened nested Folder would
+    /// otherwise claim them from their strip. The forms are used once the
+    /// paths become known the ordinary way, without a `realpath` here.
+    loaded: HashMap<PathBuf, Option<PathBuf>>,
     /// Whether the forms were taken for a remote device, where paths are
     /// never resolved here.
     remote: bool,
@@ -137,6 +155,7 @@ struct CanonicalRoots {
 pub struct PassiveWorktreeOwners {
     request: u64,
     selection: Option<PassiveOwnerSelection>,
+    background_roots: bool,
     model: uuid::Uuid,
     repository_load_sequence: u64,
     owners_revision: u64,
@@ -165,9 +184,210 @@ impl KnownWorktreeRoots {
         if self.roots.contains(&root) {
             return false;
         }
+        if let Some(resolved) = self.canonical.loaded.remove(&root)
+            && !self.canonical.remote
+        {
+            self.admit_resolved(root, resolved);
+            return true;
+        }
         self.canonical.pending.push(root.clone());
+        self.canonical
+            .directory_aliases
+            .retain(|_, canonical| canonical.is_some());
+        self.canonical.synced_owners = None;
         self.generation = crate::revision::next_revision();
         self.roots.insert(root)
+    }
+
+    /// Adds `path` as a root under the form a worker already resolved.
+    fn admit_resolved(&mut self, path: PathBuf, resolved: Option<PathBuf>) {
+        self.generation = crate::revision::next_revision();
+        self.canonical
+            .directory_aliases
+            .retain(|_, canonical| canonical.is_some());
+        self.canonical.synced_owners = None;
+        let form = match resolved {
+            Some(form) => {
+                self.canonical
+                    .canonical_of
+                    .insert(path.clone(), form.clone());
+                form
+            }
+            None => {
+                self.canonical.unresolved.insert(path.clone());
+                path.clone()
+            }
+        };
+        let aliases = self.canonical.roots.entry(form).or_default();
+        if !aliases.contains(&path) {
+            aliases.push(path.clone());
+        }
+        self.roots.insert(path);
+    }
+
+    /// Keeps a repository load's worker-resolved forms: known roots take
+    /// theirs at once, and other paths keep theirs until they become roots.
+    pub(super) fn seed_loaded_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() || crate::device::is_remote() {
+            return;
+        }
+        self.leave_remote_forms();
+        let (known, awaiting): (HashMap<_, _>, HashMap<_, _>) = paths
+            .iter()
+            .map(|(path, resolved)| (path.clone(), resolved.clone()))
+            .partition(|(path, _)| self.roots.contains(path));
+        self.seed_canonical_paths(&known);
+        self.canonical.loaded.extend(awaiting);
+    }
+
+    /// Drops forms taken for a remote device, so every root resolves here again.
+    fn leave_remote_forms(&mut self) {
+        if self.canonical.remote {
+            self.canonical = CanonicalRoots {
+                pending: self.roots.iter().cloned().collect(),
+                remote: false,
+                ..CanonicalRoots::default()
+            };
+        }
+    }
+
+    /// Seeds canonical forms already resolved on a background repository worker
+    /// so the UI thread never re-canonicalizes them on reload or selection.
+    pub(super) fn seed_canonical_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() || crate::device::is_remote() {
+            return;
+        }
+        self.leave_remote_forms();
+        for (path, resolved) in paths {
+            if !self.roots.contains(path) {
+                self.admit_resolved(path.clone(), resolved.clone());
+                continue;
+            }
+            match resolved {
+                Some(form) => {
+                    let previous = self.canonical.canonical_of.get(path);
+                    if previous == Some(form)
+                        && !self.canonical.pending.iter().any(|pending| pending == path)
+                        && !self.canonical.unresolved.contains(path)
+                    {
+                        continue;
+                    }
+                    let changed_target = previous.is_some_and(|old| old != form);
+                    if let Some(old_form) = previous.cloned()
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
+                    }
+                    if self.canonical.unresolved.remove(path)
+                        && let Some(aliases) = self.canonical.roots.get_mut(path)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(path);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical
+                        .canonical_of
+                        .insert(path.clone(), form.clone());
+                    let aliases = self.canonical.roots.entry(form.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    if changed_target {
+                        self.canonical
+                            .directory_aliases
+                            .retain(|dir, _| !dir.starts_with(path));
+                    }
+                    self.canonical.synced_owners = None;
+                }
+                None => {
+                    let was_resolved = self.canonical.canonical_of.remove(path);
+                    let was_pending = self.canonical.pending.iter().any(|pending| pending == path);
+                    if was_resolved.is_none()
+                        && !was_pending
+                        && self.canonical.unresolved.contains(path)
+                    {
+                        continue;
+                    }
+                    if let Some(old_form) = was_resolved
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical.unresolved.insert(path.clone());
+                    let aliases = self.canonical.roots.entry(path.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    self.canonical
+                        .directory_aliases
+                        .retain(|dir, _| !dir.starts_with(path));
+                    self.canonical.synced_owners = None;
+                }
+            }
+        }
+    }
+
+    fn cached_canonical(&self, path: &Path, remote: bool) -> Option<Option<PathBuf>> {
+        if remote {
+            return Some(Some(path.to_owned()));
+        }
+        if self.canonical.remote != remote {
+            return None;
+        }
+        if let Some(form) = self.canonical.canonical_of.get(path) {
+            return Some(Some(form.clone()));
+        }
+        if self.canonical.unresolved.contains(path) {
+            return Some(None);
+        }
+        self.canonical.directory_aliases.get(path).cloned()
+    }
+
+    fn record_directory_alias(&mut self, path: PathBuf, canonical: Option<PathBuf>) {
+        if !self.canonical.remote && !self.roots.contains(&path) {
+            self.canonical.directory_aliases.insert(path, canonical);
+        }
+    }
+
+    fn record_directory_aliases(&mut self, aliases: &HashMap<PathBuf, Option<PathBuf>>) {
+        if self.canonical.remote {
+            return;
+        }
+        for (path, canonical) in aliases {
+            if !self.roots.contains(path) {
+                self.canonical
+                    .directory_aliases
+                    .insert(path.clone(), canonical.clone());
+            }
+        }
+    }
+
+    fn has_unresolved_roots(&self, rows: &WorktreePathIndex, remote: bool) -> bool {
+        if self.canonical.remote != remote {
+            return !self.roots.is_empty();
+        }
+        if !self.canonical.pending.is_empty() {
+            return true;
+        }
+        if self.canonical.checked_rows == Some(rows.generation()) {
+            !self.canonical.listed.is_empty()
+        } else {
+            self.canonical
+                .unresolved
+                .iter()
+                .any(|root| rows.lists(root))
+        }
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -206,6 +426,14 @@ impl KnownWorktreeRoots {
             return;
         }
         let canonical = &mut self.canonical;
+        for path in changed {
+            canonical.canonical_of.remove(path);
+            canonical.loaded.remove(path);
+        }
+        canonical
+            .directory_aliases
+            .retain(|dir, _| !changed.iter().any(|root| dir.starts_with(root)));
+        canonical.synced_owners = None;
         canonical.roots.retain(|_, aliases| {
             aliases.retain(|path| {
                 if !changed.contains(path) {
@@ -259,11 +487,20 @@ impl KnownWorktreeRoots {
             {
                 canonical.resolutions += 1;
             }
-            let form = resolve(&root).unwrap_or_else(|| {
-                canonical.unresolved.insert(root.clone());
-                root.clone()
-            });
-            canonical.roots.entry(form).or_default().push(root);
+            let form = match resolve(&root) {
+                Some(form) => {
+                    canonical.canonical_of.insert(root.clone(), form.clone());
+                    form
+                }
+                None => {
+                    canonical.unresolved.insert(root.clone());
+                    root.clone()
+                }
+            };
+            let aliases = canonical.roots.entry(form).or_default();
+            if !aliases.contains(&root) {
+                aliases.push(root);
+            }
         }
         if canonical.checked_rows != Some(rows.generation()) {
             canonical.checked_rows = Some(rows.generation());
@@ -284,13 +521,17 @@ impl KnownWorktreeRoots {
                 return true;
             };
             canonical.unresolved.remove(root);
+            canonical.canonical_of.insert(root.clone(), form.clone());
             if let Some(aliases) = canonical.roots.get_mut(root) {
                 aliases.retain(|alias| alias != root);
                 if aliases.is_empty() {
                     canonical.roots.remove(root);
                 }
             }
-            canonical.roots.entry(form).or_default().push(root.clone());
+            let aliases = canonical.roots.entry(form).or_default();
+            if !aliases.contains(root) {
+                aliases.push(root.clone());
+            }
             false
         });
         canonical.listed = listed;
@@ -363,12 +604,32 @@ fn directory_owner(
         .unwrap_or_else(|| directory.into())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static UI_CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_local_alias(path: &Path, remote: bool) -> Option<PathBuf> {
     if remote {
-        Some(path.to_owned())
-    } else {
-        path.canonicalize().ok()
+        return Some(path.to_owned());
     }
+    #[cfg(test)]
+    UI_CANONICALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    #[cfg(debug_assertions)]
+    let started = Instant::now();
+    let resolved = path.canonicalize().ok();
+    #[cfg(debug_assertions)]
+    {
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(5) {
+            tracing::warn!(
+                path = %path.display(),
+                elapsed_ms = elapsed.as_millis(),
+                "slow synchronous worktree canonicalize on UI thread"
+            );
+        }
+    }
+    resolved
 }
 
 impl Extend<PathBuf> for KnownWorktreeRoots {
@@ -1036,15 +1297,39 @@ impl Cagents {
     /// the directory, as home keeps such panes. An empty window, or a pane
     /// that home cannot hold, opens the directory's view.
     pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
-        if self.durable.active_channel.is_some()
-            || self.active_workspace.is_some()
-            || (self.workspace.order().next().is_some()
-                && self.worktree_scope_for(directory).is_none())
-        {
-            Task::none()
-        } else {
-            self.select_worktree(directory.to_owned(), false)
+        let allow_channel_redirect = self.shared_views.creating_default.is_none();
+        self.new_pane_view_with_redirect(directory, allow_channel_redirect)
+    }
+
+    pub(super) fn new_pane_view_with_redirect(
+        &mut self,
+        directory: &Path,
+        allow_channel_redirect: bool,
+    ) -> Task<Message> {
+        if self.durable.active_channel.is_some() || self.slots_shown() {
+            return Task::none();
         }
+        if let Some(active) = self.active_workspace.clone() {
+            // A registered worktree's legacy strip (such as one opened to show
+            // an adopted terminal) refuses new panes; enter its channel so the
+            // new pane opens there instead of failing (#7781). Automatic
+            // default/ephemeral panes stay in the strip they were requested for.
+            if allow_channel_redirect
+                && let Some(task) = self.open_checkout_channel_for_new_pane(&active)
+            {
+                return task;
+            }
+            return Task::none();
+        }
+        if self.workspace.order().next().is_some() && self.worktree_scope_for(directory).is_none() {
+            return Task::none();
+        }
+        if allow_channel_redirect
+            && let Some(task) = self.open_checkout_channel_for_new_pane(directory)
+        {
+            return task;
+        }
+        self.select_worktree(directory.to_owned(), false)
     }
 
     /// Files `card`, just opened while the window shows `view`, in that
@@ -1070,9 +1355,26 @@ impl Cagents {
             },
         };
         let owner = directory.map(|directory| {
+            let remote = crate::device::is_remote();
             self.refresh_known_worktree_roots();
-            self.known_worktree_roots.resolve_new(&self.worktree_paths);
-            let resolved = resolve_local_alias(&directory, crate::device::is_remote());
+            if self
+                .known_worktree_roots
+                .has_unresolved_roots(&self.worktree_paths, remote)
+            {
+                self.known_worktree_roots.resolve_new(&self.worktree_paths);
+            }
+            let resolved = match self
+                .known_worktree_roots
+                .cached_canonical(&directory, remote)
+            {
+                Some(cached) => cached,
+                None => {
+                    let resolved = resolve_local_alias(&directory, remote);
+                    self.known_worktree_roots
+                        .record_directory_alias(directory.clone(), resolved.clone());
+                    resolved
+                }
+            };
             directory_owner(
                 &self.known_worktree_roots,
                 &self.worktree_paths,
@@ -1213,27 +1515,64 @@ impl Cagents {
         exact: bool,
     ) -> Option<PathBuf> {
         self.refresh_known_worktree_roots();
-        self.known_worktree_roots.resolve_new(&self.worktree_paths);
         let remote = crate::device::is_remote();
-        let alias = |path: &Path| resolve_local_alias(path, remote);
+        if self
+            .known_worktree_roots
+            .has_unresolved_roots(&self.worktree_paths, remote)
+        {
+            self.known_worktree_roots.resolve_new(&self.worktree_paths);
+        }
+        let mut newly_resolved = Vec::<(PathBuf, Option<PathBuf>)>::new();
         let Some(selected) = selected.filter(|_| exact) else {
-            return self.apply_worktree_owners(selected, alias);
+            let root = self.apply_worktree_owners(selected, |known, path| {
+                if let Some(cached) = known.cached_canonical(path, remote) {
+                    return cached;
+                }
+                let resolved = resolve_local_alias(path, remote);
+                if !remote {
+                    newly_resolved.push((path.to_owned(), resolved.clone()));
+                }
+                resolved
+            });
+            for (path, resolved) in newly_resolved {
+                self.known_worktree_roots
+                    .record_directory_alias(path, resolved);
+            }
+            self.known_worktree_roots.canonical.synced_owners = Some((
+                self.known_worktree_roots.generation(),
+                self.worktree_paths.generation(),
+            ));
+            return root;
         };
 
-        let form = alias(selected);
+        let form = resolve_local_alias(selected, remote);
         if form.as_deref().is_some_and(|form| {
             (form != selected || self.known_worktree_roots.contains(selected))
                 && !self.known_worktree_roots.is_alias(form, selected)
         }) {
             return None;
         }
-        let root = self.apply_worktree_owners(Some(selected), |path| {
+        let root = self.apply_worktree_owners(Some(selected), |known, path| {
             if path == selected {
                 form.clone()
+            } else if let Some(cached) = known.cached_canonical(path, remote) {
+                cached
             } else {
-                alias(path)
+                let resolved = resolve_local_alias(path, remote);
+                if !remote {
+                    newly_resolved.push((path.to_owned(), resolved.clone()));
+                }
+                resolved
             }
         })?;
+        for (path, resolved) in newly_resolved {
+            self.known_worktree_roots
+                .record_directory_alias(path, resolved);
+        }
+        self.known_worktree_roots.canonical.synced_owners = Some((
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        ));
         if root == selected
             || form.as_deref().is_some_and(|form| {
                 form == root.as_path() || self.known_worktree_roots.is_alias(form, &root)
@@ -1278,11 +1617,12 @@ impl Cagents {
     fn apply_worktree_owners(
         &mut self,
         selected: Option<&Path>,
-        alias: impl Fn(&Path) -> Option<PathBuf>,
+        mut alias: impl FnMut(&KnownWorktreeRoots, &Path) -> Option<PathBuf>,
     ) -> Option<PathBuf> {
         let index = &self.worktree_paths;
         let known = &self.known_worktree_roots;
-        let resolve = |directory: &Path| directory_owner(known, index, directory, alias(directory));
+        let mut resolve =
+            |directory: &Path| directory_owner(known, index, directory, alias(known, directory));
         let mut directories = HashMap::<&Path, PathBuf>::new();
         let owners = self
             .durable
@@ -1306,6 +1646,70 @@ impl Cagents {
             self.worktree_owners = owners.into();
         }
         selected.map(resolve)
+    }
+
+    /// Recomputes card ownership purely from cached canonical aliases and
+    /// lexical root prefixes, performing zero filesystem calls on the UI thread.
+    fn apply_worktree_owners_cached(
+        &mut self,
+        selected: Option<&Path>,
+        remote: bool,
+    ) -> Option<PathBuf> {
+        self.apply_worktree_owners(selected, |known, path| {
+            known.cached_canonical(path, remote).flatten()
+        })
+    }
+
+    fn has_unresolved_ownership_paths(&self, active: Option<&Path>) -> bool {
+        let remote = crate::device::is_remote();
+        if self
+            .known_worktree_roots
+            .has_unresolved_roots(&self.worktree_paths, remote)
+        {
+            return true;
+        }
+        if active.is_some_and(|path| {
+            self.known_worktree_roots
+                .cached_canonical(path, remote)
+                .is_none()
+        }) {
+            return true;
+        }
+        self.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && !self.durable.card_scopes.contains_key(&card.id)
+                && card_directory(card).is_some_and(|directory| {
+                    self.known_worktree_roots
+                        .cached_canonical(directory, remote)
+                        .is_none()
+                })
+        })
+    }
+
+    /// Whether a passive `RepositoryLoaded` needs off-thread alias resolution
+    /// for `active` and open cards. Unchanged root sets whose paths are already
+    /// cached need neither UI-thread nor worker-thread canonicalize calls.
+    pub(super) fn passive_owners_need_resolution(&mut self, active: &Path) -> bool {
+        self.refresh_known_worktree_roots();
+        if self.channel_ui.pending_worktree_owners.is_some()
+            || self.channel_ui.strip_adoption_pending
+            || self.has_unresolved_ownership_paths(Some(active))
+        {
+            return true;
+        }
+        let generations = (
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        );
+        if self.known_worktree_roots.canonical.synced_owners != Some(generations) {
+            return true;
+        }
+        self.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && !self.durable.card_scopes.contains_key(&card.id)
+                && card_directory(card).is_some()
+                && !self.worktree_owners.contains_key(&card.id)
+        })
     }
 
     fn passive_ownership_paths(&self, active: Option<&Path>) -> HashSet<PathBuf> {
@@ -1364,7 +1768,7 @@ impl Cagents {
             self.channel_ui.superseded_worktree_owners = Some(pending.request);
         }
         self.channel_ui.queued_worktree_owners = None;
-        self.spawn_passive_owner_read(Some(selection), paths)
+        self.spawn_passive_owner_read(Some(selection), false, paths)
     }
 
     fn start_passive_owner_read(
@@ -1374,12 +1778,37 @@ impl Cagents {
         self.refresh_known_worktree_roots();
         let active = selection.as_ref().map(|scope| scope.active.as_path());
         let paths = self.passive_ownership_paths(active);
-        self.spawn_passive_owner_read(selection, paths)
+        self.spawn_passive_owner_read(selection, false, paths)
+    }
+
+    fn start_background_owner_read(&mut self) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners.is_some() {
+            self.channel_ui.queued_background_worktree_owners = true;
+            return Task::none();
+        }
+        self.channel_ui.queued_background_worktree_owners = false;
+        self.refresh_known_worktree_roots();
+        let paths = self.passive_ownership_paths(None);
+        if paths.is_empty() {
+            return Task::none();
+        }
+        self.spawn_passive_owner_read(None, true, paths)
+    }
+
+    fn drain_queued_background_owner_read(&mut self) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners.is_none()
+            && std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        }
     }
 
     fn spawn_passive_owner_read(
         &mut self,
         selection: Option<PassiveOwnerSelection>,
+        background_roots: bool,
         paths: HashSet<PathBuf>,
     ) -> Task<Message> {
         let request = crate::revision::next_revision();
@@ -1391,7 +1820,7 @@ impl Cagents {
             cancellation: cancellation.clone(),
         });
         let model = self.workspace_model.identity;
-        let repository_load_sequence = self.repository_load_sequence;
+        let repository_load_sequence = self.repository_load.sequence;
         let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
         cosmic::task::future(async move {
             let aliases = tokio::task::spawn_blocking(move || {
@@ -1410,6 +1839,7 @@ impl Cagents {
             Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
                 request,
                 selection,
+                background_roots,
                 model,
                 repository_load_sequence,
                 owners_revision,
@@ -1428,7 +1858,10 @@ impl Cagents {
         {
             return None;
         }
-        self.repository_generations.get(&scope.project).copied()
+        self.repository_load
+            .generations
+            .get(&scope.project)
+            .copied()
     }
 
     pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
@@ -1440,7 +1873,7 @@ impl Cagents {
                 queued.repository_generation = generation;
                 self.request_passive_owner_read(queued)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         }
         if self
@@ -1466,8 +1899,9 @@ impl Cagents {
             self.current_passive_selection(&scope)
                 .map(|generation| (scope, generation))
         });
-        if selection.is_none() && !self.channel_ui.strip_adoption_pending {
-            return Task::none();
+        if selection.is_none() && !self.channel_ui.strip_adoption_pending && !read.background_roots
+        {
+            return self.drain_queued_background_owner_read();
         }
         if selection_requested && selection.is_none() {
             // Once the selection is stale, read again for the live strips.
@@ -1480,14 +1914,18 @@ impl Cagents {
             return if selection_requested && self.channel_ui.strip_adoption_pending {
                 self.start_passive_owner_read(None)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         };
         if selection.is_none()
             && (read.model != self.workspace_model.identity
-                || read.repository_load_sequence != self.repository_load_sequence)
+                || read.repository_load_sequence != self.repository_load.sequence)
         {
-            return self.start_passive_owner_read(None);
+            return if read.background_roots || self.channel_ui.queued_background_worktree_owners {
+                self.start_background_owner_read()
+            } else {
+                self.start_passive_owner_read(None)
+            };
         }
         let selected = selection.as_ref().map(|(scope, _)| scope.active.as_path());
         self.refresh_known_worktree_roots();
@@ -1500,15 +1938,24 @@ impl Cagents {
                 .iter()
                 .any(|path| !aliases.contains_key(path))
         {
-            return self.start_passive_owner_read(selection.map(|(mut scope, generation)| {
+            return if let Some((mut scope, generation)) = selection {
                 scope.repository_generation = generation;
-                scope
-            }));
+                self.start_passive_owner_read(Some(scope))
+            } else if read.background_roots || self.channel_ui.queued_background_worktree_owners {
+                self.start_background_owner_read()
+            } else {
+                self.start_passive_owner_read(None)
+            };
         }
         let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
         self.known_worktree_roots
             .resolve_new_with(&self.worktree_paths, false, &local_alias);
-        let resolved = self.apply_worktree_owners(selected, local_alias);
+        self.known_worktree_roots.record_directory_aliases(&aliases);
+        let resolved = self.apply_worktree_owners(selected, |_, path| local_alias(path));
+        self.known_worktree_roots.canonical.synced_owners = Some((
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        ));
         let task = selected
             .zip(resolved)
             .map_or_else(Task::none, |(selected, active)| {
@@ -1526,7 +1973,14 @@ impl Cagents {
                     .1
             });
         self.adopt_strip_cards();
-        task
+        let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+            && self.has_unresolved_ownership_paths(None)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        };
+        Task::batch([task, followup])
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -1543,6 +1997,19 @@ impl Cagents {
         }
     }
 
+    /// Keeps the canonical forms the repository load worker read, after the
+    /// sidebar row index has absorbed any row/birth-time replacements, so the
+    /// worker's freshly read forms are kept rather than rebound. The paths
+    /// become roots only when ownership next admits them, as before the
+    /// worker read their forms.
+    pub(super) fn seed_loaded_worktree_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.refresh_worktree_paths();
+        self.known_worktree_roots.seed_loaded_paths(paths);
+    }
+
     /// Refresh which worktree rows hold an open pane after state changes,
     /// never during rendering.
     ///
@@ -1556,19 +2023,26 @@ impl Cagents {
     /// Structural updates also rebind existing activity and unread ownership.
     /// Root discovery is shared for this pass, and unchanged grid output skips
     /// it entirely.
-    pub(super) fn refresh_sidebar_worktree_panes(&mut self) {
+    pub(super) fn refresh_sidebar_worktree_panes(&mut self) -> Task<Message> {
         // A passive Folder load has no worktree row and need not select its
         // scope. Admit its root before deriving ownership, including cached
         // attention, without requiring a navigation/read acknowledgement.
-        // Resolve aliases and rebuild owners only when a new boundary appears;
-        // unchanged output and ordinary structural passes retain the cache.
-        if self.sidebar_model.projects.iter().any(|project| {
+        // Rebuild owners immediately from cached/lexical paths and resolve any
+        // uncached aliases off the UI thread so projection never blocks on disk.
+        let mut background_owners = Task::none();
+        let new_folder_root = self.sidebar_model.projects.iter().any(|project| {
             project.kind == ProjectKind::Folder
                 && !self.known_worktree_roots.contains(&project.repository)
-        }) {
+        });
+        if new_folder_root {
             #[cfg(test)]
             terminal_output_tests::record_folder_root_refresh();
-            self.refresh_worktree_owners(None);
+            self.refresh_known_worktree_roots();
+            let remote = crate::device::is_remote();
+            let _ = self.apply_worktree_owners_cached(None, remote);
+            if !remote && self.has_unresolved_ownership_paths(None) {
+                background_owners = self.start_background_owner_read();
+            }
         }
         self.refresh_worktree_paths();
         let index = &self.worktree_paths;
@@ -1627,6 +2101,7 @@ impl Cagents {
         }
         self.refresh_attention_projection();
         self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
+        background_owners
     }
 
     /// The worktree `card` belongs to, if it is in no channel. This searches
@@ -2034,13 +2509,19 @@ impl Cagents {
         // In the workspace, the scope is where the window returns, and the
         // strip shows the slots, with what the scope was opened for in the
         // focused one.
-        if self.slots_ready && self.slots_on() {
+        if self.slots_ui.ready && self.slots_on() {
             // Set first: the slot an arrival replaces is the marked one.
-            self.slots_installed = true;
+            self.slots_ui.installed = true;
+            // A channel or checkout opened with no open pane leaves the
+            // slots as they were, which its opener then says.
+            self.slots_ui.arrived_empty = self.slots_ui.arrival == Some(slots::Arrival::ScopeFocus)
+                && !scoped
+                    .focused
+                    .is_some_and(|card| slots::card_is_open(&self.durable, card));
             let strip = self.slots_strip(scoped.focused);
             return self.install_slots_strip(strip, change);
         }
-        self.slots_installed = false;
+        self.slots_ui.installed = false;
         self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
     }
 
@@ -2128,7 +2609,7 @@ impl Cagents {
             .or_else(|| crate::device::home().cloned())
     }
 
-    fn scoped_directory(&self) -> Option<PathBuf> {
+    pub(super) fn scoped_directory(&self) -> Option<PathBuf> {
         // In the workspace, the marked slot's pane stands for the scope: a
         // new pane joins its channel, or its worktree, not the place the
         // window returns to.
@@ -2138,7 +2619,8 @@ impl Cagents {
         } else {
             self.workspace.focused()
         };
-        if let Some(path) = focused.and_then(|card| self.terminal_working_directories.get(&card)) {
+        if let Some(path) = focused.and_then(|card| self.terminal_ui.working_directories.get(&card))
+        {
             return Some(path.clone());
         }
         // A channel's directory rather than the strip it installed: the
@@ -2334,10 +2816,10 @@ impl Cagents {
         });
         // Home is where the window returns; the workspace, if it shows,
         // stays.
-        let slots = if self.slots_ready && self.slots_on() {
+        let slots = if self.slots_ui.ready && self.slots_on() {
             self.install_slots()
         } else {
-            self.slots_installed = false;
+            self.slots_ui.installed = false;
             let width = self.workspace.viewport_width();
             self.workspace = Self::rebuild_workspace(&home);
             self.workspace.resize_viewport(width);
@@ -2382,2746 +2864,4 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{BrowserId, BrowserRestoreFidelity, ProjectChannel};
-    use crate::repository::WorktreeCreationOutcome;
-
-    /// A submodule keeps its Git directory inside the superproject's, which
-    /// is never where its panes should start: its main checkout is the row
-    /// `git worktree list` names first. A Git directory named `.git` still
-    /// finds its checkout beside it, wherever that row is listed.
-    #[test]
-    fn a_main_checkout_is_never_a_git_directory_kept_elsewhere() {
-        let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
-        let project = |repository: &str, rows: Vec<SidebarWorktree>| {
-            SidebarProject::new(
-                ProjectId::new(),
-                RepositoryId::new(),
-                "repo".into(),
-                repository.into(),
-                rows,
-                Vec::new(),
-            )
-        };
-        let submodule = project(
-            "/super/.git/modules/sub",
-            vec![row("/super/sub"), row("/super/sub-feature")],
-        );
-        assert_eq!(project_main_checkout(&submodule), Path::new("/super/sub"));
-        let ordinary = project("/repo/.git", vec![row("/repo-feature"), row("/repo")]);
-        assert_eq!(project_main_checkout(&ordinary), Path::new("/repo"));
-    }
-
-    thread_local! {
-        /// How many cards this thread has searched every channel for.
-        pub(super) static CHANNEL_SEARCHES: std::cell::Cell<usize> =
-            const { std::cell::Cell::new(0) };
-    }
-
-    /// Showing a worktree asks of every pane whether it is in a channel and
-    /// which worktree it belongs to. It answers from one set of channel
-    /// members and one root index, never by searching every channel for
-    /// each pane, which made a switch cost panes times channel members.
-    #[test]
-    fn showing_a_worktree_never_searches_the_channels_for_each_pane() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo", "/repo/worktree"]);
-        let project_id = app.sidebar_model.projects[0].id;
-        let mut cards = Vec::new();
-        for index in 0..48 {
-            cards.push(terminal(if index % 2 == 0 {
-                "/repo"
-            } else {
-                "/repo/worktree"
-            }));
-        }
-        let channels = cards
-            .chunks(8)
-            .take(3)
-            .map(|chunk| ProjectChannel {
-                title_source: Default::default(),
-                id: ChannelId::new(),
-                project_id,
-                title: "Channel".into(),
-                ordinal: 0,
-                shared: false,
-                cards: chunk[..4].iter().map(|card| card.id).collect(),
-                focused: None,
-                checkout: None,
-            })
-            .collect::<Vec<_>>();
-        let card_count = cards.len();
-        app.durable = Arc::new(WorkspaceState {
-            cards: cards.into(),
-            active_worktree: Some("/repo".into()),
-            channels,
-            ..WorkspaceState::default()
-        });
-        let _ = app.restore_worktree_scope();
-
-        CHANNEL_SEARCHES.set(0);
-        // Each worktree has a terminal of its own, so none gains a default
-        // pane: entering one, and showing the one already shown.
-        let (shown, _) = app.select_worktree_checked("/repo/worktree".into(), true);
-        assert!(shown);
-        let (shown, _) = app.select_worktree_checked("/repo/worktree".into(), true);
-        assert!(shown);
-        let (shown, _) = app.navigate_to_worktree_checked("/repo".into(), true);
-        assert!(shown);
-        assert_eq!(CHANNEL_SEARCHES.get(), 0);
-        assert_eq!(app.durable.cards.len(), card_count);
-        assert_eq!(app.active_workspace.as_deref(), Some(Path::new("/repo")));
-        // Of the twenty-four terminals in /repo, the channels hold six.
-        assert_eq!(app.workspace.order().count(), 18);
-    }
-
-    #[test]
-    fn selected_worktrees_and_channels_never_mix_unrelated_panes() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo", "/repo/worktree"]);
-        let project = terminal("/repo");
-        let worktree = terminal("/repo/worktree");
-        let home = terminal("/home/user");
-        let loose = terminal("/tmp");
-        let companion = terminal("/tmp");
-        let channeled = terminal("/home/user");
-        let channel = ChannelId::new();
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![
-                project.clone(),
-                worktree.clone(),
-                home.clone(),
-                loose.clone(),
-                companion.clone(),
-                channeled.clone(),
-            ]
-            .into(),
-            active_worktree: Some("/repo".into()),
-            channels: vec![ProjectChannel {
-                title_source: Default::default(),
-                id: channel,
-                project_id: app.sidebar_model.projects[0].id,
-                title: "Channel".into(),
-                ordinal: 0,
-                shared: false,
-                cards: vec![channeled.id],
-                focused: Some(channeled.id),
-                checkout: None,
-            }],
-            ..WorkspaceState::default()
-        });
-        let _ = app.restore_worktree_scope();
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![project.id]);
-        let _ = app.select_worktree("/repo/worktree".into(), false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![worktree.id]);
-        let _ = app.select_channel(channel);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![channeled.id]
-        );
-        let _ = app.select_worktree("/tmp".into(), false);
-        assert_eq!(app.durable.active_channel, None);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![loose.id, companion.id]
-        );
-        assert_eq!(
-            app.terminal_directory(),
-            Some(PathBuf::from("/tmp").canonicalize().unwrap())
-        );
-        let _ = app.select_worktree("/home/user".into(), false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![home.id]);
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![project.id]);
-        assert_eq!(app.durable.cards.len(), 6);
-    }
-    #[test]
-    fn same_directory_channels_restore_focus_without_entering_main_panes() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo"]);
-        app.sidebar_model.projects[0].repository = "/repo/.git".into();
-        let project_id = app.sidebar_model.projects[0].id;
-        let main = terminal("/repo");
-        let first = terminal("/repo");
-        let focused = terminal("/repo");
-        let second = terminal("/repo");
-        let a = ChannelId::new();
-        let b = ChannelId::new();
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![main.clone(), first.clone(), focused.clone(), second.clone()].into(),
-            focused: Some(focused.id),
-            active_worktree: Some("/repo".into()),
-            active_channel: Some(a),
-            channels: vec![
-                ProjectChannel {
-                    title_source: Default::default(),
-                    id: a,
-                    project_id,
-                    title: "A".into(),
-                    ordinal: 0,
-                    shared: false,
-                    cards: vec![first.id, focused.id],
-                    focused: Some(focused.id),
-                    checkout: None,
-                },
-                ProjectChannel {
-                    title_source: Default::default(),
-                    id: b,
-                    project_id,
-                    title: "B".into(),
-                    ordinal: 0,
-                    shared: false,
-                    cards: vec![second.id],
-                    focused: Some(second.id),
-                    checkout: None,
-                },
-            ],
-            ..WorkspaceState::default()
-        });
-        let _ = app.restore_worktree_scope();
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![first.id, focused.id]
-        );
-        assert_eq!(app.workspace.focused(), Some(focused.id));
-        assert_eq!(app.terminal_directory(), Some(PathBuf::from("/repo")));
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(app.durable.active_channel, None);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![main.id]);
-        let _ = app.select_channel(b);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![second.id]);
-        let _ = app.select_channel(a);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![first.id, focused.id]
-        );
-        assert_eq!(app.workspace.focused(), Some(focused.id));
-        assert_eq!(
-            app.durable
-                .cards
-                .iter()
-                .map(|card| card.id)
-                .collect::<Vec<_>>(),
-            vec![main.id, first.id, focused.id, second.id]
-        );
-    }
-
-    /// With focus following the mouse, the pointer crosses other panes on its
-    /// way to the sidebar. Coming back to the channel, then or after a
-    /// restart, lands on the pane last chosen there, not the last crossed.
-    #[test]
-    fn returning_to_a_channel_lands_on_its_chosen_pane_not_the_last_hovered() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.settings.focus_follows_mouse = true;
-        register_worktrees(&mut app, &["/repo"]);
-        let project_id = app.sidebar_model.projects[0].id;
-        let [left, chosen, crossed, other] = std::array::from_fn(|_| terminal("/repo"));
-        let (a, b) = (ChannelId::new(), ChannelId::new());
-        let channel = |id, title: &str, cards: Vec<CardId>| ProjectChannel {
-            title_source: Default::default(),
-            id,
-            project_id,
-            title: title.into(),
-            ordinal: 0,
-            shared: false,
-            focused: cards.first().copied(),
-            cards,
-            checkout: None,
-        };
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![left.clone(), chosen.clone(), crossed.clone(), other.clone()].into(),
-            active_channel: Some(a),
-            channels: vec![
-                channel(a, "A", vec![left.id, chosen.id, crossed.id]),
-                channel(b, "B", vec![other.id]),
-            ],
-            ..WorkspaceState::default()
-        });
-        // The first two panes show, the second only in part.
-        app.workspace.resize_viewport(1_000.0);
-        let _ = app.restore_worktree_scope();
-        assert_eq!(app.workspace.focused(), Some(left.id));
-        let viewport = |app: &mut Cagents, event| {
-            drop(app.update(Message::Viewport {
-                generation: app.workspace_view_generation,
-                event,
-            }));
-        };
-        viewport(
-            &mut app,
-            WorkspaceViewportEvent::PointerFocused {
-                card: chosen.id,
-                primary: true,
-            },
-        );
-        assert_eq!(app.workspace.focused(), Some(chosen.id));
-        // On the way to the sidebar the pointer crosses a pane, which takes
-        // the focus without being chosen.
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
-        assert_eq!(app.workspace.focused(), Some(crossed.id));
-
-        // Choosing the channel already open goes back to the chosen pane.
-        let _ = app.handle_channel_ui(channel_ui::Action::Open(a));
-        assert_eq!(app.workspace.focused(), Some(chosen.id));
-
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
-        assert_eq!(app.workspace.focused(), Some(crossed.id));
-        let _ = app.handle_channel_ui(channel_ui::Action::Open(b));
-        assert_eq!(app.workspace.focused(), Some(other.id));
-        let _ = app.handle_channel_ui(channel_ui::Action::Open(a));
-        assert_eq!(app.workspace.focused(), Some(chosen.id));
-
-        // The memory is saved with the window and survives a restart, even
-        // when the channel was left showing a pane the pointer only crossed.
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
-        assert_eq!(app.workspace.focused(), Some(crossed.id));
-        app.snapshot_workspace_scope();
-        let saved = serde_json::to_string(&*app.durable).unwrap();
-        let mut restarted = super::super::tests::context_inspector_test_app(false);
-        restarted.sidebar_model = app.sidebar_model.clone();
-        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
-        let _ = restarted.restore_worktree_scope();
-        assert_eq!(restarted.durable.active_channel, Some(a));
-        assert_eq!(restarted.workspace.focused(), Some(chosen.id));
-
-        // A chosen pane scrolled out of sight gives way to the focused one,
-        // which the strip's restored scroll position shows.
-        viewport(
-            &mut app,
-            WorkspaceViewportEvent::PointerFocused {
-                card: left.id,
-                primary: true,
-            },
-        );
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(chosen.id));
-        assert_eq!(app.remembered_focus(), Some(left.id));
-        let _ = app.workspace.native_scroll(800.0, 1_000.0);
-        assert_eq!(app.remembered_focus(), Some(chosen.id));
-        // So does one that is closing.
-        let _ = app.workspace.native_scroll(0.0, 1_000.0);
-        assert_eq!(app.remembered_focus(), Some(left.id));
-        Arc::make_mut(&mut app.durable).cards[0].existence = Existence::Closing {
-            operation_id: crate::model::OperationId::new(),
-        };
-        assert_eq!(app.remembered_focus(), Some(chosen.id));
-    }
-
-    /// A pane the pointer stops on to read is remembered as one chosen is,
-    /// while one it only crosses on the way out is not. Workspace home keeps
-    /// no channel or worktree record, so the window's saved focus is what it
-    /// comes back to after a restart, and that follows the same rule.
-    #[test]
-    fn home_and_rested_panes_are_remembered_and_crossed_panes_are_not() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.settings.focus_follows_mouse = true;
-        let [chosen, read, crossed, parked] = std::array::from_fn(|_| terminal("/scratch"));
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![
-                chosen.clone(),
-                read.clone(),
-                crossed.clone(),
-                parked.clone(),
-            ]
-            .into(),
-            focused: Some(chosen.id),
-            ..WorkspaceState::default()
-        });
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        // The first two panes show, the second only in part.
-        app.workspace.resize_viewport(1_000.0);
-        assert_eq!(app.active_workspace, None);
-        let viewport = |app: &mut Cagents, event| {
-            drop(app.update(Message::Viewport {
-                generation: app.workspace_view_generation,
-                event,
-            }));
-        };
-        viewport(
-            &mut app,
-            WorkspaceViewportEvent::PointerFocused {
-                card: chosen.id,
-                primary: true,
-            },
-        );
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
-        assert_eq!(app.workspace.focused(), Some(crossed.id));
-        assert_eq!(app.durable.focused, Some(crossed.id));
-        let saved = app.persistent_workspace();
-        assert_eq!(saved.focused, Some(chosen.id));
-
-        let saved = serde_json::to_string(&*saved).unwrap();
-        let mut restarted = super::super::tests::context_inspector_test_app(false);
-        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
-        let _ = restarted.restore_workspace_scope(true, None);
-        assert_eq!(restarted.active_workspace, None);
-        assert_eq!(restarted.workspace.focused(), Some(chosen.id));
-
-        // Passing over a pane does not make it the one to come back to;
-        // stopping on it does.
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(read.id));
-        assert_eq!(app.remembered_focus(), Some(chosen.id));
-        assert_eq!(app.rest_wanted(), Some(read.id));
-        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
-        assert_eq!(app.remembered_focus(), Some(read.id));
-        assert_eq!(app.rest_wanted(), None, "a pane is rested on once");
-        // Nor does a rest reported for a pane the pointer has since left.
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
-        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
-        assert_eq!(app.workspace.focused(), Some(crossed.id));
-        assert_eq!(app.remembered_focus(), Some(read.id));
-        assert_eq!(app.persistent_workspace().focused, Some(read.id));
-        // A rest remembers the pane without choosing it: news there stays
-        // unread, and new panes still open beside the pane last clicked.
-        assert_eq!(app.placement_anchor(), Some(chosen.id));
-
-        // Parking the pointer on a pane while typing elsewhere, such as in
-        // sidebar search, is not stopping there to read it.
-        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(parked.id));
-        drop(app.update(Message::HoverKeyboardHeldOutside(parked.id)));
-        assert_eq!(app.rest_wanted(), None);
-        viewport(&mut app, WorkspaceViewportEvent::PointerRested(parked.id));
-        assert_eq!(app.workspace.focused(), Some(parked.id));
-        assert_eq!(app.remembered_focus(), Some(read.id));
-    }
-
-    #[test]
-    fn closing_last_channel_card_keeps_empty_scope_available_for_new_cards() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo"]);
-        let project_id = app.sidebar_model.projects[0].id;
-        let id = ChannelId::new();
-        let closed = terminal("/repo");
-        let main = terminal("/repo");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![main.clone(), closed.clone()].into(),
-            channels: vec![ProjectChannel {
-                title_source: Default::default(),
-                id,
-                project_id,
-                title: "Channel".into(),
-                ordinal: 0,
-                shared: false,
-                cards: vec![closed.id],
-                focused: Some(closed.id),
-                checkout: None,
-            }],
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_channel(id);
-        Arc::make_mut(&mut app.durable).cards[1].existence = Existence::Closing {
-            operation_id: crate::model::OperationId::new(),
-        };
-        let _ = app.select_channel(id);
-        app.snapshot_workspace_scope();
-        assert_eq!(app.durable.active_channel, Some(id));
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            Vec::<CardId>::new()
-        );
-        assert_eq!(app.durable.channels[0].focused, None);
-        assert!(app.durable.channels[0].cards.is_empty());
-        let replacement = terminal("/repo");
-        Arc::make_mut(&mut app.durable)
-            .cards
-            .push(replacement.clone());
-        app.register_channel_card(replacement.id);
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![main.id]);
-        let _ = app.select_channel(id);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![replacement.id]
-        );
-        assert_eq!(app.workspace.focused(), Some(replacement.id));
-    }
-
-    fn repository(path: &str) -> CardState {
-        CardState {
-            id: CardId::new(),
-            generation: 0,
-            title: path.into(),
-            width_fraction: 0.7,
-            existence: Existence::Open,
-            kind: CardKind::Repository(RepositoryView {
-                selected_file: None,
-                project: ProjectId::new(),
-                repository: path.into(),
-                worktree: path.into(),
-            }),
-        }
-    }
-
-    fn terminal(path: &str) -> CardState {
-        let mut card = repository(path);
-        let launch = LaunchRecipe {
-            unset_environment: Default::default(),
-            program: "/bin/sh".into(),
-            arguments: Vec::new(),
-            working_directory: path.into(),
-            environment: Default::default(),
-        };
-        card.kind = CardKind::Terminal(TerminalSession {
-            owned_codex_listener: None,
-            recovery_origin: None,
-            predecessor: None,
-            id: TerminalId::new(),
-            launch: launch.clone(),
-            transcript_path: None,
-            resume_hint: None,
-            continuity: TerminalContinuity::RelaunchAvailable {
-                recipe: launch,
-                last_exit: None,
-            },
-        });
-        card
-    }
-
-    /// The sidebar mutes a worktree row exactly while nothing is open there,
-    /// so the derivation has to follow panes as they open and close, count a
-    /// pane launched deeper inside the worktree, and leave channel cards to
-    /// nobody's worktree.
-    #[test]
-    fn worktree_rows_know_whether_they_hold_an_open_pane() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo", "/repo/worktree", "/repo/idle"]);
-        let project_id = app.sidebar_model.projects[0].id;
-        let row = |app: &Cagents, path: &str| {
-            app.sidebar_model.projects[0]
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.path == Path::new(path))
-                .expect("registered worktree")
-                .id
-        };
-        let has_panes = |app: &Cagents, path: &str| {
-            app.sidebar_state
-                .worktree_has_panes(project_id, row(app, path))
-        };
-        let root = repository("/repo");
-        let nested = terminal("/repo/worktree/src");
-        let channeled = terminal("/repo/idle");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![root.clone(), nested.clone(), channeled.clone()].into(),
-            channels: vec![ProjectChannel {
-                title_source: Default::default(),
-                id: ChannelId::new(),
-                project_id,
-                title: "Channel".into(),
-                ordinal: 0,
-                shared: false,
-                cards: vec![channeled.id],
-                focused: Some(channeled.id),
-                checkout: None,
-            }],
-            ..WorkspaceState::default()
-        });
-
-        app.refresh_sidebar_worktree_panes();
-        assert!(has_panes(&app, "/repo"));
-        assert!(has_panes(&app, "/repo/worktree"), "a nested launch counts");
-        assert!(
-            !has_panes(&app, "/repo/idle"),
-            "a channel's card belongs to no worktree"
-        );
-
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.cards[1].existence = super::super::project_ui::removed_existence("closed");
-        durable.cards[0].existence = Existence::Closing {
-            operation_id: crate::model::OperationId::new(),
-        };
-        app.refresh_sidebar_worktree_panes();
-        assert!(!has_panes(&app, "/repo"), "a closing pane is already gone");
-        assert!(!has_panes(&app, "/repo/worktree"));
-
-        Arc::make_mut(&mut app.durable)
-            .cards
-            .push(terminal("/repo/idle"));
-        app.refresh_sidebar_worktree_panes();
-        assert!(has_panes(&app, "/repo/idle"), "a newly opened pane counts");
-    }
-
-    /// The derivation is only as live as the update that runs it: closing a
-    /// pane through the ordinary message path has to mute its row.
-    #[test]
-    fn closing_the_last_pane_through_update_mutes_its_worktree() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo"]);
-        let project_id = app.sidebar_model.projects[0].id;
-        let worktree = app.sidebar_model.projects[0].worktrees[0].id;
-        let shell = terminal("/repo");
-        let id = shell.id;
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![shell].into(),
-            ..WorkspaceState::default()
-        });
-        // Any message that reaches the end of `update` derives the rows.
-        let _ = app.update(Message::CancelTerminalClose);
-        assert!(app.sidebar_state.worktree_has_panes(project_id, worktree));
-
-        app.workspace
-            .add_card(
-                WorkspaceCard::new(id, "Shell", CardWidth::Fraction(0.5)).unwrap(),
-                0,
-                true,
-            )
-            .unwrap();
-        let _ = app.update(Message::CloseCard(id));
-        let _ = app.update(Message::CommitClose(id));
-        assert!(
-            !app.durable
-                .cards
-                .iter()
-                .any(|card| card.id == id && card.existence.is_open())
-        );
-        assert!(!app.sidebar_state.worktree_has_panes(project_id, worktree));
-    }
-
-    #[test]
-    fn the_settings_pane_follows_the_user_between_worktrees_and_channels() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo", "/repo/worktree"]);
-        let main = terminal("/repo");
-        let nested = terminal("/repo/worktree");
-        let channeled = terminal("/home/user");
-        let channel = ChannelId::new();
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![main.clone(), nested.clone(), channeled.clone()].into(),
-            active_worktree: Some("/repo".into()),
-            channels: vec![ProjectChannel {
-                title_source: Default::default(),
-                id: channel,
-                project_id: app.sidebar_model.projects[0].id,
-                title: "Channel".into(),
-                ordinal: 0,
-                shared: false,
-                cards: vec![channeled.id],
-                focused: Some(channeled.id),
-                checkout: None,
-            }],
-            ..WorkspaceState::default()
-        });
-        let _ = app.restore_worktree_scope();
-        let order = |app: &Cagents| app.workspace.order().collect::<Vec<_>>();
-        let in_channel =
-            |app: &Cagents, card: CardId| app.durable.channels[0].cards.contains(&card);
-
-        // Opened from a worktree, it is nobody's worktree, like a browser.
-        let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-        let pane = app.utility_card(&CardKind::Settings).unwrap();
-        assert_eq!(order(&app), [main.id, pane]);
-        // It was filed beside the pane focused when it opened, which puts it
-        // ahead of the nested worktree's panes in the shared order.
-        let _ = app.select_worktree("/repo/worktree".into(), false);
-        assert_eq!(order(&app), [pane, nested.id]);
-
-        // A channel shows only its own cards, so asking for settings there
-        // brings the one pane in rather than leaving the channel.
-        let _ = app.select_channel(channel);
-        assert_eq!(order(&app), [channeled.id]);
-        let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-        assert_eq!(app.durable.active_channel, Some(channel));
-        assert_eq!(order(&app), [channeled.id, pane]);
-        assert_eq!(app.workspace.focused(), Some(pane));
-        assert!(in_channel(&app, pane));
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(order(&app), [main.id]);
-
-        // And back out again, still the same single pane.
-        let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-        assert_eq!(order(&app), [main.id, pane]);
-        assert!(!in_channel(&app, pane));
-        assert_eq!(
-            app.durable
-                .cards
-                .iter()
-                .filter(|card| card.kind == CardKind::Settings)
-                .count(),
-            1
-        );
-        let _ = app.select_channel(channel);
-        assert_eq!(order(&app), [channeled.id]);
-        assert_eq!(
-            app.durable.channels[0].focused,
-            Some(channeled.id),
-            "the channel keeps a focus it still holds"
-        );
-
-        // Opened in a channel holding nothing else and closed again, it
-        // leaves the channel as it found it rather than deleting it.
-        let empty = ChannelId::new();
-        Arc::make_mut(&mut app.durable)
-            .channels
-            .push(ProjectChannel {
-                title_source: Default::default(),
-                id: empty,
-                project_id: app.sidebar_model.projects[0].id,
-                title: "Empty".into(),
-                ordinal: 1,
-                shared: true,
-                cards: Vec::new(),
-                focused: None,
-                checkout: None,
-            });
-        let _ = app.select_channel(empty);
-        let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-        assert_eq!(order(&app), [pane]);
-        let _ = app.request_card_removal(pane);
-        let _ = app.update(Message::CommitClose(pane));
-        assert!(app.utility_card(&CardKind::Settings).is_none());
-        assert!(
-            app.durable
-                .channels
-                .iter()
-                .any(|channel| channel.id == empty)
-        );
-        assert_eq!(app.durable.active_channel, Some(empty));
-
-        // Visiting a channel that is deleted while the user is elsewhere, it
-        // returns to the worktree strip on screen at once.
-        let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-        let pane = app.utility_card(&CardKind::Settings).unwrap();
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(order(&app), [main.id]);
-        let _ = app.handle_channel_ui(super::super::channel_ui::Action::Delete(empty));
-        assert!(
-            !app.durable
-                .channels
-                .iter()
-                .any(|channel| channel.id == empty)
-        );
-        assert!(order(&app).contains(&pane));
-    }
-
-    fn register_worktrees(app: &mut Cagents, paths: &[&str]) {
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            paths[0].into(),
-            paths
-                .iter()
-                .map(|path| {
-                    SidebarWorktree::new(
-                        crate::model::WorktreeId::new(),
-                        (*path).into(),
-                        None,
-                        false,
-                        false,
-                        None,
-                        None,
-                        None,
-                    )
-                })
-                .collect(),
-            Vec::new(),
-        )];
-    }
-
-    fn acknowledge_empty_default_scope(app: &mut Cagents) {
-        let directory = app.active_workspace.clone().unwrap();
-        let scope = app.default_pane_scope(&directory).unwrap();
-        if app.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
-            app.workspace_model.identity = uuid::Uuid::new_v4();
-        }
-        app.workspace_model.views = vec![crate::workspace_model::views::View::empty(scope.clone())];
-        app.acknowledge_view_edit(scope, None);
-        drop(app.reconcile_shared_views());
-    }
-
-    #[test]
-    fn default_pane_is_recreated_when_its_empty_scope_is_restored() {
-        for channel in [false, true] {
-            let mut app = super::super::tests::context_inspector_test_app(false);
-            register_worktrees(&mut app, &["/repo"]);
-            if channel {
-                let project = app.sidebar_model.projects[0].id;
-                let _ = app.handle_channel_ui(channel_ui::Action::Create(project));
-            } else {
-                let _ = app.select_worktree("/repo".into(), true);
-                acknowledge_empty_default_scope(&mut app);
-            }
-            let previous = app.workspace.focused().unwrap();
-            let saved = app.persistent_workspace();
-            assert!(!saved.cards.iter().any(|card| card.id == previous));
-            assert!(
-                !saved
-                    .channels
-                    .iter()
-                    .any(|channel| channel.cards.contains(&previous))
-            );
-            let mut restored = super::super::tests::context_inspector_test_app(false);
-            restored.sidebar_model = app.sidebar_model.clone();
-            restored.durable = saved;
-            let _ = restored.restore_worktree_scope();
-            let _ = restored.initialize_runtimes();
-            let _ = restored.ensure_default_pane();
-            assert!(restored.workspace.cards().is_empty());
-            acknowledge_empty_default_scope(&mut restored);
-            let fresh = restored.workspace.focused().unwrap();
-            assert_ne!(fresh, previous);
-            assert!(matches!(
-                restored.card_state(fresh).unwrap().kind,
-                CardKind::Chat(_)
-            ));
-            assert_eq!(restored.durable.active_channel.is_some(), channel);
-        }
-    }
-
-    #[test]
-    fn default_pane_survives_discovery_promoting_its_directory() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let _ = app.select_worktree("/repo/src".into(), true);
-        let card = app.workspace.focused().unwrap();
-        register_worktrees(&mut app, &["/repo"]);
-        let _ = app.select_worktree("/repo".into(), true);
-        assert_eq!(app.workspace.focused(), Some(card));
-        assert!(app.card_state(card).unwrap().existence.is_open());
-    }
-
-    #[test]
-    fn default_panes_for_channels_and_worktrees_are_independent() {
-        for (worktree, channel) in [
-            (
-                settings::DefaultPane::NativeChat,
-                settings::DefaultPane::Terminal,
-            ),
-            (
-                settings::DefaultPane::Terminal,
-                settings::DefaultPane::NativeChat,
-            ),
-        ] {
-            let mut app = super::super::tests::context_inspector_test_app(false);
-            // These selection checks run after the shared registry has hydrated.
-            app.workspace_model.identity = uuid::Uuid::new_v4();
-            register_worktrees(&mut app, &["/repo"]);
-            app.settings.default_worktree_pane = worktree;
-            app.settings.default_channel_pane = channel;
-            let project = app.sidebar_model.projects[0].id;
-            let _ = app.handle_channel_ui(channel_ui::Action::Create(project));
-            let channel_id = app.durable.active_channel.unwrap();
-            let channel_card = app.workspace.focused().unwrap();
-            app.shared_views.initialize(
-                crate::workspace_model::views::Scope::Channel(channel_id),
-                Vec::new(),
-            );
-            assert_eq!(
-                matches!(
-                    app.card_state(channel_card).unwrap().kind,
-                    CardKind::Chat(_)
-                ),
-                channel == settings::DefaultPane::NativeChat
-            );
-            let _ = app.select_worktree("/repo".into(), true);
-            acknowledge_empty_default_scope(&mut app);
-            let worktree_card = app.workspace.focused().unwrap();
-            assert_ne!(worktree_card, channel_card);
-            assert_eq!(
-                matches!(
-                    app.card_state(worktree_card).unwrap().kind,
-                    CardKind::Chat(_)
-                ),
-                worktree == settings::DefaultPane::NativeChat
-            );
-            let _ = app.handle_channel_ui(channel_ui::Action::Open(channel_id));
-            let reopened = app.workspace.focused().unwrap();
-            assert_eq!(
-                matches!(app.card_state(reopened).unwrap().kind, CardKind::Chat(_)),
-                channel == settings::DefaultPane::NativeChat
-            );
-            if channel == settings::DefaultPane::NativeChat {
-                assert!(app.card_state(channel_card).is_none());
-                assert_ne!(reopened, channel_card);
-            } else {
-                assert_eq!(reopened, channel_card);
-            }
-            assert_eq!(
-                app.durable.channels.len(),
-                1,
-                "leaving an unused pane keeps its channel"
-            );
-        }
-    }
-
-    #[test]
-    fn chat_owns_nested_scope_and_prevents_duplicate_terminal_creation() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/repo", "/repo/nested", "/other"]);
-        let mut card = terminal("/repo/nested/src");
-        let CardKind::Terminal(source) = card.kind else {
-            unreachable!()
-        };
-        card.kind = CardKind::Chat(crate::chat::Session {
-            native_continuity: Default::default(),
-            owned_codex_listener: None,
-            id: source.id,
-            launch: crate::chat::Launch {
-                provider: crate::agent::Provider::Omp,
-                recipe: source.launch.clone(),
-                session_id: None,
-                draft_model: None,
-            },
-            proof: None,
-            terminal: Some(Box::new(source)),
-        });
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![card.clone()].into(),
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_worktree("/repo/nested".into(), true);
-        assert_eq!(app.durable.cards.len(), 1);
-        assert_eq!(app.workspace.focused(), Some(card.id));
-        assert!(app.workspace.order().any(|id| id == card.id));
-        let _ = app.select_worktree("/repo".into(), false);
-        assert!(!app.workspace.order().any(|id| id == card.id));
-        let _ = app.select_worktree("/repo/nested".into(), true);
-        assert_eq!(app.durable.cards.len(), 1);
-        assert_eq!(app.workspace.focused(), Some(card.id));
-    }
-
-    #[test]
-    fn switched_strip_accepts_scroll_operations_after_native_tree_diff() {
-        use cosmic::iced::advanced::widget::{Operation, Tree};
-        use cosmic::iced::advanced::{Layout, layout, renderer::Headless, widget::operation};
-        use cosmic::iced::{Rectangle, Size, Vector};
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(cosmic::Renderer::new(
-                cosmic::iced::Font::default(),
-                cosmic::iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let a = terminal("/a");
-        let b = terminal("/b");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a, b].into(),
-            ..WorkspaceState::default()
-        });
-        let mut workspace = Workspace::default();
-        workspace.resize_viewport(300.0);
-        for index in 0..3 {
-            workspace
-                .add_card(
-                    WorkspaceCard::new(
-                        CardId::new(),
-                        format!("Pane {index}"),
-                        crate::workspace::CardWidth::Fixed(500.0),
-                    )
-                    .unwrap(),
-                    index,
-                    false,
-                )
-                .unwrap();
-        }
-        let shortcuts = app.settings.keyboard_shortcuts.clone();
-        let make = |id| -> Element<'_, ()> {
-            workspace_widget::view(
-                &workspace,
-                &shortcuts,
-                workspace_widget::FocusedPane::Other,
-                true,
-                &crate::input_trace::InputTrace::default(),
-                300.0,
-                id,
-                |_| {
-                    iced::widget::Space::new()
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                },
-                workspace_widget::card_widget_id,
-                workspace_widget::Events {
-                    viewport: |_| (),
-                    reads_on_scroll: |_| false,
-                    rests_on: None,
-                    withheld: &[],
-                },
-            )
-        };
-        let _ = app.select_worktree("/a".into(), false);
-        let mut element = make(app.workspace_scroll_id.clone());
-        let mut tree = Tree::new(&element);
-        let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let _ = app.select_worktree("/b".into(), false);
-        cosmic::iced::advanced::widget::tree::NAMED
-            .with(|cache| *cache.borrow_mut() = tree.take_all_named());
-        element = make(app.workspace_scroll_id.clone());
-        tree.diff(&mut element);
-        let node = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut operation::scrollable::scroll_to::<()>(
-                app.workspace_scroll_id.clone(),
-                operation::scrollable::AbsoluteOffset {
-                    x: Some(240.0),
-                    y: None,
-                },
-            ),
-        );
-        #[derive(Default)]
-        struct Offset(f32);
-        impl Operation for Offset {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn scrollable(
-                &mut self,
-                _: Option<&widget::Id>,
-                _: Rectangle,
-                _: Rectangle,
-                translation: Vector,
-                _: &mut dyn operation::Scrollable,
-            ) {
-                self.0 = translation.x;
-            }
-        }
-        let mut offset = Offset::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut offset);
-        assert_eq!(offset.0, 240.0);
-        cosmic::iced::advanced::widget::tree::NAMED.with(|cache| cache.borrow_mut().clear());
-    }
-
-    #[test]
-    fn switching_strips_restores_exact_scroll_and_ignores_stale_native_feedback() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let a = [terminal("/a"), terminal("/a/src"), terminal("/a")];
-        let b = terminal("/b");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a[0].clone(), b.clone(), a[1].clone(), a[2].clone()].into(),
-            focused: Some(a[2].id),
-            ..WorkspaceState::default()
-        });
-        app.workspace.resize_viewport(1_000.0);
-        let _ = app.restore_worktree_scope();
-        app.workspace.native_scroll(237.5, 1_000.0);
-        let a_generation = app.workspace_view_generation;
-
-        let _ = app.select_worktree("/b".into(), true);
-        let b_generation = app.workspace_view_generation;
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![b.id]);
-        assert_eq!(app.workspace.camera().offset(), 0.0);
-        assert!(
-            a.iter()
-                .all(|card| app.exposure(card.id) == Exposure::Offscreen)
-        );
-        let _ = app.update(Message::Viewport {
-            generation: a_generation,
-            event: WorkspaceViewportEvent::Resized(400.0),
-        });
-        assert_eq!(app.workspace.viewport_width(), 1_000.0);
-
-        let _ = app.select_worktree("/a".into(), true);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            a.iter().map(|card| card.id).collect::<Vec<_>>()
-        );
-        assert_eq!(app.workspace.focused(), Some(a[2].id));
-        assert_eq!(app.workspace.camera().offset(), 237.5);
-        for generation in [a_generation, b_generation] {
-            let _ = app.update(Message::Viewport {
-                generation,
-                event: WorkspaceViewportEvent::Scrolled(workspace_widget::ViewportSample {
-                    offset: 0.0,
-                    width: 1_000.0,
-                    user_input: true,
-                }),
-            });
-        }
-        assert_eq!(app.workspace.camera().offset(), 237.5);
-        let _ = app.select_worktree("/a/src".into(), true);
-        assert_eq!(app.workspace.camera().offset(), 237.5);
-        assert_eq!(app.workspace.focused(), Some(a[2].id));
-        assert_eq!(app.durable.cards.len(), 4);
-        assert!(
-            app.durable
-                .cards
-                .iter()
-                .all(|card| card.existence.is_open())
-        );
-
-        let generation = app.workspace_view_generation;
-        let _ = app.update(Message::Viewport {
-            generation,
-            event: WorkspaceViewportEvent::Scrolled(workspace_widget::ViewportSample {
-                offset: 319.0,
-                width: 1_000.0,
-                user_input: true,
-            }),
-        });
-        assert_eq!(app.workspace.camera().offset(), 319.0);
-    }
-
-    #[test]
-    fn registering_legacy_directories_rescopes_the_current_strip_without_losing_position() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let a = [terminal("/a/src"), terminal("/a/src"), terminal("/a/src")];
-        let b = terminal("/b");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a[0].clone(), a[1].clone(), a[2].clone(), b.clone()].into(),
-            focused: Some(a[0].id),
-            ..WorkspaceState::default()
-        });
-        app.workspace.resize_viewport(1_000.0);
-        let _ = app.restore_worktree_scope();
-        app.workspace.native_scroll(250.0, 1_000.0);
-        assert!(app.workspace.card(b.id).is_none());
-
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let _ = app.select_worktree("/a".into(), false);
-        assert!(app.workspace.card(b.id).is_none());
-        assert_eq!(app.exposure(b.id), Exposure::Offscreen);
-        assert_eq!(app.workspace.camera().offset(), 250.0);
-        assert_eq!(app.workspace.focused(), Some(a[0].id));
-    }
-
-    /// A row clicked in the first of five panes' inspector opens second,
-    /// not in the browser at the end of the strip, and the rows clicked
-    /// after it reuse that browser rather than opening more.
-    #[test]
-    fn a_file_opened_from_a_panes_inspector_opens_directly_after_it() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a"]);
-        let shells = [
-            terminal("/a"),
-            terminal("/a"),
-            terminal("/a"),
-            terminal("/a"),
-        ];
-        let far = repository("/a");
-        let ids = shells
-            .iter()
-            .chain([&far])
-            .map(|card| card.id)
-            .collect::<Vec<_>>();
-        app.durable = Arc::new(WorkspaceState {
-            cards: shells
-                .iter()
-                .chain([&far])
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            focused: Some(ids[3]),
-            ..WorkspaceState::default()
-        });
-        app.window_width = 1_600.0;
-        app.context_sections
-            .set_open(context_sections::Section::Workspace, true);
-        let _ = app.restore_worktree_scope();
-        drop(app.workspace.resize_viewport(2_400.0));
-        app.open_pane_inspector_now(ids[0]);
-        drop(app.update(Message::FocusCard(ids[0])));
-        assert!(app.pane_shows_source_control(ids[0]));
-        let key = app.sidebar_state.active_worktree().unwrap().clone();
-        let open = |app: &mut Cagents, path: &str| {
-            drop(app.update(Message::Sidebar(SidebarAction::OpenFile {
-                key: key.clone(),
-                path: RepoPath::parse(path).unwrap(),
-            })));
-        };
-
-        open(&mut app, "src/main.rs");
-        let opened = app.workspace.focused().unwrap();
-        assert!(!ids.contains(&opened), "the far browser is left alone");
-        let order = [ids[0], opened, ids[1], ids[2], ids[3], ids[4]];
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
-        assert_eq!(app.durable.cards[1].id, opened);
-
-        // The next row, still clicked in pane 1's inspector, replaces it.
-        open(&mut app, "src/lib.rs");
-        assert_eq!(app.workspace.focused(), Some(opened));
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
-        assert_eq!(
-            app.pending_panel_open.as_ref().map(|open| open.card),
-            Some(opened)
-        );
-    }
-
-    #[test]
-    fn file_selection_opens_beside_its_pane_and_leaves_the_inspector_showing_changes() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let editor = repository("/a");
-        let shell = terminal("/a");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![editor.clone(), shell.clone()].into(),
-            focused: Some(shell.id),
-            ..WorkspaceState::default()
-        });
-        app.window_width = 1_600.0;
-        app.context_sections
-            .set_open(context_sections::Section::Workspace, true);
-        let _ = app.restore_worktree_scope();
-        drop(app.workspace.resize_viewport(2_400.0));
-        app.open_pane_inspector_now(shell.id);
-        let key = app.sidebar_state.active_worktree().unwrap().clone();
-        let _ = app.route_panel_open(
-            &key,
-            &RepoPath::parse("src/main.rs").unwrap(),
-            app.panel_opener(),
-        );
-        // The browser before the shell is not the one after it, so the file
-        // opens in a new browser beside the shell.
-        let opened = app.workspace.focused().unwrap();
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            [editor.id, shell.id, opened]
-        );
-        // The shell's inspector stays open, still drawing the changes the
-        // file was chosen from, beside the editor it opened in.
-        assert!(app.pane_inspectors.is_open(shell.id));
-        assert!(app.pane_shows_source_control(shell.id));
-        assert_eq!(
-            app.workspace_view_shown(),
-            Some(context_sections::WorkspaceView::SourceControl)
-        );
-        assert!(!app.workspace_inputs_blocked());
-
-        let _ = app.select_worktree("/b".into(), false);
-        app.pending_panel_open = None;
-        let _ = app.route_panel_open(
-            &key,
-            &RepoPath::parse("src/main.rs").unwrap(),
-            app.panel_opener(),
-        );
-        assert!(app.pending_panel_open.is_none());
-        assert!(app.workspace.cards().is_empty());
-    }
-
-    #[test]
-    fn legacy_unscoped_terminals_remain_accessible_without_owning_new_worktrees() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        // A connected publisher keeps the new scope's seed pending until the
-        // registry answers, as a running window's does.
-        let (tx, _requests) = super::super::workspace_model_sync::test_model_channel();
-        app.workspace_model_tx = tx;
-        // These selection checks run after the shared registry has hydrated.
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        app.settings.default_worktree_pane = settings::DefaultPane::Terminal;
-        let legacy = terminal("/home/user");
-        let owned = terminal("/repo");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![legacy.clone(), owned.clone()].into(),
-            focused: Some(owned.id),
-            ..WorkspaceState::default()
-        });
-        register_worktrees(&mut app, &["/repo", "/other"]);
-
-        let _ = app.select_worktree("/repo".into(), false);
-        assert!(app.workspace.card(legacy.id).is_none());
-        let _ = app.select_worktree("/other".into(), true);
-        // The default terminal waits until the new scope's shared panes load.
-        assert!(app.workspace.cards().is_empty());
-        acknowledge_empty_default_scope(&mut app);
-        assert!(app.workspace.card(legacy.id).is_none());
-        assert!(app.workspace.card(owned.id).is_none());
-        let focused = app.card_state(app.workspace.focused().unwrap()).unwrap();
-        assert!(matches!(&focused.kind, CardKind::Terminal(session)
-            if session.launch.working_directory == Path::new("/other")));
-        assert_ne!(focused.id, legacy.id);
-        assert_eq!(app.durable.cards.len(), 3);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn canonical_launch_aliases_use_the_nested_owner_without_changing_the_recipe() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("repo");
-        let nested = root.join("worktrees/feature");
-        std::fs::create_dir_all(nested.join("src")).unwrap();
-        let alias = directory.path().join("alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let shell = terminal(alias.join("worktrees/feature/src").to_str().unwrap());
-        let editor = repository(alias.to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(
-            &mut app,
-            &[root.to_str().unwrap(), nested.to_str().unwrap()],
-        );
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![shell.clone(), editor.clone()].into(),
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_worktree(alias.join("worktrees/feature"), false);
-        assert_eq!(app.active_workspace.as_deref(), Some(nested.as_path()));
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
-        assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
-        let _ = app.select_worktree(alias, false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![editor.id]);
-    }
-
-    #[cfg(unix)]
-    async fn passive_owner_result(task: Task<Message>) -> Message {
-        use iced::futures::StreamExt;
-        let mut stream = iced::runtime::task::into_stream(task).unwrap();
-        match stream.next().await {
-            Some(iced::runtime::Action::Output(cosmic::Action::App(
-                message @ Message::PassiveWorktreeOwners(_),
-            ))) => message,
-            _ => panic!("the passive worktree owner read did not complete"),
-        }
-    }
-
-    #[cfg(unix)]
-    fn pending_owner_request(app: &Cagents) -> Option<u64> {
-        app.channel_ui
-            .pending_worktree_owners
-            .as_ref()
-            .map(|read| read.request)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_selection() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap().join("repo");
-        let nested = root.join("linked");
-        let next_root = root.with_file_name("next");
-        let next_checkout = next_root.join("linked");
-        std::fs::create_dir_all(nested.join("src")).unwrap();
-        std::fs::create_dir_all(next_checkout.join("src")).unwrap();
-        let alias = directory.path().join("alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let shell = terminal(alias.join("linked/src").to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
-        register_worktrees(&mut app, &[root.to_str().unwrap()]);
-        drop(app.select_worktree(root.clone(), false));
-        assert_eq!(app.worktree_owners[&shell.id], root);
-
-        // The passive result arrives after the project gains a linked row.
-        register_worktrees(
-            &mut app,
-            &[
-                root.to_str().unwrap(),
-                nested.to_str().unwrap(),
-                next_checkout.to_str().unwrap(),
-            ],
-        );
-        let project = app.sidebar_model.projects[0].id;
-        app.repository_generations.insert(project, 1);
-        let read = app.read_passive_owners(project, 1, root.clone());
-        assert_eq!(app.worktree_owners[&shell.id], root);
-        app.channel_ui.strip_adoption_pending = true;
-        app.adopt_strip_cards();
-        assert!(app.channel_ui.strip_adoption_pending);
-        let completion = passive_owner_result(read).await;
-        drop(app.update(completion));
-        assert_eq!(app.worktree_owners[&shell.id], nested);
-        assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
-        assert!(app.channel_ui.pending_worktree_owners.is_none());
-
-        let read = app.read_passive_owners(project, 1, root);
-        drop(app.select_worktree(nested.clone(), false));
-        let completion = passive_owner_result(read).await;
-        drop(app.update(completion));
-        assert_eq!(app.active_workspace.as_ref(), Some(&nested));
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
-
-        let read = app.read_passive_owners(project, 1, nested.clone());
-        let first = pending_owner_request(&app);
-        for generation in [2, 3] {
-            app.repository_generations.insert(project, generation);
-            let reload = app.read_passive_owners(project, generation, nested.clone());
-            assert!(iced::runtime::task::into_stream(reload).is_none());
-            assert_eq!(pending_owner_request(&app), first);
-        }
-        let Message::PassiveWorktreeOwners(read) = passive_owner_result(read).await else {
-            unreachable!();
-        };
-        let next = app.apply_passive_owners(*read);
-        assert_ne!(pending_owner_request(&app), first);
-        assert!(app.channel_ui.queued_worktree_owners.is_none());
-        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(next).await else {
-            unreachable!();
-        };
-        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
-        drop(app.update(Message::PassiveWorktreeOwners(latest)));
-
-        let selected = ChannelId::new();
-        let destination = ChannelId::new();
-        let previous = ChannelId::new();
-        for (ordinal, (id, title, checkout)) in [
-            (selected, "Investigation", None),
-            (previous, "Previous checkout", Some(nested.clone())),
-            (destination, "Current checkout", Some(next_checkout.clone())),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            Arc::make_mut(&mut app.durable)
-                .channels
-                .push(crate::model::ProjectChannel {
-                    id,
-                    project_id: project,
-                    ordinal: ordinal as u32,
-                    title: title.into(),
-                    title_source: Default::default(),
-                    shared: false,
-                    checkout,
-                    cards: Vec::new(),
-                    focused: None,
-                });
-        }
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        let read = app.read_passive_owners(project, 3, nested.clone());
-        app.channel_ui.strip_adoption_pending = true;
-        let Message::PassiveWorktreeOwners(stale) = passive_owner_result(read).await else {
-            unreachable!();
-        };
-        drop(app.select_channel(selected));
-        std::fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(&next_root, &alias).unwrap();
-        app.repository_generations.insert(project, 4);
-        let adoption = app.apply_passive_owners(*stale);
-        assert!(app.channel_ui.pending_worktree_owners.is_some());
-        assert!(app.channel_ui.strip_adoption_pending);
-        assert!(
-            app.durable
-                .channels
-                .iter()
-                .all(|channel| channel.cards.is_empty())
-        );
-        drop(app.update(passive_owner_result(adoption).await));
-        assert_eq!(app.durable.active_channel, Some(selected));
-        assert_eq!(app.worktree_owners[&shell.id], next_checkout);
-        let adopted = app
-            .durable
-            .channels
-            .iter()
-            .find(|channel| channel.cards.contains(&shell.id));
-        assert_eq!(adopted.map(|channel| channel.id), Some(destination));
-        assert!(app.channel_ui.pending_worktree_owners.is_none());
-        assert!(!app.channel_ui.strip_adoption_pending);
-
-        drop(app.select_worktree(nested.clone(), false));
-        let read = app.read_passive_owners(project, 4, nested);
-        app.channel_ui.strip_adoption_pending = true;
-        let Message::PassiveWorktreeOwners(mut failed) = passive_owner_result(read).await else {
-            unreachable!();
-        };
-        failed.aliases = None;
-        let adoption = app.apply_passive_owners(*failed);
-        assert!(app.channel_ui.pending_worktree_owners.is_some());
-        assert!(app.channel_ui.strip_adoption_pending);
-        drop(app.update(passive_owner_result(adoption).await));
-        assert!(app.channel_ui.pending_worktree_owners.is_none());
-        assert!(!app.channel_ui.strip_adoption_pending);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_reload_can_finish_while_an_obsolete_owner_read_is_still_pending() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap().join("repo");
-        std::fs::create_dir(&root).unwrap();
-        let first = terminal(directory.path().join("first").to_str().unwrap());
-        let second = terminal(directory.path().join("second").to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        Arc::make_mut(&mut app.durable).cards = vec![first, second.clone()].into();
-        register_worktrees(&mut app, &[root.to_str().unwrap()]);
-        let project = app.sidebar_model.projects[0].id;
-        drop(app.select_worktree(root.clone(), false));
-        app.repository_generations.insert(project, 1);
-        let obsolete = app.read_passive_owners(project, 1, root.clone());
-        let old_request = pending_owner_request(&app);
-
-        Arc::make_mut(&mut app.durable).cards = vec![second].into();
-        app.repository_generations.insert(project, 2);
-        let replacement = app.read_passive_owners(project, 2, root.clone());
-        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
-        let replacement_request = pending_owner_request(&app);
-        assert_ne!(replacement_request, old_request);
-
-        Arc::make_mut(&mut app.durable).cards = Vec::new().into();
-        app.repository_generations.insert(project, 3);
-        let queued = app.read_passive_owners(project, 3, root.clone());
-        assert!(iced::runtime::task::into_stream(queued).is_none());
-        assert_eq!(pending_owner_request(&app), replacement_request);
-
-        let Message::PassiveWorktreeOwners(replacement) = passive_owner_result(replacement).await
-        else {
-            unreachable!();
-        };
-        let latest = app.apply_passive_owners(*replacement);
-        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(latest).await else {
-            unreachable!();
-        };
-        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
-        drop(app.apply_passive_owners(*latest));
-        assert!(pending_owner_request(&app).is_none());
-        assert_eq!(app.active_workspace.as_ref(), Some(&root));
-        assert!(app.worktree_owners.is_empty());
-        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
-
-        let Message::PassiveWorktreeOwners(obsolete) = passive_owner_result(obsolete).await else {
-            unreachable!();
-        };
-        assert!(obsolete.aliases.is_none());
-        drop(app.apply_passive_owners(*obsolete));
-        assert!(app.channel_ui.superseded_worktree_owners.is_none());
-        assert!(app.worktree_owners.is_empty());
-    }
-
-    /// A root is resolved once, when it becomes known. One that did not
-    /// exist yet is tried again only once Projects lists a row there, as it
-    /// does for a checkout created later; a deleted one is not tried again.
-    #[cfg(unix)]
-    #[test]
-    fn known_roots_resolve_once_and_again_when_a_row_lists_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let real = root.as_path().join("real");
-        let alias = root.as_path().join("alias");
-        std::fs::create_dir_all(real.join("existing")).unwrap();
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let mut known = KnownWorktreeRoots::from_iter([
-            alias.join("existing"),
-            alias.join("later"),
-            alias.join("deleted"),
-        ]);
-        let mut index = WorktreePathIndex::default();
-        let mut projects = Vec::new();
-        let _ = index.refresh(&known, &projects);
-        known.resolve_new(&index);
-        let roots = known.canonical.roots.clone();
-        assert_eq!(roots[&real.join("existing")], [alias.join("existing")]);
-        assert_eq!(roots[&alias.join("later")], [alias.join("later")]);
-        assert_eq!(roots[&alias.join("deleted")], [alias.join("deleted")]);
-        assert_eq!(known.canonical.resolutions, 3);
-
-        // Nothing new: every form is reused, even once the directory exists.
-        std::fs::create_dir_all(real.join("later")).unwrap();
-        let _ = index.refresh(&known, &projects);
-        known.resolve_new(&index);
-        assert_eq!(known.canonical.resolutions, 3);
-
-        // The checkout gains its row, so it is resolved; the deleted root,
-        // still without one, is not tried again.
-        projects.push(SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            alias.join("existing"),
-            vec![SidebarWorktree::new(
-                crate::model::WorktreeId::new(),
-                alias.join("later"),
-                None,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )],
-            Vec::new(),
-        ));
-        let _ = index.refresh(&known, &projects);
-        known.resolve_new(&index);
-        let roots = known.canonical.roots.clone();
-        assert_eq!(known.canonical.resolutions, 4);
-        assert_eq!(roots[&real.join("later")], [alias.join("later")]);
-        assert!(!roots.contains_key(&alias.join("later")));
-        assert_eq!(roots[&alias.join("deleted")], [alias.join("deleted")]);
-
-        // A newly known root is resolved alone.
-        std::fs::create_dir_all(real.join("new")).unwrap();
-        assert!(known.insert(alias.join("new")));
-        assert!(!known.insert(alias.join("new")));
-        let _ = index.refresh(&known, &projects);
-        known.resolve_new(&index);
-        let roots = known.canonical.roots.clone();
-        assert_eq!(known.canonical.resolutions, 5);
-        assert_eq!(roots[&real.join("new")], [alias.join("new")]);
-
-        // A row can list a checkout still being created. It is tried on each
-        // pass until it exists.
-        known.insert(alias.join("creating"));
-        projects[0].worktrees.push(SidebarWorktree::new(
-            crate::model::WorktreeId::new(),
-            alias.join("creating"),
-            None,
-            false,
-            false,
-            None,
-            None,
-            None,
-        ));
-        let _ = index.refresh(&known, &projects);
-        known.resolve_new(&index);
-        assert_eq!(known.canonical.resolutions, 7, "known, then listed");
-        known.resolve_new(&index);
-        assert_eq!(known.canonical.resolutions, 8);
-        std::fs::create_dir_all(real.join("creating")).unwrap();
-        known.resolve_new(&index);
-        assert_eq!(known.canonical.resolutions, 9);
-        assert_eq!(
-            known.canonical.roots[&real.join("creating")],
-            [alias.join("creating")]
-        );
-        known.resolve_new(&index);
-        assert_eq!(known.canonical.resolutions, 9);
-    }
-
-    /// A checkout deleted after it was resolved still owns the panes filed
-    /// under the path it became known by, as it did while it existed.
-    #[cfg(unix)]
-    #[test]
-    fn a_deleted_checkout_known_through_an_alias_keeps_its_panes() {
-        let directory = tempfile::tempdir().unwrap();
-        let real = directory.path().join("real");
-        let alias = directory.path().join("alias");
-        let root = alias.join("repo");
-        let nested = root.join("worktrees/feature");
-        std::fs::create_dir_all(real.join("repo/worktrees/feature/src")).unwrap();
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let shell = terminal(nested.join("src").to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(
-            &mut app,
-            &[root.to_str().unwrap(), nested.to_str().unwrap()],
-        );
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![shell.clone()].into(),
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_worktree(nested.clone(), false);
-        assert_eq!(app.worktree_owners[&shell.id], nested);
-        std::fs::remove_dir_all(real.join("repo/worktrees")).unwrap();
-        app.refresh_worktree_owners(None);
-        assert_eq!(app.worktree_owners[&shell.id], nested);
-    }
-
-    /// Switching worktrees resolves only the panes' directories and the
-    /// selection, never the roots already known.
-    #[cfg(unix)]
-    #[test]
-    fn switching_worktrees_reuses_the_known_roots_canonical_forms() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("repo");
-        let nested = root.join("worktrees/feature");
-        std::fs::create_dir_all(nested.join("src")).unwrap();
-        let shell = terminal(nested.join("src").to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(
-            &mut app,
-            &[root.to_str().unwrap(), nested.to_str().unwrap()],
-        );
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![shell.clone()].into(),
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_worktree(nested.clone(), false);
-        let resolved = app.known_worktree_roots.canonical.resolutions;
-        assert!(resolved >= 2, "both rows were resolved once");
-        let _ = app.select_worktree(root.clone(), false);
-        let _ = app.select_worktree(nested.clone(), false);
-        assert_eq!(app.known_worktree_roots.canonical.resolutions, resolved);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
-    }
-
-    #[test]
-    fn missing_worktree_is_not_a_navigation_row_but_its_session_remains_reachable() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("deleted-worktree");
-        assert!(worktree_directory_available(directory.path()));
-        assert!(!worktree_directory_available(&missing));
-        let shell = terminal(missing.to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![shell.clone()].into(),
-            ..WorkspaceState::default()
-        });
-        let _ = app.select_worktree(directory.path().into(), false);
-        assert!(app.workspace.cards().is_empty());
-        assert!(app.card_state(shell.id).unwrap().existence.is_open());
-    }
-
-    fn restored(path: &Path, existence: Existence) -> WorktreeState {
-        WorktreeState {
-            id: crate::model::WorktreeId::new(),
-            project_id: ProjectId::new(),
-            generation: 3,
-            path: path.into(),
-            branch: None,
-            existence,
-        }
-    }
-
-    #[test]
-    fn restored_records_of_missing_worktrees_are_retired_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut worktrees = [
-            restored(directory.path(), Existence::Open),
-            restored(&directory.path().join("removed"), Existence::Open),
-            restored(&directory.path().join("deleted"), removed_outside()),
-        ];
-        let retired = retire_missing_worktrees(&mut worktrees);
-        assert_eq!(
-            retired
-                .iter()
-                .map(|worktree| worktree.id)
-                .collect::<Vec<_>>(),
-            [worktrees[1].id]
-        );
-        assert!(worktrees[0].existence.is_open());
-        assert!(!worktrees[1].existence.is_open());
-        assert!(retire_missing_worktrees(&mut worktrees).is_empty());
-    }
-
-    #[test]
-    fn deleted_nested_worktree_keeps_its_sessions_out_of_the_parent_scope() {
-        for restored_without_row in [false, true] {
-            let mut app = super::super::tests::context_inspector_test_app(false);
-            let parent = terminal("/repo");
-            let retained = terminal("/repo/worktrees/deleted/src");
-            app.durable = Arc::new(WorkspaceState {
-                cards: vec![parent.clone(), retained.clone()].into(),
-                ..WorkspaceState::default()
-            });
-            if restored_without_row {
-                // Startup seeds boundaries from durable worktree records before
-                // removing missing rows from navigation.
-                app.known_worktree_roots
-                    .insert("/repo/worktrees/deleted".into());
-            } else {
-                register_worktrees(&mut app, &["/repo", "/repo/worktrees/deleted"]);
-                let _ = app.select_worktree("/repo".into(), false);
-            }
-            register_worktrees(&mut app, &["/repo"]);
-            let _ = app.select_worktree("/repo".into(), false);
-            assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![parent.id]);
-            assert_eq!(app.exposure(retained.id), Exposure::Offscreen);
-            assert!(app.card_state(retained.id).unwrap().existence.is_open());
-        }
-    }
-
-    #[test]
-    fn cloned_and_reopened_nested_editors_keep_their_workspace_on_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().to_path_buf();
-        let nested = root.join("src");
-        std::fs::create_dir(&nested).unwrap();
-        let source = repository(nested.to_str().unwrap());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![source.clone()].into(),
-            focused: Some(source.id),
-            active_worktree: Some(root.clone()),
-            card_scopes: HashMap::from([(source.id, root.clone())]).into(),
-            ..WorkspaceState::default()
-        });
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            root.clone(),
-            vec![SidebarWorktree::new(
-                crate::model::WorktreeId::new(),
-                root.clone(),
-                None,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )],
-            Vec::new(),
-        )];
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        let _ = app.restore_worktree_scope();
-
-        let _ = app.clone_focused_pane();
-        let cloned = app.workspace.focused().unwrap();
-        assert_ne!(cloned, source.id);
-        assert_eq!(app.worktree_owners[&cloned], root);
-        let _ = app.select_worktree(root.clone(), false);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![source.id, cloned]
-        );
-
-        let _ = app.begin_card_close(cloned);
-        assert_eq!(app.workspace.pending_close().unwrap().unmounting, cloned);
-        // The native focus handoff publishes CommitClose after the reserved
-        // pane yields focus. Drive that acknowledgement before reopening.
-        let _ = app.update(Message::CommitClose(cloned));
-        assert!(!app.card_state(cloned).unwrap().existence.is_open());
-        assert!(!app.durable.card_scopes.contains_key(&cloned));
-        let _ = app.run_workspace_command(
-            crate::workspace_widget::GlobalShortcut::ReopenPane,
-            cosmic::iced::keyboard::Modifiers::empty(),
-        );
-        let reopened = app.workspace.focused().unwrap();
-        assert_ne!(reopened, cloned);
-        assert_ne!(reopened, source.id);
-        assert_eq!(app.worktree_owners[&reopened], root);
-        assert_eq!(app.durable.card_scopes[&reopened], root);
-
-        // Reconstruct from the serialized durable state, with empty ownership
-        // caches, using the same startup projection as a fresh application.
-        let saved = serde_json::to_string(app.durable.as_ref()).unwrap();
-        let mut restarted = super::super::tests::context_inspector_test_app(false);
-        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
-        restarted.sidebar_model = app.sidebar_model.clone();
-        restarted.worktree_owners.clear();
-        restarted.workspace = Cagents::rebuild_workspace(&restarted.durable);
-        restarted.workspace.resize_viewport(1_280.0);
-        let _ = restarted.restore_worktree_scope();
-        assert_eq!(
-            restarted.workspace.order().collect::<Vec<_>>(),
-            vec![source.id, reopened]
-        );
-        assert_eq!(restarted.workspace.focused(), Some(reopened));
-        assert_eq!(restarted.worktree_owners[&source.id], root);
-        assert_eq!(restarted.worktree_owners[&reopened], root);
-        assert!(!restarted.workspace.order().any(|id| id == cloned));
-    }
-
-    #[test]
-    fn ownership_uses_the_longest_component_root() {
-        let roots = [Path::new("/repo"), Path::new("/repo/nested")];
-        assert_eq!(
-            worktree_root(Path::new("/repo/nested/src"), roots.into_iter()),
-            Some(Path::new("/repo/nested"))
-        );
-        assert_eq!(
-            worktree_root(Path::new("/repo/src"), roots.into_iter()),
-            Some(Path::new("/repo"))
-        );
-        assert_eq!(
-            worktree_root(Path::new("/repo-fix/src"), roots.into_iter()),
-            None
-        );
-    }
-
-    #[test]
-    fn worktree_path_index_is_kept_until_its_roots_or_rows_change() {
-        fn row(id: WorktreeId, path: &str) -> SidebarWorktree {
-            SidebarWorktree::new(id, path.into(), None, false, false, None, None, None)
-        }
-        let (folder, repository) = (ProjectId::new(), ProjectId::new());
-        let (folder_row, shared_row, nested_row) =
-            (WorktreeId::new(), WorktreeId::new(), WorktreeId::new());
-        let mut projects = vec![
-            SidebarProject::new(
-                folder,
-                RepositoryId::new(),
-                "Folder".into(),
-                "/root".into(),
-                vec![row(folder_row, "/root")],
-                vec![],
-            )
-            .with_kind(ProjectKind::Folder),
-            SidebarProject::new(
-                repository,
-                RepositoryId::new(),
-                "Repository".into(),
-                "/root".into(),
-                vec![row(shared_row, "/root"), row(nested_row, "/root/nested")],
-                vec![],
-            ),
-        ];
-        let folder_key = projects[0].folder_key().unwrap();
-        let mut known = KnownWorktreeRoots::from_iter([PathBuf::from("/known")]);
-        let mut index = WorktreePathIndex::default();
-        let _ = index.refresh(&known, &projects);
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            1,
-            "unchanged rows and roots keep the index"
-        );
-        // Both projects list /root, so it is a row of each; attention goes to
-        // the first loaded row there, the folder's own.
-        assert_eq!(
-            index.rows(Path::new("/root")),
-            [(folder, folder_row), (repository, shared_row)]
-        );
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((folder_key.project_id, folder_key.worktree_id))
-        );
-        assert_eq!(
-            (&index).resolve(Path::new("/root/nested/src")),
-            Some(Path::new("/root/nested"))
-        );
-        assert_eq!(
-            (&index).resolve(Path::new("/known/src")),
-            Some(Path::new("/known"))
-        );
-        assert_eq!((&index).resolve(Path::new("/elsewhere")), None);
-
-        projects[1].worktrees[1] = row(nested_row, "/root/moved");
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(index.generation(), 2, "a moved row rebuilds the index");
-        assert_eq!(index.rows(Path::new("/root/nested")), []);
-        assert_eq!(
-            (&index).resolve(Path::new("/root/moved/src")),
-            Some(Path::new("/root/moved"))
-        );
-
-        known.insert("/admitted".into());
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            3,
-            "a newly known root rebuilds the index"
-        );
-        assert_eq!(
-            (&index).resolve(Path::new("/admitted/src")),
-            Some(Path::new("/admitted"))
-        );
-
-        let folder_project = projects.remove(0);
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            4,
-            "a removed project rebuilds the index"
-        );
-        assert_eq!(index.rows(Path::new("/root")), [(repository, shared_row)]);
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((repository, shared_row))
-        );
-
-        projects.push(folder_project);
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(index.generation(), 5, "an added project rebuilds the index");
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((repository, shared_row)),
-            "the first project listing a path owns its attention"
-        );
-        projects.swap(0, 1);
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            6,
-            "reordered projects rebuild the index"
-        );
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((folder_key.project_id, folder_key.worktree_id))
-        );
-
-        projects[0].kind = ProjectKind::Git;
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            7,
-            "a folder becoming a repository rebuilds"
-        );
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((folder, folder_row)),
-            "without its folder key, the project's own row is first"
-        );
-        projects[1].kind = ProjectKind::Folder;
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.generation(),
-            8,
-            "a repository becoming a folder rebuilds"
-        );
-        let became_folder = projects[1].folder_key().unwrap();
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((folder, folder_row))
-        );
-        projects.swap(0, 1);
-        let _ = index.refresh(&known, &projects);
-        assert_eq!(
-            index.first_row(Path::new("/root")),
-            Some((became_folder.project_id, became_folder.worktree_id)),
-            "a folder's key comes before its rows"
-        );
-        assert_eq!(
-            index.rows(Path::new("/root")),
-            [(repository, shared_row), (folder, folder_row)]
-        );
-    }
-
-    #[test]
-    fn indexed_roots_match_component_matching_for_nested_and_relative_paths() {
-        let roots = [
-            Path::new("/repo"),
-            Path::new("/repo/nested"),
-            Path::new("/repo/nested/../other"),
-            Path::new("relative"),
-            Path::new("relative/child"),
-            Path::new(""),
-        ];
-        let indexed = WorktreeRoots::new(roots.into_iter());
-        for directory in [
-            "/repo/nested/src",
-            "/repo/src",
-            "/repo-fix/src",
-            "/repo/nested/../other/file",
-            "relative/child/file",
-            "relative-other/file",
-            "",
-        ] {
-            let directory = Path::new(directory);
-            assert_eq!(
-                indexed.resolve(directory),
-                worktree_root(directory, roots.into_iter()),
-                "{directory:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn scope_switches_preserve_durable_cards_and_global_browser_descriptors() {
-        let mut a = terminal("/repo/src");
-        // Shell title updates do not move ownership into another worktree.
-        a.title = "/repo/nested".into();
-        let a_editor = repository("/repo");
-        let b = terminal("/repo/nested/src");
-        let b_editor = repository("/repo/nested");
-        let mut browser = repository("/unused");
-        browser.kind = CardKind::Browser(crate::model::BrowserSession {
-            id: BrowserId::new(),
-            current_url: Url::parse("https://example.com/current").unwrap(),
-            history: vec![Url::parse("https://example.com/previous").unwrap()],
-            history_index: 0,
-            scroll_x: 12.0,
-            scroll_y: 42.0,
-            fidelity: BrowserRestoreFidelity::UrlOnly,
-        });
-        let state = WorkspaceState {
-            cards: vec![
-                a.clone(),
-                a_editor.clone(),
-                browser.clone(),
-                b.clone(),
-                b_editor.clone(),
-            ]
-            .into(),
-            focused: Some(a.id),
-            ..WorkspaceState::default()
-        };
-        let before = state.clone();
-        let roots = [Path::new("/repo"), Path::new("/repo/nested")];
-        let owners = HashMap::new();
-        let a_view = scope_descriptor(&state, roots[0], &roots, &owners, Some(a.id));
-        let b_view = scope_descriptor(&state, roots[1], &roots, &owners, Some(b.id));
-        let returned = scope_descriptor(&state, roots[0], &roots, &owners, a_view.focused);
-        assert_eq!(a_view.cards, vec![a, a_editor, browser.clone()].into());
-        assert_eq!(b_view.cards, vec![browser, b, b_editor].into());
-        assert_eq!(returned, a_view);
-        assert_eq!(state, before);
-    }
-
-    #[test]
-    fn insertion_anchors_to_durable_focus_across_hidden_cards() {
-        let a = terminal("/a");
-        let hidden = terminal("/b");
-        let next = terminal("/a");
-        let state = WorkspaceState {
-            cards: vec![a.clone(), hidden.clone(), next.clone()].into(),
-            focused: Some(a.id),
-            ..WorkspaceState::default()
-        };
-        let roots = [Path::new("/a"), Path::new("/b")];
-        let scoped = scope_descriptor(&state, roots[0], &roots, &HashMap::new(), Some(a.id));
-        let workspace = Cagents::rebuild_workspace(&scoped);
-        let indices = insertion_indices(workspace.cards(), &state.cards, Some(a.id));
-        assert_eq!(indices, (1, 1));
-        let added = terminal("/a");
-        let mut inserted = state.clone();
-        inserted.cards.insert(indices.1, added.clone());
-        let restored =
-            scope_descriptor(&inserted, roots[0], &roots, &HashMap::new(), Some(added.id));
-        assert_eq!(restored.cards, vec![a, added, next].into());
-        assert_eq!(inserted.cards[2], hidden);
-        assert_eq!(
-            insertion_indices(workspace.cards(), &state.cards, None),
-            (2, 3)
-        );
-    }
-
-    #[test]
-    fn a_device_window_opens_new_terminals_where_its_panes_are() {
-        const CHILD: &str = "CAGENTS_TEST_DEVICE_TERMINAL_DIRECTORY";
-        const TEST: &str =
-            "app::worktree_ui::tests::a_device_window_opens_new_terminals_where_its_panes_are";
-        if std::env::var_os(CHILD).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_DATA_HOME", root.path().join("data"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
-        }
-
-        crate::device::save(crate::device::Device {
-            name: "directory-test".into(),
-            host: "fixture-device".into(),
-            executable: "cagents".into(),
-        })
-        .unwrap();
-        crate::device::select(Some("directory-test")).unwrap();
-        assert!(crate::device::is_remote());
-
-        // Paths on the device, which this computer need not have.
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let other = terminal("/device/other");
-        let failed = terminal("/device/repo/src");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![other.clone(), failed.clone()].into(),
-            focused: Some(other.id),
-            ..WorkspaceState::default()
-        });
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        app.active_workspace = None;
-        assert_eq!(
-            app.terminal_directory(),
-            Some(PathBuf::from("/device/other"))
-        );
-        assert_eq!(
-            app.failed_pane_directory(failed.id),
-            Some(PathBuf::from("/device/repo/src"))
-        );
-        // The shell's reported directory leads, as on this computer.
-        app.terminal_working_directories
-            .insert(other.id, PathBuf::from("/device/other/build"));
-        assert_eq!(
-            app.terminal_directory(),
-            Some(PathBuf::from("/device/other/build"))
-        );
-    }
-
-    /// A terminal or conversation opened in another directory, such as
-    /// where the focused shell has moved, opens beside the pane it was
-    /// opened from, and stays in that view (#6967).
-    #[test]
-    fn panes_opened_in_another_directory_join_the_view_the_window_shows() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let (first, shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/elsewhere/x");
-        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(PathBuf::from("/other"))));
-        let chat = app.workspace.focused().unwrap();
-        assert_ne!(chat, shell);
-        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
-        let view = vec![first, shell, chat];
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), view);
-        assert_eq!(
-            app.durable.card_scopes.get(&chat),
-            Some(&PathBuf::from("/repo"))
-        );
-        // Still there once the view is left and shown again.
-        let _ = app.select_worktree("/elsewhere/x".into(), false);
-        assert!(!app.workspace.order().any(|card| card == shell));
-        let _ = app.select_worktree("/repo".into(), false);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), view);
-
-        // A pane opened in the view's own directory needs no filing.
-        let CardKind::Terminal(home) = &terminal("/repo").kind else {
-            unreachable!()
-        };
-        drop(app.add_terminal_recipe(home.launch.clone()));
-        let at_home = app.workspace.focused().unwrap();
-        assert!(app.workspace.order().any(|card| card == at_home));
-        assert!(!app.durable.card_scopes.contains_key(&at_home));
-        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
-    }
-
-    /// A device window, whose new terminals follow the focused one's
-    /// directory on the device (#6963), keeps its view the same way.
-    #[test]
-    fn a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere() {
-        const CHILD: &str = "CAGENTS_TEST_DEVICE_TERMINAL_VIEW";
-        const TEST: &str = "app::worktree_ui::tests::a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere";
-        if std::env::var_os(CHILD).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_DATA_HOME", root.path().join("data"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
-        }
-        crate::device::save(crate::device::Device {
-            name: "view-test".into(),
-            host: "fixture-device".into(),
-            executable: "cagents".into(),
-        })
-        .unwrap();
-        crate::device::select(Some("view-test")).unwrap();
-        assert!(crate::device::is_remote());
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        open_a_terminal_elsewhere(&mut app, "/device/repo", "/device/elsewhere");
-    }
-
-    /// Workspace home keeps a new terminal no worktree claims beside the
-    /// panes it holds, and opens the view of one a worktree claims, which
-    /// home cannot hold.
-    #[test]
-    fn workspace_home_keeps_new_terminals_no_worktree_claims() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let adopted = terminal("/scratch");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![adopted.clone()].into(),
-            focused: Some(adopted.id),
-            ..WorkspaceState::default()
-        });
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            "/repo".into(),
-            vec![SidebarWorktree::new(
-                crate::model::WorktreeId::new(),
-                "/repo".into(),
-                None,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )],
-            Vec::new(),
-        )];
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        assert_eq!(app.active_workspace, None);
-        let open = |app: &mut Cagents, directory: &str| {
-            let CardKind::Terminal(session) = &terminal(directory).kind else {
-                unreachable!()
-            };
-            drop(app.add_terminal_recipe(session.launch.clone()));
-            app.workspace.focused().unwrap()
-        };
-
-        let loose = open(&mut app, "/elsewhere");
-        assert_eq!(app.active_workspace, None);
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![adopted.id, loose]
-        );
-
-        let claimed = open(&mut app, "/repo/src");
-        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![claimed]);
-    }
-
-    /// Opens a terminal at `elsewhere` from one at `view`, which the window
-    /// shows, and checks it opens beside it in that view. The two cards.
-    fn open_a_terminal_elsewhere(
-        app: &mut Cagents,
-        view: &str,
-        elsewhere: &str,
-    ) -> (CardId, CardId) {
-        let first = terminal(view);
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![first.clone()].into(),
-            focused: Some(first.id),
-            ..WorkspaceState::default()
-        });
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        let _ = app.select_worktree(view.into(), false);
-        assert_eq!(app.active_workspace, Some(PathBuf::from(view)));
-        let CardKind::Terminal(session) = &terminal(elsewhere).kind else {
-            unreachable!()
-        };
-        drop(app.add_terminal_recipe(session.launch.clone()));
-        let shell = app.workspace.focused().unwrap();
-        assert_ne!(shell, first.id);
-        assert_eq!(app.active_workspace, Some(PathBuf::from(view)));
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![first.id, shell]
-        );
-        assert_eq!(
-            app.durable.card_scopes.get(&shell),
-            Some(&PathBuf::from(view))
-        );
-        (first.id, shell)
-    }
-
-    #[test]
-    fn selecting_worktrees_restores_focus_without_creating_or_removing_terminals() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let a_first = terminal("/repo/src");
-        let a_focused = terminal("/repo");
-        let b = terminal("/repo/nested/src");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a_first.clone(), b.clone(), a_focused.clone()].into(),
-            focused: Some(a_focused.id),
-            ..WorkspaceState::default()
-        });
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            "/repo".into(),
-            ["/repo", "/repo/nested", "/empty"]
-                .into_iter()
-                .map(|path| {
-                    SidebarWorktree::new(
-                        crate::model::WorktreeId::new(),
-                        path.into(),
-                        None,
-                        false,
-                        false,
-                        None,
-                        None,
-                        None,
-                    )
-                })
-                .collect(),
-            Vec::new(),
-        )];
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        let _ = app.restore_worktree_scope();
-        assert_eq!(app.workspace.focused(), Some(a_focused.id));
-        assert_eq!(app.terminal_directory(), Some(PathBuf::from("/repo")));
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![a_first.id, a_focused.id]
-        );
-
-        let _ = app.select_worktree("/repo/nested".into(), true);
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![b.id]);
-        assert_eq!(app.workspace.focused(), Some(b.id));
-        assert_eq!(
-            app.terminal_directory(),
-            Some(PathBuf::from("/repo/nested"))
-        );
-        assert_eq!(app.exposure(a_focused.id), Exposure::Offscreen);
-        assert_eq!(
-            app.sidebar_state.active_worktree().unwrap().canonical_path,
-            PathBuf::from("/repo/nested")
-        );
-
-        // A restart reconstructs ownership from the saved launch directory,
-        // including a legacy terminal launched below the registered root.
-        let mut restarted = super::super::tests::context_inspector_test_app(false);
-        restarted.durable = Arc::clone(&app.durable);
-        restarted.sidebar_model = app.sidebar_model.clone();
-        restarted.workspace = Cagents::rebuild_workspace(&restarted.durable);
-        restarted.workspace.resize_viewport(1_280.0);
-        let _ = restarted.restore_worktree_scope();
-        assert_eq!(restarted.workspace.order().collect::<Vec<_>>(), vec![b.id]);
-        assert_eq!(restarted.workspace.focused(), Some(b.id));
-        assert_eq!(
-            restarted.terminal_directory(),
-            Some(PathBuf::from("/repo/nested"))
-        );
-
-        let _ = app.select_worktree("/repo".into(), true);
-        assert_eq!(app.workspace.focused(), Some(a_focused.id));
-        assert_eq!(
-            app.workspace.order().collect::<Vec<_>>(),
-            vec![a_first.id, a_focused.id]
-        );
-        assert_eq!(app.workspace.viewport_width(), 1_280.0);
-        assert_eq!(app.exposure(b.id), Exposure::Offscreen);
-        assert_eq!(
-            app.durable
-                .cards
-                .iter()
-                .map(|card| card.id)
-                .collect::<Vec<_>>(),
-            vec![a_first.id, b.id, a_focused.id]
-        );
-        assert!(
-            app.durable
-                .cards
-                .iter()
-                .all(|card| card.existence.is_open())
-        );
-
-        let _ = app.select_worktree("/empty".into(), false);
-        assert!(app.workspace.cards().is_empty());
-        assert_eq!(app.terminal_directory(), Some(PathBuf::from("/empty")));
-        assert_eq!(
-            app.sidebar_state.active_worktree().unwrap().canonical_path,
-            PathBuf::from("/empty")
-        );
-        assert_eq!(app.durable.cards.len(), 3);
-    }
-
-    /// Opening worktrees from the sidebar changes where this window is and
-    /// nothing else: the durable state follows each click at once, and the
-    /// burst is handed to the writer once.
-    #[test]
-    fn opening_worktrees_from_the_sidebar_saves_once_after_the_burst() {
-        use super::super::terminal_output_tests::persists;
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        let a = terminal("/repo");
-        let b = terminal("/repo/nested");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a.clone(), b.clone()].into(),
-            focused: Some(a.id),
-            ..WorkspaceState::default()
-        });
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            "/repo".into(),
-            ["/repo", "/repo/nested"]
-                .into_iter()
-                .map(|path| {
-                    SidebarWorktree::new(
-                        crate::model::WorktreeId::new(),
-                        path.into(),
-                        None,
-                        false,
-                        false,
-                        None,
-                        None,
-                        None,
-                    )
-                })
-                .collect(),
-            Vec::new(),
-        )];
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
-        app.workspace.resize_viewport(1_280.0);
-        let _ = app.restore_worktree_scope();
-
-        let saved = persists();
-        for (path, card) in [("/repo/nested", &b), ("/repo", &a), ("/repo/nested", &b)] {
-            let project = &app.sidebar_model.projects[0];
-            let worktree = project
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.path == std::path::Path::new(path))
-                .unwrap();
-            let open = SidebarAction::OpenWorktree {
-                project_id: project.id,
-                worktree_id: worktree.id,
-                path: path.into(),
-            };
-            drop(app.update(Message::Sidebar(open)));
-            assert_eq!(app.workspace.focused(), Some(card.id));
-            assert_eq!(
-                app.durable.active_worktree.as_deref(),
-                Some(std::path::Path::new(path))
-            );
-            assert_eq!(persists(), saved, "a click alone waits for the burst");
-        }
-        drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
-        assert_eq!(persists(), saved + 1, "the burst is saved once");
-    }
-
-    #[test]
-    fn application_close_protects_unsaved_editors_in_hidden_worktrees() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let editor = repository("/a");
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![editor.clone(), terminal("/b")].into(),
-            focused: Some(editor.id),
-            ..WorkspaceState::default()
-        });
-        app.cards.insert(
-            editor.id,
-            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(editor.id))),
-        );
-        let _ = app.select_worktree("/b".into(), false);
-        assert!(app.workspace.card(editor.id).is_none());
-        let main = window::Id::unique();
-        app.core.set_main_window_id(Some(main));
-        let _ = app.update(Message::WindowCloseRequested(main));
-        assert_eq!(
-            app.dirty_repository_close.as_ref().map(|close| close.card),
-            Some(editor.id)
-        );
-    }
-
-    #[test]
-    fn browser_focus_does_not_replace_persisted_worktree_selection() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        register_worktrees(&mut app, &["/a", "/b"]);
-        let a = terminal("/a");
-        let b = terminal("/b");
-        let mut browser = terminal("/unused");
-        browser.kind = CardKind::Browser(crate::model::BrowserSession {
-            id: BrowserId::new(),
-            current_url: Url::parse("https://example.invalid").unwrap(),
-            history: vec![Url::parse("https://example.invalid").unwrap()],
-            history_index: 0,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            fidelity: BrowserRestoreFidelity::UrlOnly,
-        });
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![a.clone(), b.clone(), browser.clone()].into(),
-            focused: Some(a.id),
-            ..WorkspaceState::default()
-        });
-        let _ = app.restore_worktree_scope();
-        let _ = app.select_worktree("/b".into(), false);
-        let update = app.workspace.focus(browser.id).unwrap();
-        let _ = app.apply_viewport(update, false, DurableChange::None);
-        let mut restarted = super::super::tests::context_inspector_test_app(false);
-        restarted.durable = Arc::clone(&app.durable);
-        restarted.sidebar_model = app.sidebar_model.clone();
-        let _ = restarted.restore_worktree_scope();
-        assert_eq!(restarted.terminal_directory(), Some(PathBuf::from("/b")));
-        assert_eq!(restarted.workspace.focused(), Some(browser.id));
-        assert!(restarted.workspace.card(a.id).is_none());
-        let _ = restarted.select_worktree("/a".into(), false);
-        assert_eq!(restarted.workspace.focused(), Some(a.id));
-    }
-
-    #[test]
-    fn a_created_nested_worktree_opens_in_its_own_channel_with_a_terminal_there() {
-        let root = tempfile::tempdir().unwrap();
-        let nested = root.path().join("worktrees/topic");
-        let project = ProjectId::new();
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        // A connected publisher keeps the new scope's seed pending until the
-        // registry answers, as a running window's does.
-        let (tx, _requests) = super::super::workspace_model_sync::test_model_channel();
-        app.workspace_model_tx = tx;
-        // These selection checks run after the shared registry has hydrated.
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        app.settings.default_channel_pane = settings::DefaultPane::Terminal;
-        let parent_terminal = terminal(root.path().to_str().unwrap());
-        app.durable = Arc::new(WorkspaceState {
-            cards: vec![parent_terminal.clone()].into(),
-            focused: Some(parent_terminal.id),
-            ..WorkspaceState::default()
-        });
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            project,
-            RepositoryId::new(),
-            "repo".into(),
-            root.path().into(),
-            vec![SidebarWorktree::new(
-                crate::model::WorktreeId::new(),
-                root.path().into(),
-                Some("main".into()),
-                false,
-                false,
-                None,
-                None,
-                None,
-            )],
-            Vec::new(),
-        )];
-        let _ = app.restore_worktree_scope();
-        let _ = app.update(Message::WorktreeCreated {
-            project_id: project,
-            repository: root.path().into(),
-            worktree: WorktreeRecord {
-                id: crate::model::WorktreeId::new(),
-                path: nested.clone(),
-                head_oid: None,
-                branch: Some("refs/heads/topic".into()),
-                detached: false,
-                bare: false,
-                lock: crate::repository::WorktreeLock::default(),
-                prunable_reason: None,
-                created_at_unix_ms: None,
-            },
-            warnings: Vec::new(),
-        });
-        // The parent's strip keeps its own pane, which is not the new
-        // worktree's: the new worktree gets a channel of its own, which this
-        // window made and so knows to be empty without waiting for the
-        // registry.
-        let [channel] = &app.durable.channels[..] else {
-            panic!("the new worktree's channel");
-        };
-        assert_eq!(app.durable.active_channel, Some(channel.id));
-        assert_eq!(channel.checkout.as_deref(), Some(nested.as_path()));
-        assert_eq!(channel.title, "topic");
-        assert_eq!(app.terminal_directory(), Some(nested.clone()));
-        assert_eq!(app.durable.cards.len(), 2);
-        assert!(app.workspace.card(parent_terminal.id).is_none());
-        let terminal = app.card_state(app.workspace.focused().unwrap()).unwrap();
-        assert!(
-            matches!(&terminal.kind, CardKind::Terminal(session) if session.launch.working_directory == nested)
-        );
-    }
-
-    /// The sidebar draws worktrees newest first, and a worktree the user has
-    /// just made is the newest one there is. Its only creation evidence used
-    /// to be the destination's filesystem birth time, which overlay and
-    /// network mounts do not keep, so the created row reached the sidebar
-    /// timeless, sorted after every row that had a time, and among the
-    /// timeless rows fell back to path - which put a new `zulu-new` below an
-    /// older `alpha-old` until a later reload happened to patch it from the
-    /// journal. The creation instant now travels with the created record.
-    #[test]
-    fn a_created_worktree_renders_below_the_primary_and_above_an_older_sibling() {
-        let root = tempfile::tempdir().unwrap();
-        let repository = root.path().join("repo");
-        std::fs::create_dir(&repository).unwrap();
-        // Git records the destination it was given, and the journal settles
-        // against canonical paths, so the fixture has to agree with both.
-        let repository = repository.canonicalize().unwrap();
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repository)
-                .args(arguments)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "-b", "main"]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ]);
-        git(&["worktree", "add", "-b", "alpha-old", "worktrees/alpha-old"]);
-
-        let service = RepositoryService::system("git");
-        let store = crate::persistence::StateStore::open(
-            root.path().join("state.sqlite"),
-            crate::model::BootId::new("worktree-order-test"),
-        )
-        .unwrap();
-        let destination = repository.join("worktrees/zulu-new");
-        let request = CreateWorktreeRequest {
-            resolution_warnings: Vec::new(),
-            setup_intent: None,
-            repository: repository.clone(),
-            managed_root: repository.join("worktrees"),
-            managed_ignore_root: None,
-            destination: destination.clone(),
-            branch: crate::repository::ValidatedBranchName::parse("zulu-new").unwrap(),
-            base: crate::repository::BaseRevision::LocalBranch(
-                crate::repository::ValidatedBranchName::parse("main").unwrap(),
-            ),
-            track: false,
-            replaces_missing: false,
-            operation_id: crate::model::OperationId::new(),
-        };
-        let (progress, _progress) = async_channel::bounded(8);
-        let report = service.create_worktree_journaled(
-            &store,
-            &request,
-            1,
-            &CancellationToken::new(),
-            &progress,
-        );
-        assert_eq!(
-            report.state,
-            crate::repository::WorktreeOperationState::Created,
-            "{report:?}"
-        );
-
-        // Stand in for a filesystem that keeps no birth time: strip the listed
-        // time out of the durable journal and recover the operation from it,
-        // so the creation instant can only reach the sidebar by being carried
-        // through the outcome.
-        let journaled = store.journaled_worktree_operations().unwrap().remove(0);
-        let mut timeless = journaled.payload.clone();
-        timeless["outcome"]["worktree"]["created_at_unix_ms"] = serde_json::Value::Null;
-        store
-            .update_operation(
-                journaled.id,
-                &journaled.payload,
-                &timeless,
-                journaled.status,
-            )
-            .unwrap();
-        let report = service
-            .rehydrate_worktree_operations(&store)
-            .unwrap()
-            .remove(0);
-
-        let older = repository.join("worktrees/alpha-old");
-        let project = ProjectId::new();
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        *app.sidebar_model.projects = vec![SidebarProject::new(
-            project,
-            RepositoryId::new(),
-            "repo".into(),
-            repository.clone(),
-            service
-                .list_worktrees(&repository, &CancellationToken::new())
-                .unwrap()
-                .into_iter()
-                .filter(|record| record.path != destination)
-                .map(|mut record| {
-                    // Same filesystem, so the rows Git listed are timeless too.
-                    record.created_at_unix_ms = None;
-                    SidebarWorktree::from_repository(&record, None)
-                })
-                .collect(),
-            Vec::new(),
-        )];
-        let _ = app.restore_worktree_scope();
-        let Some(WorktreeCreationOutcome::Created { worktree, warnings }) = report.outcome else {
-            panic!("a created operation reports its outcome");
-        };
-        let _ = app.update(Message::WorktreeCreated {
-            project_id: project,
-            repository: repository.clone(),
-            worktree,
-            warnings,
-        });
-
-        let entry = &app.sidebar_model.projects[0];
-        assert_eq!(
-            sidebar::worktrees_in_display_order(
-                entry,
-                crate::settings::WorktreeSort::Newest,
-                entry.worktrees.iter(),
-            )
-            .iter()
-            .map(|row| row.path.as_path())
-            .collect::<Vec<_>>(),
-            vec![repository.as_path(), destination.as_path(), older.as_path()]
-        );
-    }
-}
+mod tests;

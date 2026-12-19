@@ -1,13 +1,13 @@
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 
-use cagents::design::space;
 use cagents::instance::ui_options::{Options, parse};
 use cagents::instance::{
     CONFIRM_DAEMON_STOP_MODE as CONFIRM_DAEMON_STOP, DEVICE_RECONNECT_MODE as DEVICE_RECONNECT,
     STARTUP_ERROR_MODE as STARTUP_ERROR, STARTUP_UPDATE_MODE as STARTUP_UPDATE,
     STARTUP_WAIT_MODE as STARTUP_WAIT,
 };
+use cagents_ui_kit::design::space;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
 
 // The hot-reload root compiles this file with the application's modules, tests
@@ -21,6 +21,9 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 const MAX_REPORTED_ERROR_BYTES: usize = 2048;
 /// Marks a startup error dialog for a daemon that had not finished starting.
 const STILL_STARTING: &str = "--still-starting";
+/// Opens the standalone native component gallery window for design-system
+/// visual checks (`cagents-ui --component-gallery [--theme <key>]`).
+const COMPONENT_GALLERY: &str = "--component-gallery";
 /// A daemon admission this long is worth explaining. Shorter ones pass for
 /// ordinary startup, as when this window starts the daemon itself.
 const STARTUP_WAIT_NOTICE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -72,6 +75,7 @@ pub(crate) fn main_with_before_start(
             || argument == STARTUP_ERROR
             || argument == STARTUP_UPDATE
             || argument == STARTUP_WAIT
+            || argument == COMPONENT_GALLERY
     });
     if standalone {
         cagents::instance::install_panic_hook(PRODUCT);
@@ -81,6 +85,9 @@ pub(crate) fn main_with_before_start(
     // A rate limit this window meets pauses the daemon and the agents on
     // the account too, and theirs pause this window.
     cagents::github::polling::share_cooldowns();
+    // A window's sessions to devices go through SSH connections it shares
+    // with the user's other windows, and it may start them.
+    cagents::device::lead_shared_ssh_masters();
 
     // A fixture seed writes this window's store and exits; it opens no window.
     if arguments.first().map(String::as_str) == Some(cagents_fixture_workspace::SEED_FLAG) {
@@ -142,7 +149,7 @@ pub(crate) fn main_with_before_start(
         previous_hook(panic);
     }));
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
@@ -469,6 +476,9 @@ fn spawn_startup_update_dialog(
 /// The standalone modes cagents spawns for itself. They must not touch the
 /// window lease, the session store, or the launcher handshake.
 fn run_internal(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if arguments.first().map(String::as_str) == Some(COMPONENT_GALLERY) {
+        return run_component_gallery(&arguments[1..]);
+    }
     let mut arguments = arguments.iter().map(String::as_str).peekable();
     if arguments.peek() == Some(&STARTUP_UPDATE) {
         arguments.next();
@@ -702,7 +712,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     // into iced. Build the daemon through the public shell API so interface
     // scaling changes the actual viewport, not only Core's preference.
     type Shell = Cosmic<cagents_ui::app::Cagents>;
-    cagents::performance::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
+    cagents_ui_kit::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     let app_id = if first_frame_probe {
         "dev.cagents.Cagents.StartupProbe"
@@ -730,8 +740,8 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 // shadow and its rounded corners are its own; the application
                 // leaves room for the lights and hides its own controls.
                 decorations: cfg!(target_os = "macos"),
-                transparent: !cfg!(target_os = "macos"),
-                resize_border: cagents::design::WINDOW_RESIZE_BORDER as u32,
+                transparent: cagents_ui::window_system::main_window_transparent(),
+                resize_border: cagents_ui_kit::design::WINDOW_RESIZE_BORDER as u32,
                 exit_on_close_request: false,
                 // The startup task runs alongside window creation. Supply the
                 // icon here so no update can be dropped before the window opens.
@@ -791,7 +801,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         }
     })
     .title(Shell::title)
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .scale_factor(Shell::scale_factor)
     .settings(settings)
@@ -875,27 +885,30 @@ impl cosmic::Application for StartupError {
     fn view(&self) -> cosmic::Element<'_, StartupErrorMessage> {
         let mut rows = if self.still_starting {
             vec![
-                cagents::design::title("cagents is taking longer than usual to start").into(),
-                cagents::design::body(sentence(&self.message)).into(),
-                cagents::design::body("Retry waits for it again; Close leaves no window open.")
+                cagents_ui_kit::design::title("cagents is taking longer than usual to start")
                     .into(),
+                cagents_ui_kit::design::body(sentence(&self.message)).into(),
+                cagents_ui_kit::design::body(
+                    "Retry waits for it again; Close leaves no window open.",
+                )
+                .into(),
             ]
         } else {
             vec![
-                cagents::design::title("cagents could not start").into(),
-                cagents::design::body(&self.message).into(),
-                cagents::design::body(
+                cagents_ui_kit::design::title("cagents could not start").into(),
+                cagents_ui_kit::design::body(&self.message).into(),
+                cagents_ui_kit::design::body(
                     "This may be temporary. Retry starts cagents again; Close leaves no window open.",
                 )
                 .into(),
-                cagents::design::body(
+                cagents_ui_kit::design::body(
                     "Run `cagents diagnostics` to inspect retained private startup evidence.",
                 )
                 .into(),
             ]
         };
         if let Some(failure) = &self.retry_failure {
-            rows.push(cagents::design::body(format!("Retry failed: {failure}")).into());
+            rows.push(cagents_ui_kit::design::body(format!("Retry failed: {failure}")).into());
         }
         rows.push(
             cosmic::widget::row::with_children(vec![
@@ -994,16 +1007,16 @@ impl cosmic::Application for StartupWait {
             ),
         };
         let heading = cosmic::widget::row::with_children(vec![
-            cagents_ui::ui_controls::activity_spinner(20.0, cagents::design::accent_color),
-            cagents::design::title(title).into(),
+            cagents_ui::ui_controls::activity_spinner(20.0, cagents_ui_kit::design::accent_color),
+            cagents_ui_kit::design::title(title).into(),
         ])
         .spacing(space::M)
         .align_y(iced::Alignment::Center);
         cosmic::widget::container(
             cosmic::widget::column::with_children(vec![
                 heading.into(),
-                cagents::design::body(detail).into(),
-                cagents::design::caption(note).into(),
+                cagents_ui_kit::design::body(detail).into(),
+                cagents_ui_kit::design::caption(note).into(),
                 cagents_ui::ui_controls::button::secondary("Hide")
                     .on_press(StartupWaitMessage::Hide)
                     .into(),
@@ -1038,7 +1051,7 @@ fn run_startup_wait_notice(kind: StartupWaitKind) -> Result<(), Box<dyn std::err
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,
@@ -1105,7 +1118,116 @@ fn run_startup_error_dialog(
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
+    .theme(Shell::theme)
+    .settings(iced::Settings {
+        is_daemon: false,
+        ..iced::Settings::default()
+    })
+    .run()?;
+    Ok(())
+}
+
+struct ComponentGalleryApp {
+    core: Core,
+    state: cagents_ui::ui_controls::gallery::GalleryState,
+    system: cosmic::Theme,
+}
+
+#[derive(Debug, Clone)]
+enum ComponentGalleryMsg {
+    Gallery(cagents_ui::ui_controls::gallery::GalleryMessage),
+    Close,
+}
+
+impl cosmic::Application for ComponentGalleryApp {
+    type Executor = cosmic::executor::Default;
+    type Flags = cagents::settings::AppTheme;
+    type Message = ComponentGalleryMsg;
+    const APP_ID: &'static str = "dev.cagents.Cagents.ComponentGallery";
+
+    fn init(
+        core: Core,
+        initial_theme: cagents::settings::AppTheme,
+    ) -> (Self, cosmic::app::Task<ComponentGalleryMsg>) {
+        let system = cosmic::theme::system_preference();
+        let resolved = cagents_ui_kit::theme::resolve_theme(initial_theme, &system);
+        (
+            Self {
+                core,
+                state: cagents_ui::ui_controls::gallery::GalleryState::with_theme(initial_theme),
+                system,
+            },
+            cosmic::command::set_theme(resolved),
+        )
+    }
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn on_close_requested(&self, _: iced::window::Id) -> Option<ComponentGalleryMsg> {
+        Some(ComponentGalleryMsg::Close)
+    }
+
+    fn update(&mut self, message: ComponentGalleryMsg) -> cosmic::app::Task<ComponentGalleryMsg> {
+        match message {
+            ComponentGalleryMsg::Gallery(msg) => {
+                let prev = self.state.theme;
+                self.state.update(msg);
+                if self.state.theme != prev {
+                    return cosmic::command::set_theme(cagents_ui_kit::theme::resolve_theme(
+                        self.state.theme,
+                        &self.system,
+                    ));
+                }
+                cosmic::app::Task::none()
+            }
+            ComponentGalleryMsg::Close => iced::exit().map(cosmic::Action::App),
+        }
+    }
+
+    fn view(&self) -> cosmic::Element<'_, ComponentGalleryMsg> {
+        self.state.view().map(ComponentGalleryMsg::Gallery)
+    }
+}
+
+fn run_component_gallery(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut initial = cagents::settings::AppTheme::CatppuccinMocha;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--theme"
+            && let Some(key) = iter.next()
+            && let Some(theme) = cagents::settings::AppTheme::from_key(key)
+        {
+            initial = theme;
+        }
+    }
+    type Shell = Cosmic<ComponentGalleryApp>;
+    cosmic::icon_theme::set_default(cosmic::config::icon_theme());
+    iced::daemon(
+        move || {
+            let (window, open) = iced::window::open(iced::window::Settings {
+                size: iced::Size::new(1320.0, 820.0),
+                exit_on_close_request: false,
+                icon: Some(cagents_ui::app::application_window_icon()),
+                ..iced::window::Settings::default()
+            });
+            let mut core = Core::default();
+            core.set_main_window_id(Some(window));
+            let (shell, task) = Shell::init((core, initial));
+            (shell, iced::Task::batch([open.discard(), task]))
+        },
+        Shell::update,
+        Shell::view,
+    )
+    .subscription(Shell::subscription)
+    .title(|_: &Shell, _| "cagents — Component Gallery".to_owned())
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,

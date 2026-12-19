@@ -38,7 +38,7 @@ pub(crate) fn run(
     let worker = acquire_lock(&state)?.into_file();
     retention::before_start(&state);
     let _reserved_worker = reserve_worker_descriptor(&worker)?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     // Arm Drop before any fallible close: reopening a saved recovery pane is
     // an attachment, never permission to resume or start its provider.
     guard.set_recovery_restore_only();

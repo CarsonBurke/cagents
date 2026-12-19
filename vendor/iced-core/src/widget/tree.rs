@@ -28,6 +28,35 @@ pub struct Tree {
 
     /// The children of the root widget of the [`Tree`].
     pub children: Vec<Tree>,
+
+    /// Whether this node marks the root of an isolated named-state scope.
+    ///
+    /// Enclosing [`Tree::take_all_named`] and
+    /// [`Tree::restore_cached_named_states`] traversals stop before any
+    /// descendant with this flag set.
+    pub isolated_named: bool,
+}
+
+/// Panic-safe guard that swaps [`NAMED`] for the duration of an isolated diff.
+struct NamedGuard {
+    previous: Option<HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)>>,
+}
+
+impl NamedGuard {
+    fn swap(next: HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)>) -> Self {
+        let previous = NAMED.with(|cell| mem::replace(&mut *cell.borrow_mut(), next));
+        Self {
+            previous: Some(previous),
+        }
+    }
+}
+
+impl Drop for NamedGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            NAMED.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
 }
 
 impl Tree {
@@ -38,6 +67,7 @@ impl Tree {
             tag: Tag::stateless(),
             state: State::None,
             children: Vec::new(),
+            isolated_named: false,
         }
     }
 
@@ -55,14 +85,34 @@ impl Tree {
             tag: widget.tag(),
             state: widget.state(),
             children: widget.children(),
+            isolated_named: false,
         }
     }
 
-    /// Takes all named widgets from the tree.
+    /// Creates a new [`Tree`] whose root marks an isolated named-state scope.
+    ///
+    /// Enclosing [`Tree::take_all_named`] and
+    /// [`Tree::restore_cached_named_states`] traversals stop before this node,
+    /// leaving its state and descendants private to [`Tree::diff_isolated`]
+    /// and [`Tree::diff_in_place_isolated`].
+    pub fn new_isolated<'a, Message, Theme, Renderer>(
+        widget: impl Borrow<dyn Widget<Message, Theme, Renderer> + 'a>,
+    ) -> Self
+    where
+        Renderer: crate::Renderer,
+    {
+        let mut tree = Self::new(widget);
+        tree.isolated_named = true;
+        tree
+    }
+
+    /// Takes all named widgets from the tree, stopping before any descendant
+    /// with [`Tree::isolated_named`] set.
     pub fn take_all_named(
         &mut self,
     ) -> HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)> {
-        let mut named = HashMap::new();
+        let mut named: HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)> =
+            HashMap::new();
         struct Visit {
             parent: Cow<'static, str>,
             index: usize,
@@ -70,8 +120,25 @@ impl Tree {
         }
         // tree traversal to find all named widgets
         // and keep their state and children
-        let mut stack = vec![(self, None)];
-        while let Some((tree, visit)) = stack.pop() {
+        let mut stack = vec![(self, None::<Visit>, true)];
+        while let Some((tree, visit, is_root)) = stack.pop() {
+            if !is_root && tree.isolated_named {
+                if let Some(visit) = visit {
+                    named.get_mut(&visit.parent).unwrap().1.push((
+                        visit.index,
+                        mem::replace(
+                            tree,
+                            Tree {
+                                id: tree.id.clone(),
+                                tag: tree.tag,
+                                isolated_named: true,
+                                ..Tree::empty()
+                            },
+                        ),
+                    ));
+                }
+                continue;
+            }
             if let Some(Id(Internal::Custom(_, n))) = tree.id.clone() {
                 debug_assert!(
                     !named.contains_key(&n),
@@ -81,8 +148,10 @@ impl Tree {
                 let children_count = tree.children.len();
                 let children =
                     tree.children.iter_mut().enumerate().rev().map(|(i, c)| {
-                        if matches!(c.id, Some(Id(Internal::Custom(_, _)))) {
-                            (c, None)
+                        if !c.isolated_named
+                            && matches!(c.id, Some(Id(Internal::Custom(_, _))))
+                        {
+                            (c, None, false)
                         } else {
                             (
                                 c,
@@ -91,6 +160,7 @@ impl Tree {
                                     parent: n.clone(),
                                     visited: false,
                                 }),
+                                false,
                             )
                         }
                     });
@@ -126,15 +196,83 @@ impl Tree {
                             visited: true,
                             ..visit
                         }),
+                        false,
                     ));
-                    stack.extend(tree.children.iter_mut().map(|c| (c, None)));
+                    stack.extend(
+                        tree.children.iter_mut().map(|c| (c, None, false)),
+                    );
                 }
             } else {
-                stack.extend(tree.children.iter_mut().map(|s| (s, None)));
+                stack.extend(tree.children.iter_mut().map(|s| (s, None, false)));
             }
         }
 
         named
+    }
+
+    /// Restores extracted named states in retained cached widget subtrees,
+    /// stopping before any descendant with [`Tree::isolated_named`] set.
+    pub fn restore_cached_named_states(&mut self) {
+        self.restore_cached_named_states_inner(true);
+    }
+
+    fn restore_cached_named_states_inner(&mut self, is_root: bool) {
+        if !is_root && self.isolated_named {
+            return;
+        }
+        if matches!(self.state, State::None)
+            && let Some(Id(Internal::Custom(_, name))) = &self.id
+            && let Some((state, children)) =
+                NAMED.with(|named| named.borrow_mut().remove(name))
+        {
+            // A rebuilt stateless widget may reuse a removed stateful widget's
+            // name. Its State::None is fresh rather than an extracted placeholder.
+            // Do not install the old widget's state or child shape into it.
+            if self.tag != Tag::stateless() || matches!(state, State::None) {
+                self.state = state;
+                for (index, child) in children {
+                    if let Some(slot) = self.children.get_mut(index) {
+                        *slot = child;
+                    }
+                }
+            }
+        }
+        for child in &mut self.children {
+            child.restore_cached_named_states_inner(false);
+        }
+    }
+
+    /// Reconciles this subtree with `new` using a private named-state scope:
+    /// named states are extracted from `self`, swapped into [`NAMED`],
+    /// reconciled, and any surviving cached named states are restored before
+    /// the enclosing window's [`NAMED`] map is put back.
+    pub fn diff_isolated<'a, Message, Theme, Renderer>(
+        &mut self,
+        new: impl BorrowMut<dyn Widget<Message, Theme, Renderer> + 'a>,
+    ) where
+        Renderer: crate::Renderer,
+    {
+        let was_isolated = self.isolated_named;
+        let named = self.take_all_named();
+        let _guard = NamedGuard::swap(named);
+        self.diff(new);
+        self.isolated_named = was_isolated;
+        self.restore_cached_named_states();
+    }
+
+    /// Reconciles a structurally stable subtree with `new` against an empty
+    /// [`NAMED`] map, isolating it from the enclosing window's named states
+    /// without sweeping its descendants through [`Tree::take_all_named`].
+    pub fn diff_in_place_isolated<'a, Message, Theme, Renderer>(
+        &mut self,
+        new: impl BorrowMut<dyn Widget<Message, Theme, Renderer> + 'a>,
+    ) where
+        Renderer: crate::Renderer,
+    {
+        let was_isolated = self.isolated_named;
+        let _guard = NamedGuard::swap(HashMap::new());
+        self.diff(new);
+        self.isolated_named = was_isolated;
     }
 
     /// Finds a widget state in the tree by its id.
@@ -190,6 +328,8 @@ impl Tree {
                                                 Tree {
                                                     id: s.id.clone(),
                                                     tag: s.tag,
+                                                    isolated_named: s
+                                                        .isolated_named,
                                                     ..Tree::empty()
                                                 },
                                             )
@@ -526,7 +666,7 @@ mod reconciliation_tests {
                 id: name.map(|name| Id::new(name.to_owned())),
                 tag: Tag::of::<u32>(),
                 state: State::new(*value),
-                children: Vec::new(),
+                ..Tree::empty()
             },
         );
     }
@@ -586,7 +726,7 @@ mod reconciliation_tests {
             id: None,
             tag: Tag::of::<u32>(),
             state: State::new(*value),
-            children: Vec::new(),
+            ..Tree::empty()
         };
         let mut expanded = [10, 20, 30];
         tree.diff_children_custom(
@@ -615,7 +755,7 @@ mod reconciliation_tests {
             id: None,
             tag: Tag::of::<u32>(),
             state: State::new(*value),
-            children: Vec::new(),
+            ..Tree::empty()
         };
         let diff = |child: &mut Tree, _: &mut u32| {
             *child.state.downcast_mut::<u32>() += 1;

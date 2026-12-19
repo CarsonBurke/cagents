@@ -178,14 +178,7 @@ fn render_one_cancellable(
         if !required.is_finite() || required > available as f64 {
             return Err("Diagrams exceed this document's 32 MiB preview budget.".into());
         }
-        let crate::editor::FileContent::Image {
-            width,
-            height,
-            rgba,
-        } = crate::editor::decode_svg(svg.as_bytes())?
-        else {
-            unreachable!()
-        };
+        let (width, height, rgba) = crate::editor::decode_svg_rgba(svg.as_bytes())?;
         let bytes = rgba.len();
         if bytes > available {
             return Err("Diagrams exceed this document's preview budget.".into());
@@ -206,6 +199,16 @@ pub struct Viewer<'a> {
     pub diagrams: &'a HashMap<blake3::Hash, Diagram>,
     pub loading: bool,
     pub fences: &'a crate::code_fence::Fences,
+    /// Find's matches in the rendered text, while Find is open.
+    pub find: Option<&'a super::preview_find::PreviewFind>,
+    pub find_target: &'a iced::widget::Id,
+    pub fence_scroll: &'a iced::widget::Id,
+}
+
+impl<'a> Viewer<'a> {
+    fn marks(&self, key: usize) -> Option<crate::text_selection::Marks<'a>> {
+        self.find?.marks(key, self.find_target)
+    }
 }
 impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for Viewer<'a> {
     fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
@@ -223,6 +226,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
             level,
             text,
             index,
+            self.marks(super::preview_find::text_key(text)),
             Self::on_link_click,
         )
     }
@@ -231,7 +235,12 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, markdown::Uri> {
-        crate::text_selection::markdown_blocks::paragraph(settings, text, Self::on_link_click)
+        crate::text_selection::markdown_blocks::paragraph(
+            settings,
+            text,
+            self.marks(super::preview_find::text_key(text)),
+            Self::on_link_click,
+        )
     }
     fn code_block(
         &self,
@@ -248,7 +257,13 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
                 settings.code_size,
             );
         }
-        self.fences.view(settings, language, code)
+        self.fences.view(
+            settings,
+            language,
+            code,
+            self.marks(super::preview_find::code_key(code)),
+            Some(self.fence_scroll),
+        )
     }
 }
 

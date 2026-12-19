@@ -38,11 +38,14 @@ use winit::raw_window_handle::HasWindowHandle;
 pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
+pub mod frame_pacing;
 pub mod platform_specific;
+pub mod visibility;
 
 mod error;
 mod proxy;
 mod window;
+mod x11_visibility;
 
 pub use clipboard::Clipboard;
 pub use error::Error;
@@ -100,6 +103,17 @@ where
     // TODO this is new..
     let graphics_settings = settings.clone().into();
     let display_handle = event_loop.owned_display_handle();
+    let is_x11 = matches!(
+        winit::raw_window_handle::HasDisplayHandle::display_handle(
+            &display_handle
+        )
+        .map(|handle| handle.as_raw()),
+        Ok(
+            winit::raw_window_handle::RawDisplayHandle::Xlib(_)
+                | winit::raw_window_handle::RawDisplayHandle::Xcb(_)
+        )
+    );
+    platform_specific::set_x11(is_x11);
 
     let (event_sender, event_receiver) = mpsc::unbounded();
     let (proxy, worker): (Proxy<<P as Program>::Message>, _) =
@@ -111,9 +125,6 @@ where
 
         debug::on_hotpatch(move || {
             proxy.send_action(Action::Reload);
-            // Hot patches arrive outside the proxy worker. Wake the event loop
-            // after queuing the reload so an idle window rebuilds its view.
-            let _ = proxy.raw.wake_up();
         });
     }
 
@@ -607,6 +618,11 @@ where
                                     .start_send(Event::ClipboardReadCompleted { window, failed })
                                     .unwrap();
                             }
+                            Control::WindowHidden { id, hidden } => {
+                                self.sender
+                                    .start_send(Event::WindowHidden { id, hidden })
+                                    .unwrap();
+                            }
                             #[cfg(feature = "a11y")]
                             Control::Accessibility(id, event) => {
                                 self.process_event(
@@ -890,6 +906,10 @@ enum Event<Message: 'static> {
         window: Option<window::Id>,
         failed: bool,
     },
+    WindowHidden {
+        id: window::Id,
+        hidden: bool,
+    },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
     #[cfg(feature = "a11y")]
@@ -929,6 +949,10 @@ enum Control {
     ClipboardReadCompleted {
         window: Option<window::Id>,
         failed: bool,
+    },
+    WindowHidden {
+        id: window::Id,
+        hidden: bool,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -995,6 +1019,8 @@ async fn run_instance<P>(
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
     let mut clipboard = Clipboard::unconnected();
+    let mut x11_visibility =
+        x11_visibility::Watcher::new(control_sender.clone(), proxy.raw.clone());
     let mut cur_dnd_surface: Option<window::Id> = None;
 
     let mut dnd_surface: Option<
@@ -1061,6 +1087,7 @@ async fn run_instance<P>(
                 &mut platform_specific_handler,
                 &mut dnd_surface,
                 &mut dnd_surface_id,
+                &mut x11_visibility,
                 is_daemon,
             )
         };
@@ -1178,11 +1205,12 @@ async fn run_instance<P>(
                         &mut clipboard,
                     ),
                 );
-                let _ = ui_caches.insert(id, user_interface::Cache::default());
+                let _ = ui_caches.remove(&id);
 
                 if make_visible {
                     window.raw.set_visible(true);
                 }
+                x11_visibility.watch(id, window.raw.as_ref());
 
                 events.push((
                     Some(id),
@@ -1207,7 +1235,7 @@ async fn run_instance<P>(
             }
             Event::NewEvents(event::StartCause::Init) => {
                 for (_id, window) in window_manager.iter_mut() {
-                    window.raw.request_redraw();
+                    window.request_frame();
                 }
             }
             Event::NewEvents(event::StartCause::ResumeTimeReached {
@@ -1242,6 +1270,8 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                // This frame is the one a paced animation was waiting for.
+                window.frame_started();
 
                 if !window.state.is_ready() {
                     control_sender
@@ -1250,6 +1280,16 @@ async fn run_instance<P>(
                             WindowEvent::RedrawRequested,
                         ))
                         .expect("Send redraw event");
+                    continue;
+                }
+                // An occluded window shows nothing, so once it has presented
+                // it neither draws nor presents, and its animations and
+                // timed redraws lapse rather than wake the loop for frames
+                // no one sees. The window draws in full when it can be seen
+                // again, and its widgets renew their requests. See
+                // `visibility::Visibility`.
+                if window.visibility.skips_frames() {
+                    window.needs_draw = true;
                     continue;
                 }
                 // XX must force update to corner radius before the surface is committed.
@@ -1271,25 +1311,46 @@ async fn run_instance<P>(
                 }
                 window.redraw_requested = false;
 
-                let physical_size = window.state.physical_size();
+                let mut physical_size = window.state.physical_size();
                 let mut logical_size = window.state.logical_size();
 
                 if physical_size.width == 0 || physical_size.height == 0 {
                     continue;
                 }
 
+                let freshly_built = match ensure_window_interface(
+                    id,
+                    window,
+                    &program,
+                    &mut user_interfaces,
+                    &mut ui_caches,
+                    &mut clipboard,
+                ) {
+                    Some(fresh) => fresh,
+                    None => continue,
+                };
+                if freshly_built {
+                    physical_size = window.state.physical_size();
+                    logical_size = window.state.logical_size();
+                    if physical_size.width == 0 || physical_size.height == 0 {
+                        continue;
+                    }
+                }
+
                 // Window was resized between redraws
                 if window.surface_version != window.state.surface_version() {
-                    let ui = user_interfaces
-                        .remove(&id)
-                        .expect("Remove user interface");
+                    if !freshly_built {
+                        let ui = user_interfaces
+                            .remove(&id)
+                            .expect("Remove user interface");
 
-                    let layout_span = debug::layout(id);
-                    let _ = user_interfaces.insert(
-                        id,
-                        ui.relayout(logical_size, &mut window.renderer),
-                    );
-                    layout_span.finish();
+                        let layout_span = debug::layout(id);
+                        let _ = user_interfaces.insert(
+                            id,
+                            ui.relayout(logical_size, &mut window.renderer),
+                        );
+                        layout_span.finish();
+                    }
 
                     current_compositor.configure_surface(
                         &mut window.surface,
@@ -1366,10 +1427,11 @@ async fn run_instance<P>(
                                 update(&mut program, &mut runtime, &mut messages);
 
                             user_interfaces =
-                                ManuallyDrop::new(build_user_interfaces(
+                                ManuallyDrop::new(build_user_interfaces_with_deferral(
                                     &program,
                                     &mut window_manager,
                                     caches,
+                                    &mut ui_caches,
                                     &mut clipboard,
                                 ));
 
@@ -1390,7 +1452,7 @@ async fn run_instance<P>(
                                     continue;
                                 }
 
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
 
                             let Some(next_compositor) = compositor.as_mut() else {
@@ -1400,24 +1462,37 @@ async fn run_instance<P>(
                             current_compositor = next_compositor;
                             window = window_manager.get_mut(id).unwrap();
 
+                            let Some(freshly_built) = ensure_window_interface(
+                                id,
+                                window,
+                                &program,
+                                &mut user_interfaces,
+                                &mut ui_caches,
+                                &mut clipboard,
+                            ) else {
+                                continue 'next_event;
+                            };
+
                             // Window scale factor changed during a redraw request
                             if logical_size != window.state.logical_size() {
                                 logical_size = window.state.logical_size();
 
-                                log::debug!(
-                                    "Window scale factor changed during a redraw request"
-                                );
+                                if !freshly_built {
+                                    log::debug!(
+                                        "Window scale factor changed during a redraw request"
+                                    );
 
-                                let ui = user_interfaces
-                                    .remove(&id)
-                                    .expect("Remove user interface");
+                                    let ui = user_interfaces
+                                        .remove(&id)
+                                        .expect("Remove user interface");
 
-                                let layout_span = debug::layout(id);
-                                let _ = user_interfaces.insert(
-                                    id,
-                                    ui.relayout(logical_size, &mut window.renderer),
-                                );
-                                layout_span.finish();
+                                    let layout_span = debug::layout(id);
+                                    let _ = user_interfaces.insert(
+                                        id,
+                                        ui.relayout(logical_size, &mut window.renderer),
+                                    );
+                                    layout_span.finish();
+                                }
                             }
 
                             interface = user_interfaces.get_mut(&id).unwrap();
@@ -1508,6 +1583,7 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
+                        window.visibility.presented();
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -1539,7 +1615,7 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.raw.request_redraw();
+                            window.request_frame();
                         }
                         _ => {
                             present_span.finish();
@@ -1551,7 +1627,7 @@ async fn run_instance<P>(
 
                             // Try rendering all windows again next frame.
                             for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
                         }
                     },
@@ -1580,6 +1656,9 @@ async fn run_instance<P>(
                 else {
                     continue;
                 };
+                // A frame requested until this input is handled shows it,
+                // and presents at the display's next refresh.
+                window.note_event(&event);
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
                     match func(window.raw.as_ref(), &event) {
@@ -1592,7 +1671,31 @@ async fn run_instance<P>(
                 }
                 match event {
                     winit::event::WindowEvent::SurfaceResized(_) => {
-                        window.raw.request_redraw();
+                        window.request_frame();
+                    }
+                    winit::event::WindowEvent::Occluded(occluded) => {
+                        log::debug!(
+                            target: "iced::winit::visibility",
+                            "window {id:?} occluded={occluded}"
+                        );
+                        if window.visibility.set_occluded(occluded) {
+                            window.request_draw();
+                        } else if window.visibility.skips_frames() {
+                            window.pause_for_visibility();
+                        }
+                        if let Some(obscured) =
+                            window.visibility.take_reported_obscured()
+                        {
+                            runtime.broadcast(
+                                subscription::Event::Interaction {
+                                    window: id,
+                                    event: core::Event::Window(
+                                        window::Event::Occluded(obscured),
+                                    ),
+                                    status: core::event::Status::Ignored,
+                                },
+                            );
+                        }
                     }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         let mode = conversion::theme_mode(theme);
@@ -1615,7 +1718,25 @@ async fn run_instance<P>(
                         runtime::window::Action::Close(id)
                     ));
                 } else {
-                    window.state.update(&program, window.raw.as_ref(), &event);
+                    if window.state.update(&program, window.raw.as_ref(), &event)
+                    {
+                        window.request_draw();
+                    }
+
+                    // A move or scale change can put the window on another
+                    // display; a display reconfigured while the window was
+                    // away refreshes at its new rate when it returns.
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Moved(_)
+                            | winit::event::WindowEvent::ScaleFactorChanged {
+                                ..
+                            }
+                            | winit::event::WindowEvent::Focused(true)
+                            | winit::event::WindowEvent::Occluded(false)
+                    ) {
+                        window.display_may_have_changed();
+                    }
 
                     #[cfg(wayland_platform)]
                     if matches!(
@@ -1674,6 +1795,7 @@ async fn run_instance<P>(
                 let skip = events.is_empty() && messages.is_empty();
 
                 if skip && window_manager.is_idle() {
+                    window_manager.input_handled();
                     continue;
                 }
 
@@ -1688,7 +1810,6 @@ async fn run_instance<P>(
                     if skip && !window.resize_enabled {
                         continue;
                     }
-                    let interact_span = debug::interact(id);
                     let mut window_events = vec![];
 
                     events.retain(|(window_id, event)| {
@@ -1701,22 +1822,40 @@ async fn run_instance<P>(
                     });
                     #[cfg(wayland_platform)]
                     let appended_resize = {
-                        let requested = _request_resize_events || window.resize_enabled;
+                        let requested = !window.visibility.skips_frames()
+                            && ((is_wayland && _request_resize_events)
+                                || window.resize_enabled);
                         if requested {
                             window_events.push(core::Event::PlatformSpecific(
                                 core::event::PlatformSpecific::Wayland(
                                     core::event::wayland::Event::RequestResize,
                                 ),
                             ));
-                        } else if window_events.is_empty() {
-                            // Application messages are processed below. An
-                            // empty window batch has no widget input to route.
-                            continue;
                         }
                         requested
                     };
+                    if window_events.is_empty() {
+                        // Application messages are processed below. An empty
+                        // window batch has no widget input to route and must
+                        // not materialize an occluded/hidden window's UI.
+                        continue;
+                    }
 
+                    let interact_span = debug::interact(id);
                     clipboard.set_read_window(id);
+                    if ensure_window_interface(
+                        id,
+                        window,
+                        &program,
+                        &mut user_interfaces,
+                        &mut ui_caches,
+                        &mut clipboard,
+                    )
+                    .is_none()
+                    {
+                        interact_span.finish();
+                        continue;
+                    }
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
@@ -1762,7 +1901,7 @@ async fn run_instance<P>(
                             window.raw.set_min_surface_size(Some(s));
                             window.raw.set_max_surface_size(Some(s));
 
-                            window.state.update(
+                            let _ = window.state.update(
                                 &program,
                                 window.raw.as_ref(),
                                 &WindowEvent::SurfaceResized(
@@ -1866,10 +2005,11 @@ async fn run_instance<P>(
                     let actions =
                         update(&mut program, &mut runtime, &mut messages);
 
-                    user_interfaces = ManuallyDrop::new(build_user_interfaces(
+                    user_interfaces = ManuallyDrop::new(build_user_interfaces_with_deferral(
                         &program,
                         &mut window_manager,
                         cached_interfaces,
+                        &mut ui_caches,
                         &mut clipboard,
                     ));
 
@@ -1886,11 +2026,12 @@ async fn run_instance<P>(
                     });
 
                     for (_id, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                        window.request_frame();
                     }
                 }
 
                 window_manager.request_due_redraws(Instant::now());
+                window_manager.input_handled();
                 if let Some(redraw_at) = window_manager.redraw_at() {
                     let _ = control_sender.start_send(Control::ChangeFlow(
                         ControlFlow::WaitUntil(redraw_at),
@@ -1916,6 +2057,31 @@ async fn run_instance<P>(
                         event: core::Event::ClipboardReadFailed,
                         status: core::event::Status::Ignored,
                     });
+                }
+            }
+            Event::WindowHidden { id, hidden } => {
+                if let Some(window) = window_manager.get_mut(id) {
+                    log::debug!(
+                        target: "iced::winit::visibility",
+                        "window {id:?} hidden={hidden}"
+                    );
+                    if window.visibility.set_hidden(hidden) {
+                        window.display_may_have_changed();
+                        window.request_draw();
+                    } else if window.visibility.skips_frames() {
+                        window.pause_for_visibility();
+                    }
+                    if let Some(obscured) =
+                        window.visibility.take_reported_obscured()
+                    {
+                        runtime.broadcast(subscription::Event::Interaction {
+                            window: id,
+                            event: core::Event::Window(
+                                window::Event::Occluded(obscured),
+                            ),
+                            status: core::event::Status::Ignored,
+                        });
+                    }
                 }
             }
             Event::Dnd(e) => {
@@ -1976,10 +2142,18 @@ async fn run_instance<P>(
             Event::Accessibility(id, action_request) => {
                 match action_request.action {
                     iced_accessibility::accesskit::Action::Focus => {
-                        if let (Some(interface), Some(window)) = (
-                            user_interfaces.get_mut(&id),
-                            window_manager.get_mut(id),
-                        ) {
+                        if let Some(window) = window_manager.get_mut(id)
+                            && ensure_window_interface(
+                                id,
+                                window,
+                                &program,
+                                &mut user_interfaces,
+                                &mut ui_caches,
+                                &mut clipboard,
+                            )
+                            .is_some()
+                            && let Some(interface) = user_interfaces.get_mut(&id)
+                        {
                             let target = core::widget::Id::from(
                                 action_request.target_node.0,
                             );
@@ -1994,7 +2168,7 @@ async fn run_instance<P>(
                                         target,
                                     ),
                                 );
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
                         }
                     }
@@ -2058,10 +2232,21 @@ async fn run_instance<P>(
                             }
                             core::clipboard::DndSource::Widget(w) => {
                                 log::trace!("start_dnd: searching for widget {:?}", w);
-                                // if user intefaces is just 1 len, use the single id instead of wasting time searching
-                                let result = if user_interfaces.len() == 1 {
-                                    user_interfaces.keys().next().cloned()
+                                // if there is only one window, use the single id instead of wasting time searching
+                                let result = if user_interfaces.len() + ui_caches.len() == 1 {
+                                    user_interfaces
+                                        .keys()
+                                        .chain(ui_caches.keys())
+                                        .next()
+                                        .cloned()
                                 } else {
+                                    ensure_all_window_interfaces(
+                                        &program,
+                                        &mut window_manager,
+                                        &mut user_interfaces,
+                                        &mut ui_caches,
+                                        &mut clipboard,
+                                    );
                                     user_interfaces.iter_mut().find_map(|(ui_id, ui)| {
                                         let Some(ui_renderer) = window_manager
                                             .get_mut(ui_id.clone())
@@ -2140,6 +2325,7 @@ async fn run_instance<P>(
                                 .element
                                 .as_widget()
                                 .children(),
+                            isolated_named: false,
                         };
 
                         let size = icon_surface
@@ -2440,6 +2626,7 @@ fn run_action<'a, P, C>(
         Arc<Box<dyn HasWindowHandle + Send + Sync + 'static>>,
     >,
     dnd_surface_id: &mut Option<window::Id>,
+    x11_visibility: &mut x11_visibility::Watcher,
     is_daemon: bool,
 ) -> bool
 where
@@ -2505,6 +2692,7 @@ where
             window::Action::Close(id) => {
                 let _ = ui_caches.remove(&id);
                 let _ = interfaces.remove(&id);
+                x11_visibility.unwatch(id);
                 #[cfg(feature = "a11y")]
                 {
                     _ = control_sender.start_send(Control::Cleanup(id)).ok();
@@ -2814,6 +3002,13 @@ where
             }
             window::Action::RelayoutAll => {
                 for (id, window) in window_manager.iter_mut() {
+                    if window.visibility.skips_frames() {
+                        if let Some(ui) = interfaces.remove(&id) {
+                            let _ = ui_caches.insert(id, ui.into_cache());
+                        }
+                        window.needs_draw = true;
+                        continue;
+                    }
                     if let Some(ui) = interfaces.remove(&id) {
                         let _ = interfaces.insert(
                             id,
@@ -2822,9 +3017,18 @@ where
                                 &mut window.renderer,
                             ),
                         );
+                    } else {
+                        let _ = ensure_window_interface(
+                            id,
+                            window,
+                            program,
+                            interfaces,
+                            ui_caches,
+                            clipboard,
+                        );
                     }
 
-                    window.raw.request_redraw();
+                    window.request_frame();
                 }
             }
             window::Action::EnableBlur(id) => {
@@ -2880,15 +3084,24 @@ where
                 };
 
                 for (_id, window) in window_manager.iter_mut() {
-                    window.state.update(
+                    if window.state.update(
                         program,
                         window.raw.as_ref(),
                         &winit::event::WindowEvent::ThemeChanged(theme),
-                    );
+                    ) {
+                        window.request_draw();
+                    }
                 }
             }
         },
         Action::Widget(operation) => {
+            ensure_all_window_interfaces(
+                program,
+                window_manager,
+                interfaces,
+                ui_caches,
+                clipboard,
+            );
             let mut current_operation = Some(operation);
 
             while let Some(mut operation) = current_operation.take() {
@@ -2932,28 +3145,37 @@ where
         }
         Action::Reload => {
             for (id, window) in window_manager.iter_mut() {
-                let Some(ui) = interfaces.remove(&id) else {
-                    continue;
-                };
-
-                let cache = ui.into_cache();
-                let size = window.logical_size();
-
-                let _ = interfaces.insert(
+                let defer = window.visibility.skips_frames();
+                if defer {
+                    window.needs_draw = true;
+                }
+                if visibility::reload_interface(
                     id,
-                    build_user_interface(
-                        program,
-                        cache,
-                        &mut window.renderer,
-                        size,
-                        id,
-                        window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
-                        clipboard,
-                    ),
-                );
-
-                window.raw.request_redraw();
+                    defer,
+                    interfaces,
+                    ui_caches,
+                    UserInterface::into_cache,
+                    |cache| {
+                        window.state.synchronize(
+                            program,
+                            id,
+                            window.raw.as_ref(),
+                        );
+                        let size = window.logical_size();
+                        build_user_interface(
+                            program,
+                            cache,
+                            &mut window.renderer,
+                            size,
+                            id,
+                            window.raw.clone(),
+                            window.prev_dnd_destination_rectangles_count,
+                            clipboard,
+                        )
+                    },
+                ) {
+                    window.request_frame();
+                }
             }
         }
         Action::Exit => {
@@ -2991,7 +3213,125 @@ where
     false
 }
 
-/// Build the user interface for every window.
+/// Materializes one window's deferred [`UserInterface`] when it was parked
+/// while occluded or hidden. Returns `Some(true)` if freshly built,
+/// `Some(false)` if already present, or `None` if neither map owns `id`.
+fn ensure_window_interface<'a, P: Program, C>(
+    id: window::Id,
+    window: &mut window::Window<P, C>,
+    program: &'a program::Instance<P>,
+    user_interfaces: &mut FxHashMap<
+        window::Id,
+        UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    >,
+    ui_caches: &mut FxHashMap<window::Id, user_interface::Cache>,
+    clipboard: &mut Clipboard,
+) -> Option<bool>
+where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    visibility::ensure_interface_built(id, user_interfaces, ui_caches, |cache| {
+        window.state.synchronize(program, id, window.raw.as_ref());
+        build_user_interface(
+            program,
+            cache,
+            &mut window.renderer,
+            window.state.logical_size(),
+            id,
+            window.raw.clone(),
+            window.prev_dnd_destination_rectangles_count,
+            clipboard,
+        )
+    })
+}
+
+/// Materializes every deferred [`UserInterface`] before a cross-window
+/// operation (such as [`Action::Widget`]) runs.
+fn ensure_all_window_interfaces<'a, P: Program, C>(
+    program: &'a program::Instance<P>,
+    window_manager: &mut WindowManager<P, C>,
+    user_interfaces: &mut FxHashMap<
+        window::Id,
+        UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    >,
+    ui_caches: &mut FxHashMap<window::Id, user_interface::Cache>,
+    clipboard: &mut Clipboard,
+) where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    visibility::ensure_all_interfaces_built(
+        user_interfaces,
+        ui_caches,
+        |id, cache| {
+            let window = window_manager.get_mut(id)?;
+            window.state.synchronize(program, id, window.raw.as_ref());
+            Some(build_user_interface(
+                program,
+                cache,
+                &mut window.renderer,
+                window.state.logical_size(),
+                id,
+                window.raw.clone(),
+                window.prev_dnd_destination_rectangles_count,
+                clipboard,
+            ))
+        },
+    );
+}
+
+/// Build the user interface for every visible window, parking occluded or
+/// hidden windows' caches in `ui_caches` until they become visible again or an
+/// operation/event needs their widget tree.
+fn build_user_interfaces_with_deferral<'a, P: Program, C>(
+    program: &'a program::Instance<P>,
+    window_manager: &mut WindowManager<P, C>,
+    mut cached_user_interfaces: FxHashMap<window::Id, user_interface::Cache>,
+    ui_caches: &mut FxHashMap<window::Id, user_interface::Cache>,
+    clipboard: &mut Clipboard,
+) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
+where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    for (id, window) in window_manager.iter_mut() {
+        window.state.synchronize(program, id, window.raw.as_ref());
+    }
+
+    debug::theme_changed(|| {
+        window_manager
+            .first()
+            .and_then(|window| theme::Base::palette(window.state.theme()))
+    });
+
+    visibility::rebuild_visible_interfaces(
+        cached_user_interfaces.drain(),
+        ui_caches,
+        |id, cache| {
+            let Some(window) = window_manager.get_mut(id) else {
+                return visibility::InterfaceDecision::Closed;
+            };
+            if window.visibility.skips_frames() {
+                window.needs_draw = true;
+                visibility::InterfaceDecision::Deferred(cache)
+            } else {
+                visibility::InterfaceDecision::Built(build_user_interface(
+                    program,
+                    cache,
+                    &mut window.renderer,
+                    window.state.logical_size(),
+                    id,
+                    window.raw.clone(),
+                    window.prev_dnd_destination_rectangles_count,
+                    clipboard,
+                ))
+            }
+        },
+    )
+}
+
+/// Build the user interface for every window unconditionally.
 pub fn build_user_interfaces<'a, P: Program, C>(
     program: &'a program::Instance<P>,
     window_manager: &mut WindowManager<P, C>,

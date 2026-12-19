@@ -199,6 +199,11 @@ pub fn shown_lines(shown: &Shown) -> String {
     )
 }
 
+/// Whether `line` is the first of the lines [`shown_lines`] prints.
+pub fn opens_shown(line: &str) -> bool {
+    line.starts_with(ATTACHED)
+}
+
 /// The page [`shown_lines`] printed, read from a command's output.
 pub fn read_shown(output: &str) -> Option<Shown> {
     let mut lines = output

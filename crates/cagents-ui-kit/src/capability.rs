@@ -11,7 +11,7 @@ pub enum BrowserCapability {
 
 impl BrowserCapability {
     pub const fn current() -> Self {
-        if cfg!(feature = "integrated-browser") {
+        if cfg!(target_os = "linux") {
             Self::Integrated
         } else {
             Self::ExternalOnly
@@ -100,6 +100,7 @@ pub enum BrowserUnavailable {
     ParentUnavailable,
     NotWayland,
     InitializationFailed,
+    HostUnavailable,
 }
 impl BrowserUnavailable {
     /// Whether checking again could find the browser available. A compositor
@@ -128,6 +129,9 @@ impl std::fmt::Display for BrowserUnavailable {
             }
             Self::InitializationFailed => f.write_str(
                 "Integrated browser unavailable: Wayland capability initialization failed",
+            ),
+            Self::HostUnavailable => f.write_str(
+                "Integrated browser unavailable: the browser host is not installed with this copy of cagents",
             ),
         }
     }

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -30,6 +31,18 @@ VERSION = "9.9.9"
 JOB = "00000000-0000-4000-8000-000000000001"
 TOP = f"cagents-{VERSION}"
 SOURCE_EDITOR_LINK = "../lib/ceditor/current/bin/ceditor"
+# What install.sh requires of an archive that carries the CEF browser host.
+BROWSER_REQUIRED = (
+    "bin/browser/cagents-browser",
+    "bin/browser/libcef.so",
+    "bin/browser/icudtl.dat",
+    "bin/browser/v8_context_snapshot.bin",
+    "bin/browser/resources.pak",
+    "bin/browser/chrome_100_percent.pak",
+    "bin/browser/chrome_200_percent.pak",
+    "bin/browser/locales/en-US.pak",
+    "share/doc/cagents/CEF-CREDITS.html",
+)
 EDITOR_MEMBERS = (
     "bin/ceditor",
     "share/applications/io.github.cagents.ceditor.desktop",
@@ -945,6 +958,25 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertFalse(self.calls.exists(), 'an incomplete archive executed its coordinator')
         self.assertEqual(list(self.downloads.iterdir()), [])
 
+    def test_a_prefix_without_room_for_the_release_is_refused_before_anything_changes(self):
+        self.add_browser_to_archive()
+        df = self.tools / "df"
+        # The prefix does not exist yet: the room asked about is its parent's.
+        self.executable(df, '#!/bin/sh\n[ "$3" = "$FIXTURE_SPACE_DIRECTORY" ] || exit 9\n'
+                        'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"\n'
+                        'printf "fixture 100000 99000 %s 99%% /\\n" "$FIXTURE_AVAILABLE_KIB"\n')
+        self.environment.update(FIXTURE_SPACE_DIRECTORY=str(self.directory), FIXTURE_AVAILABLE_KIB="8")
+        self.assert_archive_refused(
+            rf"cagents {VERSION} needs 1 MiB free in {re.escape(str(self.directory))}, which has 0 MiB")
+        self.environment["FIXTURE_AVAILABLE_KIB"] = "100000"
+        self.assert_installed(self.install(), 'candidate')
+        # Installing a version already there unpacks it again to compare.
+        self.environment.update(FIXTURE_SPACE_DIRECTORY=str(self.prefix), FIXTURE_AVAILABLE_KIB="8")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"needs 1 MiB free in {self.prefix}, which has 0 MiB", result.stderr)
+        self.assertEqual(list(self.prefix.glob(".staging.*")), [])
+
     def test_archive_requires_the_ui_lease_marker_independently_of_autostart(self):
         self.assert_missing_member_rejected('bin/.cagents-ui-lease-v1')
 
@@ -1048,6 +1080,65 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         for member in EDITOR_MEMBERS:
             with self.subTest(missing=member):
                 self.assert_missing_member_rejected(member)
+
+    def add_browser_to_archive(self):
+        for member in BROWSER_REQUIRED:
+            self.write(self.payload / member, member + "\n")
+        # Whatever else the pinned CEF version ships beside them.
+        for member in ("libvk_swiftshader.so", "vk_swiftshader_icd.json", "libvulkan.so.1", "locales/de.pak"):
+            self.write(self.payload / "bin/browser" / member, member + "\n")
+        (self.payload / "bin/browser/cagents-browser").chmod(0o700)
+        (self.payload / "bin/browser/libcef.so").chmod(0o777)
+        self.package()
+
+    def test_archive_installs_the_browser_runtime_with_its_own_modes(self):
+        self.add_browser_to_archive()
+        self.assert_installed(self.install(), 'candidate')
+        browser = self.prefix / "current/bin/browser"
+        self.assertEqual((browser / "libcef.so").read_text(), "bin/browser/libcef.so\n")
+        self.assertEqual((browser / "locales/de.pak").read_text(), "locales/de.pak\n")
+        mode = lambda path: stat.S_IMODE(path.stat().st_mode)
+        self.assertEqual(mode(browser / "cagents-browser"), 0o755)
+        self.assertEqual(mode(browser / "libcef.so"), 0o644)
+        self.assertEqual(mode(browser / "locales/en-US.pak"), 0o644)
+        self.assertEqual(mode(browser), 0o755)
+        self.assertEqual(mode(browser / "locales"), 0o755)
+        self.assertTrue((self.prefix / "current/share/doc/cagents/CEF-CREDITS.html").is_file())
+
+    def test_archive_ships_the_browser_runtime_only_complete(self):
+        self.add_browser_to_archive()
+        for member in (*BROWSER_REQUIRED, "bin/browser/locales"):
+            with self.subTest(missing=member):
+                self.assert_missing_member_rejected(member)
+
+    def test_archive_refuses_browser_members_outside_its_layout(self):
+        self.add_browser_to_archive()
+        directory = tarfile.TarInfo(f"{TOP}/bin/browser/swiftshader")
+        directory.type = tarfile.DIRTYPE
+        link = tarfile.TarInfo(f"{TOP}/bin/browser/libEGL.so")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "libcef.so"
+        for extra in ((directory,), (tarfile.TarInfo(f"{TOP}/bin/browser/.hidden"),),
+                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales/fr/fr.pak"),), (link,),
+                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales"),)):
+            with self.subTest(member=extra[0].name):
+                self.package(extra_members=extra)
+                self.assert_archive_refused(
+                    'unexpected or incomplete entry structure|archive contains links, special files')
+
+    def test_install_prunes_release_trees_that_carry_the_browser(self):
+        self.add_browser_to_archive()
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        # A CEF version that names its data otherwise is still a release tree.
+        for member in ('icudtl.dat', 'resources.pak', 'locales/en-US.pak'):
+            (versions / '9.9.0/bin/browser' / member).unlink()
+        self.write(versions / '9.9.0/bin/browser/resources-v2.pak', 'other\n')
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.1'})
 
     def test_new_install_links_the_bundled_editor_and_its_desktop_files(self):
         self.add_editor_to_archive()
@@ -2416,6 +2507,70 @@ esac
         self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         self.assertEqual((candidate / 'bin/cagents').stat().st_ino, original_inode)
+
+    def test_prepared_candidate_commits_via_manifest_without_reextracting_tarball(self):
+        candidate = self.prepare_candidate()
+        self.assertTrue((candidate / '.cagents-prepared-manifest-v1').is_file())
+        self.environment.pop('FIXTURE_WINDOWS_PREPARED')
+        tar_wrapper = self.tools / 'tar'
+        self.executable(tar_wrapper, '#!/bin/sh\nprintf "unexpected tar call: %s\\n" "$*" >&2\nexit 99\n')
+        try:
+            finished = self.install('--prepared-candidate', JOB)
+        finally:
+            tar_wrapper.unlink(missing_ok=True)
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertFalse((candidate / '.cagents-prepared-candidate-v1.json').exists())
+        self.assertFalse((candidate / '.cagents-prepared-manifest-v1').exists())
+
+    def test_stale_local_stage_candidate_is_reclaimed_when_unused_and_not_current(self):
+        self.installed_cli(guarded=True)
+        stale = self.prefix / 'versions' / VERSION
+        # Seed a leftover private local stage directory (exact desktop bricking scenario)
+        # while current still points to versions/old and no process uses versions/VERSION.
+        self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+        self.environment['FIXTURE_WINDOWS_PREPARED'] = '1'
+        result = self.install('--prepare-candidate', JOB)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (stale / '.cagents-prepared-candidate-v1.json').unlink()
+        (stale / '.cagents-prepared-manifest-v1').unlink()
+        self.write(stale / '.cagents-local-candidate-v1', 'old\n')
+        (stale / '.cagents-local-candidate-v1').chmod(0o600)
+        self.write(stale / '.cagents-local-stage-archive-v1', '0' * 64 + '\n')
+        (stale / '.cagents-local-stage-archive-v1').chmod(0o600)
+        self.calls.unlink()
+
+        # Re-preparing for a new release job cleanly reclaims and re-stages the stale dir.
+        next_job = '00000000-0000-4000-8000-000000000002'
+        reclaimed = self.install('--prepare-candidate', next_job)
+        self.assertEqual(reclaimed.returncode, 0, reclaimed.stdout + reclaimed.stderr)
+        self.assertFalse((stale / '.cagents-local-candidate-v1').exists())
+        self.assertFalse((stale / '.cagents-local-stage-archive-v1').exists())
+        self.assertEqual(
+            json.loads((stale / '.cagents-prepared-candidate-v1.json').read_text())['job'],
+            next_job,
+        )
+        self.assertTrue((stale / '.cagents-prepared-manifest-v1').is_file())
+        self.calls.unlink()
+
+        # Unexpected files inside a stale dir still refuse reclamation (fail closed).
+        (stale / '.cagents-prepared-candidate-v1.json').unlink()
+        (stale / '.cagents-prepared-manifest-v1').unlink()
+        self.write(stale / '.cagents-local-candidate-v1', 'old\n')
+        (stale / '.cagents-local-candidate-v1').chmod(0o600)
+        self.write(stale / 'unexpected-user-file', 'keep\n')
+        refused = self.install('--prepare-candidate', next_job)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('the private stage requires the local installer', refused.stderr)
+        self.assertTrue((stale / 'unexpected-user-file').is_file())
+        (stale / 'unexpected-user-file').unlink()
+
+        # If current points to versions/VERSION, never reclaim it.
+        (self.prefix / 'current').unlink()
+        (self.prefix / 'current').symlink_to(f'versions/{VERSION}')
+        refused_current = self.install('--prepare-candidate', next_job)
+        self.assertNotEqual(refused_current.returncode, 0)
+        self.assertTrue(stale.is_dir())
 
     # Uninstall --------------------------------------------------------------
     # Both entry points run here: the packaged helper from the installation it

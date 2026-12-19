@@ -30,7 +30,7 @@ use crate::{
     },
     diff_view::{DiffRowKind, RenderedDiff},
     model::{ChannelId, TerminalId},
-    settings::EditorSyntaxTheme,
+    settings::SyntaxTheme,
 };
 
 pub(super) use view::Context;
@@ -212,6 +212,8 @@ pub enum Action {
     Send,
     SendReview,
     Retry,
+    /// Retries a failed page or tab read.
+    RetryRead,
     /// Sends the failed feedback to a new session instead of its stopped
     /// author.
     SendElsewhere,
@@ -270,6 +272,14 @@ impl Action {
                 | Self::ChannelReady(_)
         )
     }
+
+    /// Whether this answers a change the person asked for, not a read.
+    pub(super) fn answers_change(&self) -> bool {
+        matches!(
+            self,
+            Self::Sent(..) | Self::Discarded(..) | Self::ChannelReady(_)
+        )
+    }
 }
 
 /// What only the application can do for a page.
@@ -302,7 +312,7 @@ pub enum Effect {
     Render {
         comparison: Arc<git::Comparison>,
         files: Vec<usize>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         ticket: u64,
     },
     /// Record that the user has seen the candidate as of this update.
@@ -346,6 +356,8 @@ pub struct Page {
     error: Option<String>,
     reading: Option<u64>,
     ticket: u64,
+    /// When the last read of the candidate started.
+    read_at: Option<std::time::Instant>,
     sessions: Vec<Session>,
     sessions_changed: bool,
     events: BTreeMap<i64, Event>,
@@ -383,7 +395,7 @@ pub struct Page {
     ensuring_channel: bool,
     /// Why the last action failed.
     notice: Option<String>,
-    theme: EditorSyntaxTheme,
+    theme: SyntaxTheme,
 }
 
 impl Page {
@@ -402,6 +414,7 @@ impl Page {
             error: None,
             reading: None,
             ticket: 0,
+            read_at: None,
             sessions,
             sessions_changed: false,
             events: BTreeMap::new(),
@@ -433,7 +446,7 @@ impl Page {
             discarding: false,
             ensuring_channel: false,
             notice: None,
-            theme: EditorSyntaxTheme::default(),
+            theme: SyntaxTheme::default(),
         }
     }
 
@@ -485,7 +498,7 @@ impl Page {
     }
 
     /// Restyles the diffs and fences for the window's syntax theme.
-    pub fn set_theme(&mut self, theme: EditorSyntaxTheme) -> Vec<Effect> {
+    pub fn set_theme(&mut self, theme: SyntaxTheme) -> Vec<Effect> {
         if self.theme == theme {
             return Vec::new();
         }
@@ -514,6 +527,15 @@ impl Page {
         self.menu.take().is_some()
     }
 
+    /// Reads the candidate again when its last read started at least
+    /// `max_age` ago, so catching the view up reads only what fell due.
+    pub(super) fn freshen(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
+        if self.read_at.is_some_and(|read| read.elapsed() < max_age) {
+            return Vec::new();
+        }
+        self.refresh()
+    }
+
     /// Reads the candidate again, unless a read is in flight.
     pub(super) fn refresh(&mut self) -> Vec<Effect> {
         if self.reading.is_some() {
@@ -521,6 +543,7 @@ impl Page {
         }
         self.ticket = self.ticket.wrapping_add(1);
         self.reading = Some(self.ticket);
+        self.read_at = Some(std::time::Instant::now());
         vec![Effect::Show {
             id: self.id,
             ticket: self.ticket,
@@ -683,6 +706,14 @@ impl Page {
                     Vec::new()
                 }
             },
+            Action::RetryRead => {
+                if self.candidate.is_none() {
+                    self.error = None;
+                    self.refresh()
+                } else {
+                    self.load_tab(local)
+                }
+            }
             Action::SendElsewhere => match self.failed.take() {
                 Some((outgoing, _)) if self.sending.is_none() => {
                     self.destination = Some(Destination::New(None));
@@ -1088,7 +1119,7 @@ impl Page {
         match self.tab {
             PageTab::Conversation => Vec::new(),
             PageTab::Commits => {
-                if matches!(self.commits, Load::Idle) || self.commits_stale {
+                if matches!(self.commits, Load::Idle | Load::Failed(_)) || self.commits_stale {
                     self.commits_stale = false;
                     if !matches!(self.commits, Load::Ready(_)) {
                         self.commits = Load::Loading;
@@ -1099,7 +1130,8 @@ impl Page {
                 }
             }
             PageTab::Files => {
-                if matches!(self.comparison, Load::Idle) || self.comparison_stale {
+                if matches!(self.comparison, Load::Idle | Load::Failed(_)) || self.comparison_stale
+                {
                     self.comparison_stale = false;
                     if !matches!(self.comparison, Load::Ready(_)) {
                         self.comparison = Load::Loading;

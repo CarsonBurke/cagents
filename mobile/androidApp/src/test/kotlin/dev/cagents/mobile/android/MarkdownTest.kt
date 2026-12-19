@@ -30,13 +30,21 @@ private fun number(n: Int, delimiter: Char = '.') = ListMarker.Number(n, delimit
 
 class MarkdownTest {
     @Test
+    fun aFenceKeepsItsLanguageForTheBlocksHeading() {
+        assertEquals(
+            listOf(Code("x", language = "rust"), Code("y"), Code("z", language = "js")),
+            markdownBlocks("```rust\nx\n```\n\n```\ny\n```\n\n~~~ js {.numberLines}\nz\n~~~", finished = true),
+        )
+    }
+
+    @Test
     fun splitsProseHeadingsAndCode() {
         val text = "## Result\nThe build passes.\nAll green.\n\n```rust\nfn main() {}\n```\nDone."
         assertEquals(
             listOf(
                 Heading(2, "Result"),
                 Paragraph("The build passes. All green."),
-                Code("fn main() {}"),
+                Code("fn main() {}", language = "rust"),
                 Paragraph("Done."),
             ),
             markdownBlocks(text),
@@ -75,7 +83,7 @@ class MarkdownTest {
                         "with banker's rounding as the tax export expects.",
                 ),
                 ListItem(0, bullet, "`tests/rounding.rs`: `many_lines` builds 100 lines of `0.333` and checks the total is `33.30`."),
-                Code("pub fn total(lines: &[Line]) -> Decimal {\n    lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)\n}"),
+                Code("pub fn total(lines: &[Line]) -> Decimal {\n    lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)\n}", language = "rust"),
                 Heading(2, "Still to check"),
                 ListItem(
                     0, number(1),
@@ -153,7 +161,7 @@ class MarkdownTest {
             listOf(
                 ListItem(0, number(1), "first line lazily continued and indented"),
                 ListItem(0, ListMarker.None, "a second paragraph"),
-                Code("cargo test\n  indented", depth = 1),
+                Code("cargo test\n  indented", depth = 1, language = "sh"),
                 ListItem(0, number(2), "next"),
                 Paragraph("Not in the list."),
             ),
@@ -384,7 +392,7 @@ class MarkdownTest {
     fun aFenceClosesInsideItsQuoteBeforeTheNextParagraph() {
         assertStreamedBlocks(
             "> > ~~~~kt\n> > \n> >   val x = 1\n> > ~~~\n> > \n> > ~~~~\n> > after code\n\noutside",
-            listOf(Quote(listOf(Quote(listOf(Code("\n  val x = 1\n~~~"), Paragraph("after code"))))), Paragraph("outside")),
+            listOf(Quote(listOf(Quote(listOf(Code("\n  val x = 1\n~~~", language = "kt"), Paragraph("after code"))))), Paragraph("outside")),
         )
     }
 

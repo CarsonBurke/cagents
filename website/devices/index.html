@@ -20,14 +20,14 @@
           </p>
           <!--feature-actions-->
         </div>
-        <div class="hero-stage">
+        <div class="stage">
           <figure class="shot shot-hero pane">
             <!--screenshot:devices:eager-->
           </figure>
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="connect-title">
+      <section class="section" aria-labelledby="connect-title">
         <header class="section-head">
           <h2 id="connect-title">Connect with the SSH you already have</h2>
           <p class="section-lede">
@@ -36,15 +36,15 @@
             jump hosts and Tailscale names work as they do in <code>ssh</code>.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>No open ports.</strong> Everything goes over SSH; the device exposes nothing new to the network.</span></li>
-          <li><span><strong>No credentials copied.</strong> Agents sign in on the device, and their logins stay there.</span></li>
-          <li><span><strong>No display needed.</strong> The device can be a headless Linux server.</span></li>
-          <li><span><strong>One click to install.</strong> If the device lacks your version of cagents, the window offers to install or update it.</span></li>
+        <ul class="points">
+          <li><h3>No open ports</h3><p>Everything goes over SSH; the device exposes nothing new to the network.</p></li>
+          <li><h3>Logins stay on the device</h3><p>Agents sign in on the device. No credentials are copied to or from it.</p></li>
+          <li><h3>No desktop needed there</h3><p>A headless Linux server works. Only your own machine shows a window.</p></li>
+          <li><h3>Install from the window</h3><p>If the device lacks your version of cagents, the window offers to install or update it.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="there-title">
+      <section class="section" aria-labelledby="there-title">
         <header class="section-head">
           <h2 id="there-title">What runs on the device</h2>
           <p class="section-lede">
@@ -52,15 +52,15 @@
             so agents work against its files, its tools and its CPU.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Work survives the connection.</strong> Close the window or lose Wi-Fi, and the device's agents keep going. Reconnect to pick them up.</span></li>
-          <li><span><strong>Its files, from here.</strong> Browse the device, edit text files, and stage and commit with Git.</span></li>
-          <li><span><strong>Its load, at a glance.</strong> Processor, memory and disk rings in the status bar turn amber at 80% and red at 90%.</span></li>
-          <li><span><strong>Images travel.</strong> Paste an image into a chat and it is sent to the device with its progress shown.</span></li>
+        <ul class="points">
+          <li><h3>Survives disconnects</h3><p>Close the window or lose Wi-Fi, and the device's agents keep going. Reconnect to pick them up.</p></li>
+          <li><h3>Its files and Git</h3><p>Browse the device, edit text files, and stage and commit with Git.</p></li>
+          <li><h3>Its load in the status bar</h3><p>Processor, memory and disk rings in the status bar turn amber at 80% and red at 90%.</p></li>
+          <li><h3>Pasted images go with it</h3><p>Images pasted into a chat upload to the device, with progress shown.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="windows-title">
+      <section class="section" aria-labelledby="windows-title">
         <header class="section-head">
           <h2 id="windows-title">This machine and that one, side by side</h2>
           <p class="section-lede">
@@ -69,10 +69,10 @@
             device remembers its own windows.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Linux or Mac.</strong> Devices can be x86_64 Linux or Apple Silicon Macs.</span></li>
-          <li><span><strong>Kept in step.</strong> <code>cagents device update NAME</code> brings a device to your version: Linux gets your build over SSH, a Mac its signed release.</span></li>
-          <li><span><strong>Agents can use it too.</strong> After <code>cagents device link NAME --allow-agents</code>, an agent here can start agents on the device, within its own permissions.</span></li>
+        <ul class="points">
+          <li><h3>Linux or Mac</h3><p>Devices can be x86_64 Linux or Apple Silicon Macs.</p></li>
+          <li><h3>Same version on both</h3><p><code>cagents device update NAME</code> brings a device to your version: Linux gets your build over SSH, a Mac its signed release.</p></li>
+          <li><h3>Agents can use it too</h3><p>After <code>cagents device link NAME --allow-agents</code>, an agent here can start agents on the device, within its own permissions.</p></li>
         </ul>
       </section>
 

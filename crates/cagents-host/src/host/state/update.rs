@@ -44,12 +44,12 @@ pub(in crate::host) fn inspect_interruption(
             })
         });
         (
-            state.execution_registry.clone(),
-            record.handle.clone(),
+            state.services.execution_registry(),
+            record.handle(),
             terminal,
-            record.handle.owns_work()
-                && !record.handle.worker_stopped()
-                && !record.handle.native_continuity().retains_provider(),
+            record.handle().owns_work()
+                && !record.handle().worker_stopped()
+                && !record.handle().native_continuity().retains_provider(),
         )
     };
     #[cfg(target_os = "linux")]
@@ -148,8 +148,8 @@ pub(in crate::host) fn inspect_fenced(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .values()
-            .filter(|record| record.handle.native_exit_pending())
-            .map(|record| record.handle.clone())
+            .filter(|record| record.handle().native_exit_pending())
+            .map(|record| record.handle())
             .collect::<Vec<_>>();
         // Exit proofs and the resulting notification must run without HostState.
         for handle in stopped {
@@ -159,28 +159,30 @@ pub(in crate::host) fn inspect_fenced(
     let (registry, handles, mut migrations, terminals, paired) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
-            state.execution_registry.clone(),
+            state.services.execution_registry(),
             state
                 .chats
                 .iter()
                 // An actor that already stopped admits nothing left to fence.
-                .filter(|(_, record)| record.handle.owns_work() && !record.handle.worker_stopped())
-                .map(|(&id, record)| (id, record.handle.clone()))
+                .filter(|(_, record)| {
+                    record.handle().owns_work() && !record.handle().worker_stopped()
+                })
+                .map(|(&id, record)| (id, record.handle()))
                 .collect::<Vec<_>>(),
             state
                 .chats
                 .iter()
                 .filter_map(|(id, record)| {
-                    if !record.handle.owns_work() || record.handle.worker_stopped() {
+                    if !record.handle().owns_work() || record.handle().worker_stopped() {
                         return None;
                     }
-                    let mut source = record.session.clone();
-                    source.native_continuity = record.handle.native_continuity();
+                    let mut source = record.session();
+                    source.native_continuity = record.handle().native_continuity();
                     if source.native_continuity.retains_provider() {
-                        source.launch.session_id = record.handle.confirmed_session_id();
+                        source.launch.session_id = record.handle().confirmed_session_id();
                     }
                     let mut launch = source.launch.clone();
-                    launch.session_id = record.handle.confirmed_session_id();
+                    launch.session_id = record.handle().confirmed_session_id();
                     crate::chat::protocol::align_resume_identity(&mut launch).ok()?;
                     crate::upgrade::handoff::validate_chat_source(&source, &launch).ok()?;
                     Some(crate::upgrade::handoff::Chat {
@@ -214,9 +216,9 @@ pub(in crate::host) fn inspect_fenced(
                 .chats
                 .iter()
                 .filter(|(_, record)| {
-                    record.handle.owns_work()
-                        && !record.handle.worker_stopped()
-                        && !record.handle.native_continuity().retains_provider()
+                    record.handle().owns_work()
+                        && !record.handle().worker_stopped()
+                        && !record.handle().native_continuity().retains_provider()
                 })
                 .filter_map(|(id, _)| {
                     let terminal = state.terminals.get(id)?;
@@ -376,11 +378,11 @@ fn unreleasable_codex_servers(
             .iter()
             .filter(|&(&id, record)| {
                 target.is_none_or(|target| target == id)
-                    && record.handle.owns_work()
-                    && !record.handle.worker_stopped()
+                    && record.handle().owns_work()
+                    && !record.handle().worker_stopped()
                     && state.releases_codex_server(id, record)
             })
-            .map(|(&id, record)| (id, record.handle.clone()))
+            .map(|(&id, record)| (id, record.handle()))
             .collect::<Vec<_>>()
     };
     // Asked all at once, so one slow holder costs the others nothing.
@@ -473,12 +475,7 @@ pub(in crate::host) fn mark_carried_agent_runs(
     host: &SharedHost,
     impact: &DaemonImpact,
 ) -> Result<Vec<crate::model::RunId>, ProtocolError> {
-    let Some(registry) = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone()
-    else {
+    let Some(registry) = host.services().execution_registry() else {
         return Ok(Vec::new());
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -508,11 +505,7 @@ pub(in crate::host) fn mark_carried_agent_runs(
 
 /// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.
 pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate::model::RunId]) {
-    let registry = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone();
+    let registry = host.services().execution_registry();
     if let Some(registry) = registry
         && let Err(error) = registry
             .lock()
@@ -568,12 +561,12 @@ impl HostState {
     fn terminal_update_chat(&self, id: &TerminalId) -> Option<&super::super::chat::Record> {
         self.chats
             .get(id)
-            .filter(|chat| chat.handle.owns_work() || chat.returning_terminal)
+            .filter(|chat| chat.handle().owns_work() || chat.returning_terminal())
     }
 
     pub(super) fn terminal_keeps_running(&self, id: &TerminalId, record: &TerminalRecord) -> bool {
         match self.terminal_update_chat(id) {
-            Some(chat) => chat.handle.native_continuity().retains_provider(),
+            Some(chat) => chat.handle().native_continuity().retains_provider(),
             None => record.execution_environment.is_none(),
         }
     }
@@ -587,9 +580,9 @@ impl HostState {
         id: TerminalId,
         record: &super::super::chat::Record,
     ) -> bool {
-        !record.handle.native_continuity().retains_provider()
-            && super::super::chat::owns_codex_listener(&record.session)
-            && record.session.terminal.is_none()
+        !record.handle().native_continuity().retains_provider()
+            && super::super::chat::owns_codex_listener(&record.session())
+            && record.session().terminal.is_none()
             && record.paired_terminal.is_none()
             && self
                 .terminals
@@ -673,6 +666,7 @@ impl HostState {
             Ok(descriptor) => descriptor.session,
             Err(error) => return Some(SessionCause::Detail(error.message)),
         };
+        let native_handle = record.handle();
         match super::terminal_checkpoint(
             &descriptor,
             &terminal.handle,
@@ -680,7 +674,7 @@ impl HostState {
             || preview.agent.clone(),
             selected.as_ref().map(|selected| super::PairedCodex {
                 selected,
-                native: &record.handle,
+                native: &native_handle,
                 chat: &chat,
             }),
             terminal.execution_environment.as_ref(),
@@ -695,13 +689,69 @@ impl HostState {
         }
     }
 
+    /// Whether a resident terminal is still actively pinned or owned by in-memory
+    /// daemon state (live subscribers, startup custody, or a chat/handoff).
+    pub(in crate::host) fn terminal_retirement_pinned_in_state(
+        &self,
+        id: TerminalId,
+        handle: &crate::terminal::TerminalHandle,
+    ) -> bool {
+        self.startup_custody.contains(&id)
+            || self.publication_pending.contains_key(&id)
+            || self.presentation.has_subscribers(id)
+            || self.chats.contains_key(&id)
+            || self.chats.values().any(|record| {
+                record
+                    .paired_terminal
+                    .as_ref()
+                    .is_some_and(|paired| paired.same_worker(handle))
+            })
+            || self.chat_handoffs.contains_key(&id)
+            || self
+                .chat_handoffs
+                .values()
+                .any(|receipt| receipt.replacement().id == id)
+            || self.chat_spawning.contains_key(&id)
+            || self.chat_bindings.contains_key(&id)
+            || self.native_closing.contains_key(&id)
+            || self.native_actor_startups.contains_key(&id)
+            || self.handoff_terminals.contains_key(&id)
+            || !self.native_adoption_failures.is_empty()
+            || super::super::chat::terminal_claim_pending(self, id)
+    }
+
+    /// Human-readable identifier for a terminal holding up retirement cleanup.
+    pub(in crate::host) fn terminal_retirement_label(&self, id: TerminalId) -> String {
+        let title = self
+            .descriptor(0, id)
+            .ok()
+            .and_then(|descriptor| descriptor.title)
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| {
+                self.terminals.get(&id).map(|record| {
+                    display_title(
+                        record
+                            .conversation_title
+                            .as_ref()
+                            .map(|(_, title)| title.as_str())
+                            .unwrap_or(&record.session.launch.program),
+                        &record.session.launch.working_directory,
+                    )
+                })
+            });
+        match title {
+            Some(title) => format!("{title} ({id})"),
+            None => id.to_string(),
+        }
+    }
+
     /// Whether this conversation's provider stopped and left
     /// nothing for an update to carry: no live process, no retained server
     /// and no cleanup still owed. Its failure stays on record so the window
     /// can show it, but the record is all that is left, and the window
     /// restarts the saved conversation the same way it does after any daemon
-    /// restart. A durable owner is different: its server may still hold a
-    /// turn, and only an explicit close can release it.
+    /// restart. A durable owner is different while its server is still live or
+    /// holds an active turn, and only an explicit close can release it.
     pub(in crate::host) fn provider_ended(
         &self,
         id: TerminalId,
@@ -710,12 +760,18 @@ impl HostState {
         let reconnects = |continuity: &crate::chat::NativeContinuity| {
             matches!(continuity, crate::chat::NativeContinuity::ReconnectOnly)
         };
-        record.handle.is_completed()
-            && !record.handle.is_read_only_history()
-            && !record.returning_terminal
+        let hold = record.handle().work_hold();
+        let idle = !record.handle().update_activity().0 && !hold.turn && hold.subagents.is_empty();
+        record.handle().is_completed()
+            && !record.handle().is_read_only_history()
+            && !record.returning_terminal()
             && !self.native_closing.contains_key(&id)
-            && (reconnects(&record.session.native_continuity) || record.session.owns_codex_listener())
-            && (reconnects(&record.handle.native_continuity()) || record.handle.provider_parked())
+            && (reconnects(&record.session().native_continuity)
+                || record.session().owns_codex_listener()
+                || idle)
+            && (reconnects(&record.handle().native_continuity())
+                || record.handle().provider_parked()
+                || idle)
             // A terminal still running under this conversation is checkpointed
             // from the chat's confirmed identity, which a stopped actor no
             // longer vouches for.
@@ -728,7 +784,7 @@ impl HostState {
                 .as_ref()
                 .is_none_or(|terminal| terminal.is_completed())
             && matches!(
-                super::super::chat::has_native_owner(&record.session),
+                super::super::chat::has_native_owner(&record.session()),
                 Ok(false)
             )
     }
@@ -877,29 +933,44 @@ impl HostState {
             can_carry,
         } = work;
         let provider_ended = self.provider_ended(id, record);
-        if !(record.handle.owns_work()
-            || record.returning_terminal
+        if !(record.handle().owns_work()
+            || record.returning_terminal()
             || (provider_ended
-                && record.session.owns_codex_listener()
-                && record.handle.confirmed_session_id().is_some()))
+                && record.session().owns_codex_listener()
+                && record.handle().confirmed_session_id().is_some()))
         {
             return Ok(None);
         }
-        let (busy, ready) = record.handle.update_activity();
-        let stops = record.handle.background_stops();
-        let hold = record.handle.work_hold();
-        let confirmed = record.handle.confirmed_session_id();
-        let mut launch = record.session.launch.clone();
+        let (busy, ready) = record.handle().update_activity();
+        let stops = record.handle().background_stops();
+        let hold = record.handle().work_hold();
+        let has_live_paired_terminal = self
+            .terminals
+            .get(&id)
+            .is_some_and(|terminal| !terminal.handle.is_completed())
+            || record
+                .paired_terminal
+                .as_ref()
+                .is_some_and(|terminal| !terminal.is_completed());
+        let idle_parkable = ready
+            && !busy
+            && !queued
+            && !hold.turn
+            && hold.subagents.is_empty()
+            && stops.subagents.is_empty()
+            && !has_live_paired_terminal;
+        let confirmed = record.handle().confirmed_session_id();
+        let mut launch = record.session().launch.clone();
         launch.session_id = confirmed.clone();
         let aligned = crate::chat::protocol::align_resume_identity(&mut launch).is_ok();
-        let continuity = record.handle.native_continuity();
+        let continuity = record.handle().native_continuity();
         let durable = continuity.retains_provider();
-        let actor = record.handle.actor_identity();
+        let actor = record.handle().actor_identity();
         let retained_claude = matches!(
             continuity,
             crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
         ) && actor.is_some();
-        let hosted_source = !super::super::chat::owns_codex_listener(&record.session)
+        let hosted_source = !super::super::chat::owns_codex_listener(&record.session())
             && self
                 .terminals
                 .get(&id)
@@ -907,12 +978,12 @@ impl HostState {
         let environment = super::super::chat::validate_upgrade_environment(
             &launch,
             hosted_source,
-            &record.handle,
+            &record.handle(),
         );
         // Preview the same issued source that preparation checkpoints.
         // A lagging presentation capability is not the installed helper's
         // ownership; obtain that capability from this exact live handle.
-        let mut source = record.session.clone();
+        let mut source = record.session();
         source.native_continuity = continuity;
         if source.native_continuity.retains_provider() {
             source.launch.session_id = confirmed.clone();
@@ -924,14 +995,14 @@ impl HostState {
         };
         let agent_warning = |stops: bool| {
             let risk = risk.filter(|risk| {
-                crate::agent_execution::same_chat_process(&risk.session, &record.session)
+                crate::agent_execution::same_chat_process(&risk.session, &record.session())
             })?;
             if retained_claude
                 && actor
                     .as_ref()
-                    .is_some_and(|identity| identity.instance == record.execution_instance)
+                    .is_some_and(|identity| identity.instance == record.execution_instance())
             {
-                let retained = record.handle.retained_runs();
+                let retained = record.handle().retained_runs();
                 if risk.runs.iter().all(|run| retained.contains(run)) {
                     return None;
                 }
@@ -955,20 +1026,46 @@ impl HostState {
                 },
             })
         };
-        let (disposition, reason) = if record.returning_terminal {
+        let (disposition, reason) = if record.returning_terminal() {
             (Disposition::Blocked, SessionCause::ReturningToTerminal)
         } else if provider_ended {
             (Disposition::Resumes, SessionCause::ProviderEnded)
-        } else if record.handle.worker_stopped() {
+        } else if record.handle().worker_stopped() {
             (Disposition::Blocked, SessionCause::UnsettledProvider)
         } else if let Err(reason) = migration {
-            (Disposition::Blocked, SessionCause::Detail(reason))
+            (
+                Disposition::Blocked,
+                if idle_parkable {
+                    SessionCause::idle_cannot_carry(reason)
+                } else {
+                    SessionCause::Detail(reason)
+                },
+            )
         } else if let Err(reason) = environment {
-            (Disposition::Blocked, SessionCause::Detail(reason))
+            (
+                Disposition::Blocked,
+                if idle_parkable {
+                    SessionCause::idle_cannot_carry(reason)
+                } else {
+                    SessionCause::Detail(reason)
+                },
+            )
         } else if !ready {
             (Disposition::Blocked, SessionCause::ProviderStarting)
         } else if (!aligned || launch.terminal_recipe().is_none()) && !retained_claude {
-            (Disposition::Blocked, SessionCause::UnrecordedConversation)
+            (
+                Disposition::Blocked,
+                if idle_parkable {
+                    SessionCause::idle_cannot_carry(
+                        "Native chat has no exact resumable provider identity",
+                    )
+                } else {
+                    SessionCause::Detail(
+                        "Its conversation is still active and has not recorded a resume ID yet."
+                            .into(),
+                    )
+                },
+            )
         } else if durable
             && self.terminals.get(&id).is_some_and(|terminal| {
                 !terminal.handle.is_completed()
@@ -1027,22 +1124,22 @@ impl HostState {
             kind: SessionKind::NativeChat,
             title: display_title(
                 record
-                    .handle
+                    .handle()
                     .title()
                     .as_deref()
-                    .unwrap_or(record.session.launch.provider.label()),
-                &record.session.launch.recipe.working_directory,
+                    .unwrap_or(record.session().launch.provider.label()),
+                &record.session().launch.recipe.working_directory,
             ),
             // The paired console shares this id and is not listed on its
             // own; a replacement console process is a different owner.
             identity: identity(&(
-                record.execution_instance,
+                record.execution_instance(),
                 self.terminals
                     .get(&id)
                     .map(|terminal| terminal.handle.execution_instance()),
-                &record.session,
+                &record.session(),
                 confirmed,
-                record.handle.native_continuity(),
+                record.handle().native_continuity(),
             ))?,
             disposition,
             reason,
@@ -1054,7 +1151,7 @@ impl HostState {
             // on its own, with the turn, or as the update ends the
             // provider's process.
             interrupted_subagents: if disposition == Disposition::Interrupted {
-                let mut stopped = record.handle.interrupt_subagents();
+                let mut stopped = record.handle().interrupt_subagents();
                 for id in stops.subagents {
                     if !stopped.contains(&id) {
                         stopped.push(id);
@@ -1244,5 +1341,232 @@ mod tests {
             interrupted_reason(&hold(true, &[])),
             "The active turn will be interrupted; the saved conversation will resume."
         );
+    }
+
+    #[test]
+    fn dead_or_broken_idle_chats_unblock_while_active_and_queued_work_stay_protected() {
+        use crate::agent::Provider;
+        use crate::chat::protocol::{Adapter, ProcessSpec, Step, TransportSpec};
+        use crate::chat::{Command, Event, Launch, NativeContinuity, Session};
+        use crate::model::{
+            BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
+        };
+
+        struct FixtureAdapter {
+            busy: bool,
+        }
+
+        impl Adapter for FixtureAdapter {
+            fn initialize(&mut self) -> Result<Step, String> {
+                let mut events = vec![Event::Ready(true)];
+                if self.busy {
+                    events.push(Event::Status {
+                        busy: true,
+                        detail: String::new(),
+                    });
+                }
+                Ok(Step {
+                    events,
+                    ..Default::default()
+                })
+            }
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+            fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("update-unblock-test"),
+            boot_id: BootId::new("update-unblock-test"),
+            host_incarnation: HostIncarnation::new("update-unblock-test"),
+        };
+
+        let start_handle = |program: &str, args: Vec<String>, busy: bool| {
+            let spec = ProcessSpec {
+                stdout_noise: None,
+                followed: false,
+                execution: None,
+                messages: None,
+                unset_environment: Default::default(),
+                transport: TransportSpec::JsonLines,
+                program: program.into(),
+                arguments: args,
+                working_directory: directory.path().into(),
+                environment: crate::model::agent_recovery::fresh_native_environment(
+                    Provider::Claude,
+                    false,
+                ),
+            };
+            let mut adapter = FixtureAdapter { busy };
+            let mut initial = adapter.initialize().unwrap();
+            let store = crate::chat::runtime::preflight(&spec, &mut initial).unwrap();
+            crate::chat::runtime::Handle::start(
+                spec,
+                Box::new(adapter),
+                initial,
+                store,
+                None,
+                |_| {},
+            )
+            .unwrap()
+        };
+
+        let make_session = |id: TerminalId, continuity: NativeContinuity| Session {
+            id,
+            native_continuity: continuity,
+            owned_codex_listener: None,
+            terminal: None,
+            proof: Some(proof.clone()),
+            launch: Launch {
+                provider: Provider::Claude,
+                session_id: None,
+                recipe: LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: directory.path().into(),
+                    environment: BTreeMap::new(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+        };
+
+        let insert_chat =
+            |state: &mut HostState, session: Session, handle: crate::chat::runtime::Handle| {
+                state.chats.insert(session.id, {
+                    let __exec_instance = uuid::Uuid::new_v4();
+                    let __session = session;
+                    let __handle = handle;
+                    let __stream = crate::host::chat::presentation::ChatStream::shared(
+                        __handle.clone(),
+                        __exec_instance,
+                        &__session,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                    );
+                    super::super::super::chat::Record {
+                        console_recipe: None,
+                        paired_terminal: None,
+                        source_process: None,
+                        completion_observed: false,
+                        stream: __stream,
+                    }
+                });
+            };
+
+        // 1. A dead/stopped idle chat whose session recorded RetainedClaudeActor
+        // continuity and has no live native owner auto-parks cleanly as ProviderEnded.
+        let mut state = HostState::new(proof.clone());
+        let dead_handle = start_handle("/bin/sh", vec!["-c".into(), "exit 1".into()], false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dead_handle.is_completed() {
+            assert!(
+                Instant::now() < deadline,
+                "dead fixture handle did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            dead_handle.owns_work(),
+            "failed exit keeps failure on record"
+        );
+        let dead_id = TerminalId::new();
+        insert_chat(
+            &mut state,
+            make_session(
+                dead_id,
+                NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            ),
+            dead_handle,
+        );
+        let dead_impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+        assert!(dead_impact.ready(), "{dead_impact:?}");
+        assert_eq!(dead_impact.sessions.len(), 1);
+        assert_eq!(dead_impact.sessions[0].disposition, Disposition::Resumes);
+        assert_eq!(dead_impact.sessions[0].reason, SessionCause::ProviderEnded);
+
+        // 2. A ready idle chat with no recorded resume identity is classified as
+        // parkable idle (not an unoverridable hard block).
+        let mut state = HostState::new(proof.clone());
+        let idle_handle = start_handle("/bin/cat", Vec::new(), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !idle_handle.update_activity().1 {
+            assert!(
+                Instant::now() < deadline,
+                "idle fixture handle never became ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let idle_id = TerminalId::new();
+        insert_chat(
+            &mut state,
+            make_session(idle_id, NativeContinuity::ReconnectOnly),
+            idle_handle.clone(),
+        );
+        let idle_impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+        assert_eq!(idle_impact.sessions.len(), 1);
+        assert_eq!(idle_impact.sessions[0].disposition, Disposition::Blocked);
+        assert!(
+            idle_impact.sessions[0].is_parkable_idle(),
+            "idle broken/unrecorded chat must be parkable: {:?}",
+            idle_impact.sessions[0].reason
+        );
+        assert!(idle_impact.parkable_idle_only());
+        assert_eq!(
+            idle_impact.park_idle_action_label().as_deref(),
+            Some("Update anyway (park 1 idle session)")
+        );
+
+        // 3. The same chat with a claimed queued delivery in flight MUST NOT be
+        // parkable idle.
+        let queued_impact = state
+            .upgrade_impact_with_agent_work(
+                Policy::WhenIdle,
+                &BTreeSet::from([idle_id]),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(queued_impact.sessions[0].disposition, Disposition::Blocked);
+        assert!(
+            !queued_impact.sessions[0].is_parkable_idle(),
+            "queued delivery must stay protected: {:?}",
+            queued_impact.sessions[0].reason
+        );
+        assert!(!queued_impact.parkable_idle_only());
+        let _ = idle_handle.close();
+
+        // 4. An active/busy chat with no recorded resume identity MUST stay
+        // strictly protected (never parkable idle).
+        let mut state = HostState::new(proof.clone());
+        let busy_handle = start_handle("/bin/cat", Vec::new(), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !busy_handle.update_activity().0 {
+            assert!(
+                Instant::now() < deadline,
+                "busy fixture handle never became busy"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let busy_id = TerminalId::new();
+        insert_chat(
+            &mut state,
+            make_session(busy_id, NativeContinuity::ReconnectOnly),
+            busy_handle.clone(),
+        );
+        let busy_impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+        assert_eq!(busy_impact.sessions[0].disposition, Disposition::Blocked);
+        assert!(
+            !busy_impact.sessions[0].is_parkable_idle(),
+            "busy chat must stay strictly protected: {:?}",
+            busy_impact.sessions[0].reason
+        );
+        assert!(!busy_impact.parkable_idle_only());
+        let _ = busy_handle.close();
     }
 }

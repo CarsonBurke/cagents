@@ -36,6 +36,7 @@ at normal priority, ahead of the background prebuild.
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,8 +56,11 @@ SENTINEL_STATE = Path.home() / ".local/state/cagents-main-sentinel"
 # Apart from the cache `scripts/release build` uses, which allows one build at a time.
 CACHE = Path.home() / ".cache/cagents-prebuild/ubuntu-22.04-amd64"
 # And apart from the smoke checks' runtime image, whose preparation allows one at a time.
-SMOKE_CACHE = Path.home() / ".cache/cagents-prebuild/smoke-ubuntu-24.04-amd64-v5"
+SMOKE_CACHE = Path.home() / ".cache/cagents-prebuild/smoke-ubuntu-24.04-amd64-v6"
 CHECKOUT = ".worktrees/.prebuild"
+RUNNER = "prebuild-release-runner"
+HANDED_OVER = "CAGENTS_PREBUILD_HANDED_OVER"
+MAIN_FETCH_INTERVAL = 120
 # Bundles kept, newest first; a pinned one is kept besides.
 KEEP = 3
 PIN_SECONDS = 24 * 3600
@@ -603,6 +607,259 @@ class Failed(Exception):
     """The build failed."""
 
 
+def parse_cache_id_text(text):
+    """Extract top-level CACHE_ID from release-build-cache or build-release-linux text."""
+    variables = {}
+    unresolved = set()
+    for line in text.splitlines():
+        match = re.fullmatch(
+            r'([A-Z0-9_]+)=(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))(?:\s+#.*)?',
+            line.rstrip(),
+        )
+        if not match:
+            continue
+        name = match.group(1)
+        if match.group(2) is not None:
+            raw, expand = match.group(2), True
+        elif match.group(3) is not None:
+            raw, expand = match.group(3), False
+        else:
+            raw, expand = match.group(4), True
+        has_missing = False
+        if expand:
+            def replace(ref):
+                nonlocal has_missing
+                key = ref.group(1) or ref.group(2)
+                if key not in variables or key in unresolved:
+                    has_missing = True
+                    return ref.group(0)
+                return variables[key]
+
+            value = re.sub(r"\$(?:\{([A-Z0-9_]+)\}|([A-Z0-9_]+))", replace, raw)
+            if has_missing or "$" in value:
+                unresolved.add(name)
+            else:
+                unresolved.discard(name)
+        else:
+            value = raw
+            unresolved.discard(name)
+        variables[name] = value
+    cache_id = variables.get("CACHE_ID")
+    return cache_id if cache_id and "CACHE_ID" not in unresolved else None
+
+
+def read_regular_text(path):
+    """Read a regular non-symlink file safely without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            fd = -1
+            return handle.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def builder_cache_id(checkout):
+    """Read the release builder's CACHE_ID from `checkout`, or None if absent.
+
+    Parses scripts/release-build-cache (or scripts/build-release-linux on older
+    commits) without executing code from arbitrary historical checkouts.
+    """
+    for relative in ("scripts/release-build-cache", "scripts/build-release-linux"):
+        text = read_regular_text(checkout / relative)
+        if text is None:
+            continue
+        cache_id = parse_cache_id_text(text)
+        if cache_id is not None:
+            return cache_id
+    return None
+
+
+def builder_cache_id_at_commit(repository, ref):
+    """Read the release builder's CACHE_ID from a Git revision without touching
+    the repository's working tree."""
+    if not ref:
+        return None
+    for relative in ("scripts/release-build-cache", "scripts/build-release-linux"):
+        shown = subprocess.run(
+            ["git", "-C", str(repository), "show", f"{ref}:{relative}"],
+            text=True, capture_output=True,
+        )
+        if shown.returncode != 0:
+            continue
+        cache_id = parse_cache_id_text(shown.stdout)
+        if cache_id is not None:
+            return cache_id
+    return None
+
+
+def keyed_cache_path(base_cache, cache_id):
+    """Derive a per-identity cache path from `base_cache` and `cache_id`."""
+    if not cache_id:
+        return base_cache
+    digest = hashlib.sha256(cache_id.encode()).hexdigest()[:12]
+    return base_cache.with_name(f"{base_cache.name}-{digest}")
+
+
+def rmtree_owned(root, uid):
+    """Remove an owned directory tree, restoring owner write/exec bits on
+    read-only directories (e.g. provisioned rootfs or Git objects) as needed."""
+    def make_writable(func, path, _exc):
+        for candidate in (Path(path), Path(path).parent):
+            with contextlib.suppress(OSError):
+                info = candidate.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == uid:
+                    os.chmod(candidate, stat.S_IMODE(info.st_mode) | 0o700)
+        with contextlib.suppress(OSError):
+            func(path)
+
+    with contextlib.suppress(OSError):
+        shutil.rmtree(root, onerror=make_writable)
+
+
+def open_regular_lock(lock_path, uid):
+    """Open a regular non-symlink lock file with 0600 permissions without blocking on FIFOs."""
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            os.close(fd)
+            return None, None
+        return fd, info
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None, None
+
+
+def reclaim_stale_caches(base_cache, keep_paths, keep_ids):
+    """Remove prebuild caches owned by this user whose builder identity no
+    longer matches any entry in `keep_ids`, leaving `keep_paths` and any
+    locked cache still in use by another process untouched."""
+    if not keep_ids:
+        return
+    parent = base_cache.parent
+    uid = os.geteuid()
+    try:
+        parent_info = parent.lstat()
+    except OSError:
+        return
+    if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != uid or (parent_info.st_mode & 0o022):
+        return
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    keyed_pattern = re.compile(rf"^{re.escape(base_cache.name)}-[0-9a-f]{{12}}$")
+    evict_pattern = re.compile(rf"^\.evict-{re.escape(base_cache.name)}(?:-[0-9a-f]{{12}})?$")
+    for entry in entries:
+        if entry in keep_paths:
+            continue
+        name = entry.name
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            continue
+        if evict_pattern.fullmatch(name):
+            lock_fd, _ = (None, None)
+            with contextlib.suppress(OSError):
+                lock_fd, _ = open_regular_lock(entry / ".lock", uid)
+            if lock_fd is None:
+                continue
+            try:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                rmtree_owned(entry, uid)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
+            continue
+        if name != base_cache.name and not keyed_pattern.fullmatch(name):
+            continue
+        marker = entry / ".cagents-release-cache"
+        pending = entry / ".cagents-release-cache.pending"
+        marker_is_file = False
+        pending_is_file = False
+        with contextlib.suppress(OSError):
+            marker_is_file = stat.S_ISREG(marker.lstat().st_mode)
+        with contextlib.suppress(OSError):
+            pending_is_file = stat.S_ISREG(pending.lstat().st_mode)
+        if not marker_is_file and not pending_is_file:
+            continue
+        if marker_is_file:
+            marker_text = read_regular_text(marker)
+            if marker_text is None or marker_text.strip() in keep_ids:
+                continue
+        lock_path = entry / ".lock"
+        try:
+            lock_fd, lock_stat = open_regular_lock(lock_path, uid)
+        except OSError:
+            continue
+        if lock_fd is None:
+            continue
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            # Re-verify after acquiring the lock that entry and .lock were not replaced.
+            try:
+                cur_entry = entry.lstat()
+                cur_lock = lock_path.lstat()
+            except OSError:
+                continue
+            if (not stat.S_ISDIR(cur_entry.st_mode) or cur_entry.st_uid != uid
+                    or stat.S_IMODE(cur_entry.st_mode) != 0o700):
+                continue
+            if (cur_lock.st_dev, cur_lock.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
+                continue
+            cur_marker_is_file = False
+            cur_pending_is_file = False
+            with contextlib.suppress(OSError):
+                cur_marker_is_file = stat.S_ISREG(marker.lstat().st_mode)
+            with contextlib.suppress(OSError):
+                cur_pending_is_file = stat.S_ISREG(pending.lstat().st_mode)
+            if not cur_marker_is_file and not cur_pending_is_file:
+                continue
+            if cur_marker_is_file:
+                cur_text = read_regular_text(marker)
+                if cur_text is None or cur_text.strip() in keep_ids:
+                    continue
+            evicted = parent / f".evict-{name}"
+            with contextlib.suppress(OSError):
+                evict_info = evicted.lstat()
+                if stat.S_ISDIR(evict_info.st_mode):
+                    rmtree_owned(evicted, uid)
+                else:
+                    evicted.unlink()
+            say(f"reclaiming stale prebuild cache {entry}")
+            try:
+                entry.replace(evicted)
+            except OSError:
+                continue
+            rmtree_owned(evicted, uid)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+
+
 def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None):
     """Builds `sha`'s bundle into the store. Returns True once it is bundled,
     False once its build failed, and raises Stopped if it was stopped.
@@ -618,17 +875,29 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
         checkout = prepare_checkout(repository, sha)
     except subprocess.CalledProcessError as error:
         raise Stopped(f"could not check out {sha}: {error.stderr.strip()}")
+    cache_id = builder_cache_id(checkout)
+    active_cache = keyed_cache_path(cache, cache_id)
+    if cache_id is not None:
+        sentinel_state = read_json(sentinel / "state.json")
+        compiled_ref = sentinel_state.get("compiled") if isinstance(sentinel_state, dict) else None
+        main_id = builder_cache_id_at_commit(repository, compiled_ref or "origin/main")
+        keep_ids = {cid for cid in (cache_id, main_id) if cid}
+        keep_paths = {active_cache, *(keyed_cache_path(cache, cid) for cid in keep_ids)}
+        reclaim_stale_caches(cache, keep_paths, keep_ids)
     # Builders predating the shared identity helper can refuse an interrupted
-    # publication. Let the current cache owners recover before invoking them.
+    # publication. Let the current cache owners recover before invoking them,
+    # only when the current helper's CACHE_ID matches this commit's builder.
     if not (checkout / "scripts/release-cache-identity").is_file():
         scripts = Path(__file__).resolve().parent
-        subprocess.run([str(scripts / "release-build-cache"), str(cache)], cwd=checkout)
+        current_id = builder_cache_id(scripts.parent)
+        if cache_id is None or cache_id == current_id:
+            subprocess.run([str(scripts / "release-build-cache"), str(active_cache)], cwd=checkout)
         subprocess.run([str(scripts / "prepare-release-smoke-rootfs"),
                         "--cache", str(SMOKE_CACHE), "--recover-cache-identity"], cwd=checkout)
     partial = store.bundles / f".{sha}.partial"
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(mode=0o700)
-    environment = dict(os.environ, CAGENTS_RELEASE_CACHE=str(cache), CAGENTS_RELEASE_SMOKE_CACHE=str(SMOKE_CACHE))
+    environment = dict(os.environ, CAGENTS_RELEASE_CACHE=str(active_cache), CAGENTS_RELEASE_SMOKE_CACHE=str(SMOKE_CACHE))
     # A starved build runs as any other, in the build slice: on the idle
     # slice, of a host busy enough to starve it, it would hold its build
     # memory shares while hardly running.
@@ -894,6 +1163,87 @@ def resolve(repository, revision):
     return sha
 
 
+def newest_runner(repository):
+    """This prebuilder as of the newest main.
+
+    A unit starts the prebuilder from a checkout nobody updates, so fixes to it
+    would never run. It keeps `.worktrees/prebuild-release-runner` at
+    `origin/main`, fetching main itself at most once a fetch interval, and
+    hands each run over to the copy there. The lock it returns, shared, stays
+    held while that copy runs, so a later run moves the worktree only when no
+    prebuilder is running from it. Returns None, to run as is, when it cannot
+    use the worktree."""
+    worktrees = repository / ".worktrees"
+    runner = worktrees / RUNNER
+    lock = None
+    try:
+        if worktrees.is_symlink():
+            raise OSError(f"refusing symlinked worktrees directory: {worktrees}")
+        worktrees.mkdir(exist_ok=True)
+        lock = (worktrees / f".{RUNNER}.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another prebuilder runs from it: run that copy as it is.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        else:
+            fetched = worktrees / f".{RUNNER}.fetched"
+            try:
+                due = time.time() - fetched.stat().st_mtime >= MAIN_FETCH_INTERVAL
+            except FileNotFoundError:
+                due = True
+            if due:
+                fetched.touch()
+                network_git(repository, "fetch", "--quiet", "--no-tags", "origin", "main")
+            tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
+            if runner.is_symlink():
+                raise OSError(f"refusing symlinked runner worktree: {runner}")
+            git_marker = runner / ".git"
+            if git_marker.is_symlink():
+                raise OSError(f"refusing symlinked runner git marker: {git_marker}")
+            if not git_marker.exists():
+                git(repository, "worktree", "prune")
+                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+            elif not git_marker.is_file():
+                raise OSError(f"expected linked worktree marker file: {git_marker}")
+            elif git(runner, "rev-parse", "HEAD") != tip:
+                git(runner, "checkout", "--quiet", "--force", "--detach", tip)
+            # Not atomic: another run may take the lock between these and move
+            # the worktree, and this one then waits for it to finish and runs
+            # that whole, newer copy.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        scripts_dir = runner / "scripts"
+        script = scripts_dir / "prebuild-release"
+        if (runner.is_symlink() or scripts_dir.is_symlink()
+                or not script.is_file() or script.is_symlink() or not os.access(script, os.X_OK)):
+            raise FileNotFoundError(script)
+    except Exception as error:
+        if lock is not None:
+            lock.close()
+        print(f"{PROGRAM}: running this checkout's prebuilder, not main's: {error!r}",
+              file=sys.stderr, flush=True)
+        return None
+    return script, lock
+
+
+def hand_over(repository):
+    """Run the rest of this command as main's prebuilder, if there is one. Set
+    CAGENTS_PREBUILD_HANDED_OVER=1 to run this checkout's copy instead."""
+    if os.environ.pop(HANDED_OVER, None) == "1":
+        return
+    found = newest_runner(repository)
+    if found is None:
+        return
+    script, lock = found
+    try:
+        os.set_inheritable(lock.fileno(), True)
+        os.execve(script, [str(script), *sys.argv[1:]], os.environ | {HANDED_OVER: "1"})
+    except OSError as error:
+        lock.close()
+        print(f"{PROGRAM}: running this checkout's prebuilder, not main's: {error!r}",
+              file=sys.stderr, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repository", type=Path, required=True)
@@ -907,6 +1257,7 @@ def main():
     parser.add_argument("--timeout", type=float, help="for wait: give up after this many seconds, exiting 124")
     args = parser.parse_args()
     repository = args.repository.resolve()
+    hand_over(repository)
     store = Store(args.store)
     if args.command in ("request", "wait", "pin", "unpin"):
         if not args.sha:

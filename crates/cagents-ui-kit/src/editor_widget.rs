@@ -83,6 +83,134 @@ pub struct Diagnostic {
     pub severity: crate::lsp::LspSeverity,
 }
 
+/// Sorted diagnostics augmented with subtree maximum end-lines so `draw()`
+/// visits only diagnostics overlapping a visible line in O(log D + K) time,
+/// including multi-line diagnostics starting above the viewport.
+#[derive(Debug, Clone, Default)]
+pub struct Diagnostics {
+    items: Vec<Diagnostic>,
+    subtree_max_end: Vec<usize>,
+}
+
+impl Diagnostics {
+    pub fn new(mut items: Vec<Diagnostic>) -> Self {
+        items.sort_by_key(|diagnostic| {
+            (
+                diagnostic.start.line,
+                diagnostic.start.column,
+                diagnostic.end.line,
+                diagnostic.end.column,
+            )
+        });
+        let mut subtree_max_end = vec![0; items.len()];
+        Self::build_subtree_max_end(&items, &mut subtree_max_end, 0, items.len());
+        Self {
+            items,
+            subtree_max_end,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn as_slice(&self) -> &[Diagnostic] {
+        &self.items
+    }
+
+    /// Visits every diagnostic whose `[start.line, end.line]` interval covers
+    /// `line`, in sorted order.
+    pub fn for_line<'a>(&'a self, line: usize, mut visit: impl FnMut(&'a Diagnostic)) {
+        self.visit_overlapping(0, self.items.len(), line, &mut visit);
+    }
+
+    fn build_subtree_max_end(
+        items: &[Diagnostic],
+        subtree_max_end: &mut [usize],
+        lo: usize,
+        hi: usize,
+    ) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let left = Self::build_subtree_max_end(items, subtree_max_end, lo, mid);
+        let right = Self::build_subtree_max_end(items, subtree_max_end, mid + 1, hi);
+        let max_end = items[mid].end.line.max(left).max(right);
+        subtree_max_end[mid] = max_end;
+        max_end
+    }
+
+    fn visit_overlapping<'a>(
+        &'a self,
+        lo: usize,
+        hi: usize,
+        line: usize,
+        visit: &mut impl FnMut(&'a Diagnostic),
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if self.subtree_max_end[mid] < line {
+            return;
+        }
+        self.visit_overlapping(lo, mid, line, visit);
+        let diagnostic = &self.items[mid];
+        if diagnostic.start.line <= line {
+            if diagnostic.end.line >= line {
+                visit(diagnostic);
+            }
+            self.visit_overlapping(mid + 1, hi, line, visit);
+        }
+    }
+
+    #[cfg(test)]
+    fn visit_overlapping_counted<'a>(
+        &'a self,
+        lo: usize,
+        hi: usize,
+        line: usize,
+        visited_nodes: &mut usize,
+        visit: &mut impl FnMut(&'a Diagnostic),
+    ) {
+        if lo >= hi {
+            return;
+        }
+        *visited_nodes += 1;
+        let mid = lo + (hi - lo) / 2;
+        if self.subtree_max_end[mid] < line {
+            return;
+        }
+        self.visit_overlapping_counted(lo, mid, line, visited_nodes, visit);
+        let diagnostic = &self.items[mid];
+        if diagnostic.start.line <= line {
+            if diagnostic.end.line >= line {
+                visit(diagnostic);
+            }
+            self.visit_overlapping_counted(mid + 1, hi, line, visited_nodes, visit);
+        }
+    }
+}
+
+impl From<Vec<Diagnostic>> for Diagnostics {
+    fn from(items: Vec<Diagnostic>) -> Self {
+        Self::new(items)
+    }
+}
+
+impl std::ops::Deref for Diagnostics {
+    type Target = [Diagnostic];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 /// Immutable native lines captured in constant time, without taking a renderer
 /// or font-system lock. Search walks these lines on its background worker;
 /// only an explicit replacement needs the complete source string.
@@ -189,6 +317,7 @@ impl SearchSnapshot {
         Ok(edits)
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -207,6 +336,7 @@ impl SearchSnapshot {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with_cancellation(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -227,6 +357,41 @@ impl SearchSnapshot {
         )
     }
 
+    /// Like [`Self::replace_matches_with_cancellation`], also carrying each
+    /// byte offset in `marks` from the source to the replaced text.
+    ///
+    /// A mark before or between matches keeps its distance from the text
+    /// around it; one inside a match keeps its distance from the match's
+    /// start, clamped to the replacement. That is how a caret and the top of
+    /// the view stay on the same text when Replace all rewrites the buffer.
+    pub(crate) fn replace_matches_carrying(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            crate::editor_search::replacement_budget(self.source.len()),
+            marks,
+        )
+    }
+
+    /// The byte offset of `position` in the snapshot's text.
+    pub(crate) fn byte_offset(&self, position: Position) -> Option<usize> {
+        self.source.byte_offset(position)
+    }
+
+    #[cfg(test)]
     fn replace_matches_bounded(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -237,6 +402,33 @@ impl SearchSnapshot {
         cancelled: impl Fn() -> bool,
         limit: usize,
     ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            limit,
+            &mut [],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_matches_mapped(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        limit: usize,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        // Marks still waiting for the match after them. Every one of them is
+        // at or past `copied`, the source consumed so far.
+        let mut pending: Vec<usize> = (0..marks.len()).collect();
         if cancelled() {
             return Err("Replacement cancelled.".into());
         }
@@ -280,13 +472,31 @@ impl SearchSnapshot {
             if to < from || from < copied {
                 return Err("Search matches overlap.".into());
             }
+            let gap = result.len();
             crate::editor_search::append_output(
                 &mut result,
                 text.get(copied..from).ok_or("Invalid search position.")?,
                 limit,
             )?;
+            let inserted = result.len();
             replacement.append_bounded(&line.text, start.column, end.column, &mut result, limit)?;
+            pending.retain(|&index| {
+                let mark = marks[index];
+                // A mark at an empty match is past what it inserts, as the
+                // one-edit-per-match path leaves a caret there.
+                if mark < from || (mark == from && from < to) {
+                    marks[index] = gap + (mark - copied);
+                } else if mark < to {
+                    marks[index] = inserted + (mark - from).min(result.len() - inserted);
+                } else {
+                    return true;
+                }
+                false
+            });
             copied = to;
+        }
+        for index in pending {
+            marks[index] = result.len() + (marks[index] - copied);
         }
         crate::editor_search::append_output(
             &mut result,
@@ -465,7 +675,7 @@ where
     content: &'a Content<Renderer>,
     line_digits: u32,
     additions: &'a [usize],
-    diagnostics: &'a [Diagnostic],
+    diagnostics: Option<&'a Diagnostics>,
     popup: Option<Element<'a, Message, Theme, Renderer>>,
     popup_at: Option<Position>,
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
@@ -503,7 +713,7 @@ where
             content,
             line_digits: content.line_count().max(1).ilog10() + 1,
             additions: &[],
-            diagnostics: &[],
+            diagnostics: None,
             popup: None,
             popup_at: None,
             on_hover: None,
@@ -565,8 +775,8 @@ where
         self
     }
 
-    pub fn diagnostics(mut self, diagnostics: &'a [Diagnostic]) -> Self {
-        self.diagnostics = diagnostics;
+    pub fn diagnostics(mut self, diagnostics: &'a Diagnostics) -> Self {
+        self.diagnostics = Some(diagnostics);
         self
     }
 
@@ -833,13 +1043,64 @@ pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> O
     Some(if forward { ahead } else { backward })
 }
 
+/// Whether `press` is a chord the window around the editor switches tabs or
+/// panes with: Ctrl+Page Up/Down, and on Linux and Windows Alt and a digit.
+/// The buffer leaves them alone rather than also paging, or typing the
+/// digit, in the file being left. iced reads Ctrl+Page Down as Page Down.
+/// With Shift they stay the buffer's, as selecting by page.
+pub fn switches_tabs(press: &KeyPress) -> bool {
+    use keyboard::key::Named;
+    let modifiers = press.modifiers;
+    match press.key.as_ref() {
+        keyboard::Key::Named(Named::PageUp | Named::PageDown) => {
+            modifiers.control() && !modifiers.alt() && !modifiers.logo() && !modifiers.shift()
+        }
+        _ => alt_digit(&press.key, press.physical_key, modifiers).is_some(),
+    }
+}
+
+/// The digit of an Alt and digit chord, which windows switch tabs or panes
+/// with. The digit row counts on layouts, such as AZERTY, whose unshifted
+/// row types symbols. None on macOS, where Option and a digit types a
+/// character.
+pub fn alt_digit(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<u32> {
+    use keyboard::key::{Code, Physical};
+    if cfg!(target_os = "macos")
+        || !modifiers.alt()
+        || modifiers.control()
+        || modifiers.logo()
+        || modifiers.shift()
+    {
+        return None;
+    }
+    crate::interaction::latin_key(key, physical_key)
+        .and_then(|key| key.to_digit(10))
+        .or(match physical_key {
+            Physical::Code(Code::Digit0) => Some(0),
+            Physical::Code(Code::Digit1) => Some(1),
+            Physical::Code(Code::Digit2) => Some(2),
+            Physical::Code(Code::Digit3) => Some(3),
+            Physical::Code(Code::Digit4) => Some(4),
+            Physical::Code(Code::Digit5) => Some(5),
+            Physical::Code(Code::Digit6) => Some(6),
+            Physical::Code(Code::Digit7) => Some(7),
+            Physical::Code(Code::Digit8) => Some(8),
+            Physical::Code(Code::Digit9) => Some(9),
+            _ => None,
+        })
+}
+
 /// The platform's word and line deletions (see [`deletion_motion`]), then the
 /// usual iced editor chords (copy/cut/paste/select-all and caret motion).
 pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
-    if !matches!(press.status, Status::Focused { .. }) {
+    if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
     if let Some(motion) = deletion_motion(press.modifiers, &press.key) {
@@ -876,6 +1137,29 @@ pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
         'y' if !press.modifiers.shift() => Some(HistoryCommand::Redo),
         _ => None,
     }
+}
+
+/// Recognizes Tab as indent and Shift+Tab as outdent in the focused editor.
+///
+/// An editor that binds these takes Tab from the window's focus traversal,
+/// so only an editable buffer should: an unfocused editor answers `None` and
+/// Tab moves on through the window as before. Chords with Ctrl, Alt or the
+/// logo key are left to the application, which switches tabs with them.
+pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
+    use keyboard::key::Named;
+    if !matches!(press.status, Status::Focused { .. })
+        || press.modifiers.control()
+        || press.modifiers.alt()
+        || press.modifiers.logo()
+        || !matches!(press.key.as_ref(), keyboard::Key::Named(Named::Tab))
+    {
+        return None;
+    }
+    Some(if press.modifiers.shift() {
+        Edit::Unindent
+    } else {
+        Edit::Indent
+    })
 }
 
 /// A small logical anchor independent of the document's text allocation.
@@ -1035,6 +1319,97 @@ fn seek_scroll(
     }
 }
 
+/// Scrolls so the caret's row sits in the middle of a viewport `height`
+/// pixels tall, or as near it as the document's ends allow, and in any case
+/// on screen.
+///
+/// The view first starts at the caret's own visual row, which on a wrapped
+/// line may be several rows below the line's top. Where the caret then shows
+/// is measured rather than assumed, since near the end the view stops short
+/// of that row, and the view moves by the difference to the middle row.
+fn center_caret(
+    editor: &mut NativeEditor,
+    height: f32,
+    wrapping: Wrapping,
+    mut shape: impl FnMut(&mut NativeEditor),
+) {
+    let line_height = editor.buffer().metrics().line_height.max(1.0);
+    let line = editor.cursor().position.line;
+    let seek =
+        |editor: &mut NativeEditor, vertical: f32, shape: &mut dyn FnMut(&mut NativeEditor)| {
+            seek_scroll(
+                editor,
+                ScrollTarget::Position(ScrollPosition {
+                    line,
+                    vertical,
+                    horizontal: 0.0,
+                }),
+                wrapping,
+                shape,
+            );
+        };
+    seek(editor, 0.0, &mut shape);
+    // The line is shaped now that the view reaches it.
+    let row = caret_row_in_line(editor).unwrap_or(0);
+    if row > 0 {
+        seek(editor, row as f32 * line_height, &mut shape);
+    }
+    let rows = (height / line_height).floor().max(1.0) as i32;
+    if let Some(top) = caret_top(editor, height) {
+        let delta = (top / line_height).round() as i32 - rows / 2;
+        if delta != 0 {
+            editor.perform(Action::Scroll { lines: delta });
+            shape(editor);
+        }
+    }
+    let visible =
+        caret_top(editor, height).is_some_and(|top| top >= 0.0 && top + line_height <= height);
+    if !visible {
+        // Put the caret's row at the top: where nothing above can be shown,
+        // the caret is still on screen.
+        seek(editor, row as f32 * line_height, &mut shape);
+    }
+}
+
+/// Which visual row of its wrapped line the caret is on, once that line is
+/// shaped.
+fn caret_row_in_line(editor: &NativeEditor) -> Option<usize> {
+    let position = editor.cursor().position;
+    let layout = editor.buffer().lines.get(position.line)?.layout_opt()?;
+    Some(
+        layout
+            .iter()
+            .rposition(|row| {
+                row.glyphs
+                    .first()
+                    .is_some_and(|glyph| glyph.start <= position.column)
+            })
+            .unwrap_or(0),
+    )
+}
+
+/// How far below the top of the view the caret's row starts: negative when
+/// it is above the view, and `None` when the rows between aren't shaped.
+fn caret_top(editor: &NativeEditor, height: f32) -> Option<f32> {
+    let buffer = editor.buffer();
+    let line_height = buffer.metrics().line_height.max(1.0);
+    let line = editor.cursor().position.line;
+    let row = caret_row_in_line(editor)?;
+    let scroll = buffer.scroll();
+    if scroll.line > line {
+        return Some(-line_height);
+    }
+    let mut top = -scroll.vertical;
+    for between in scroll.line..line {
+        top += buffer.lines.get(between)?.layout_opt()?.len().max(1) as f32 * line_height;
+        if top >= height {
+            // Below the view already; the exact distance doesn't matter.
+            return Some(top);
+        }
+    }
+    Some(top + row as f32 * line_height)
+}
+
 /// Give a fresh buffer real bounds and the prior viewport before native
 /// hit-testing or caret reveal. The final caret remains pending, just as after
 /// native Paste; queued Scroll/Click/Drag therefore retain native ordering.
@@ -1132,6 +1507,9 @@ where
     // reveal. Seeding this after real metrics are known avoids eager shaping.
     pending_edit_scroll: Option<ScrollPosition>,
     pending_edit_scroll_lines: i32,
+    // A jump asked for its caret in the middle of the viewport, as go-to-line
+    // shows it, rather than at the nearest edge ordinary reveal settles for.
+    center_caret: bool,
     // Native glyphs/hit tests use document X, but its scroll setter is private.
     // Own the viewport over a real unwrapped canvas so renderer damage bounds
     // cover visible glyphs even when the viewport is far along a long line.
@@ -1235,6 +1613,7 @@ where
             pending_scroll: None,
             pending_edit_scroll: None,
             pending_edit_scroll_lines: 0,
+            center_caret: false,
             horizontal: 0.0,
             reveal_horizontal: true,
             canvas_width: 0.0,
@@ -1418,9 +1797,21 @@ where
     pub fn move_to(&mut self, cursor: Cursor) {
         let internal = self.0.get_mut();
         internal.pending_scroll = None;
+        internal.center_caret = false;
         internal.reveal_horizontal = true;
 
         internal.editor.move_to(cursor);
+    }
+
+    /// Scrolls the caret's line to the middle of the viewport at the next
+    /// layout, as a jump to a named line shows it. Unlike a restored scroll
+    /// position, this waits for the viewport's height, which only layout
+    /// knows; a later caret move or scroll restore cancels it.
+    pub fn center_caret(&mut self) {
+        let internal = self.0.get_mut();
+        internal.pending_scroll = None;
+        internal.center_caret = true;
+        internal.reveal_horizontal = true;
     }
 
     /// Reads the native viewport without copying or shaping document text.
@@ -1448,6 +1839,7 @@ where
     /// A subsequent explicit edit/caret move takes precedence over restoration.
     pub fn restore_scroll_position(&mut self, position: ScrollPosition) {
         self.0.get_mut().pending_edit_scroll_lines = 0;
+        self.0.get_mut().center_caret = false;
         self.0.get_mut().pending_scroll = Some(ScrollPosition {
             line: position.line,
             vertical: if position.vertical.is_finite() {
@@ -1893,6 +2285,12 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
     hover: Option<(Position, Instant, bool)>,
+    /// The published hover whose popup is on screen. The pointer leaving it
+    /// across text may be reaching for the popup, so it stays until the
+    /// pointer rests elsewhere.
+    shown_hover: Option<Position>,
+    /// Where the pointer keeps the popup open: the popup and the gap between
+    /// it and its anchor's line, in the editor's layout space.
     popup_bounds: Option<Rectangle>,
 }
 
@@ -1981,6 +2379,7 @@ where
             context_menu_position: None,
             pending_edit: None,
             hover: None,
+            shown_hover: None,
             popup_bounds: None,
         })
     }
@@ -2093,7 +2492,14 @@ where
             self.wrapping,
             |editor| shape(editor, canvas),
         );
-        if let Some(target) = target {
+        if std::mem::take(&mut internal.center_caret) {
+            center_caret(
+                &mut internal.editor,
+                viewport.height,
+                self.wrapping,
+                |editor| shape(editor, canvas),
+            );
+        } else if let Some(target) = target {
             seek_scroll(&mut internal.editor, target, self.wrapping, |editor| {
                 shape(editor, canvas)
             });
@@ -2229,8 +2635,14 @@ where
             // it would publish a message for every character the pointer
             // crosses.
             let popup_shown = self.popup.is_some() && self.popup_at.is_some();
+            if !popup_shown {
+                state.shown_hover = None;
+            } else if let Some((at, _, true)) = state.hover {
+                state.shown_hover = Some(at);
+            }
             let end_hover = |state: &mut State<Highlighter, Theme>,
                              shell: &mut Shell<'_, Message>| {
+                state.shown_hover = None;
                 if let Some((_, _, sent)) = state.hover.take()
                     && (sent || popup_shown)
                     && let Some(on_hover) = &self.on_hover
@@ -2240,17 +2652,36 @@ where
             };
             match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    if pointer.is_some_and(|point| {
+                    // Over the popup itself the cursor levitates: the overlay
+                    // above the editor owns it. Landing it keeps a pointer on
+                    // the popup's controls from reading as leaving the hover.
+                    if cursor.land().position().is_some_and(|point| {
                         state
                             .popup_bounds
                             .is_some_and(|bounds| bounds.contains(point))
                     }) {
+                        // The popup keeps showing its own hover, not one the
+                        // pointer began over text on the way.
+                        if let Some(at) = state.shown_hover {
+                            state.hover = Some((at, Instant::now(), true));
+                        }
                         return;
                     }
                     let hit = hit();
                     if state.hover.map(|hover| hover.0) != hit {
-                        end_hover(state, shell);
-                        state.hover = hit.map(|at| (at, Instant::now(), false));
+                        match (hit, state.shown_hover) {
+                            // Crossing text, the pointer may be on its way to
+                            // the popup's controls: the popup stays until the
+                            // pointer rests on other text, whose hover then
+                            // replaces it.
+                            (Some(at), Some(shown)) => {
+                                state.hover = Some((at, Instant::now(), at == shown));
+                            }
+                            _ => {
+                                end_hover(state, shell);
+                                state.hover = hit.map(|at| (at, Instant::now(), false));
+                            }
+                        }
                     }
                     if let Some((_, started, false)) = state.hover {
                         shell.request_redraw_at(started + Duration::from_millis(500));
@@ -2732,14 +3163,9 @@ where
         // Paint the added lines under selection and glyphs, using only shaped
         // visible runs. Wrapped continuations share their logical source
         // annotation.
-        //
-        // `draw` is generic over `Theme: Catalog`, and a `text_editor` style
-        // has no semantic slot for "this line is new", so the tint is read off
-        // the process-global active theme - the same theme this frame renders
-        // with. That read locks and clones, so it happens once per draw and
-        // only when there is a tint to paint.
         if !self.additions.is_empty() {
-            let wash = crate::design::added_line_wash(&cosmic::theme::active());
+            let cosmic_theme = resolve_cosmic_theme(theme);
+            let wash = crate::design::added_line_wash(&cosmic_theme);
             for run in internal.editor.buffer().layout_runs() {
                 if self.additions.binary_search(&run.line_i).is_err() {
                     continue;
@@ -2762,37 +3188,27 @@ where
 
         let horizontal = Vector::new(internal.horizontal_translation(), 0.0);
         if let Some(matches) = self.find_matches.filter(|matches| !matches.is_empty()) {
+            let mut normal_color = style.selection;
+            normal_color.a *= 0.18;
+            let mut current_color = style.selection;
+            current_color.a *= 0.55;
             for run in internal.editor.buffer().layout_runs() {
-                for glyph in run.glyphs {
-                    let rect = Rectangle::new(
-                        Point::new(
-                            text_bounds.x + horizontal.x + glyph.x,
-                            text_bounds.y + run.line_top,
-                        ),
-                        Size::new(glyph.w, run.line_height),
-                    );
-                    let Some(bounds) = text_bounds.intersection(&rect) else {
-                        continue;
-                    };
-                    // Seek by the actual glyph's source bytes, including bidi
-                    // and ligatures. Match density outside this glyph cannot
-                    // multiply its paint work or create one quad per hit.
-                    let (first, overlapping) = matches.visible(run.line_i, glyph.start, glyph.end);
-                    if overlapping.len() == 0 {
-                        continue;
-                    }
-                    let current = self.current_match >= first
-                        && self.current_match - first < overlapping.len();
-                    let mut color = style.selection;
-                    color.a *= if current { 0.55 } else { 0.18 };
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds,
-                            ..Default::default()
-                        },
-                        color,
-                    );
-                }
+                emit_find_match_quads(
+                    &run,
+                    matches,
+                    self.current_match,
+                    text_bounds,
+                    horizontal.x,
+                    |bounds, current| {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                ..Default::default()
+                            },
+                            if current { current_color } else { normal_color },
+                        );
+                    },
+                );
             }
         }
         let translation = text_bounds.position() - Point::ORIGIN + horizontal;
@@ -2843,18 +3259,20 @@ where
             );
         }
 
-        if !self.diagnostics.is_empty() {
+        if let Some(diagnostics) = self.diagnostics.filter(|d| !d.is_empty()) {
             use cosmic::iced::advanced::graphics::text::cosmic_text;
-            let theme = cosmic::theme::active();
+            let theme = resolve_cosmic_theme(theme);
+            let error_color = crate::design::destructive_color(&theme);
+            let warning_color = crate::design::warning_color(&theme);
+            let info_color = crate::design::accent_color(&theme);
+            let hint_color = crate::design::muted_color(&theme);
             for run in internal.editor.buffer().layout_runs() {
-                for diagnostic in self.diagnostics.iter().filter(|diagnostic| {
-                    diagnostic.start.line <= run.line_i && diagnostic.end.line >= run.line_i
-                }) {
+                diagnostics.for_line(run.line_i, |diagnostic| {
                     let color = match diagnostic.severity {
-                        crate::lsp::LspSeverity::Error => crate::design::destructive_color(&theme),
-                        crate::lsp::LspSeverity::Warning => crate::design::warning_color(&theme),
-                        crate::lsp::LspSeverity::Information => crate::design::accent_color(&theme),
-                        crate::lsp::LspSeverity::Hint => crate::design::muted_color(&theme),
+                        crate::lsp::LspSeverity::Error => error_color,
+                        crate::lsp::LspSeverity::Warning => warning_color,
+                        crate::lsp::LspSeverity::Information => info_color,
+                        crate::lsp::LspSeverity::Hint => hint_color,
                     };
                     let start = if run.line_i == diagnostic.start.line {
                         diagnostic.start.column
@@ -2914,7 +3332,7 @@ where
                             color,
                         );
                     }
-                }
+                });
             }
         }
 
@@ -3097,6 +3515,7 @@ where
                 .downcast_mut::<State<Highlighter, Theme>>()
                 .popup_bounds,
             anchor: Rectangle::new(anchor, Size::new(1.0, height)),
+            translation,
         })))
     }
 
@@ -3112,6 +3531,9 @@ struct EditorPopup<'a, 'b, Message, Theme, Renderer> {
     content: &'a mut Element<'b, Message, Theme, Renderer>,
     tree: &'a mut widget::Tree,
     anchor: Rectangle,
+    /// Screen space less the editor's own: [`State::popup_bounds`] is kept
+    /// in the space the editor's cursor arrives in.
+    translation: Vector,
     bounds: &'a mut Option<Rectangle>,
 }
 
@@ -3138,7 +3560,23 @@ where
             self.anchor.y - size.height - 4.0
         };
         let position = Point::new(x, y.clamp(0.0, (bounds.height - size.height).max(0.0)));
-        *self.bounds = Some(Rectangle::new(position, size));
+        // The pointer crosses the gap between the anchor's line and the popup
+        // on its way to the popup's controls. Over that gap it reads the next
+        // line's text, which would end the hover and close the popup before
+        // the pointer reached it, so the gap counts as the popup's.
+        let popup = Rectangle::new(position, size);
+        let line_bottom = self.anchor.y + self.anchor.height;
+        let (top, bottom) = if position.y >= line_bottom {
+            (line_bottom, position.y)
+        } else {
+            let popup_bottom = position.y + size.height;
+            (popup_bottom.min(self.anchor.y), self.anchor.y)
+        };
+        let gap = Rectangle::new(
+            Point::new(position.x, top),
+            Size::new(size.width, (bottom - top).max(0.0)),
+        );
+        *self.bounds = Some(popup.union(&gap) - self.translation);
         node.move_to(position)
     }
     fn draw(
@@ -3535,6 +3973,88 @@ impl ScrollGeometry {
     }
 }
 
+/// Borrows `theme` directly when it is `cosmic::Theme` (zero lock, zero
+/// clone), falling back to the active process theme only for custom generic
+/// `Theme` implementations.
+fn resolve_cosmic_theme<'a, Theme: 'static>(theme: &'a Theme) -> Cow<'a, cosmic::Theme> {
+    if let Some(cosmic) = (theme as &dyn std::any::Any).downcast_ref::<cosmic::Theme>() {
+        Cow::Borrowed(cosmic)
+    } else {
+        Cow::Owned(cosmic::theme::active())
+    }
+}
+
+/// Emits coalesced find-match highlight quads for one visible layout run.
+///
+/// Lines without any overlapping match return in O(log M) without touching
+/// individual glyphs. On matching lines, contiguous glyphs sharing the same
+/// current-match state merge into one quad per match run.
+fn emit_find_match_quads(
+    run: &cosmic::iced::advanced::graphics::text::cosmic_text::LayoutRun<'_>,
+    matches: &MatchIndex,
+    current_match: usize,
+    text_bounds: Rectangle,
+    horizontal_x: f32,
+    mut emit: impl FnMut(Rectangle, bool),
+) {
+    if run.glyphs.is_empty() {
+        return;
+    }
+    let (_, line_matches) = matches.visible(run.line_i, 0, run.text.len());
+    if line_matches.len() == 0 {
+        return;
+    }
+    let mut pending: Option<(Rectangle, bool)> = None;
+    for glyph in run.glyphs {
+        let rect = Rectangle::new(
+            Point::new(
+                text_bounds.x + horizontal_x + glyph.x,
+                text_bounds.y + run.line_top,
+            ),
+            Size::new(glyph.w, run.line_height),
+        );
+        let Some(bounds) = text_bounds.intersection(&rect) else {
+            if let Some((quad, current)) = pending.take() {
+                emit(quad, current);
+            }
+            continue;
+        };
+        // Seek by the actual glyph's source bytes, including bidi and
+        // ligatures. Match density outside this glyph cannot multiply its
+        // paint work or create one quad per hit.
+        let (first, overlapping) = matches.visible(run.line_i, glyph.start, glyph.end);
+        if overlapping.len() == 0 {
+            if let Some((quad, current)) = pending.take() {
+                emit(quad, current);
+            }
+            continue;
+        }
+        let current = current_match >= first && current_match - first < overlapping.len();
+        if let Some((quad, pending_current)) = &mut pending {
+            let pending_right = quad.x + quad.width;
+            // Coalesce contiguous glyphs sharing the same highlight state into
+            // a single quad, allowing tiny float-rounding tolerance without
+            // bridging real horizontal gaps.
+            if *pending_current == current
+                && quad.y == bounds.y
+                && quad.height == bounds.height
+                && bounds.x >= quad.x
+                && bounds.x <= pending_right + 0.5
+            {
+                let right = pending_right.max(bounds.x + bounds.width);
+                quad.width = right - quad.x;
+                continue;
+            }
+            let (quad, current) = pending.take().expect("checked Some");
+            emit(quad, current);
+        }
+        pending = Some((bounds, current));
+    }
+    if let Some((quad, current)) = pending {
+        emit(quad, current);
+    }
+}
+
 /// Whether `theme` differs from the one the buffer was last highlighted
 /// against, remembering it when it does.
 ///
@@ -3553,3223 +4073,5 @@ fn theme_changed<Theme: Clone + PartialEq>(last: &RefCell<Option<Theme>>, theme:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Changing the system accent keeps the theme's name, and a Markdown
-    /// buffer's bullets and links are drawn in that accent, so the buffer must
-    /// be highlighted again when the accent changes (#3583).
-    #[test]
-    fn an_accent_change_under_the_same_theme_name_highlights_again() {
-        use crate::editor_highlight::{self, Highlight, Settings};
-        use cosmic::cosmic_theme::palette::Srgba;
-        use cosmic::iced::theme::Base as _;
-        use std::sync::Arc;
-
-        let system = |accent: Srgba| {
-            let mut theme = cosmic::Theme::dark().cosmic().clone();
-            theme.accent.base = accent;
-            theme.accent_text = Some(accent);
-            cosmic::Theme::system(Arc::new(theme))
-        };
-        let blue = system(Srgba::new(0.2, 0.4, 0.9, 1.0));
-        let orange = system(Srgba::new(0.9, 0.5, 0.1, 1.0));
-        assert_eq!(blue.name(), orange.name(), "the accent keeps the name");
-
-        let mut highlighter = editor_highlight::Highlighter::new(&Settings {
-            code: cosmic::iced::highlighter::Settings {
-                theme: cosmic::iced::highlighter::Theme::Base16Ocean,
-                token: "md".to_owned(),
-            },
-            markdown: true,
-            font: cosmic::iced::Font::MONOSPACE,
-        });
-        let bullet: Vec<(std::ops::Range<usize>, Highlight)> = highlighter
-            .highlight_line("- [link](https://example.com)")
-            .collect();
-        let inks = |theme: &cosmic::Theme| {
-            bullet
-                .iter()
-                .map(|(_, highlight)| editor_highlight::format(highlight, theme).color)
-                .collect::<Vec<_>>()
-        };
-        assert_ne!(
-            inks(&blue),
-            inks(&orange),
-            "the Markdown inks follow the accent"
-        );
-
-        let last = RefCell::<Option<cosmic::Theme>>::default();
-        assert!(theme_changed(&last, &blue), "the first draw highlights");
-        assert!(
-            !theme_changed(&last, &blue.clone()),
-            "an unchanged theme keeps the highlights"
-        );
-        assert!(
-            theme_changed(&last, &orange),
-            "a new accent highlights again"
-        );
-        assert!(!theme_changed(&last, &orange));
-        assert!(
-            theme_changed(&last, &cosmic::Theme::light()),
-            "so does a new theme"
-        );
-    }
-
-    fn native_state(editor: &NativeEditor) -> Vec<(String, String)> {
-        editor
-            .buffer()
-            .lines
-            .iter()
-            .map(|line| (line.text().to_owned(), format!("{:?}", line.ending())))
-            .collect()
-    }
-
-    /// The vendored editor splices a multiline insertion in once and drains a
-    /// multiline deletion once (#3001). Both must keep every line, its ending,
-    /// their order and the caret, and record a change that undoes exactly.
-    #[test]
-    fn native_multiline_insert_and_delete_keep_lines_order_and_history() {
-        use cosmic::iced::advanced::graphics::text::cosmic_text::{
-            self, Attrs, Buffer, Cursor, Edit as _, LineEnding, Metrics, Shaping,
-        };
-        fn lines(editor: &cosmic_text::Editor<'static>) -> Vec<(String, LineEnding)> {
-            editor.with_buffer(|buffer| {
-                buffer
-                    .lines
-                    .iter()
-                    .map(|line| (line.text().to_owned(), line.ending()))
-                    .collect()
-            })
-        }
-        let source = "head tail\nnext\r\nlast";
-        let mut buffer = Buffer::new_empty(Metrics::new(14.0, 20.0));
-        buffer.set_text(source, &Attrs::new(), Shaping::Advanced, None);
-        let mut editor = cosmic_text::Editor::new(buffer);
-        let original = lines(&editor);
-        let numbered: String = (0..1000).map(|i| format!("{i:04}\n")).collect();
-        let data = format!("A\r\nB\n\rC\r{numbered}D");
-        editor.start_change();
-        let end = editor.insert_at(Cursor::new(0, 4), &data, None);
-        let mut insertion = editor.finish_change().unwrap();
-
-        let mut expected: Vec<(String, LineEnding)> = vec![
-            ("headA".into(), LineEnding::CrLf),
-            ("B".into(), LineEnding::LfCr),
-            ("C".into(), LineEnding::Cr),
-        ];
-        expected.extend((0..1000).map(|i| (format!("{i:04}"), LineEnding::Lf)));
-        expected.extend([
-            ("D tail".into(), LineEnding::Lf),
-            ("next".into(), LineEnding::CrLf),
-            ("last".into(), LineEnding::None),
-        ]);
-        assert_eq!(lines(&editor), expected);
-        assert_eq!((end.line, end.index), (1003, 1));
-        assert_eq!(insertion.items[0].text, data);
-
-        // Delete from inside the first inserted line to inside the last one.
-        editor.start_change();
-        editor.delete_range(Cursor::new(0, 2), Cursor::new(1003, 3));
-        let mut deletion = editor.finish_change().unwrap();
-        assert_eq!(
-            lines(&editor),
-            [
-                ("heail".to_owned(), LineEnding::Lf),
-                ("next".into(), LineEnding::CrLf),
-                ("last".into(), LineEnding::None),
-            ]
-        );
-        assert_eq!(
-            deletion.items[0].text,
-            format!("adA\r\nB\n\rC\r{numbered}D t")
-        );
-
-        deletion.reverse();
-        assert!(editor.apply_change(&deletion));
-        assert_eq!(lines(&editor), expected);
-        insertion.reverse();
-        assert!(editor.apply_change(&insertion));
-        assert_eq!(lines(&editor), original);
-    }
-
-    #[test]
-    fn large_edits_preserve_native_line_endings_and_caret() {
-        let source = "α token\r\nβ token\n\rγ token\rδ token\n".repeat(100) + "EOF";
-        let replacement = "é inserted\r\n漢\n\r".repeat(100);
-        for (first, last) in [(0, 400), (20, 300), (250, 400), (400, 400), (100, 100)] {
-            for reverse in [false, true] {
-                for edit in [
-                    Edit::Paste(Arc::new(replacement.clone())),
-                    Edit::Paste(Arc::new(String::new())),
-                    Edit::Delete,
-                    Edit::Backspace,
-                ] {
-                    if first == last && !matches!(edit, Edit::Paste(_)) {
-                        continue;
-                    }
-                    let mut content: Content = Content::with_text(&source);
-                    let mut native = NativeEditor::with_text(&source);
-                    let start = Position {
-                        line: first,
-                        column: if first == 400 { 3 } else { 2 },
-                    };
-                    let end = Position {
-                        line: last,
-                        column: 3,
-                    };
-                    let cursor = Cursor {
-                        position: if reverse { start } else { end },
-                        selection: (start != end).then_some(if reverse { end } else { start }),
-                    };
-                    content.set_cursor(cursor);
-                    native.move_to(cursor);
-                    native.perform(Action::Edit(edit.clone()));
-                    content.perform(Action::Edit(edit.clone()));
-                    assert_eq!(
-                        native_state(&content.0.borrow().editor),
-                        native_state(&native),
-                        "{first}..{last}, reverse={reverse}, {edit:?}"
-                    );
-                    assert_eq!(content.cursor(), native.cursor());
-                    assert_eq!(content.text_snapshot().text().as_ref(), content.text());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn large_pastes_normalize_word_and_line_selection_over_mixed_endings() {
-        let source = "α token\r\nβ token\n\rγ token\rδ token\n".repeat(100);
-        for selection in [Action::SelectWord, Action::SelectLine] {
-            let mut content: Content = Content::with_text(&source);
-            let mut native = NativeEditor::with_text(&source);
-            let anchor = Cursor {
-                position: Position {
-                    line: 10,
-                    column: 3,
-                },
-                selection: None,
-            };
-            content.move_to(anchor);
-            native.move_to(anchor);
-            content.perform(selection.clone());
-            native.perform(selection);
-            let caret = Cursor {
-                position: Position {
-                    line: 300,
-                    column: 3,
-                },
-                selection: None,
-            };
-            content.move_to(caret);
-            native.move_to(caret);
-            let edit = Edit::Paste(Arc::new("new\r\n".repeat(200)));
-            native.perform(Action::Edit(edit.clone()));
-            content.perform_edit(edit);
-            assert_eq!(
-                native_state(&content.0.borrow().editor),
-                native_state(&native)
-            );
-            assert_eq!(content.cursor(), native.cursor());
-        }
-    }
-
-    #[test]
-    fn large_recorded_fragment_replay_keeps_separate_lf_cr_boundaries() {
-        let mut content: Content = Content::with_text(&"suffix\n".repeat(400));
-        let mut native = NativeEditor::with_text(&"suffix\n".repeat(400));
-        let fragments = ["x\n", "\r", "y\r\n"].repeat(100);
-        let text = fragments.concat();
-        let mut length = 0;
-        let breaks: Vec<_> = fragments
-            .iter()
-            .map(|fragment| {
-                length += fragment.len();
-                length
-            })
-            .collect();
-        content.replace_range_with_breaks(
-            Position {
-                line: 100,
-                column: 2,
-            },
-            Position {
-                line: 110,
-                column: 3,
-            },
-            &text,
-            &breaks,
-        );
-        native.move_to(Cursor {
-            position: Position {
-                line: 110,
-                column: 3,
-            },
-            selection: Some(Position {
-                line: 100,
-                column: 2,
-            }),
-        });
-        for fragment in fragments {
-            native.perform(Action::Edit(Edit::Paste(Arc::new(fragment.to_owned()))));
-        }
-        assert_eq!(
-            native_state(&content.0.borrow().editor),
-            native_state(&native)
-        );
-        assert_eq!(content.cursor(), native.cursor());
-    }
-
-    fn replay_separate_line_endings(content: &mut Content, start: usize, end: usize) {
-        // The saved text pairs these bytes as LFCR, but the native lines
-        // originally ended separately.
-        let fragments = ["new words\n", "\r"].repeat(100);
-        let text = fragments.concat();
-        let mut offset = 0;
-        let breaks: Vec<_> = fragments
-            .iter()
-            .map(|fragment| {
-                offset += fragment.len();
-                offset
-            })
-            .collect();
-        content.replace_range_with_breaks(
-            Position {
-                line: start,
-                column: 0,
-            },
-            Position {
-                line: end,
-                column: 0,
-            },
-            &text,
-            &breaks,
-        );
-    }
-
-    #[test]
-    fn rebuilt_buffer_retains_first_viewport_through_queued_edits() {
-        let source = "row\n".repeat(600);
-        let mut content: Content = Content::with_text(&source);
-        layout_content(&mut content, 500.0, 240.0);
-        seek_content(
-            &mut content,
-            ScrollTarget::Position(ScrollPosition {
-                line: 90,
-                vertical: 0.0,
-                horizontal: 0.0,
-            }),
-            500.0,
-            240.0,
-        );
-        let before = content.scroll_position();
-        content.0.get_mut().layout = None; // exercise edits queued before a first configured layout
-        for end in [400, 300] {
-            replay_separate_line_endings(&mut content, 100, end);
-            assert_eq!(content.0.borrow().pending_edit_scroll, Some(before));
-        }
-        content.move_to(Cursor {
-            position: Position {
-                line: 100,
-                column: 0,
-            },
-            selection: None,
-        });
-        layout_content(&mut content, 500.0, 240.0);
-        assert_eq!(content.scroll_position(), before);
-        assert!(content.0.borrow().pending_edit_scroll.is_none());
-        let shaped = content
-            .0
-            .borrow()
-            .editor
-            .buffer()
-            .lines
-            .iter()
-            .filter(|line| line.shape_opt().is_some())
-            .count();
-        assert!(
-            shaped < 40,
-            "viewport seeding must not shape the intervening document: {shaped}"
-        );
-    }
-
-    #[test]
-    fn large_paste_keeps_scroll_before_and_after_layout() {
-        let source = "row\n".repeat(600);
-        for queued in [false, true] {
-            let mut content: Content = Content::with_text(&source);
-            let mut reference: Content = Content::with_text(&source);
-            for document in [&mut content, &mut reference] {
-                layout_content(document, 500.0, 240.0);
-                seek_content(
-                    document,
-                    ScrollTarget::Position(ScrollPosition {
-                        line: 90,
-                        vertical: 0.0,
-                        horizontal: 0.0,
-                    }),
-                    500.0,
-                    240.0,
-                );
-                document.set_cursor(Cursor {
-                    position: Position {
-                        line: 400,
-                        column: 0,
-                    },
-                    selection: Some(Position {
-                        line: 100,
-                        column: 0,
-                    }),
-                });
-            }
-            let paste = Action::Edit(Edit::Paste(Arc::new("new\n".repeat(200))));
-            content.perform(paste.clone());
-            reference.0.get_mut().editor.perform(paste);
-            if !queued {
-                layout_content(&mut content, 500.0, 240.0);
-                layout_content(&mut reference, 500.0, 240.0);
-            }
-            content.perform(Action::Scroll { lines: -50 });
-            reference
-                .0
-                .get_mut()
-                .editor
-                .perform(Action::Scroll { lines: -50 });
-            layout_content(&mut content, 500.0, 240.0);
-            layout_content(&mut reference, 500.0, 240.0);
-            assert_eq!(
-                content.scroll_position(),
-                reference.scroll_position(),
-                "queued={queued}"
-            );
-            assert_eq!(content.cursor(), reference.cursor());
-            if !queued {
-                assert!(content.scroll_position().line + 12 < content.cursor().position.line);
-            }
-        }
-    }
-
-    #[test]
-    fn rebuilt_buffer_explicit_restore_wins_over_queued_scroll() {
-        let mut content: Content = Content::with_text(&"row\n".repeat(600));
-        layout_content(&mut content, 500.0, 240.0);
-        content.0.get_mut().layout = None;
-        replay_separate_line_endings(&mut content, 100, 400);
-        content.perform(Action::Scroll { lines: 50 });
-        let restored = ScrollPosition {
-            line: 20,
-            vertical: 0.0,
-            horizontal: 0.0,
-        };
-        content.restore_scroll_position(restored);
-        assert_eq!(content.0.borrow().pending_edit_scroll_lines, 0);
-        // Production applies an explicit restore after ordinary caret reveal.
-        layout_content(&mut content, 500.0, 240.0);
-        let target = content.0.get_mut().pending_scroll.take().unwrap();
-        seek_content(&mut content, ScrollTarget::Position(target), 500.0, 240.0);
-        assert_eq!(content.scroll_position(), restored);
-    }
-
-    #[test]
-    fn large_plain_edits_keep_the_existing_highlighter() {
-        let source = format!("prefix{}suffix", "row\n".repeat(600));
-        let mut content: Content = Content::with_text(&source);
-        content
-            .0
-            .get_mut()
-            .finish_layout(&mut highlighter::PlainText::new(&()));
-        let start = Position {
-            line: 400,
-            column: 1,
-        };
-        let paste = "new words\r\n".repeat(200);
-        content.set_cursor(Cursor {
-            position: start,
-            selection: None,
-        });
-        content.perform(Action::Edit(Edit::Paste(Arc::new(paste))));
-        assert!(!content.0.borrow().reset_highlighter);
-
-        let pasted_end = content.cursor().position;
-        assert_eq!(pasted_end.line, 600);
-        content.set_cursor(Cursor {
-            position: pasted_end,
-            selection: Some(start),
-        });
-        content.perform(Action::Edit(Edit::Delete));
-        assert!(!content.0.borrow().reset_highlighter);
-        assert_eq!(content.cursor().position, start);
-        assert_eq!(content.text(), source);
-        assert_eq!(content.text_snapshot().text().as_ref(), source);
-    }
-
-    #[test]
-    fn large_paste_keeps_pointer_and_page_actions() {
-        for action in [
-            Action::Click(Point::new(24.0, 40.0)),
-            Action::Drag(Point::new(40.0, 80.0)),
-            Action::Move(Motion::PageDown),
-            Action::Move(Motion::PageUp),
-        ] {
-            let source = "α token row\n".repeat(600);
-            let mut content: Content = Content::with_text(&source);
-            let mut reference: Content = Content::with_text(&source);
-            for document in [&mut content, &mut reference] {
-                layout_content(document, 500.0, 240.0);
-                seek_content(
-                    document,
-                    ScrollTarget::Position(ScrollPosition {
-                        line: 90,
-                        vertical: 0.0,
-                        horizontal: 0.0,
-                    }),
-                    500.0,
-                    240.0,
-                );
-                document.set_cursor(Cursor {
-                    position: Position {
-                        line: 400,
-                        column: 0,
-                    },
-                    selection: Some(Position {
-                        line: 100,
-                        column: 0,
-                    }),
-                });
-            }
-            let paste = Action::Edit(Edit::Paste(Arc::new("new row\n".repeat(200))));
-            content.perform(paste.clone());
-            reference.0.get_mut().editor.perform(paste);
-            assert!(content.0.borrow().pending_edit_scroll.is_none());
-            let previously_shaped: Vec<_> = content
-                .0
-                .borrow()
-                .editor
-                .buffer()
-                .lines
-                .iter()
-                .map(|line| line.shape_opt().is_some())
-                .collect();
-            content.perform(action.clone());
-            reference.0.get_mut().editor.perform(action.clone());
-            assert_eq!(content.cursor(), reference.cursor(), "{action:?}");
-            assert_eq!(content.selection(), reference.selection(), "{action:?}");
-            let newly_shaped = content
-                .0
-                .borrow()
-                .editor
-                .buffer()
-                .lines
-                .iter()
-                .zip(previously_shaped)
-                .filter(|(line, was_shaped)| !was_shaped && line.shape_opt().is_some())
-                .count();
-            assert!(
-                newly_shaped < 100,
-                "queued {action:?} eagerly shaped {newly_shaped} additional rows"
-            );
-            layout_content(&mut content, 500.0, 240.0);
-            layout_content(&mut reference, 500.0, 240.0);
-            assert_eq!(
-                content.scroll_position(),
-                reference.scroll_position(),
-                "{action:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rebuilt_editor_keeps_a_word_selection_made_before_layout() {
-        let mut content: Content = Content::with_text(&"row words\n".repeat(600));
-        layout_content(&mut content, 500.0, 240.0);
-        replay_separate_line_endings(&mut content, 100, 400);
-        content.move_to(Cursor {
-            position: Position {
-                line: 110,
-                column: 6,
-            },
-            selection: None,
-        });
-        content.perform(Action::SelectWord);
-        let selected = content.selection();
-        layout_content(&mut content, 500.0, 240.0);
-        assert_eq!(content.selection(), selected);
-        assert_eq!(selected.as_deref(), Some("words"));
-    }
-
-    #[test]
-    fn first_layout_after_recorded_replay_keeps_word_and_line_selection_modes() {
-        for selection in [Action::SelectWord, Action::SelectLine] {
-            let mut content: Content = Content::with_text(&"row words\n".repeat(600));
-            replay_separate_line_endings(&mut content, 100, 400);
-            content.move_to(Cursor {
-                position: Position {
-                    line: 110,
-                    column: 6,
-                },
-                selection: None,
-            });
-            content.perform(selection);
-            let selected = content.selection();
-            let cursor = content.cursor();
-            layout_content(&mut content, 500.0, 240.0);
-            assert_eq!(content.selection(), selected);
-            assert_eq!(content.cursor(), cursor);
-        }
-    }
-
-    #[test]
-    fn construction_preserves_exact_native_lines_endings_and_initial_cursor() {
-        for source in [
-            "",
-            "plain",
-            "one\ntwo\n",
-            "one\r\ntwo\r\n",
-            "one\rtwo\r",
-            "one\n\rtwo\n\r",
-            "\n\n\r\r\n\r\n",
-            "Straße\rcafé\r\n東京\n\rtail",
-            "α\r\nβ\nγ\rδ\n\r",
-        ] {
-            let original = NativeEditor::with_text(source);
-            let content: Content = Content::with_text(source);
-            let internal = content.0.borrow();
-            let lines = |editor: &NativeEditor| {
-                editor
-                    .buffer()
-                    .lines
-                    .iter()
-                    .map(|line| (line.text().to_owned(), line.ending()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(lines(&internal.editor), lines(&original), "{source:?}");
-            assert_eq!(internal.editor.cursor(), original.cursor());
-            drop(internal);
-            assert_eq!(content.text(), source);
-        }
-    }
-
-    struct ChangedLine(Option<usize>);
-    impl Highlighter for ChangedLine {
-        type Settings = ();
-        type Highlight = ();
-        type Iterator<'a> = std::iter::Empty<(ops::Range<usize>, ())>;
-        fn new(_: &()) -> Self {
-            Self(None)
-        }
-        fn update(&mut self, _: &()) {}
-        fn change_line(&mut self, line: usize) {
-            self.0 = Some(line);
-        }
-        fn highlight_line(&mut self, _: &str) -> Self::Iterator<'_> {
-            std::iter::empty()
-        }
-        fn current_line(&self) -> usize {
-            self.0.unwrap_or(usize::MAX)
-        }
-    }
-
-    #[test]
-    fn queued_native_edits_invalidate_highlighting_from_the_earliest_line() {
-        let mut content: Content = Content::with_text(&"token\n".repeat(600));
-        let mut highlighter = ChangedLine::new(&());
-        let update = |content: &mut Content, highlighter: &mut ChangedLine| {
-            let internal = content.0.get_mut();
-            internal.editor.update(
-                Size::new(800.0, 240.0),
-                cosmic::iced::Font::MONOSPACE,
-                Pixels(16.0),
-                LineHeight::Absolute(Pixels(20.0)),
-                Wrapping::Word,
-                highlighter,
-            );
-            internal.finish_layout(highlighter);
-        };
-        update(&mut content, &mut highlighter);
-        assert_eq!(highlighter.0.take(), Some(0));
-
-        content.set_cursor(Cursor {
-            position: Position {
-                line: 100,
-                column: 0,
-            },
-            selection: None,
-        });
-        content.perform(Action::Edit(Edit::Paste(Arc::new(
-            "inserted\n".repeat(200),
-        ))));
-        assert_eq!(content.cursor().position.line, 300);
-        content.perform(Action::Edit(Edit::Insert('x')));
-
-        update(&mut content, &mut highlighter);
-        assert_eq!(highlighter.0.take(), Some(100));
-        update(&mut content, &mut highlighter);
-        assert_eq!(highlighter.0, None);
-    }
-
-    #[test]
-    fn construction_and_recorded_rebuild_invalidate_highlighting_from_line_zero() {
-        let mut content: Content = Content::with_text(&"token\n".repeat(300));
-        let mut highlighter = ChangedLine::new(&());
-        // Match the constructor's font and metrics, so those transitions do
-        // not themselves renew the changed-line marker and mask a bad load.
-        content.0.get_mut().editor.update(
-            Size::new(800.0, 24.0),
-            cosmic::iced::Font::DEFAULT,
-            Pixels(1.0),
-            LineHeight::Absolute(Pixels(1.0)),
-            Wrapping::None,
-            &mut highlighter,
-        );
-        assert_eq!(highlighter.0, Some(0));
-        let config = EditorLayout {
-            bounds: Size::new(800.0, 24.0),
-            font: cosmic::iced::Font::DEFAULT,
-            size: Pixels(1.0),
-            line_height: LineHeight::Absolute(Pixels(1.0)),
-            wrapping: Wrapping::None,
-        };
-        content.0.get_mut().layout = Some(config);
-        replay_separate_line_endings(&mut content, 0, 300);
-        content.move_to(Cursor {
-            position: Position {
-                line: 150,
-                column: 0,
-            },
-            selection: None,
-        });
-        content.perform(Action::Edit(Edit::Insert('x')));
-        highlighter.0 = None;
-        // Bounded preparation already used PlainText and these exact metrics.
-        // The actual syntax highlighter still needs a fresh line-zero marker.
-        content.0.get_mut().editor.update(
-            config.bounds,
-            config.font,
-            config.size,
-            config.line_height,
-            config.wrapping,
-            &mut highlighter,
-        );
-        assert_eq!(
-            highlighter.0,
-            Some(0),
-            "the queued keystroke must preserve the rebuild's invalidation"
-        );
-        content.0.get_mut().finish_layout(&mut highlighter);
-        assert_eq!(highlighter.0, Some(0));
-    }
-
-    #[test]
-    fn large_document_construction_leaves_unvisited_lines_unshaped() {
-        let source = "let token = 123; // native fixture\n".repeat(100_000);
-        let started = Instant::now();
-        let mut content: Content = Content::with_text(&source);
-        eprintln!("100k-line construction: {:?}", started.elapsed());
-        {
-            let internal = content.0.borrow();
-            let lines = &internal.editor.buffer().lines;
-            assert_eq!(lines.len(), 100_001);
-            assert!(lines.iter().all(|line| line.shape_opt().is_none()));
-            assert!(lines.iter().all(|line| line.layout_opt().is_none()));
-        }
-        layout_content(&mut content, 800.0, 240.0);
-        let internal = content.0.borrow();
-        let lines = &internal.editor.buffer().lines;
-        let shaped = lines
-            .iter()
-            .filter(|line| line.shape_opt().is_some())
-            .count();
-        assert!(
-            (1..100).contains(&shaped),
-            "only the viewport needs shapes: {shaped}"
-        );
-        assert!(lines.last().unwrap().shape_opt().is_none());
-        assert!(lines.last().unwrap().layout_opt().is_none());
-    }
-
-    /// An overscan lets the native editor draw, and be clicked, past its
-    /// viewport (#2824): the composer's draft runs on into its inset there.
-    /// Scrolling and the visible runs still keep to the viewport. The editor
-    /// reports how far the text continues past each end, up to a line, even
-    /// where a whole-line scroll leaves nothing of the next line in a band,
-    /// or there is no band (#3077).
-    #[test]
-    fn native_overscan_draws_text_past_the_viewport_and_reports_how_far() {
-        use cosmic::iced::advanced::text::editor::Selection;
-        // Five 20 px lines fill the viewport exactly, so a scroll by whole
-        // lines lands exactly on a line.
-        fn lay_out(editor: &mut NativeEditor) {
-            lay_out_at(editor, 700.0);
-        }
-        fn lay_out_at(editor: &mut NativeEditor, width: f32) {
-            editor.update(
-                Size::new(width, 100.0),
-                cosmic::iced::Font::DEFAULT,
-                Pixels(14.0),
-                LineHeight::Absolute(Pixels(20.0)),
-                Wrapping::Word,
-                &mut highlighter::PlainText::new(&()),
-            );
-        }
-        fn lines(runs: cosmic_text::LayoutRunIter<'_>) -> Vec<usize> {
-            runs.map(|run| run.line_i).collect()
-        }
-        use cosmic::iced::advanced::graphics::text::cosmic_text;
-        let text = (0..40)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let mut editor = NativeEditor::with_text(&text);
-        editor.set_overscan(8.0, 8.0);
-        lay_out(&mut editor);
-        assert_eq!(editor.overflow(), (0.0, 20.0));
-        assert_eq!(lines(editor.buffer().layout_runs()), [0, 1, 2, 3, 4]);
-        assert_eq!(lines(editor.buffer().draw_runs()), [0, 1, 2, 3, 4, 5]);
-
-        editor.perform(Action::Scroll { lines: 10 });
-        lay_out(&mut editor);
-        assert_eq!(editor.overflow(), (20.0, 20.0));
-        assert_eq!(lines(editor.buffer().layout_runs()), [10, 11, 12, 13, 14]);
-        assert_eq!(
-            lines(editor.buffer().draw_runs()),
-            [9, 10, 11, 12, 13, 14, 15]
-        );
-        // A new width discards every line's layout; the line above the
-        // viewport is laid out again with the ones in it.
-        lay_out_at(&mut editor, 600.0);
-        assert_eq!(
-            lines(editor.buffer().draw_runs()),
-            [9, 10, 11, 12, 13, 14, 15]
-        );
-        editor.perform(Action::SelectAll);
-        let Selection::Range(regions) = editor.selection() else {
-            panic!("everything is selected");
-        };
-        assert!(regions.iter().any(|region| region.y < 0.0));
-        assert!(regions.iter().any(|region| region.y >= 100.0));
-        // A click on a line drawn in a band lands on it: the one above the
-        // viewport, then the one below it.
-        editor.perform(Action::Click(Point::new(5.0, -4.0)));
-        assert_eq!(editor.cursor().position.line, 9);
-        let mut editor = NativeEditor::with_text(&text);
-        editor.set_overscan(8.0, 8.0);
-        lay_out(&mut editor);
-        editor.perform(Action::Scroll { lines: 10 });
-        lay_out(&mut editor);
-        editor.perform(Action::Click(Point::new(5.0, 104.0)));
-        assert_eq!(editor.cursor().position.line, 15);
-        // Below the band there is nothing drawn, and the click keeps to the
-        // last line drawn, as a click below the text always has.
-        editor.perform(Action::Click(Point::new(5.0, 140.0)));
-        assert_eq!(editor.cursor().position.line, 15);
-
-        // At the end of the text, the line above the viewport is drawn and
-        // nothing is below it.
-        let mut editor = NativeEditor::with_text(&text);
-        editor.set_overscan(8.0, 8.0);
-        lay_out(&mut editor);
-        editor.perform(Action::Move(Motion::DocumentEnd));
-        lay_out(&mut editor);
-        assert_eq!(editor.overflow(), (20.0, 0.0));
-        assert_eq!(lines(editor.buffer().draw_runs())[0], 34);
-
-        // Without an overscan nothing past the viewport is drawn, though the
-        // text still continues above it.
-        editor.set_overscan(0.0, 0.0);
-        lay_out(&mut editor);
-        assert_eq!(editor.overflow(), (20.0, 0.0));
-        assert_eq!(
-            lines(editor.buffer().draw_runs()),
-            lines(editor.buffer().layout_runs())
-        );
-
-        // Text that fits continues past neither end.
-        let mut editor = NativeEditor::with_text("one\ntwo");
-        editor.set_overscan(8.0, 8.0);
-        lay_out(&mut editor);
-        assert_eq!(editor.overflow(), (0.0, 0.0));
-
-        // The caret is reported on its line, relative to the scrolled text
-        // area, only while it is drawn and nothing is selected (#3077).
-        let mut editor = NativeEditor::with_text(&text);
-        editor.set_overscan(8.0, 8.0);
-        lay_out(&mut editor);
-        editor.perform(Action::Click(Point::new(5.0, 45.0)));
-        lay_out(&mut editor);
-        let caret = editor.caret().expect("a caret on line 2");
-        assert_eq!((caret.y, caret.height), (40.0, 20.0));
-        // Scrolled to the line above the viewport, it is in the band.
-        editor.perform(Action::Scroll { lines: 3 });
-        lay_out(&mut editor);
-        assert_eq!(editor.caret().map(|caret| caret.y), Some(-20.0));
-        // Scrolled further, and after a new width discards every layout, it
-        // is not drawn and so not reported.
-        editor.perform(Action::Scroll { lines: 7 });
-        lay_out_at(&mut editor, 600.0);
-        assert_eq!(editor.caret(), None);
-        editor.perform(Action::SelectAll);
-        assert_eq!(editor.caret(), None);
-    }
-
-    /// An overscan only adds what is drawn: where the editor scrolls, where
-    /// its cursor goes, which runs are in view and how tall it measures are
-    /// the same with or without one (#2824). Long lines wrap, so a line can
-    /// straddle the viewport's edge.
-    #[test]
-    fn native_overscan_leaves_scrolling_and_measurement_alone() {
-        use cosmic::iced::advanced::text::Editor as _;
-        fn lay_out(editor: &mut NativeEditor) {
-            editor.update(
-                Size::new(240.0, 100.0),
-                cosmic::iced::Font::DEFAULT,
-                Pixels(14.0),
-                LineHeight::Relative(1.4),
-                Wrapping::Word,
-                &mut highlighter::PlainText::new(&()),
-            );
-        }
-        fn observe(editor: &NativeEditor) -> impl PartialEq + std::fmt::Debug {
-            let buffer = editor.buffer();
-            (
-                buffer.scroll(),
-                editor.cursor().position,
-                buffer
-                    .layout_runs()
-                    .map(|run| (run.line_i, run.line_top))
-                    .collect::<Vec<_>>(),
-                editor.min_bounds(),
-            )
-        }
-        let text = (0..60)
-            .map(|line| {
-                if line % 7 == 3 {
-                    format!("line {line} runs on long enough to wrap onto a second row and a third")
-                } else {
-                    format!("line {line}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut plain = NativeEditor::with_text(&text);
-        let mut overscanned = NativeEditor::with_text(&text);
-        overscanned.set_overscan(8.2, 8.2);
-        lay_out(&mut plain);
-        lay_out(&mut overscanned);
-        assert_eq!(observe(&plain), observe(&overscanned));
-        for action in [
-            Action::Scroll { lines: 9 },
-            Action::Move(Motion::PageDown),
-            Action::Move(Motion::Down),
-            Action::Move(Motion::PageDown),
-            Action::Click(Point::new(5.0, 50.0)),
-            Action::Move(Motion::PageUp),
-            Action::Scroll { lines: -3 },
-            Action::Move(Motion::DocumentEnd),
-            Action::Move(Motion::PageUp),
-            Action::Move(Motion::DocumentStart),
-        ] {
-            plain.perform(action.clone());
-            overscanned.perform(action.clone());
-            lay_out(&mut plain);
-            lay_out(&mut overscanned);
-            assert_eq!(observe(&plain), observe(&overscanned), "after {action:?}");
-        }
-    }
-
-    /// iced's own text editor, which the chat composer uses, lays its native
-    /// editor out the same way: construction, then `update` at its bounds.
-    /// A restored or recalled long draft must not shape lines it never shows
-    /// under the shared font lock (#2973).
-    #[test]
-    fn native_constructor_defers_shaping_to_the_viewport() {
-        fn shaped(editor: &NativeEditor) -> usize {
-            let lines = &editor.buffer().lines;
-            lines
-                .iter()
-                .filter(|line| line.shape_opt().is_some())
-                .count()
-        }
-        fn lay_out(editor: &mut NativeEditor) {
-            editor.update(
-                Size::new(700.0, 240.0),
-                cosmic::iced::Font::DEFAULT,
-                Pixels(14.0),
-                LineHeight::Relative(1.4),
-                Wrapping::Word,
-                &mut highlighter::PlainText::new(&()),
-            );
-        }
-        let draft = "A long draft line that the composer wraps at its width.\n".repeat(10_000);
-        let mut editor = NativeEditor::with_text(&draft);
-        assert_eq!(editor.line_count(), 10_001);
-        assert_eq!(shaped(&editor), 0, "construction must not shape");
-
-        lay_out(&mut editor);
-        let visible = shaped(&editor);
-        assert!((1..100).contains(&visible), "only the viewport: {visible}");
-        assert!(editor.buffer().lines[10_000].shape_opt().is_none());
-
-        // Moving the caret to the end shapes what the viewport scrolls to,
-        // not the lines between.
-        editor.perform(Action::Move(Motion::DocumentEnd));
-        lay_out(&mut editor);
-        assert_eq!(
-            editor.cursor().position,
-            Position {
-                line: 10_000,
-                column: 0
-            }
-        );
-        let lines = &editor.buffer().lines;
-        assert!(lines[10_000].shape_opt().is_some());
-        assert!(lines[5_000].shape_opt().is_none());
-        assert!(shaped(&editor) < 200, "{}", shaped(&editor));
-    }
-
-    #[test]
-    fn replacement_output_budget_counts_prefix_tail_and_sparse_aggregate() {
-        let original = "λa🦀aZ";
-        let snapshot = SearchSnapshot {
-            source: TextSnapshot::from_lines([(original, LineEnding::None, "")]),
-        };
-        let matches = snapshot.find_matches("a", || false).unwrap();
-        let expected = "λββ🦀ββZ";
-        assert_eq!(
-            snapshot
-                .replace_matches_bounded(
-                    &matches,
-                    "a",
-                    "ββ",
-                    Default::default(),
-                    false,
-                    || false,
-                    expected.len()
-                )
-                .unwrap(),
-            expected
-        );
-        assert!(
-            snapshot
-                .replace_matches_bounded(
-                    &matches,
-                    "a",
-                    "ββ",
-                    Default::default(),
-                    false,
-                    || false,
-                    expected.len() - 1
-                )
-                .is_err()
-        );
-        let edits = snapshot
-            .replacement_edits_bounded(
-                &matches,
-                "a",
-                "ββ",
-                Default::default(),
-                false,
-                expected.len(),
-            )
-            .unwrap();
-        assert_eq!(edits.len(), 2);
-        assert!(
-            snapshot
-                .replacement_edits_bounded(
-                    &matches,
-                    "a",
-                    "ββ",
-                    Default::default(),
-                    false,
-                    expected.len() - 1
-                )
-                .is_err()
-        );
-        assert_eq!(snapshot.source.text().as_ref(), original);
-
-        // Growth at an early match followed by shrinkage is valid; don't use
-        // source-size-plus-intermediate-deltas as the allocation budget.
-        let original = "a long";
-        let snapshot = SearchSnapshot {
-            source: TextSnapshot::from_lines([(original, LineEnding::None, "")]),
-        };
-        let options = crate::editor_search::FindOptions {
-            regex: true,
-            ..Default::default()
-        };
-        let matches = snapshot
-            .find_matches_with("(a)|long", options, || false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            snapshot
-                .replace_matches_bounded(
-                    &matches,
-                    "(a)|long",
-                    "$1$1$1",
-                    options,
-                    false,
-                    || false,
-                    original.len()
-                )
-                .unwrap(),
-            "aaa "
-        );
-        assert_eq!(
-            snapshot
-                .replacement_edits_bounded(
-                    &matches,
-                    "(a)|long",
-                    "$1$1$1",
-                    options,
-                    false,
-                    original.len()
-                )
-                .unwrap()
-                .len(),
-            2
-        );
-        let pattern = regex::Regex::new("(a)|long").unwrap();
-        for text in ["${0}${0}${0}", "λ$0🦀"] {
-            let expected = pattern.replace_all(original, text).into_owned();
-            assert_eq!(
-                snapshot
-                    .replace_matches_bounded(
-                        &matches,
-                        "(a)|long",
-                        text,
-                        options,
-                        false,
-                        || false,
-                        expected.len()
-                    )
-                    .unwrap(),
-                expected
-            );
-            assert!(
-                snapshot
-                    .replace_matches_bounded(
-                        &matches,
-                        "(a)|long",
-                        text,
-                        options,
-                        false,
-                        || false,
-                        expected.len() - 1
-                    )
-                    .is_err()
-            );
-            assert!(
-                snapshot
-                    .replacement_edits_bounded(
-                        &matches,
-                        "(a)|long",
-                        text,
-                        options,
-                        false,
-                        expected.len() - 1
-                    )
-                    .is_err()
-            );
-            assert_eq!(snapshot.source.text().as_ref(), original);
-        }
-    }
-
-    #[test]
-    fn oversized_existing_buffer_replacements_allow_only_shrink_or_nongrowth() {
-        let original = format!(
-            "λ{}",
-            "x".repeat(crate::editor::MAX_EDITABLE_FILE_BYTES as usize)
-        );
-        let snapshot = SearchSnapshot {
-            source: TextSnapshot::from_lines([(original.as_str(), LineEnding::None, "")]),
-        };
-        let matches = [(
-            Position { line: 0, column: 0 },
-            Position { line: 0, column: 2 },
-        )];
-        for replacement in ["a", "zz"] {
-            let output = snapshot
-                .replace_matches_with(matches, "λ", replacement, Default::default(), false)
-                .unwrap();
-            assert_eq!(output.len(), original.len() - 2 + replacement.len());
-            assert!(
-                snapshot
-                    .replacement_edits(matches, "λ", replacement, Default::default(), false)
-                    .is_ok()
-            );
-        }
-        assert!(
-            snapshot
-                .replace_matches_with(matches, "λ", "zzz", Default::default(), false)
-                .unwrap_err()
-                .contains("result size limit")
-        );
-        assert!(
-            snapshot
-                .replacement_edits(matches, "λ", "zzz", Default::default(), false)
-                .is_err()
-        );
-        assert_eq!(snapshot.source.text().as_ref(), original);
-    }
-
-    #[test]
-    fn dense_replacement_cancellation_discards_partial_output_and_keeps_source() {
-        let text = "λa".repeat(2048);
-        let snapshot = SearchSnapshot {
-            source: TextSnapshot::from_lines([(text.as_str(), LineEnding::None, "")]),
-        };
-        let matches = snapshot.find_matches("a", || false).unwrap();
-        let checks = std::cell::Cell::new(0);
-        let result = snapshot.replace_matches_with_cancellation(
-            &matches,
-            "a",
-            "β",
-            Default::default(),
-            false,
-            || {
-                let calls = checks.get() + 1;
-                checks.set(calls);
-                calls >= 3
-            },
-        );
-        assert_eq!(result.unwrap_err(), "Replacement cancelled.");
-        assert_eq!(snapshot.source.text().as_ref(), text);
-    }
-
-    #[test]
-    #[ignore = "explicit full-buffer native paste benchmark"]
-    fn native_full_buffer_paste_microbenchmark() {
-        for count in [10_000, 50_000, 100_000] {
-            let mut content: Content = Content::with_text(&"token\n".repeat(count));
-            content.set_cursor(Cursor {
-                position: Position {
-                    line: count,
-                    column: 0,
-                },
-                selection: Some(Position { line: 0, column: 0 }),
-            });
-            let replacement = Arc::new("next\n".repeat(count));
-            let started = Instant::now();
-            let edit = content.perform_edit(Edit::Paste(replacement)).unwrap();
-            eprintln!(
-                "{count} lines full-buffer perform_edit(Paste): {:?} (unoptimized test profile)",
-                started.elapsed()
-            );
-            assert_eq!(content.text(), "next\n".repeat(count));
-            assert_eq!(edit.before.selection, Some(Position { line: 0, column: 0 }));
-        }
-    }
-
-    #[test]
-    fn compact_search_keeps_unicode_regex_scope_and_zero_width_replacements_complete() {
-        let text = "é1 λ22\nσ333";
-        let snapshot = SearchSnapshot {
-            source: TextSnapshot::from_lines([
-                ("é1 λ22", LineEnding::Lf, "\n"),
-                ("σ333", LineEnding::None, ""),
-            ]),
-        };
-        let options = crate::editor_search::FindOptions {
-            regex: true,
-            ..Default::default()
-        };
-        let query = r"(\p{L})(\d+)";
-        let matches = snapshot
-            .find_matches_with(query, options, || false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(matches.len(), 3);
-        assert_eq!(
-            snapshot
-                .replace_matches_with(&matches, query, "$2:$1", options, false)
-                .unwrap(),
-            "1:é 22:λ\n333:σ"
-        );
-        let scoped = matches.scoped(Some((
-            Position { line: 0, column: 4 },
-            Position { line: 1, column: 5 },
-        )));
-        assert_eq!(scoped.len(), 2);
-        assert_eq!(scoped.allocation_id(), matches.allocation_id());
-        assert_eq!(
-            snapshot
-                .replace_matches_with(&scoped, query, "$2:$1", options, false)
-                .unwrap(),
-            "é1 22:λ\n333:σ"
-        );
-        assert_eq!(snapshot.source.text().as_ref(), text);
-        let single = SearchSnapshot {
-            source: TextSnapshot::from_lines([("aλ b", LineEnding::None, "")]),
-        };
-        let empty = single
-            .find_matches_with(r"\b", options, || false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(empty.len(), 4);
-        assert_eq!(
-            single
-                .replace_matches_with(&empty, r"\b", "|", options, false)
-                .unwrap(),
-            "|aλ| |b|"
-        );
-    }
-
-    #[test]
-    #[ignore = "explicit dense8MiB match allocation/paint-query/replacement benchmark"]
-    fn benchmark_dense_eight_mib_complete_matches_and_visible_queries() {
-        use crate::editor_search::{FindOptions, find_in_lines};
-        const BYTES: usize = 8 * 1024 * 1024;
-        for irregular in [false, true] {
-            let text = if irregular {
-                format!("{}{}", "aλ".repeat(BYTES / 3), "a".repeat(BYTES % 3))
-            } else {
-                "a".repeat(BYTES)
-            };
-            assert_eq!(text.len(), BYTES);
-            let options = FindOptions {
-                regex: irregular,
-                ..Default::default()
-            };
-            let query = if irregular { "." } else { "a" };
-            let expected = if irregular {
-                2 * (BYTES / 3) + BYTES % 3
-            } else {
-                BYTES
-            };
-            let started = Instant::now();
-            let matches = find_in_lines(std::iter::once(text.as_str()), query, options, || false)
-                .unwrap()
-                .unwrap();
-            let search_time = started.elapsed();
-            assert_eq!(matches.len(), expected);
-            let retained = matches.retained_bytes();
-            assert!(retained < if irregular { 6 * BYTES } else { 1024 });
-            MatchIndex::take_query_runs();
-            let paint_started = Instant::now();
-            for column in BYTES / 2..BYTES / 2 + 80 {
-                let (_first, hits) = matches.visible(0, column, column + 1);
-                assert!(hits.len() <= 2);
-            }
-            let query_time = paint_started.elapsed();
-            let decoded = MatchIndex::take_query_runs();
-            assert!(
-                decoded < 400_000,
-                "eighty visible glyph queries must not walk millions of matches"
-            );
-            let snapshot = SearchSnapshot {
-                source: TextSnapshot::from_lines([(text.as_str(), LineEnding::None, "")]),
-            };
-            let replace_started = Instant::now();
-            let replaced = snapshot
-                .replace_matches_with(&matches, query, "b", options, false)
-                .unwrap();
-            let replace_time = replace_started.elapsed();
-            assert_eq!(replaced.len(), expected);
-            assert!(replaced.bytes().all(|byte| byte == b'b'));
-            eprintln!(
-                "find8MiB irregular={irregular} matches={expected} retained_index_bytes={retained} prior_pair_payload_bytes={} query_decoded_runs={decoded} search={search_time:?} visible80={query_time:?} replace_all={replace_time:?}; native glyph-layout traversal and processRSS are separate",
-                expected * std::mem::size_of::<(Position, Position)>()
-            );
-        }
-    }
-
-    #[test]
-    fn capturing_and_searching_large_snapshot_never_materializes_whole_text() {
-        let source = "let target = 1;\n".repeat(50_000);
-        let content: Content = Content::with_text(&source);
-        take_text_call_count();
-        let snapshot = content.search_snapshot();
-        assert!(!snapshot.source.is_materialized());
-        assert_eq!(
-            snapshot.find_matches("target", || false).unwrap().len(),
-            50_000
-        );
-        assert_eq!(
-            snapshot
-                .find_matches_with(
-                    "tar(get)",
-                    crate::editor_search::FindOptions {
-                        regex: true,
-                        ..Default::default()
-                    },
-                    || false
-                )
-                .unwrap()
-                .unwrap()
-                .len(),
-            50_000
-        );
-        let edits = snapshot
-            .replacement_edits(
-                [
-                    (
-                        Position { line: 0, column: 4 },
-                        Position {
-                            line: 0,
-                            column: 10,
-                        },
-                    ),
-                    (
-                        Position {
-                            line: 49_999,
-                            column: 4,
-                        },
-                        Position {
-                            line: 49_999,
-                            column: 10,
-                        },
-                    ),
-                ],
-                "tar(get)",
-                "new$1",
-                crate::editor_search::FindOptions {
-                    regex: true,
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert_eq!(edits.len(), 2);
-        assert!(edits.iter().all(|(_, _, text)| text == "newget"));
-        assert!(!snapshot.source.is_materialized());
-        assert_eq!(take_text_call_count(), 0);
-    }
-
-    #[test]
-    fn search_snapshot_preserves_native_positions_unicode_and_mixed_endings() {
-        let source = "Straße\rSTRASSE\r\ncafé CAFÉ\n\rtail";
-        let content: Content = Content::with_text(source);
-        let snapshot = content.search_snapshot();
-        assert_eq!(snapshot.source.text().as_ref(), content.text());
-        for query in ["strasse", "café", " ", "tail", "s", ""] {
-            assert_eq!(
-                snapshot.find_matches(query, || false).unwrap(),
-                content.find_matches(query)
-            );
-        }
-        let matches = snapshot.find_matches("strasse", || false).unwrap();
-        assert_eq!(
-            snapshot.replace_matches(&matches, "road\nnext").unwrap(),
-            "road\nnext\rroad\nnext\r\ncafé CAFÉ\n\rtail"
-        );
-    }
-
-    #[test]
-    fn replace_all_builds_a_large_changed_length_document_in_source_order() {
-        let text = "token\n".repeat(100_000);
-        let content: Content = Content::with_text(&text);
-        let snapshot = content.search_snapshot();
-        let matches = snapshot.find_matches("token", || false).unwrap();
-        assert_eq!(matches.len(), 100_000);
-        assert_eq!(
-            snapshot
-                .replace_matches(&matches, "longer replacement")
-                .unwrap(),
-            "longer replacement\n".repeat(100_000)
-        );
-        assert_eq!(
-            snapshot.replace_matches(&matches, "").unwrap(),
-            "\n".repeat(100_000)
-        );
-    }
-
-    #[test]
-    fn snapshot_search_cancels_inside_a_single_long_line() {
-        let content: Content = Content::with_text(&"Straße ".repeat(100_000));
-        let snapshot = content.search_snapshot();
-        let checks = std::cell::Cell::new(0);
-        assert!(
-            snapshot
-                .find_matches("strasse", || {
-                    checks.set(checks.get() + 1);
-                    checks.get() == 3
-                })
-                .is_none()
-        );
-        assert_eq!(checks.get(), 3);
-    }
-
-    #[test]
-    fn replace_matches_rejects_overlapping_or_invalid_unicode_ranges() {
-        let content: Content = Content::with_text("café");
-        let snapshot = content.search_snapshot();
-        let at = |column| Position { line: 0, column };
-        for matches in [
-            vec![(at(0), at(3)), (at(2), at(5))],
-            vec![(at(0), at(4))],
-            vec![(at(9), at(9))],
-        ] {
-            assert!(snapshot.replace_matches(&matches, "x").is_none());
-        }
-    }
-
-    #[test]
-    fn find_skips_partial_fold_hits_without_losing_overlapping_source_matches() {
-        let source = "sß\nß\nsﬃ\niss";
-        let content: Content = Content::with_text(source);
-        let at = |line, column| Position { line, column };
-        let expected = vec![
-            (at(0, 1), at(0, 3)),
-            (at(1, 0), at(1, 2)),
-            (at(3, 1), at(3, 3)),
-        ];
-        assert_eq!(content.find_matches("ss"), expected);
-        assert_eq!(
-            content.search_snapshot().find_matches("ss", || false),
-            Some(expected.into_iter().collect::<MatchIndex>())
-        );
-        assert_eq!(content.find_matches("ffi"), vec![(at(2, 1), at(2, 4))]);
-        let partial: Content = Content::with_text("ß");
-        assert!(partial.find_matches("s").is_empty());
-        let ascii: Content = Content::with_text("sss");
-        assert_eq!(ascii.find_matches("ss"), vec![(at(0, 0), at(0, 2))]);
-    }
-
-    #[test]
-    fn find_casefolds_unicode_preserves_whitespace_and_source_offsets() {
-        let content: Content = Content::with_text("Straße\n  café CAFÉ\nİ");
-        assert_eq!(
-            content.find_matches("STRASSE"),
-            vec![(
-                Position { line: 0, column: 0 },
-                Position { line: 0, column: 7 }
-            )]
-        );
-        assert_eq!(content.find_matches(" ").len(), 3);
-        assert_eq!(content.find_matches("CAFÉ").len(), 2);
-        assert!(content.find_matches("").is_empty());
-        // A match must cover a complete original character, even when folding
-        // expands it into more than one scalar.
-        assert!(content.find_matches("i").is_empty());
-    }
-
-    #[test]
-    fn pointer_drag_and_ime_paste_preserve_unselected_source_and_line_endings() {
-        let mut content = Content::with_text("alpha beta\r\ngamma\n");
-        layout_content(&mut content, 500.0, 200.0);
-        content.perform(Action::Click(Point::new(0.0, 10.0)));
-        content.perform(Action::Drag(Point::new(500.0, 10.0)));
-        assert_eq!(content.selection().as_deref(), Some("alpha beta"));
-        content.perform(Action::Edit(Edit::Paste(Arc::new("δ".into()))));
-        assert_eq!(content.text(), "δ\r\ngamma\n");
-    }
-
-    #[test]
-    fn source_rows_map_bare_carriage_returns_without_changing_saved_bytes() {
-        let source = "one\rtwo\r\nthree\n";
-        let content: Content = Content::with_text(source);
-        assert_eq!(content.text(), source);
-        assert_eq!(content.source_line_ranges(), vec![0..2, 2..3, 3..4]);
-    }
-
-    fn layout_content(content: &mut Content, width: f32, height: f32) {
-        // Mirror production layout: the widget syncs its wrapping mode into
-        // content before shaping or seeking, and scroll canonicalization
-        // reads it back.
-        content.0.get_mut().wrapping = Wrapping::Word;
-        let internal = content.0.get_mut();
-        internal.layout = Some(EditorLayout {
-            bounds: Size::new(width, height),
-            font: cosmic::iced::Font::MONOSPACE,
-            size: Pixels(16.0),
-            line_height: LineHeight::Absolute(Pixels(20.0)),
-            wrapping: Wrapping::Word,
-        });
-        let previous = internal.pending_edit_scroll.take();
-        let lines = std::mem::take(&mut internal.pending_edit_scroll_lines);
-        shape_after_splice(
-            &mut internal.editor,
-            previous,
-            lines,
-            Wrapping::Word,
-            |editor| {
-                editor.update(
-                    Size::new(width, height),
-                    cosmic::iced::Font::MONOSPACE,
-                    Pixels(16.0),
-                    LineHeight::Absolute(Pixels(20.0)),
-                    Wrapping::Word,
-                    &mut highlighter::PlainText::new(&()),
-                )
-            },
-        );
-    }
-
-    fn seek_content(content: &mut Content, target: ScrollTarget, width: f32, height: f32) -> usize {
-        let mut shapes = 0;
-        let mut highlighter = highlighter::PlainText::new(&());
-        // Mirror production layout (see above): this helper shapes with Word
-        // wrapping, so content must agree before seeking.
-        content.0.get_mut().wrapping = Wrapping::Word;
-        seek_scroll(
-            &mut content.0.get_mut().editor,
-            target,
-            Wrapping::Word,
-            |editor| {
-                shapes += 1;
-                editor.update(
-                    Size::new(width, height),
-                    cosmic::iced::Font::MONOSPACE,
-                    Pixels(16.0),
-                    LineHeight::Absolute(Pixels(20.0)),
-                    Wrapping::Word,
-                    &mut highlighter,
-                );
-            },
-        );
-        shapes
-    }
-
-    #[test]
-    fn short_files_hide_the_scrollbar_while_long_files_scroll() {
-        // Files that fit the viewport must not paint a scrollbar track; only
-        // overflowing content scrolls. `draw` early-returns on `scrollable`,
-        // so this geometry flag is the whole visibility contract.
-        for source in [
-            "".to_owned(),
-            "one\n".to_owned(),
-            "one\ntwo\nthree\n".to_owned(),
-        ] {
-            let mut content = Content::with_text(&source);
-            layout_content(&mut content, 500.0, 200.0);
-            for height in [211.0, 1000.7, 1762.0] {
-                let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, height));
-                let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-                assert!(
-                    !editor.scroll_geometry(bounds).scrollable,
-                    "short file scrolls at height {height}"
-                );
-            }
-        }
-        let source = (1..=200).map(|i| format!("line {i}\n")).collect::<String>();
-        let mut content = Content::with_text(&source);
-        layout_content(&mut content, 500.0, 200.0);
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 210.0));
-        let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-        assert!(editor.scroll_geometry(bounds).scrollable);
-    }
-
-    #[test]
-    fn scrollbar_follows_native_scroll_without_changing_selection_or_text() {
-        let source = (1..=200)
-            .map(|line| format!("line {line}\n"))
-            .collect::<String>();
-        let mut content = Content::with_text(&source);
-        layout_content(&mut content, 500.0, 200.0);
-        let before = content.cursor();
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 210.0));
-        let initial = {
-            let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-            editor.scroll_geometry(bounds)
-        };
-        content.perform(Action::Scroll { lines: 80 });
-        layout_content(&mut content, 500.0, 200.0);
-        let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-        let scrolled = editor.scroll_geometry(bounds);
-        assert!(scrolled.thumb.y > initial.thumb.y);
-        assert_eq!(content.cursor(), before);
-        assert_eq!(content.text(), source);
-        drop(editor);
-        seek_content(
-            &mut content,
-            ScrollTarget::Fraction {
-                fraction: 0.0,
-                visible: scrolled.visible,
-            },
-            500.0,
-            200.0,
-        );
-        let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-        assert_eq!(editor.scroll_geometry(bounds).thumb.y, initial.thumb.y);
-    }
-
-    #[test]
-    fn wrapped_single_line_can_be_scrolled_and_keeps_its_logical_line_number() {
-        let mut content = Content::with_text(&"wrapped words ".repeat(200));
-        layout_content(&mut content, 100.0, 100.0);
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(180.0, 110.0));
-        let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-        let geometry = editor.scroll_geometry(bounds);
-        assert!(geometry.scrollable);
-        drop(editor);
-        seek_content(
-            &mut content,
-            ScrollTarget::Fraction {
-                fraction: 0.5,
-                visible: geometry.visible,
-            },
-            100.0,
-            100.0,
-        );
-        let internal = content.0.borrow();
-        let buffer = internal.editor.buffer();
-        assert!(buffer.scroll().vertical > 0.0);
-        assert!(buffer.layout_runs().all(|run| run.line_i == 0));
-    }
-
-    #[test]
-    fn first_thumb_drag_reaches_a_distant_unshaped_wrapped_line_without_moving_selection() {
-        let source = (0..1000)
-            .map(|line| format!("{line}: {}\n", "wrapped words ".repeat(32)))
-            .collect::<String>();
-        let mut content = Content::with_text(&source);
-        content.move_to(Cursor {
-            position: Position { line: 0, column: 8 },
-            selection: Some(Position { line: 0, column: 3 }),
-        });
-        layout_content(&mut content, 180.0, 200.0);
-        let cursor = content.cursor();
-        let selection = content.selection();
-        let geometry = {
-            let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
-            editor.scroll_geometry(Rectangle::new(Point::ORIGIN, Size::new(260.0, 210.0)))
-        };
-        let target = ScrollTarget::Fraction {
-            fraction: 0.5,
-            visible: geometry.visible,
-        };
-        let target_line = ((content.line_count() as f32 - geometry.visible) * 0.5).floor() as usize;
-        assert!(
-            content.0.borrow().editor.buffer().lines[target_line]
-                .layout_opt()
-                .is_none()
-        );
-        let started = Instant::now();
-        let shapes = seek_content(&mut content, target, 180.0, 200.0);
-        eprintln!(
-            "first distant wrapped seek: {shapes} shape passes in {:?}",
-            started.elapsed()
-        );
-        let internal = content.0.borrow();
-        let buffer = internal.editor.buffer();
-        assert_eq!(buffer.scroll().line, target_line);
-        assert_eq!(
-            buffer.layout_runs().next().map(|run| run.line_i),
-            Some(target_line)
-        );
-        assert!(
-            buffer.lines[900].layout_opt().is_none(),
-            "seeking must not shape the unvisited tail"
-        );
-        drop(internal);
-        assert_eq!(content.cursor(), cursor);
-        assert_eq!(content.selection(), selection);
-        assert_eq!(content.text(), source);
-        assert!(
-            shapes <= target_line + 2,
-            "every intermediate seek step must cross a logical line"
-        );
-    }
-
-    #[test]
-    fn logical_scroll_anchors_restore_wrapped_rows_without_moving_selection() {
-        let source = (0..300)
-            .map(|line| format!("{line}: {}\n", "wrapped words ".repeat(24)))
-            .collect::<String>();
-        let mut content = Content::with_text(&source);
-        content.move_to(Cursor {
-            position: Position { line: 0, column: 8 },
-            selection: Some(Position { line: 0, column: 3 }),
-        });
-        layout_content(&mut content, 180.0, 200.0);
-        let cursor = content.cursor();
-        let selection = content.selection();
-        let anchor = ScrollPosition {
-            line: 120,
-            vertical: 60.0,
-            horizontal: 0.0,
-        };
-        seek_content(&mut content, ScrollTarget::Position(anchor), 180.0, 200.0);
-        assert_eq!(content.scroll_position(), anchor);
-        seek_content(
-            &mut content,
-            ScrollTarget::Fraction {
-                fraction: 0.0,
-                visible: 10.0,
-            },
-            180.0,
-            200.0,
-        );
-        seek_content(&mut content, ScrollTarget::Position(anchor), 180.0, 200.0);
-        assert_eq!(content.scroll_position(), anchor);
-        assert_eq!(content.cursor(), cursor);
-        assert_eq!(content.selection(), selection);
-        assert_eq!(content.text(), source);
-    }
-
-    #[test]
-    fn horizontal_restore_keeps_glyph_hit_testing_caret_and_wrapping_in_agreement() {
-        let renderer = headless_renderer();
-        let layout = |content: &Content, wrapping| {
-            let mut widget: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(content)
-                .font(cosmic::iced::Font::MONOSPACE)
-                .size(16.0)
-                .wrapping(wrapping)
-                .height(Length::Fill);
-            let mut tree =
-                widget::Tree::new(&widget as &dyn Widget<(), cosmic::Theme, cosmic::Renderer>);
-            widget.layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(260.0, 200.0)),
-            );
-        };
-        let assert_damage_covers_viewport = |content: &Content| {
-            let widget: TextEditor<'_, highlighter::PlainText, ()> =
-                TextEditor::new(content).size(16.0);
-            let clip = Rectangle::new(Point::ORIGIN, Size::new(260.0, 200.0))
-                .shrink(widget.text_padding());
-            let internal = content.0.borrow();
-            let text = cosmic::iced::advanced::graphics::Text::Editor {
-                editor: internal.editor.downgrade(),
-                position: clip.position() + Vector::new(internal.horizontal_translation(), 0.0),
-                color: cosmic::iced::Color::BLACK,
-                clip_bounds: clip,
-                transformation: Default::default(),
-            };
-            assert_eq!(text.visible_bounds(), Some(clip));
-        };
-        let source = "abcdefghij".repeat(30);
-        let mut original = Content::with_text(&source);
-        original.move_to(Cursor {
-            position: Position {
-                line: 0,
-                column: 100,
-            },
-            selection: None,
-        });
-        layout(&original, Wrapping::None);
-        let anchor = original.scroll_position();
-        assert!(
-            anchor.horizontal > 260.0,
-            "caret-follow must pan beyond one viewport"
-        );
-
-        let mut restored = Content::with_text(&source);
-        restored.move_to(Cursor {
-            position: Position { line: 0, column: 3 },
-            selection: Some(Position { line: 0, column: 0 }),
-        });
-        let cursor = restored.cursor();
-        let selection = restored.selection();
-        restored.restore_scroll_position(anchor);
-        layout(&restored, Wrapping::None);
-        assert_eq!(restored.scroll_position(), anchor);
-        assert_damage_covers_viewport(&restored);
-        assert_eq!(restored.cursor(), cursor);
-        assert_eq!(restored.selection(), selection);
-        layout(&restored, Wrapping::WordOrGlyph);
-        assert_eq!(restored.0.borrow().horizontal_translation(), 0.0);
-        layout(&restored, Wrapping::None);
-        assert_eq!(restored.scroll_position(), anchor);
-
-        let (column, document_x, pointer_x, end_column, drag_x) = {
-            let internal = restored.0.borrow();
-            let run = internal.editor.buffer().layout_runs().next().unwrap();
-            let glyph = run
-                .glyphs
-                .iter()
-                .find(|glyph| glyph.x > anchor.horizontal + 20.0)
-                .unwrap();
-            let end = run
-                .glyphs
-                .iter()
-                .find(|end| end.start >= glyph.start + 3)
-                .unwrap();
-            (
-                glyph.start,
-                glyph.x,
-                glyph.x + glyph.w * 0.25 - anchor.horizontal,
-                end.start,
-                end.x + end.w * 0.25 - anchor.horizontal,
-            )
-        };
-        restored.perform(Action::Click(Point::new(pointer_x, 5.0)));
-        layout(&restored, Wrapping::None);
-        assert_eq!(restored.cursor().position.column, column);
-        assert_eq!(
-            restored.scroll_position(),
-            anchor,
-            "click must not jump the restored viewport"
-        );
-        let internal = restored.0.borrow();
-        let Selection::Caret(caret) = internal.selection() else {
-            panic!("click must leave a caret");
-        };
-        assert!((caret.x - document_x).abs() < 0.01);
-        assert!(
-            (caret.x + internal.horizontal_translation() - (document_x - anchor.horizontal)).abs()
-                < 0.01
-        );
-        drop(internal);
-        restored.perform(Action::Drag(Point::new(drag_x, 5.0)));
-        layout(&restored, Wrapping::None);
-        assert_eq!(
-            restored.selection().as_deref(),
-            Some(&source[column..end_column])
-        );
-        assert_eq!(
-            restored.scroll_position(),
-            anchor,
-            "drag must keep its starting viewport"
-        );
-        restored.perform(Action::ClearSelection);
-        restored.perform(Action::Edit(Edit::Insert('Z')));
-        layout(&restored, Wrapping::None);
-        assert_eq!(
-            restored.scroll_position(),
-            anchor,
-            "editing a visible caret must not jump X"
-        );
-        assert_damage_covers_viewport(&restored);
-        let mut edited = source.clone();
-        edited.insert(end_column, 'Z');
-        restored.perform(Action::Move(Motion::Home));
-        layout(&restored, Wrapping::None);
-        assert_eq!(
-            restored.scroll_position().horizontal,
-            0.0,
-            "keyboard navigation reveals the caret"
-        );
-        assert_eq!(restored.text(), edited);
-        restored.restore_scroll_position(ScrollPosition {
-            line: 0,
-            vertical: f32::INFINITY,
-            horizontal: f32::NAN,
-        });
-        layout(&restored, Wrapping::None);
-        assert_eq!(restored.scroll_position(), ScrollPosition::default());
-    }
-
-    #[test]
-    fn dragging_short_viewports_is_bounded_and_fit_content_is_inert() {
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 20.0));
-        let fit = ScrollGeometry::new(bounds, bounds, 1.0, 0.0, 1.0, 200.0, 0.0);
-        assert!(!fit.scrollable);
-        assert_eq!(fit.fraction_at(500.0, 0.0), 0.0);
-        assert!(fit.thumb.height <= bounds.height);
-        assert!(
-            fit.horizontal.is_none(),
-            "a canvas that fits needs no horizontal track"
-        );
-        let bounds = Rectangle {
-            height: 200.0,
-            ..bounds
-        };
-        let scrolling = ScrollGeometry::new(bounds, bounds, 100.0, 40.0, 10.0, 200.0, 0.0);
-        assert_eq!(scrolling.fraction_at(-500.0, 0.0), 0.0);
-        assert_eq!(scrolling.fraction_at(500.0, 0.0), 1.0);
-
-        // A canvas wider than the viewport gets a track whose thumb maps the
-        // pointer back onto the full offset range in both directions.
-        let wide = ScrollGeometry::new(bounds, bounds, 1.0, 0.0, 1.0, 600.0, 400.0)
-            .horizontal
-            .expect("a canvas three viewports wide must be pannable");
-        assert_eq!(wide.maximum, 400.0);
-        assert!(wide.thumb.width < wide.track.width);
-        assert!(
-            (wide.thumb.x + wide.thumb.width - (wide.track.x + wide.track.width)).abs() < 0.01,
-            "a fully panned canvas puts the thumb at the end of its track"
-        );
-        assert_eq!(wide.offset_at(-500.0, 0.0), 0.0);
-        assert_eq!(wide.offset_at(500.0, 0.0), 400.0);
-        assert!(wide.track.y >= bounds.y + bounds.height - crate::design::SCROLLBAR_GUTTER);
-    }
-
-    /// A software renderer, which is all the editor needs: shaping, glyph
-    /// metrics and hit testing come from cosmic-text, not the GPU.
-    fn headless_renderer() -> cosmic::Renderer {
-        use cosmic::iced::advanced::renderer::Headless;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(cosmic::Renderer::new(
-                cosmic::iced::Font::MONOSPACE,
-                Pixels(16.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap()
-    }
-
-    fn pointer_event(
-        editor: &mut TextEditor<'_, highlighter::PlainText, Action>,
-        tree: &mut widget::Tree,
-        node: &layout::Node,
-        renderer: &cosmic::Renderer,
-        input: (mouse::Event, Point),
-        viewport: &Rectangle,
-        published: &mut Vec<Action>,
-    ) -> bool {
-        let mut shell = Shell::new(published);
-        editor.update(
-            tree,
-            &Event::Mouse(input.0),
-            Layout::new(node),
-            mouse::Cursor::Available(input.1),
-            renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut shell,
-            viewport,
-        );
-        shell.is_event_captured()
-    }
-
-    #[test]
-    fn clipped_and_external_presses_blur_without_publishing_editor_actions() {
-        let renderer = headless_renderer();
-        let size = Size::new(600.0, 200.0);
-        let viewport = Rectangle::with_size(Size::new(250.0, 200.0));
-        for point in [Point::new(400.0, 60.0), Point::new(650.0, 60.0)] {
-            for button in [
-                mouse::Button::Left,
-                mouse::Button::Middle,
-                mouse::Button::Right,
-            ] {
-                let mut content = Content::with_text("selected text\n");
-                content.set_cursor(Cursor {
-                    position: Position { line: 0, column: 8 },
-                    selection: Some(Position { line: 0, column: 0 }),
-                });
-                let mut editor = wheel_editor(&content, Wrapping::None);
-                let mut tree = widget::Tree::new(
-                    &editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>,
-                );
-                let node =
-                    editor.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-                tree.state
-                    .downcast_mut::<State<highlighter::PlainText>>()
-                    .focus = Some(Focus::now());
-                let before = (content.text(), content.cursor(), content.selection());
-                let mut actions = Vec::new();
-                let captured = pointer_event(
-                    &mut editor,
-                    &mut tree,
-                    &node,
-                    &renderer,
-                    (mouse::Event::ButtonPressed(button), point),
-                    &viewport,
-                    &mut actions,
-                );
-                assert!(actions.is_empty(), "outside {button:?} emitted {actions:?}");
-                assert!(!captured, "an external control owns the press");
-                let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
-                assert!(state.focus.is_none());
-                assert!(state.drag_click.is_none());
-                assert!(state.context_menu_position.is_none());
-                assert_eq!(
-                    (content.text(), content.cursor(), content.selection()),
-                    before
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn visible_pointer_presses_keep_editor_and_context_menu_behavior() {
-        let renderer = headless_renderer();
-        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
-        for button in [
-            mouse::Button::Left,
-            mouse::Button::Middle,
-            mouse::Button::Right,
-        ] {
-            let content = Content::with_text("visible text\n");
-            let mut editor = wheel_editor(&content, Wrapping::None);
-            let mut tree =
-                widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-            let node = editor.layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            let mut actions = Vec::new();
-            assert!(pointer_event(
-                &mut editor,
-                &mut tree,
-                &node,
-                &renderer,
-                (mouse::Event::ButtonPressed(button), Point::new(60.0, 30.0)),
-                &viewport,
-                &mut actions,
-            ));
-            let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
-            assert!(state.focus.is_some());
-            if button == mouse::Button::Right {
-                assert!(actions.is_empty());
-                assert!(state.context_menu_position.is_some());
-            } else {
-                assert!(matches!(actions.as_slice(), [Action::Click(_)]));
-                assert!(state.context_menu_position.is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn primary_paste_resolves_once_and_cannot_follow_a_replaced_buffer() {
-        type Reply = Box<dyn FnOnce(Option<String>) + Send>;
-
-        #[derive(Default)]
-        struct DelayedClipboard(RefCell<Option<Reply>>);
-
-        impl Clipboard for DelayedClipboard {
-            fn read_text(&self, kind: clipboard::Kind, reply: Reply) {
-                assert_eq!(kind, clipboard::Kind::Primary);
-                assert!(self.0.replace(Some(reply)).is_none());
-            }
-
-            fn write(&mut self, _: clipboard::Kind, _: String) {}
-        }
-
-        let renderer = headless_renderer();
-        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
-        let limits = layout::Limits::new(Size::ZERO, viewport.size());
-        let content = Content::with_text("first buffer\n");
-        let mut editor = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        let node = editor.layout(&mut tree, &renderer, &limits);
-        let mut clipboard = DelayedClipboard::default();
-        let middle = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle));
-        let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
-        let update = |editor: &mut TextEditor<'_, highlighter::PlainText, Action>,
-                      tree: &mut widget::Tree,
-                      node: &layout::Node,
-                      clipboard: &mut DelayedClipboard,
-                      event: &Event| {
-            let mut actions = Vec::new();
-            editor.update(
-                tree,
-                event,
-                Layout::new(node),
-                mouse::Cursor::Available(Point::new(60.0, 30.0)),
-                &renderer,
-                clipboard,
-                &mut Shell::new(&mut actions),
-                &viewport,
-            );
-            actions
-        };
-
-        let pressed = update(&mut editor, &mut tree, &node, &mut clipboard, &middle);
-        assert!(matches!(pressed.as_slice(), [Action::Click(_)]));
-        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
-        clipboard.0.take().unwrap()(Some("primary selection".into()));
-        let pasted = update(&mut editor, &mut tree, &node, &mut clipboard, &redraw());
-        assert!(matches!(
-            pasted.as_slice(),
-            [Action::Edit(Edit::Paste(text))] if text.as_str() == "primary selection"
-        ));
-        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
-
-        update(&mut editor, &mut tree, &node, &mut clipboard, &middle);
-        let replacement = Content::with_text("second buffer\n");
-        let mut editor = wheel_editor(&replacement, Wrapping::None);
-        editor.diff(&mut tree);
-        let node = editor.layout(&mut tree, &renderer, &limits);
-        clipboard.0.take().unwrap()(Some("late selection".into()));
-        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
-    }
-
-    #[test]
-    fn explicit_focus_operation_still_requests_selection_clearing() {
-        let renderer = headless_renderer();
-        let content = Content::with_text("selection\n");
-        let mut editor = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
-        let node = editor.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, viewport.size()),
-        );
-        operation::Focusable::unfocus(tree.state.downcast_mut::<State<highlighter::PlainText>>());
-        let mut actions = Vec::new();
-        pointer_event(
-            &mut editor,
-            &mut tree,
-            &node,
-            &renderer,
-            (
-                mouse::Event::CursorMoved {
-                    position: Point::new(30.0, 30.0),
-                },
-                Point::new(30.0, 30.0),
-            ),
-            &viewport,
-            &mut actions,
-        );
-        assert!(matches!(actions.as_slice(), [Action::ClearSelection]));
-    }
-
-    #[test]
-    fn admitted_drag_and_scrollbar_grabs_settle_outside_the_viewport() {
-        let renderer = headless_renderer();
-        let size = Size::new(600.0, 200.0);
-        for kind in 0..3 {
-            let source = format!("{}\n", "wide text ".repeat(150)).repeat(100);
-            let content = Content::with_text(&source);
-            let mut editor = wheel_editor(&content, Wrapping::None);
-            let mut tree =
-                widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-            let node = editor.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-            let geometry = editor.scroll_geometry(node.bounds());
-            let (start, outside, viewport) = match kind {
-                0 => (
-                    Point::new(30.0, 30.0),
-                    Point::new(400.0, 60.0),
-                    Rectangle::with_size(Size::new(250.0, 200.0)),
-                ),
-                1 => (
-                    geometry.thumb.center(),
-                    Point::new(geometry.track.center_x(), 180.0),
-                    Rectangle::with_size(Size::new(600.0, 100.0)),
-                ),
-                _ => {
-                    let horizontal = geometry.horizontal.expect("wide content has a thumb");
-                    (
-                        horizontal.thumb.center(),
-                        Point::new(500.0, horizontal.track.center_y()),
-                        Rectangle::with_size(Size::new(250.0, 200.0)),
-                    )
-                }
-            };
-            assert!(viewport.contains(start));
-            assert!(!viewport.contains(outside));
-            let mut actions = Vec::new();
-            assert!(pointer_event(
-                &mut editor,
-                &mut tree,
-                &node,
-                &renderer,
-                (mouse::Event::ButtonPressed(mouse::Button::Left), start),
-                &viewport,
-                &mut actions,
-            ));
-            actions.clear();
-            let before_horizontal = content.0.borrow().horizontal;
-            pointer_event(
-                &mut editor,
-                &mut tree,
-                &node,
-                &renderer,
-                (mouse::Event::CursorMoved { position: outside }, outside),
-                &viewport,
-                &mut actions,
-            );
-            let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
-            match kind {
-                0 => assert!(matches!(actions.as_slice(), [Action::Drag(_)])),
-                1 => {
-                    assert!(state.scrollbar_grab.is_some());
-                    assert!(
-                        matches!(state.scrollbar_target, Some(ScrollTarget::Fraction { fraction, .. }) if fraction > 0.0)
-                    );
-                }
-                _ => {
-                    assert!(state.horizontal_grab.is_some());
-                    assert!(content.0.borrow().horizontal > before_horizontal);
-                }
-            }
-            pointer_event(
-                &mut editor,
-                &mut tree,
-                &node,
-                &renderer,
-                (mouse::Event::ButtonReleased(mouse::Button::Left), outside),
-                &viewport,
-                &mut actions,
-            );
-            let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
-            assert!(state.drag_click.is_none());
-            assert!(state.scrollbar_grab.is_none());
-            assert!(state.horizontal_grab.is_none());
-        }
-    }
-
-    #[test]
-    fn completion_and_hover_overlays_follow_the_scrolled_pane() {
-        let renderer = headless_renderer();
-        let content: Content = Content::with_text("fn main() {}\n");
-        let viewport = Rectangle::new(Point::ORIGIN, Size::new(420.0, 300.0));
-        for at in [None, Some(Position { line: 0, column: 3 })] {
-            let mut editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content)
-                .size(16.0)
-                .height(Length::Fill)
-                .popup(Some(cosmic::widget::text("Native result").into()), at);
-            let mut tree =
-                widget::Tree::new(&editor as &dyn Widget<(), cosmic::Theme, cosmic::Renderer>);
-            let node = editor
-                .layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, viewport.size()),
-                )
-                .move_to(Point::new(1000.0, 40.0));
-            let mut popup = editor
-                .overlay(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &viewport,
-                    Vector::new(-900.0, 0.0),
-                )
-                .expect("the translated pane's visible anchor must retain its popup");
-            let popup_layout = popup.as_overlay_mut().layout(&renderer, viewport.size());
-            assert!(viewport.contains(popup_layout.bounds().position()));
-            assert!(popup_layout.bounds().x >= 100.0);
-            drop(popup);
-            assert!(
-                editor
-                    .overlay(
-                        &mut tree,
-                        Layout::new(&node),
-                        &renderer,
-                        &viewport,
-                        Vector::ZERO,
-                    )
-                    .is_none(),
-                "an offscreen pane must not raise a popup"
-            );
-        }
-    }
-
-    /// The viewport every wheel test lays out and points its cursor into.
-    const WHEEL_VIEWPORT: Size = Size {
-        width: 260.0,
-        height: 200.0,
-    };
-
-    /// Drives the real widget so the assertions read the offset the editor
-    /// will draw and the scroll it asked the application to perform, rather
-    /// than any intermediate the conversion happens to keep.
-    fn wheel_editor<'a>(
-        content: &'a Content,
-        wrapping: Wrapping,
-    ) -> TextEditor<'a, highlighter::PlainText, Action> {
-        TextEditor::new(content)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .size(16.0)
-            .wrapping(wrapping)
-            .height(Length::Fill)
-            .on_action(|action| action)
-    }
-
-    /// Sweeping the pointer across text publishes nothing until it rests on
-    /// one character for the dwell: a hover that never reached the
-    /// application needs no ending, and each published message costs the
-    /// application an update. Moving off a published hover ends it once.
-    #[test]
-    fn only_a_published_hover_is_ended_when_the_pointer_moves_on() {
-        #[derive(Debug, Clone, PartialEq)]
-        enum Probe {
-            Edit,
-            Hover(Option<Position>),
-        }
-        let renderer = headless_renderer();
-        let content = Content::with_text(&"abcdefghij".repeat(4));
-        let mut editor = TextEditor::new(&content)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .size(16.0)
-            .wrapping(Wrapping::None)
-            .height(Length::Fill)
-            .on_action(|_| Probe::Edit)
-            .on_hover(Probe::Hover);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Probe, cosmic::Theme, cosmic::Renderer>);
-        let node = editor.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
-        );
-        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
-        let deliver = |editor: &mut TextEditor<'_, highlighter::PlainText, Probe>,
-                       tree: &mut widget::Tree,
-                       event: Event,
-                       at: Point| {
-            let mut published = Vec::new();
-            let mut shell = Shell::new(&mut published);
-            editor.update(
-                tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(at),
-                &renderer,
-                &mut cosmic::iced::advanced::clipboard::Null,
-                &mut shell,
-                &bounds,
-            );
-            published
-        };
-        let moved = |x: f32| {
-            (
-                Event::Mouse(mouse::Event::CursorMoved {
-                    position: Point::new(x, 12.0),
-                }),
-                Point::new(x, 12.0),
-            )
-        };
-        let mut swept = Vec::new();
-        for step in 0..12 {
-            let (event, at) = moved(20.0 + step as f32 * 9.0);
-            swept.extend(deliver(&mut editor, &mut tree, event, at));
-        }
-        assert_eq!(swept, [], "a sweep that never dwells publishes nothing");
-
-        let (_, rest) = moved(20.0 + 11.0 * 9.0);
-        let dwelt = deliver(
-            &mut editor,
-            &mut tree,
-            Event::Window(window::Event::RedrawRequested(
-                Instant::now() + Duration::from_secs(1),
-            )),
-            rest,
-        );
-        assert!(
-            matches!(dwelt.as_slice(), [Probe::Hover(Some(_))]),
-            "a dwell publishes the hover: {dwelt:?}"
-        );
-
-        let (event, at) = moved(20.0);
-        assert_eq!(
-            deliver(&mut editor, &mut tree, event, at),
-            [Probe::Hover(None)],
-            "moving off a published hover ends it"
-        );
-        let (event, at) = moved(20.0 + 6.0 * 9.0);
-        assert_eq!(
-            deliver(&mut editor, &mut tree, event, at),
-            [],
-            "the hover it ended was the only one published"
-        );
-    }
-
-    /// A popup anchored in the text, such as a diagnostic the keyboard
-    /// opened, is still dismissed by the pointer moving on, though the
-    /// editor never published a hover of its own.
-    #[test]
-    fn moving_the_pointer_still_dismisses_an_anchored_popup() {
-        #[derive(Debug, Clone, PartialEq)]
-        enum Probe {
-            Edit,
-            Hover(Option<Position>),
-        }
-        let renderer = headless_renderer();
-        let content = Content::with_text(&"abcdefghij".repeat(4));
-        let mut editor = TextEditor::new(&content)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .size(16.0)
-            .wrapping(Wrapping::None)
-            .height(Length::Fill)
-            .on_action(|_| Probe::Edit)
-            .on_hover(Probe::Hover)
-            .popup(
-                Some(cosmic::widget::text("A diagnostic").into()),
-                Some(Position { line: 0, column: 2 }),
-            );
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Probe, cosmic::Theme, cosmic::Renderer>);
-        let node = editor.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
-        );
-        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
-        let mut published = Vec::new();
-        // Past the gutter, and characters apart, so the second move leaves
-        // the first's hover.
-        for x in [60.0, 100.0] {
-            let at = Point::new(x, 12.0);
-            let mut shell = Shell::new(&mut published);
-            editor.update(
-                &mut tree,
-                &Event::Mouse(mouse::Event::CursorMoved { position: at }),
-                Layout::new(&node),
-                mouse::Cursor::Available(at),
-                &renderer,
-                &mut cosmic::iced::advanced::clipboard::Null,
-                &mut shell,
-                &bounds,
-            );
-        }
-        assert_eq!(published, [Probe::Hover(None)]);
-    }
-
-    #[test]
-    fn shift_wheel_pans_the_unwrapped_canvas_to_both_bounds() {
-        let renderer = headless_renderer();
-        let content = Content::with_text(&"abcdefghij".repeat(30));
-        let mut widget = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&widget as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
-        let node = widget.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
-        );
-        let mut published = Vec::new();
-        let feed = |widget: &mut TextEditor<'_, highlighter::PlainText, Action>,
-                    tree: &mut widget::Tree,
-                    published: &mut Vec<Action>,
-                    event: Event| {
-            let mut clipboard = cosmic::iced::advanced::clipboard::Null;
-            let mut shell = Shell::new(published);
-            widget.update(
-                tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(Point::new(100.0, 100.0)),
-                &renderer,
-                &mut clipboard,
-                &mut shell,
-                &bounds,
-            );
-        };
-        let wheel = |delta| Event::Mouse(mouse::Event::WheelScrolled { delta });
-        let modifiers = |modifiers| Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers));
-        let vertical = |published: &Vec<Action>| match published.last() {
-            Some(Action::Scroll { lines }) => *lines,
-            other => panic!("a wheel over the editor must publish a scroll, got {other:?}"),
-        };
-
-        assert_eq!(content.scroll_position().horizontal, 0.0);
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            modifiers(keyboard::Modifiers::SHIFT),
-        );
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }),
-        );
-        assert_eq!(content.scroll_position().horizontal, 60.0);
-        assert_eq!(vertical(&published), 0);
-
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }),
-        );
-        assert_eq!(
-            content.scroll_position().horizontal,
-            0.0,
-            "Shift must pan both ways"
-        );
-
-        // A real horizontal component wins outright, so a diagonal lands on
-        // its own `x` rather than a sum. `interaction::wheel_as_horizontal`
-        // documents why: summing cancels an opposite-sign diagonal exactly.
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Pixels { x: -8.0, y: -4.0 }),
-        );
-        assert_eq!(content.scroll_position().horizontal, 8.0);
-
-        // The gesture a sum would discard. Opposite-sign components must still
-        // pan by `x`, never cancel to a dead gesture.
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Pixels { x: -6.0, y: 6.0 }),
-        );
-        assert_eq!(
-            content.scroll_position().horizontal,
-            14.0,
-            "an opposite-sign diagonal must not cancel itself"
-        );
-
-        // High-resolution deltas stay continuous instead of quantizing to a
-        // wheel notch or a line.
-        for _ in 0..4 {
-            feed(
-                &mut widget,
-                &mut tree,
-                &mut published,
-                wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -0.5 }),
-            );
-        }
-        assert_eq!(content.scroll_position().horizontal, 16.0);
-
-        // The wheel must stop exactly where a thumb dragged to the end of its
-        // track stops, so the two routes cannot disagree about the canvas.
-        let maximum = widget
-            .scroll_geometry(bounds)
-            .horizontal
-            .expect("a long unwrapped line must be pannable")
-            .maximum;
-        assert!(maximum > 0.0);
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Pixels {
-                x: 0.0,
-                y: -100_000.0,
-            }),
-        );
-        assert_eq!(content.scroll_position().horizontal, maximum);
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Pixels {
-                x: 0.0,
-                y: 100_000.0,
-            }),
-        );
-        assert_eq!(content.scroll_position().horizontal, 0.0);
-
-        // Releasing Shift restores plain vertical scrolling, and the wheel's
-        // own horizontal delta keeps panning without a modifier.
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            modifiers(keyboard::Modifiers::default()),
-        );
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }),
-        );
-        assert_eq!(content.scroll_position().horizontal, 0.0);
-        assert!(vertical(&published) > 0);
-        feed(
-            &mut widget,
-            &mut tree,
-            &mut published,
-            wheel(mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 }),
-        );
-        assert_eq!(content.scroll_position().horizontal, 60.0);
-        assert_eq!(vertical(&published), 0);
-    }
-
-    /// A pane that narrows (a sidebar opening, a split, the window settling
-    /// on its size) keeps no horizontal track for the width it used to have:
-    /// only a line wider than the editor overflows it. Issue #5785.
-    #[test]
-    fn narrowing_the_editor_leaves_no_overflow_behind() {
-        let renderer = headless_renderer();
-        let lay_out = |editor: &mut TextEditor<'_, highlighter::PlainText, Action>,
-                       tree: &mut widget::Tree,
-                       width: f32| {
-            let size = Size::new(width, 200.0);
-            editor.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-            editor
-                .scroll_geometry(Rectangle::with_size(size))
-                .horizontal
-                .map(|scroll| scroll.maximum)
-        };
-
-        let content = Content::with_text("fn short() {}\n".repeat(20).as_str());
-        let mut editor = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        assert_eq!(lay_out(&mut editor, &mut tree, 900.0), None);
-        assert_eq!(
-            lay_out(&mut editor, &mut tree, 896.0),
-            None,
-            "a few pixels of lost width must not become a scroll range"
-        );
-        assert_eq!(lay_out(&mut editor, &mut tree, 400.0), None);
-
-        // A line that really is wider than the editor still overflows it,
-        // and by no more than that line.
-        let content = Content::with_text(&format!("{}\nshort\n", "wide ".repeat(40)));
-        let mut editor = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        assert_eq!(lay_out(&mut editor, &mut tree, 2000.0), None);
-        let narrow = lay_out(&mut editor, &mut tree, 400.0).expect("the wide line overflows");
-        let narrower = lay_out(&mut editor, &mut tree, 300.0).expect("the wide line overflows");
-        assert!(
-            (narrower - narrow - 100.0).abs() < 0.5,
-            "the range is the line's overflow: {narrow} at 400, {narrower} at 300"
-        );
-
-        // Scrolled to the end of that line, then widened: the range shrinks to
-        // what still overflows, and the offset with it.
-        let line = narrow + 400.0;
-        lay_out(&mut editor, &mut tree, 400.0);
-        let bounds = Rectangle::with_size(Size::new(400.0, 200.0));
-        assert!(editor.pan_horizontally(bounds, f32::MAX / 4.0));
-        assert!((content.0.borrow().horizontal - narrow).abs() < 0.5);
-        let wider = lay_out(&mut editor, &mut tree, line - 100.0).expect("100px still overflow");
-        assert!(
-            (wider - 100.0).abs() < 0.5,
-            "widening keeps only the real overflow, not the old offset: {wider}"
-        );
-        assert!((content.0.borrow().horizontal - wider).abs() < 0.5);
-        assert_eq!(lay_out(&mut editor, &mut tree, line + 100.0), None);
-        assert_eq!(content.0.borrow().horizontal, 0.0);
-
-        // A smaller font narrows every line, so the width measured at the
-        // larger one must not linger as overflow.
-        let content = Content::with_text(&format!("{}\n", "wide ".repeat(40)));
-        let mut editor = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        assert!(lay_out(&mut editor, &mut tree, 1200.0).is_some());
-        let mut editor = editor.size(8.0);
-        assert_eq!(lay_out(&mut editor, &mut tree, 1200.0), None);
-    }
-
-    #[test]
-    fn wrapped_documents_gain_no_horizontal_range_from_the_wheel() {
-        let renderer = headless_renderer();
-        let content = Content::with_text(&"wrapped words ".repeat(200));
-        let mut widget = wheel_editor(&content, Wrapping::Word);
-        let mut tree =
-            widget::Tree::new(&widget as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
-        let node = widget.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
-        );
-        assert!(
-            widget.scroll_geometry(bounds).horizontal.is_none(),
-            "wrapped text has no canvas to pan"
-        );
-        let mut published = Vec::new();
-        for event in [
-            Event::Keyboard(keyboard::Event::ModifiersChanged(
-                keyboard::Modifiers::SHIFT,
-            )),
-            Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -120.0 },
-            }),
-            Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Pixels { x: -120.0, y: 0.0 },
-            }),
-        ] {
-            let mut clipboard = cosmic::iced::advanced::clipboard::Null;
-            let mut shell = Shell::new(&mut published);
-            widget.update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(Point::new(100.0, 100.0)),
-                &renderer,
-                &mut clipboard,
-                &mut shell,
-                &bounds,
-            );
-            assert_eq!(content.scroll_position().horizontal, 0.0);
-        }
-        // A wrapped buffer has no canvas, so the redirect has nowhere to go -
-        // and a gesture the user modified onto the horizontal axis must then
-        // do nothing at all rather than move the document vertically.
-        assert_eq!(
-            published
-                .iter()
-                .filter_map(|action| match action {
-                    Action::Scroll { lines } => Some(*lines),
-                    _ => None,
-                })
-                .sum::<i32>(),
-            0,
-            "Shift+wheel must never scroll vertically, even with nothing to pan"
-        );
-    }
-
-    /// A high-resolution trackpad reports a small nonzero `x` on a drag that is
-    /// plainly vertical. Testing the horizontal component for exact zero would
-    /// hand the whole gesture to that jitter, panning by a fraction of a pixel
-    /// while the vertical delta was discarded.
-    #[test]
-    fn a_mostly_vertical_trackpad_drag_still_pans_by_its_dominant_axis() {
-        let renderer = headless_renderer();
-        let content = Content::with_text(&"abcdefghij".repeat(30));
-        let mut widget = wheel_editor(&content, Wrapping::None);
-        let mut tree =
-            widget::Tree::new(&widget as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
-        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
-        let node = widget.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
-        );
-        let mut published = Vec::new();
-        for event in [
-            Event::Keyboard(keyboard::Event::ModifiersChanged(
-                keyboard::Modifiers::SHIFT,
-            )),
-            Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Pixels { x: -0.4, y: -40.0 },
-            }),
-        ] {
-            let mut clipboard = cosmic::iced::advanced::clipboard::Null;
-            let mut shell = Shell::new(&mut published);
-            widget.update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(Point::new(100.0, 100.0)),
-                &renderer,
-                &mut clipboard,
-                &mut shell,
-                &bounds,
-            );
-        }
-        assert_eq!(
-            content.scroll_position().horizontal,
-            40.0,
-            "the dominant axis decides the pan, not a nonzero test on x"
-        );
-    }
-
-    #[test]
-    fn a_selection_search_window_ending_inside_a_character_still_finds_it() {
-        // A word selection reports only the point it was made at; the search
-        // for its span looks the selection's length in bytes past that
-        // point, which here ends inside the three-byte dash.
-        let text = "ab\u{2014}\n";
-        let mut content: Content = Content::with_text(text);
-        content.set_cursor(Cursor {
-            position: Position { line: 0, column: 1 },
-            selection: None,
-        });
-        content.perform(Action::SelectWord);
-        assert_eq!(content.selection().as_deref(), Some("ab"));
-        assert_eq!(
-            content.selected_cursor(),
-            Cursor {
-                position: Position { line: 0, column: 2 },
-                selection: Some(Position { line: 0, column: 0 }),
-            }
-        );
-    }
-
-    /// Every kind of edit the native buffer performs, at random places and
-    /// over random selections, is recorded exactly: undoing the whole
-    /// history reproduces the original bytes, including mixed line endings,
-    /// and redoing it reproduces the final ones.
-    #[test]
-    fn recorded_native_edits_undo_and_redo_byte_for_byte() {
-        use history::{EditKind, History, Replay};
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move |bound: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % bound.max(1) as u64) as usize
-        };
-        let original = "fn main() {\r\n    let é = 1;\n\n\tprintln!(\"漢字\");\r\n}\n";
-        let native_lines = |content: &Content| {
-            (0..content.line_count())
-                .map(|index| {
-                    let line = content.line(index).unwrap();
-                    (line.text.into_owned(), line.ending)
-                })
-                .collect::<Vec<_>>()
-        };
-        let start = Instant::now();
-        for round in 0..60 {
-            let mut content: Content = Content::with_text(original);
-            let original_lines = native_lines(&content);
-            let mut history = History::default();
-            for step in 0..30 {
-                let lines = content.line_count();
-                let pick = |line: usize, column: usize, content: &Content| {
-                    let line = line % lines;
-                    let text = content.line(line).unwrap().text.into_owned();
-                    let mut column = column % (text.len() + 1);
-                    while !text.is_char_boundary(column) {
-                        column -= 1;
-                    }
-                    Position { line, column }
-                };
-                // Half the time the caret moves, which seals the step the way
-                // the editor does; otherwise the edit continues from where the
-                // last one left it and may coalesce into its step.
-                if step == 0 || next(2) == 0 {
-                    let position = pick(next(lines), next(40), &content);
-                    let selection = (next(3) == 0).then(|| pick(next(lines), next(40), &content));
-                    content.set_cursor(Cursor {
-                        position,
-                        selection,
-                    });
-                    history.seal();
-                }
-                let selection = content.cursor().selection;
-                // Unindent is left out: cosmic-text 0.19 underflows its caret
-                // when unindenting with the caret inside the indentation,
-                // and nothing in the application binds it.
-                let edit = match next(7) {
-                    0 | 1 => Edit::Insert(['a', ' ', 'é', '漢', '\t', 'z'][next(6)]),
-                    2 => Edit::Enter,
-                    3 => Edit::Backspace,
-                    4 => Edit::Delete,
-                    5 => Edit::Paste(Arc::new(
-                        ["x", "two\nlines", "crlf\r\nend", "\n", "tab\t"][next(5)].to_owned(),
-                    )),
-                    _ => Edit::Indent,
-                };
-                let kind = match &edit {
-                    Edit::Insert(_) | Edit::Enter => EditKind::Insert,
-                    Edit::Backspace if selection.is_none() => EditKind::DeleteBackward,
-                    Edit::Delete if selection.is_none() => EditKind::DeleteForward,
-                    _ => EditKind::Other,
-                };
-                let now = start + Duration::from_millis((round * 100_000 + step * 200) as u64);
-                if let Some(edit) = content.perform_edit(edit) {
-                    history.record(edit.change, kind, edit.before, content.cursor(), now);
-                }
-                assert_eq!(
-                    content.text_snapshot().text().as_ref(),
-                    content.text(),
-                    "snapshot round {round} step {step}"
-                );
-                assert_eq!(content.text_len(), content.text().len());
-            }
-            let last = content.text();
-            let last_lines = native_lines(&content);
-            while history.undo(&mut content) == Replay::Applied {
-                assert_eq!(content.text_snapshot().text().as_ref(), content.text());
-            }
-            assert_eq!(content.text(), original, "round {round}");
-            assert_eq!(
-                native_lines(&content),
-                original_lines,
-                "native undo, round {round}"
-            );
-            while history.redo(&mut content) == Replay::Applied {
-                assert_eq!(content.text_snapshot().text().as_ref(), content.text());
-            }
-            assert_eq!(content.text(), last, "round {round}");
-            assert_eq!(
-                native_lines(&content),
-                last_lines,
-                "native redo, round {round}"
-            );
-        }
-    }
-
-    #[test]
-    fn deleting_lf_then_crlf_preserves_native_line_boundaries_on_replay() {
-        use history::{EditKind, History, Replay};
-        let original = "a\r\nb\n";
-        let mut content: Content = Content::with_text(original);
-        let mut history = History::default();
-        let cursor = Cursor {
-            position: Position { line: 0, column: 1 },
-            selection: None,
-        };
-        content.set_cursor(cursor);
-        let now = Instant::now();
-        let edit = content.perform_edit(Edit::Enter).unwrap();
-        history.record(
-            edit.change,
-            EditKind::Insert,
-            edit.before,
-            content.cursor(),
-            now,
-        );
-        content.set_cursor(cursor);
-        history.seal();
-        for _ in 0..2 {
-            let edit = content.perform_edit(Edit::Delete).unwrap();
-            history.record(
-                edit.change,
-                EditKind::DeleteForward,
-                edit.before,
-                content.cursor(),
-                now,
-            );
-        }
-        assert_eq!(content.text(), "ab\n");
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), original);
-        assert_eq!(history.undo(&mut content), Replay::Empty);
-        assert_eq!(history.redo(&mut content), Replay::Applied);
-        assert_eq!(history.redo(&mut content), Replay::Applied);
-        assert_eq!(history.redo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), "ab\n");
-    }
-
-    #[test]
-    fn replacing_multiple_native_lines_preserves_their_boundaries_on_replay() {
-        use history::{EditKind, History, Replay};
-        let original = "a\r\nb\n";
-        let mut content: Content = Content::with_text(original);
-        let mut history = History::default();
-        content.set_cursor(Cursor {
-            position: Position { line: 0, column: 1 },
-            selection: None,
-        });
-        let now = Instant::now();
-        let edit = content.perform_edit(Edit::Enter).unwrap();
-        history.record(
-            edit.change,
-            EditKind::Insert,
-            edit.before,
-            content.cursor(),
-            now,
-        );
-        content.set_cursor(Cursor {
-            position: Position { line: 2, column: 1 },
-            selection: Some(Position { line: 0, column: 1 }),
-        });
-        let edit = content.perform_edit(Edit::Delete).unwrap();
-        assert_eq!(edit.change.removed_breaks, [2, 4, 6]);
-        history.record(
-            edit.change,
-            EditKind::Other,
-            edit.before,
-            content.cursor(),
-            now,
-        );
-        assert_eq!(content.text(), "a\n");
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), "a\n\r\nb\n");
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), original);
-        assert_eq!(history.redo(&mut content), Replay::Applied);
-        assert_eq!(history.redo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), "a\n");
-    }
-
-    #[test]
-    fn a_typed_run_is_one_undo_step_that_restores_the_caret() {
-        use history::{EditKind, History, Replay};
-        let mut content: Content = Content::with_text("let x;\n");
-        let mut history = History::default();
-        content.set_cursor(Cursor {
-            position: Position { line: 0, column: 5 },
-            selection: None,
-        });
-        let now = Instant::now();
-        for character in "yz".chars() {
-            let edit = content.perform_edit(Edit::Insert(character)).unwrap();
-            history.record(
-                edit.change,
-                EditKind::Insert,
-                edit.before,
-                content.cursor(),
-                now,
-            );
-        }
-        assert_eq!(content.text(), "let xyz;\n");
-        assert_eq!(history.undo(&mut content), Replay::Applied);
-        assert_eq!(content.text(), "let x;\n");
-        assert_eq!(content.cursor().position, Position { line: 0, column: 5 });
-        assert_eq!(history.undo(&mut content), Replay::Empty);
-        // Backspace at the very start changes nothing and records nothing.
-        content.set_cursor(Cursor {
-            position: Position { line: 0, column: 0 },
-            selection: None,
-        });
-        assert!(content.perform_edit(Edit::Backspace).is_none());
-    }
-
-    /// Next to a repeated character the before and after texts alone cannot
-    /// say which copy an edit touched; the caret does, and a run that stays
-    /// at the caret stays one undo step.
-    #[test]
-    fn native_runs_beside_a_repeated_character_are_one_undo_step() {
-        use history::{EditKind, History, Replay};
-        for (text, column, edits, kind, edited) in [
-            (
-                "helo\n",
-                2,
-                vec![Edit::Insert('x'), Edit::Insert('l')],
-                EditKind::Insert,
-                "hexllo\n",
-            ),
-            (
-                "abbc\n",
-                1,
-                vec![Edit::Delete, Edit::Delete],
-                EditKind::DeleteForward,
-                "ac\n",
-            ),
-            (
-                "abbc\n",
-                2,
-                vec![Edit::Backspace, Edit::Backspace],
-                EditKind::DeleteBackward,
-                "bc\n",
-            ),
-        ] {
-            let mut content: Content = Content::with_text(text);
-            let mut history = History::default();
-            let caret = Cursor {
-                position: Position { line: 0, column },
-                selection: None,
-            };
-            content.set_cursor(caret);
-            let now = Instant::now();
-            for edit in edits {
-                let edit = content.perform_edit(edit).unwrap();
-                history.record(edit.change, kind, edit.before, content.cursor(), now);
-            }
-            assert_eq!(content.text(), edited);
-            assert_eq!(history.undo(&mut content), Replay::Applied);
-            assert_eq!(content.text(), text);
-            assert_eq!(content.cursor(), caret);
-            assert_eq!(history.undo(&mut content), Replay::Empty, "{edited:?}");
-        }
-    }
-
-    #[test]
-    fn undo_reselects_the_whole_word_or_line_a_keystroke_replaced() {
-        use history::{EditKind, History};
-        for (select, expected) in [
-            (Action::SelectWord, "xylophone"),
-            (Action::SelectLine, "play the xylophone"),
-        ] {
-            let mut content: Content = Content::with_text("play the xylophone\nnext\n");
-            let mut history = History::default();
-            content.set_cursor(Cursor {
-                position: Position {
-                    line: 0,
-                    column: 12,
-                },
-                selection: None,
-            });
-            content.perform(select);
-            let edit = content.perform_edit(Edit::Insert('x')).unwrap();
-            history.record(
-                edit.change,
-                EditKind::Insert,
-                edit.before,
-                content.cursor(),
-                Instant::now(),
-            );
-            history.undo(&mut content);
-            assert_eq!(content.text(), "play the xylophone\nnext\n");
-            assert_eq!(content.selection().as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn an_empty_selection_is_never_restored() {
-        let mut content: Content = Content::with_text("abc\n");
-        let at = Position { line: 0, column: 1 };
-        content.set_cursor(Cursor {
-            position: at,
-            selection: Some(at),
-        });
-        assert_eq!(content.cursor().selection, None);
-        content.perform(Action::Edit(Edit::Backspace));
-        assert_eq!(
-            content.text(),
-            "bc\n",
-            "Backspace must delete, not clear a selection"
-        );
-    }
-
-    #[test]
-    fn a_replacement_refuses_text_the_buffer_does_not_hold() {
-        use history::EditBuffer;
-        let mut content: Content = Content::with_text("one\r\ntwo\n");
-        let at = Position { line: 0, column: 2 };
-        assert_eq!(
-            content.range_end(at, "e\r\nt"),
-            Some(Position { line: 1, column: 1 })
-        );
-        assert_eq!(content.range_end(at, "e\nt"), None);
-        assert_eq!(
-            content.range_end(at, "e\r\ntwo\n"),
-            Some(Position { line: 2, column: 0 })
-        );
-        assert!(!content.replace(at, "x", "y", &[]));
-        assert_eq!(content.text(), "one\r\ntwo\n");
-        assert!(content.replace(at, "e\r\ntw", "E", &[]));
-        assert_eq!(content.text(), "onEo\n");
-    }
-
-    #[test]
-    fn history_chords_act_only_in_the_focused_editor() {
-        let press = |character: &str, modifiers, focused: bool| KeyPress {
-            key: keyboard::Key::Character(character.into()),
-            modified_key: keyboard::Key::Character(character.into()),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            modifiers,
-            text: None,
-            status: if focused {
-                Status::Focused { is_hovered: false }
-            } else {
-                Status::Active
-            },
-        };
-        let ctrl = keyboard::Modifiers::COMMAND;
-        let ctrl_shift = keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT;
-        assert_eq!(
-            history_command(&press("z", ctrl, true)),
-            Some(HistoryCommand::Undo)
-        );
-        assert_eq!(
-            history_command(&press("Z", ctrl_shift, true)),
-            Some(HistoryCommand::Redo)
-        );
-        assert_eq!(
-            history_command(&press("y", ctrl, true)),
-            Some(HistoryCommand::Redo)
-        );
-        assert_eq!(history_command(&press("z", ctrl, false)), None);
-        assert_eq!(
-            history_command(&press("z", keyboard::Modifiers::empty(), true)),
-            None
-        );
-        assert_eq!(
-            history_command(&press("z", ctrl | keyboard::Modifiers::ALT, true)),
-            None
-        );
-        let backspace = KeyPress {
-            key: keyboard::Key::Named(keyboard::key::Named::Backspace),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Backspace),
-            ..press("", ctrl, false)
-        };
-        assert!(
-            default_bindings::<()>(backspace).is_none(),
-            "an unfocused editor must not delete a word typed at another widget"
-        );
-    }
-
-    #[test]
-    fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
-        use keyboard::{Modifiers, key::Named};
-        let backspace = keyboard::Key::Named(Named::Backspace);
-        let delete = keyboard::Key::Named(Named::Delete);
-        let word = if cfg!(target_os = "macos") {
-            Modifiers::ALT
-        } else {
-            Modifiers::CTRL
-        };
-        assert_eq!(deletion_motion(word, &backspace), Some(Motion::WordLeft));
-        assert_eq!(deletion_motion(word, &delete), Some(Motion::WordRight));
-        assert_eq!(deletion_motion(word | Modifiers::SHIFT, &backspace), None);
-        assert_eq!(deletion_motion(Modifiers::empty(), &backspace), None);
-        assert_eq!(
-            deletion_motion(word, &keyboard::Key::Character("w".into())),
-            None
-        );
-        let line = deletion_motion(Modifiers::LOGO, &backspace);
-        if cfg!(target_os = "macos") {
-            assert_eq!(line, Some(Motion::Home));
-            assert_eq!(deletion_motion(Modifiers::LOGO, &delete), Some(Motion::End));
-            // Control+Backspace is a terminal habit, not a Mac text chord.
-            assert_eq!(deletion_motion(Modifiers::CTRL, &backspace), None);
-        } else {
-            assert_eq!(line, None);
-        }
-    }
-}
+#[path = "editor_widget/tests.rs"]
+mod tests;

@@ -23,6 +23,8 @@ fn fixture() -> SharedHost {
     state.register_client(AGENT);
     // The state Authenticate leaves for an agent connection.
     state
+        .client_standing
+        .lock()
         .agent_clients
         .insert(AGENT, Lineage(TerminalId::new()));
     Arc::new(HostLock::new(state))

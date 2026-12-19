@@ -20,14 +20,14 @@
           </p>
           <!--feature-actions-->
         </div>
-        <div class="hero-stage">
+        <div class="stage">
           <figure class="shot shot-hero pane">
             <!--screenshot:agents:eager-->
           </figure>
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="steps-title">
+      <section class="section" aria-labelledby="steps-title">
         <header class="section-head">
           <h2 id="steps-title">A turn you can read at a glance</h2>
           <p class="section-lede">
@@ -36,12 +36,11 @@
             Click a step for the command, its output or the diff.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Finished reasoning folds away.</strong> It collapses so the answer stays in view.</span></li>
-          <li><span><strong>Find opens what matches.</strong> <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command F">⌘F</kbd></span> searches the conversation and expands the steps it finds.</span></li>
-          <li><span><strong>Paths open in the editor.</strong> A <code>src/auth.rs:42:7</code> in a reply opens that line.</span></li>
-          <li><span><strong>Context stays in view.</strong> The meter shows how much context is left, or how close the agent is to compacting.</span></li>
-          <li><span><strong>Mention files and paste images.</strong> Type <code>@</code> for a file; pasted images are labelled <code>[Image 1]</code>, <code>[Image 2]</code> and so on.</span></li>
+        <ul class="points">
+          <li><h3>Reasoning folds away</h3><p>Once the agent finishes thinking, its reasoning collapses so the answer stays in view.</p></li>
+          <li><h3>Find in the conversation</h3><p><span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command F">⌘F</kbd></span> searches the conversation and expands the steps it finds.</p></li>
+          <li><h3>Paths open in the editor</h3><p>A <code>src/auth.rs:42:7</code> in a reply opens that line.</p></li>
+          <li><h3>Context meter</h3><p>Shows how much context is left, or how close the agent is to compacting.</p></li>
         </ul>
       </section>
 
@@ -67,7 +66,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="steer-title">
+      <section class="section" aria-labelledby="steer-title">
         <header class="section-head">
           <h2 id="steer-title">Steer, queue or stop a running turn</h2>
           <p class="section-lede">
@@ -77,12 +76,13 @@
             other.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>See what's queued.</strong> Waiting messages sit above the composer, where you can copy or remove one, or take it back to revise, where the agent allows it.</span></li>
-          <li><span><strong>Ask on the side.</strong> In Claude Code and Codex, <code>/btw</code> asks a quick question about the conversation while the turn keeps running, without adding to it.</span></li>
-          <li><span><strong>Follow subagents.</strong> Child agents open in their own tabs, with working ones first.</span></li>
-          <li><span><strong>Pick up where you left off.</strong> Resume any saved conversation, including ones started outside cagents, by title, project or account.</span></li>
-          <li><span><strong>Keep going without the window.</strong> Chats run in a background process, so closing cagents doesn't stop them.</span></li>
+        <ul class="points">
+          <li><h3>Files and images</h3><p>Type <code>@</code> for a file; pasted images are labelled <code>[Image 1]</code>, <code>[Image 2]</code> and so on.</p></li>
+          <li><h3>Edit the queue</h3><p>Queued messages sit above the composer. Copy or remove one, or, where the agent allows it, take it back to revise.</p></li>
+          <li><h3>Side questions</h3><p>In Claude Code and Codex, <code>/btw</code> asks a quick question about the conversation while the turn keeps running, without adding to it.</p></li>
+          <li><h3>Subagents in their own tabs</h3><p>Child agents open in tabs of their own, with working ones first.</p></li>
+          <li><h3>Resume past conversations</h3><p>Find a saved conversation by title, project or account, including ones started outside cagents.</p></li>
+          <li><h3>Runs without the window</h3><p>Chats run in a background process, so closing cagents doesn't stop them.</p></li>
         </ul>
       </section>
 

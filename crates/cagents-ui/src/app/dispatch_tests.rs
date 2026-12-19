@@ -129,16 +129,16 @@ fn escape_cancels_a_confirmation_within_its_own_update() {
                 drop(app.update(Message::CloseCard(card)));
                 app
             },
-            |app| app.dirty_repository_close.is_some(),
+            |app| app.dialogs.dirty_repository_close.is_some(),
         ),
         (
             "closing a window with work in it",
             || {
                 let mut app = tests::context_inspector_test_app(false);
-                app.transient_work_close = Some(window::Id::unique());
+                app.dialogs.transient_work_close = Some(window::Id::unique());
                 app
             },
-            |app| app.transient_work_close.is_some(),
+            |app| app.dialogs.transient_work_close.is_some(),
         ),
     ];
     for (confirmation, open, is_open) in cases {
@@ -317,11 +317,11 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
     // A command is not itself refused while an update is prepared, but the
     // focus move it stands for is.
     let (mut app, first, _) = two_pane_app();
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     assert!(!app.workspace_inputs_blocked());
     drop(app.update(Message::RunCommand(Command::FocusPane2)));
     assert_eq!(app.workspace.focused(), Some(first));
-    app.update_prepared = false;
+    app.window_exit.update_prepared = false;
     drop(app.update(Message::RunCommand(Command::FocusPane2)));
     assert_ne!(app.workspace.focused(), Some(first));
 }
@@ -355,8 +355,8 @@ fn an_elapsed_sweep_projects_only_what_it_changed() {
     let now = Instant::now();
 
     // Superseded by a later arming.
-    app.lifecycle_sweep_generation = 2;
-    app.lifecycle_sweep_deadline = Some(now);
+    app.lifecycle_sweep.generation = 2;
+    app.lifecycle_sweep.deadline = Some(now);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(1)),
         0
@@ -365,22 +365,22 @@ fn an_elapsed_sweep_projects_only_what_it_changed() {
 
     // Woke before its deadline, so it waits again.
     let later = now + Duration::from_secs(60);
-    app.lifecycle_sweep_deadline = Some(later);
+    app.lifecycle_sweep.deadline = Some(later);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(2)),
         0
     );
-    assert_eq!(app.lifecycle_sweep_generation, 3, "re-armed");
-    assert_eq!(app.lifecycle_sweep_deadline, Some(later));
+    assert_eq!(app.lifecycle_sweep.generation, 3, "re-armed");
+    assert_eq!(app.lifecycle_sweep.deadline, Some(later));
     assert_eq!(app.exposure(first), Exposure::Offscreen, "nothing swept");
 
     // Due, and its reconcile only moves exposures.
-    app.lifecycle_sweep_deadline = Some(now);
+    app.lifecycle_sweep.deadline = Some(now);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(3)),
         0
     );
-    assert_ne!(app.lifecycle_sweep_deadline, Some(now), "the sweep ran");
+    assert_ne!(app.lifecycle_sweep.deadline, Some(now), "the sweep ran");
     assert_eq!(app.exposure(first), Exposure::Visible);
     projection_oracle::assert_projected(&mut app);
 }

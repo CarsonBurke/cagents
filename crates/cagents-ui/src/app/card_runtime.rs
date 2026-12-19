@@ -1,0 +1,676 @@
+//! Per-card runtime states, browser address bar state, pull-request pane state,
+//! cached card chrome/labels, and pointer-hover focus bookkeeping.
+
+use std::path::{Path, PathBuf};
+
+use cagents_terminal_client::TerminalSurface;
+use cosmic::widget;
+use url::Url;
+
+#[cfg(target_os = "linux")]
+use crate::browser::{BrowserHandle, BrowserLifecycle, InputMethodState};
+#[cfg(target_os = "linux")]
+use crate::location::SanitizedLocation;
+use crate::model::{CardId, CardKind, ProjectId, WorkspaceDestination};
+use crate::pull_request_review;
+use crate::repository_widget::RepositoryRuntime;
+use crate::sidebar::{self, SidebarAction};
+use crate::ui_controls::Icon;
+use crate::workspace_widget;
+
+#[cfg(target_os = "linux")]
+use super::browser_document;
+use super::{
+    CaptionSource, MutationKind, card_accessible_name, card_close_name, card_control_id, chat_ui,
+    chrome_ui, terminal_failure,
+};
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BrowserAddress {
+    Location {
+        authoritative: Url,
+        presented: SanitizedLocation,
+    },
+    UserInput(String),
+}
+
+#[cfg(target_os = "linux")]
+impl BrowserAddress {
+    pub(super) fn location(url: &Url) -> Self {
+        Self::Location {
+            authoritative: url.clone(),
+            presented: SanitizedLocation::from(url),
+        }
+    }
+
+    /// Page navigation updates the persisted location independently of an
+    /// unsubmitted address draft, including after the field loses focus.
+    pub(super) fn report_location(&mut self, url: &Url) {
+        if matches!(self, Self::Location { .. }) {
+            *self = Self::location(url);
+        }
+    }
+
+    pub(super) fn user_input(value: String) -> Self {
+        Self::UserInput(value)
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Location { presented, .. } => presented.as_str(),
+            Self::UserInput(value) => value,
+        }
+    }
+
+    pub(super) fn editable_str(&self, focused: bool) -> &str {
+        if let Self::Location { authoritative, .. } = self {
+            let local = match authoritative.host() {
+                Some(url::Host::Domain(host)) => {
+                    host == "localhost" || host.ends_with(".localhost")
+                }
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+                None => false,
+            };
+            if focused || local || authoritative.scheme() == "file" {
+                return authoritative.as_str();
+            }
+        }
+        self.as_str()
+    }
+
+    /// Resolves the value to navigate without deriving authority from its
+    /// redacted presentation. A restored or reported location therefore keeps
+    /// its complete URL when the user submits the unchanged address, while a
+    /// submitted draft is immediately replaced by its safe presentation.
+    #[cfg(test)]
+    pub(super) fn submit(&mut self) -> Result<Url, ()> {
+        self.submit_with_search("https://duckduckgo.com/?q={query}")
+    }
+
+    pub(super) fn submit_with_search(&mut self, search_url: &str) -> Result<Url, ()> {
+        let result = match self {
+            Self::Location { authoritative, .. } => Ok(authoritative.clone()),
+            Self::UserInput(value) => {
+                crate::location::navigation_url_with_search(value, search_url)
+            }
+        };
+
+        match result {
+            Ok(url) => {
+                *self = Self::location(&url);
+                Ok(url)
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct BrowserRuntime {
+    pub(super) handle: BrowserHandle,
+    pub(super) ime: Option<InputMethodState>,
+    pub(super) lifecycle: BrowserLifecycle,
+    pub(super) address: BrowserAddress,
+    pub(super) address_focused: bool,
+    pub(super) address_error: bool,
+    /// The pointer's shape over the page, from engines that report it.
+    pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
+    pub(super) load_state: Option<String>,
+    /// A page the browser loaded and couldn't show, such as a PDF, which the
+    /// pane shows in its place.
+    pub(super) document: Option<Box<browser_document::BrowserDocument>>,
+    /// The agent profile the page runs in, or `None` for the person's.
+    pub(super) profile: Option<crate::browser::Profile>,
+    /// Its agent controls it, as the engine was last told.
+    pub(super) driven: bool,
+    /// An agent's DevTools connection is on the page now.
+    pub(super) agent_connected: bool,
+}
+
+pub(super) enum CardRuntime {
+    Loading,
+    Failed(terminal_failure::Failure),
+    Completed,
+    Terminal(TerminalSurface),
+    Chat(Box<chat_ui::Runtime>),
+    #[cfg(target_os = "linux")]
+    Browser(Box<BrowserRuntime>),
+    Repository(Box<RepositoryRuntime>),
+    PullRequests(Box<PullRequestPane>),
+    /// The settings pane. Its drafts are the window's, not the card's, so
+    /// the runtime only marks that the card is ready.
+    Settings,
+    Accounts,
+    Automations,
+    Work,
+}
+
+impl CardRuntime {
+    /// The runtime for a utility pane kind.
+    pub(super) fn utility(kind: &CardKind) -> Self {
+        match kind {
+            CardKind::Settings => Self::Settings,
+            CardKind::Accounts => Self::Accounts,
+            CardKind::Automations => Self::Automations,
+            CardKind::Work => Self::Work,
+            _ => unreachable!("only utility panes have a utility runtime"),
+        }
+    }
+
+    /// Applies surface visibility to this pane runtime.
+    ///
+    /// Exhaustive across all [`CardRuntime`] variants so any new surface-backed
+    /// pane kind must declare its visibility hook at compile time.
+    pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        match self {
+            // A terminal whose daemon connection has ended for good already
+            // says so in its pane, and the next attachment applies visibility
+            // as it starts; that matches a disconnected chat.
+            Self::Terminal(surface) => match if visible {
+                surface.reveal()
+            } else {
+                surface.hide()
+            } {
+                Ok(()) | Err(crate::terminal::TerminalSendError::Closed) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            },
+            Self::Chat(runtime) => runtime.set_visible(visible),
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => browser
+                .handle
+                .set_visible(visible)
+                .map_err(|error| error.to_string()),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Ok(()),
+        }
+    }
+
+    /// Hides and blurs a pane surface that is leaving the strip while its
+    /// backing session continues elsewhere.
+    pub(super) fn hide_departing(&mut self) {
+        match self {
+            Self::Terminal(surface) => {
+                let _ = surface.focus(false);
+                let _ = surface.hide();
+            }
+            Self::Chat(runtime) => {
+                let _ = runtime.set_visible(false);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => {
+                let _ = browser.handle.set_visible(false);
+            }
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => {}
+        }
+    }
+
+    /// Restores a hibernated pane runtime into hot residency. Returns `None`
+    /// when hydration settles asynchronously (loading cards and CEF browsers).
+    pub(super) fn hydrate(&self, visible: bool) -> Option<Result<(), String>> {
+        match self {
+            Self::Terminal(handle) => {
+                Some(handle.restore(visible).map_err(|error| error.to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => match browser
+                .handle
+                .restore()
+                .and_then(|()| browser.handle.set_visible(visible))
+            {
+                Ok(()) => None,
+                Err(error) => Some(Err(error.to_string())),
+            },
+            Self::Loading => None,
+            Self::Failed(_)
+            | Self::Completed
+            | Self::Chat(_)
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Some(Ok(())),
+        }
+    }
+
+    /// Hibernates a hot pane runtime when it has been offscreen past its grace
+    /// window.
+    pub(super) fn hibernate(&self) -> Result<(), String> {
+        match self {
+            Self::Terminal(handle) => handle.hibernate().map_err(|error| error.to_string()),
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => browser
+                .handle
+                .hibernate()
+                .map_err(|error| error.to_string()),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Chat(_)
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Ok(()),
+        }
+    }
+
+    /// Whether this pane holds work that must finish before an in-place app
+    /// restart or upgrade.
+    pub(super) fn restart_blocker(&self) -> Option<&'static str> {
+        match self {
+            Self::Chat(runtime) => runtime.restart_blocker(),
+            Self::PullRequests(runtime) => runtime.review.restart_blocker(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Repository(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => None,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => None,
+        }
+    }
+
+    /// Whether unsaved edits or an active save block closing or navigating away
+    /// from this pane.
+    pub(super) fn blocks_navigation(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.blocks_navigation(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
+
+    /// Whether this pane has an asynchronous save in flight.
+    pub(super) fn is_saving(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.is_saving(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
+
+    /// Whether the user may discard unsaved changes on this pane to close it.
+    pub(super) fn can_abandon_unsaved_changes(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.can_abandon_unsaved_changes(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
+}
+
+/// The pull request card: a review beside a standalone repository runtime
+/// that renders whichever file the review selects.
+///
+/// The runtime is never asked for the worktree's files; it only ever shows
+/// committed content from the fetched pull request range, so the working
+/// tree is left alone and the card cannot dirty it.
+pub(super) struct PullRequestPane {
+    pub(super) repository: PathBuf,
+    pub(super) review: pull_request_review::State,
+    pub(super) runtime: RepositoryRuntime,
+    /// The pull request a restored card was showing, opened once the
+    /// project's GitHub state has loaded enough to name the repository.
+    pub(super) pending_number: Option<u64>,
+    pub(super) file_panel_width: f32,
+    pub(super) file_panel_collapsed: Option<bool>,
+}
+
+impl PullRequestPane {
+    pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
+        model
+            .projects
+            .iter()
+            .find(|project| project.repository == self.repository)
+            .map(|project| project.id)
+    }
+}
+
+/// Whether a pull request card `width` wide hides its side panel: the
+/// person's choice, or else whether a narrow card needs the room for a file's
+/// diff. Until a file is chosen the panel holds what to choose from, the
+/// pull requests or the review's files, and the rest of the card is empty, so
+/// it is never folded away unasked.
+pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
+    pane.file_panel_collapsed
+        .unwrap_or(width < 640.0 && pane.review.selected().is_some())
+}
+
+/// What a pull request pane with no file selected says in place of the
+/// diff, and the page it offers. With `explain`, a pane that can't list pull
+/// requests says why here, since the side panel that says so is folded away.
+/// Without a stated reason (a restored pane whose source is still being
+/// found) it keeps the ordinary prompt.
+pub(super) fn review_placeholder(
+    review: &pull_request_review::State,
+    explain: bool,
+) -> (&str, Option<&Url>) {
+    match review.unavailable() {
+        _ if review.is_open() => ("Select a file", None),
+        (Some(reason), link) if explain && review.source().is_none() => (reason, link),
+        _ => ("Select a pull request", None),
+    }
+}
+
+/// Static chrome strings for a card kind.
+pub(super) struct CardLabels {
+    pub(super) type_label: &'static str,
+    pub(super) icon: Icon,
+    pub(super) starting: &'static str,
+    pub(super) unavailable: &'static str,
+}
+
+/// What a terminal tab whose number could show is titled, resolved once per
+/// projection: before any tab is dressed, which tabs show their numbers
+/// depends on every tab's title in the scope.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TerminalTabTitle {
+    /// The checkout whose terminals are numbered together.
+    pub(super) scope: PathBuf,
+    /// The title as its pane reports it, before a launch fallback.
+    pub(super) reported: String,
+    /// The title as the narrowest surface naming the tab shows it: a sidebar
+    /// row or the workspace switcher drops the checkout's own directory
+    /// ("fish · casmi" reads "fish"), so tabs alike there are told apart too.
+    pub(super) key: String,
+}
+
+/// Inputs that can change a terminal's presentation. Ordinary runtime wakes
+/// reuse the numbered title instead of allocating it again for every pane.
+#[derive(Debug)]
+pub(super) struct TerminalTitleSource {
+    pub(super) reported: String,
+    pub(super) directory: PathBuf,
+    pub(super) program: String,
+    /// The number the title shows, only for a tab titled as another is.
+    pub(super) ordinal: Option<u32>,
+    pub(super) fallback: bool,
+}
+
+impl TerminalTitleSource {
+    pub(super) fn fallback(title: &str) -> bool {
+        // The host supplies a process/cwd fallback when OSC is absent. A
+        // nonempty reported title is authoritative even if it is a basename.
+        title.is_empty()
+    }
+
+    pub(super) fn describes(
+        &self,
+        title: &str,
+        directory: &Path,
+        program: &str,
+        ordinal: Option<u32>,
+    ) -> bool {
+        let fallback = Self::fallback(title);
+        self.reported == title
+            && self.ordinal == ordinal
+            && self.fallback == fallback
+            && (!fallback || (self.directory == directory && self.program == program))
+    }
+}
+
+/// Widget ids and accessible names for one card.
+///
+/// Both embed the card id and title, so they are built when a card appears or
+/// is renamed instead of once per rendered frame. Reusing an id also keeps the
+/// card's accessibility node stable across frames.
+#[derive(Debug)]
+pub(super) struct CardChrome {
+    pub(super) tooltip: String,
+    pub(super) focus_id: widget::Id,
+    pub(super) title_id: widget::Id,
+    pub(super) tab_id: widget::Id,
+    pub(super) container_id: widget::Id,
+    pub(super) close_id: widget::Id,
+    pub(super) resize_id: widget::Id,
+    pub(super) inspector_toggle_id: widget::Id,
+    pub(super) inspector_resize_id: widget::Id,
+    #[cfg(target_os = "linux")]
+    pub(super) browser_back_id: widget::Id,
+    #[cfg(target_os = "linux")]
+    pub(super) browser_forward_id: widget::Id,
+    #[cfg(target_os = "linux")]
+    pub(super) browser_reload_id: widget::Id,
+    pub(super) browser_address_id: widget::Id,
+    pub(super) type_label: &'static str,
+    pub(super) title: String,
+    pub(super) title_width: f32,
+    pub(super) terminal_ordinal_suffix: Option<String>,
+    pub(super) terminal_title_source: Option<TerminalTitleSource>,
+    pub(super) focused_name: String,
+    pub(super) caption: String,
+    /// What `caption` was formatted from; `None` for chrome built from a
+    /// caption alone, which is never reused.
+    pub(super) caption_source: Option<CaptionSource<'static>>,
+    pub(super) unfocused_name: String,
+    pub(super) resize_name: String,
+    pub(super) close_name: String,
+    /// Where a pane shown in another project's channel works, as "Works in
+    /// api · main" (#6630); `None` for one working where it is shown.
+    pub(super) works_in: Option<String>,
+}
+
+impl CardChrome {
+    pub(super) fn new(id: CardId, type_label: &'static str, title: &str, caption: &str) -> Self {
+        Self {
+            tooltip: if caption.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{title}\n{caption}")
+            },
+            focus_id: workspace_widget::card_focus_id(id),
+            title_id: card_control_id(id, "title"),
+            tab_id: card_control_id(id, "tab"),
+            container_id: workspace_widget::card_widget_id(id),
+            close_id: card_control_id(id, "close"),
+            resize_id: card_control_id(id, "resize"),
+            inspector_toggle_id: card_control_id(id, "inspector.toggle"),
+            inspector_resize_id: card_control_id(id, "inspector.resize"),
+            #[cfg(target_os = "linux")]
+            browser_back_id: card_control_id(id, "browser.back"),
+            #[cfg(target_os = "linux")]
+            browser_forward_id: card_control_id(id, "browser.forward"),
+            #[cfg(target_os = "linux")]
+            browser_reload_id: card_control_id(id, "browser.reload"),
+            browser_address_id: card_control_id(id, "browser.address"),
+            type_label,
+            title: title.to_owned(),
+            title_width: chrome_ui::measure_tab_title(title),
+            terminal_ordinal_suffix: None,
+            terminal_title_source: None,
+            caption: caption.to_owned(),
+            caption_source: None,
+            focused_name: card_accessible_name(type_label, title, caption, true),
+            unfocused_name: card_accessible_name(type_label, title, caption, false),
+            resize_name: format!("Resize {type_label} pane {title}"),
+            close_name: card_close_name(type_label, title),
+            works_in: None,
+        }
+    }
+
+    pub(super) fn with_caption_source(mut self, source: CaptionSource<'static>) -> Self {
+        self.caption_source = Some(source);
+        self
+    }
+
+    /// Names where the pane works, for one shown in another project's channel:
+    /// in its tooltip and both accessible names, which the tab's mark stands
+    /// for.
+    pub(super) fn with_works_in(mut self, works_in: Option<String>) -> Self {
+        if let Some(works_in) = &works_in {
+            for text in [
+                &mut self.tooltip,
+                &mut self.focused_name,
+                &mut self.unfocused_name,
+            ] {
+                text.push_str(if text.is_empty() { "" } else { "\n" });
+                text.push_str(works_in);
+            }
+        }
+        self.works_in = works_in;
+        self
+    }
+
+    pub(super) fn describes(
+        &self,
+        type_label: &str,
+        title: &str,
+        caption: &CaptionSource<'_>,
+        works_in: Option<&str>,
+    ) -> bool {
+        self.type_label == type_label
+            && self.title == title
+            && self.caption_source.as_ref() == Some(caption)
+            && self.works_in.as_deref() == works_in
+    }
+
+    pub(super) fn accessible_name(&self, focused: bool) -> &str {
+        if focused {
+            &self.focused_name
+        } else {
+            &self.unfocused_name
+        }
+    }
+}
+
+/// The workspace a sidebar action opens, if it opens one.
+pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceDestination> {
+    match action {
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation)
+            if activation.opens_workspace() =>
+        {
+            match activation.row() {
+                sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
+                sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
+                sidebar::SelectionRow::Channel(id) => Some(WorkspaceDestination::Channel(id)),
+                sidebar::SelectionRow::Card(_) => None,
+            }
+        }
+        SidebarAction::OpenRepository { project_id, .. } => {
+            Some(WorkspaceDestination::Folder(*project_id))
+        }
+        SidebarAction::OpenWorktree { worktree_id, .. } => {
+            Some(WorkspaceDestination::Worktree(*worktree_id))
+        }
+        SidebarAction::OpenChannel { channel_id } => {
+            Some(WorkspaceDestination::Channel(*channel_id))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SourceControlMutation {
+    pub(super) id: uuid::Uuid,
+    pub(super) kind: MutationKind,
+    pub(super) commit_revision: Option<u64>,
+}
+
+/// Focus that the pointer passing over a pane gave it. The person has not
+/// chosen that pane, so it does not decide where a new pane opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HoverFocus {
+    /// The pane holding focus because the pointer entered it.
+    pub(super) card: CardId,
+    /// The pane last focused by a click, a keystroke or a command, if any.
+    pub(super) explicit: Option<CardId>,
+    /// A field outside the strip, such as sidebar search, kept the keyboard
+    /// when the pointer entered, so typing goes there rather than the pane.
+    pub(super) keyboard_outside: bool,
+    /// The pointer stayed on the pane for [`workspace_widget::HOVER_REST`]:
+    /// it stopped there to read rather than passing over it, so the pane is
+    /// where the person was when they leave by a shortcut. It is still not
+    /// chosen: it is not read, nor where a new pane opens.
+    pub(super) rested: bool,
+    /// The pane to come back to while the pointer only passes over this one:
+    /// the last one chosen or rested on.
+    pub(super) remembered: Option<CardId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_card_runtimes_share_consistent_lifecycle_defaults() {
+        let mut runtimes = [
+            CardRuntime::Loading,
+            CardRuntime::Completed,
+            CardRuntime::Settings,
+            CardRuntime::Accounts,
+            CardRuntime::Automations,
+            CardRuntime::Work,
+        ];
+
+        for runtime in &mut runtimes {
+            let is_loading = matches!(runtime, CardRuntime::Loading);
+            assert_eq!(runtime.set_visible(true), Ok(()));
+            assert_eq!(runtime.set_visible(false), Ok(()));
+            runtime.hide_departing();
+            assert_eq!(runtime.hibernate(), Ok(()));
+            if is_loading {
+                assert!(runtime.hydrate(true).is_none());
+            } else {
+                assert_eq!(runtime.hydrate(true), Some(Ok(())));
+            }
+            assert_eq!(runtime.restart_blocker(), None);
+            assert!(!runtime.blocks_navigation());
+            assert!(!runtime.is_saving());
+            assert!(!runtime.can_abandon_unsaved_changes());
+        }
+    }
+}

@@ -5,7 +5,9 @@
 #   admit TAG     Decide whether GitHub Actions signs the release tagged TAG,
 #                 which this checkout has: its commit is on main, it declares
 #                 the tag's version, that version is newer than every
-#                 published release and not published itself, the release
+#                 published release and not published itself, its source
+#                 keeps every earlier published release a live-update source
+#                 (see require-update-sources), the release
 #                 before it trusts the Actions key (else it is signed locally
 #                 with a key that release trusts), it is of that release's
 #                 trust generation (else it begins one, signed locally), and
@@ -15,16 +17,34 @@
 #   require-desktop-source COMMIT VERSION
 #                 For 0.2.5 and later, require the combined desktop workflow
 #                 at the commit that the tag will run.
+#   require-update-sources COMMIT VERSION
+#                 Require that COMMIT's src/update/source.rs keeps every
+#                 published release before VERSION a live-update source, as
+#                 publication does, reading each release's commit from
+#                 GitHub. admit requires it of the tag too, so a tag that
+#                 could never be published is neither pushed nor built.
+#   require-live-sources COMMIT
+#                 Require that COMMIT's src/update/source.rs keeps every
+#                 published release a live-update source, whatever version
+#                 COMMIT declares. Lists the releases with one GitHub API
+#                 request and reads their tags with one `git ls-remote`, so
+#                 every change can run it (script contracts do).
 #   record-tests COMMIT
 #                 Read the passing fw16 sentinel verdict for COMMIT on
 #                 stdin and publish its commit status on GitHub.
 #   require-tests COMMIT
 #                 Require that passing commit status on GitHub. Exits 3
 #                 when GitHub reports no passing status and 1 on errors.
-#   prepared-bundle COMMIT
-#                 Find a live, smoke-tested Linux bundle for COMMIT from a
-#                 successful manual release build on main in this repository.
-#                 Writes run_id= and artifact_id= to $GITHUB_OUTPUT on a hit.
+#   prepared-bundle COMMIT [linux|macos]
+#                 Find a live bundle for COMMIT (default: linux) from a manual
+#                 release run on main in this repository whose job for that
+#                 platform succeeded, whatever the run's conclusion, taking the
+#                 artifact of the attempt in which it succeeded. Writes run_id=
+#                 and artifact_id= to $GITHUB_OUTPUT on a hit.
+#   qualified-commits
+#                 List recent main commits (newest first) that already have an
+#                 unexpired qualified Linux bundle on GitHub Actions, as
+#                 tab-separated `COMMIT\tMACOS_READY` lines (`true` or `false`).
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -46,7 +66,16 @@ source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
-    crates/cagents-dictate/Cargo.toml)
+    crates/cagents-dictate/Cargo.toml crates/cagents-browser/Cargo.toml)
+# Manifests that carry the product version only from a release on: earlier
+# tags still declare the package's own version there. Kept as a case helper
+# rather than an associative array because macOS runners invoke this script
+# with Bash 3.2.
+manifest_since() {
+    case $1 in
+        crates/cagents-browser/Cargo.toml) printf '0.2.16\n' ;;
+    esac
+}
 export LC_ALL=C
 SCRATCH=
 DELETE_KEYGEN_TOKEN=false
@@ -117,9 +146,90 @@ require_desktop_source() {
         || fail "$commit predates the combined desktop Release workflow; select a commit that includes it"
 }
 
+published_releases() {
+    gh release list -R "$REPOSITORY" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' \
+        || fail 'cannot list the published releases'
+}
+
+# Whether the published release at COMMIT checks for signed updates, so its
+# builds read the releases after it.
+reads_updates() {
+    repository_git cat-file -e "$1:src/update/release-keys.pub" 2>/dev/null
+}
+
+require_update_sources() {
+    local commit=$1 version=$2 published earlier remote earlier_commit sources=()
+    [[ $commit =~ ^[0-9a-f]{40}$ && $version =~ $VERSION_PATTERN ]] \
+        || fail 'require-update-sources needs COMMIT VERSION'
+    published=$(published_releases) || exit 1
+    while IFS= read -r earlier; do
+        [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+        version_after "$version" "${earlier#v}" || continue
+        # GitHub's tag, not a local one that may be stale or missing.
+        remote=$(github_release_tag "$earlier") || exit 1
+        earlier_commit=${remote#* }
+        if ! repository_git cat-file -e "$earlier_commit^{commit}" 2>/dev/null; then
+            repository_git fetch --quiet --no-tags --no-write-fetch-head --refmap= origin "$earlier_commit" \
+                || fail "cannot fetch the published $earlier ($earlier_commit) from origin"
+        fi
+        reads_updates "$earlier_commit" || continue
+        sources+=("$earlier" "$earlier_commit")
+    done <<< "$published"
+    require_published_update_sources "$commit" "v$version" ${sources[@]+"${sources[@]}"}
+}
+
+# Every published release must stay a live-update source of main, whatever
+# version main declares: between a publication and its bump, main still
+# declares the published version. Tag commits come from one ls-remote of
+# origin rather than an API request each.
+require_live_sources() {
+    local commit=$1 published remote tag tag_commits tag_commit sources=() missing=()
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-live-sources needs COMMIT'
+    published=$(published_releases) || exit 1
+    remote=$(repository_git ls-remote --tags origin 'refs/tags/v*') || fail 'cannot list the tags on origin'
+    # An annotated tag's peeled line names its commit and takes precedence over
+    # the tag object line.
+    tag_commits=$(awk '
+        NF >= 2 {
+            name = $2
+            sub(/^refs\/tags\//, "", name)
+            if (sub(/\^\{\}$/, "", name)) {
+                peeled[name] = $1
+            } else if (!(name in plain)) {
+                plain[name] = $1
+            }
+        }
+        END {
+            for (name in plain) print name "\t" (name in peeled ? peeled[name] : plain[name])
+            for (name in peeled) if (!(name in plain)) print name "\t" peeled[name]
+        }
+    ' <<< "$remote")
+    while IFS= read -r tag; do
+        [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+        tag_commit=$(awk -F '\t' -v tag="$tag" '$1 == tag { print $2; exit }' <<< "$tag_commits")
+        [[ -n $tag_commit ]] || fail "origin has no tag $tag for the published release"
+        repository_git cat-file -e "$tag_commit^{commit}" 2>/dev/null || missing+=("$tag_commit")
+    done <<< "$published"
+    if ((${#missing[@]})); then
+        # A shallow checkout, as CI's, needs only each commit; a full one
+        # must not become shallow.
+        local depth=()
+        [[ $(repository_git rev-parse --is-shallow-repository) != true ]] || depth=(--depth=1)
+        repository_git fetch --quiet ${depth[@]+"${depth[@]}"} --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
+            || fail 'cannot fetch the published releases from origin'
+    fi
+    while IFS= read -r tag; do
+        [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+        tag_commit=$(awk -F '\t' -v tag="$tag" '$1 == tag { print $2; exit }' <<< "$tag_commits")
+        reads_updates "$tag_commit" || continue
+        sources+=("$tag" "$tag_commit")
+    done <<< "$published"
+    require_published_update_sources "$commit" "this source" ${sources[@]+"${sources[@]}"}
+}
+
 admit() {
-    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier earlier_commit
-    local -A readers=()
+    local tag=$1 version sha manifest since declared published newest actions trusted at_commit generation earlier earlier_commit
+    local sources=() reader_tags=() reader_commits=() i
     [[ $tag =~ ^v(.*)$ && ${BASH_REMATCH[1]} =~ $VERSION_PATTERN ]] || fail "$tag is not a release tag"
     version=${tag#v}
     sha=$(repository_git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || fail "this checkout has no tag $tag"
@@ -128,13 +238,16 @@ admit() {
     fi
     for manifest in "${MANIFESTS[@]}"; do
         repository_git cat-file -e "$sha:$manifest" 2>/dev/null || continue
+        since=$(manifest_since "$manifest")
+        if [[ -n $since ]] && version_after "$since" "$version"; then
+            continue
+        fi
         declared=$(repository_git show "$sha:$manifest" | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}')
         [[ $declared == "$version" ]] || fail "$manifest at $tag declares ${declared:-no version}, not $version"
     done
     repository_git fetch --quiet origin main || fail 'cannot fetch main'
     repository_git merge-base --is-ancestor "$sha" FETCH_HEAD || fail "$tag is not a commit on main"
-    published=$(gh release list -R "$REPOSITORY" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName') \
-        || fail 'cannot list the published releases'
+    published=$(published_releases) || exit 1
     if grep -qxF -- "$tag" <<< "$published"; then
         fail "$tag is published already; a version is signed once"
     fi
@@ -142,19 +255,10 @@ admit() {
     if [[ -n $newest ]]; then
         version_after "$version" "$newest" || fail "$version is not newer than the published $newest"
     fi
-    output "version=$version" "commit=$sha"
 
-    actions=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
-    if [[ -z $actions ]]; then
-        notice "No Actions signing key is configured (RELEASE_SIGNING_PUBLIC_KEY), so $tag is signed locally."
-        output sign=false
-        return
-    fi
-    [[ $(wc -l <<< "$actions") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
-    # As publish-release requires: every published release of this one's
-    # trust generation is read by builds that must verify it, so each must
-    # trust the Actions key. A release that begins a generation is signed
-    # with a key the previous generation's builds trust, locally.
+    # Every published release before this one reads it. As publish-release
+    # requires, its source keeps each one a live-update source, and each one
+    # of its trust generation must trust the key that signs it.
     generation=$(generation_at "$sha")
     while IFS= read -r earlier; do
         [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
@@ -164,16 +268,33 @@ admit() {
         earlier_commit=$(repository_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
             || fail "the published $earlier is not in this checkout; fetch the release tags"
         check_published_tag_commit "$earlier" "$earlier_commit"
-        repository_git cat-file -e "$earlier_commit:src/update/release-keys.pub" 2>/dev/null || continue
-        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then readers[$earlier]=$earlier_commit; fi
+        reads_updates "$earlier_commit" || continue
+        sources+=("$earlier" "$earlier_commit")
+        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then
+            reader_tags+=("$earlier")
+            reader_commits+=("$earlier_commit")
+        fi
     done <<< "$published"
-    if ((${#readers[@]} == 0)); then
+    require_published_update_sources "$sha" "$tag" ${sources[@]+"${sources[@]}"}
+    output "version=$version" "commit=$sha"
+
+    actions=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
+    if [[ -z $actions ]]; then
+        notice "No Actions signing key is configured (RELEASE_SIGNING_PUBLIC_KEY), so $tag is signed locally."
+        output sign=false
+        return
+    fi
+    [[ $(wc -l <<< "$actions") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
+    # A release that begins a generation is signed with a key the previous
+    # generation's builds trust, locally.
+    if ((${#reader_tags[@]} == 0)); then
         notice "$tag begins trust generation $generation, so it is signed locally with a key every build of the generation before trusts."
         output sign=false
         return
     fi
-    for earlier in "${!readers[@]}"; do
-        if ! grep -qxF -- "$actions" <(keys_at "${readers[$earlier]}"); then
+    for ((i = 0; i < ${#reader_tags[@]}; i++)); do
+        earlier=${reader_tags[i]}
+        if ! grep -qxF -- "$actions" <(keys_at "${reader_commits[i]}"); then
             notice "$earlier does not trust the Actions key, so its builds could not verify $tag: it is signed locally with a key they trust."
             output sign=false
             return
@@ -219,35 +340,197 @@ require_tests() {
     fi
 }
 
+# Bounds on how much of the qualification history prepared-bundle and
+# qualified-commits read: the newest few matching runs, and bounded API calls.
+PREPARED_RUNS=5
+PREPARED_JOB_LISTS=10
+QUALIFIED_ARTIFACT_LISTS=25
+QUALIFIED_READY_LIMIT=3
+
+# When JOB (or optional FALLBACK job) ran and finished in RUN's ATTEMPT at
+# COMMIT, if it succeeded there, as a tab-separated pair.
+qualified_job_span() {
+    local run=$1 attempt=$2 job=$3 commit=$4 fallback=${5:-}
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
+        | jq -r --arg job "$job" --arg fallback "$fallback" --arg sha "$commit" \
+            --argjson run "$run" --argjson attempt "$attempt" '
+            [.jobs[] | select((.name == $job or ($fallback != "" and .name == $fallback))
+                and .run_id == $run and .run_attempt == $attempt
+                and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+                and (.started_at | type) == "string" and (.completed_at | type) == "string")]
+            | select(length == 1) | .[0] | [.started_at, .completed_at] | @tsv
+        '
+}
+
+# Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of RUN made at
+# COMMIT on main in this repository, if there is one: write its run and
+# artifact IDs and succeed.
+reuse_qualified_artifact() {
+    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 name artifact
+    name=qualified-$platform-$attempt
+    artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
+        | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
+            [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
+                | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
+                and $source.head_sha == $sha and $source.head_branch == "main"))]
+            | select(length == 1) | .[0].id
+        ') || fail "cannot list prepared release artifacts for run $run"
+    [[ $artifact =~ ^[1-9][0-9]*$ ]] || return 1
+    output "run_id=$run" "artifact_id=$artifact"
+    notice "Reusing the verified $label bundle for $commit from release run $run, attempt $attempt."
+}
+
 prepared_bundle() {
-    local commit=$1 repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempt name artifact
+    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt
+    local job fallback='' label span pending origin lists=0
     [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
         || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
+    case $platform in
+        linux) label='Linux' job='Qualify the Linux bundle' ;;
+        macos) label='Apple Silicon' job='Qualify the Apple Silicon bundle'
+               fallback='Qualify the Apple Silicon bundle (fallback)' ;;
+        *) fail "prepared-bundle platform must be linux or macos, not $platform" ;;
+    esac
+    # A run qualifies a platform when that platform's job succeeded, whatever
+    # became of the other job or the run as a whole: runner capacity can cancel
+    # one platform, and rerunning it starts another attempt of the same run.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -f status=success -f "head_sha=$commit" -F per_page=100 \
-        | jq -r --arg sha "$commit" --argjson repo "$repository_id" '
-            .workflow_runs[]
-            | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
-                and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
-                and .head_sha == $sha and .repository.id == $repo and .head_repository.id == $repo)
-            | [.id, .run_attempt] | @tsv
+        -f branch=main -f event=workflow_dispatch -f "head_sha=$commit" -F per_page=100 \
+        | jq -r --arg sha "$commit" --argjson repo "$repository_id" --argjson limit "$PREPARED_RUNS" '
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                    and .event == "workflow_dispatch" and .head_sha == $sha
+                    and .repository.id == $repo and .head_repository.id == $repo)]
+            | sort_by(.id) | reverse | .[:$limit][] | [.id, .run_attempt] | @tsv
         ') || fail 'cannot list prepared release builds'
-    while IFS=$'\t' read -r run attempt; do
-        [[ $run =~ ^[1-9][0-9]*$ && $attempt =~ ^[1-9][0-9]*$ ]] || continue
-        name=qualified-linux-$attempt
-        artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
-            | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
-                [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
+    while IFS=$'\t' read -r run attempts; do
+        [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ ]] || continue
+        # Each attempt lists every job of the run under its own number, those
+        # it did not rerun included, with their original start and end. A
+        # success belongs to the earliest of the consecutive attempts listing
+        # it with the same times: the one that ran it and uploaded its artifact.
+        pending= origin=
+        for ((attempt = attempts; attempt >= 1 && lists < PREPARED_JOB_LISTS; attempt--)); do
+            lists=$((lists + 1))
+            span=$(qualified_job_span "$run" "$attempt" "$job" "$commit" "$fallback") \
+                || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+            if [[ -n $pending && $span == "$pending" ]]; then
+                origin=$attempt
+                continue
+            fi
+            if [[ -n $pending ]] \
+                && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+                return
+            fi
+            pending=$span origin=$attempt
+        done
+        # Out of attempts or of the listing budget, the earliest attempt read
+        # is the best known origin; its artifact's name settles it.
+        if [[ -n $pending ]] \
+            && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+            return
+        fi
+    done <<< "$runs"
+    notice "No prepared $label bundle for $commit. Building and smoke-testing the tag."
+}
+
+qualified_commits() {
+    local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha status conclusion lists=0
+    local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
+    local -a order=()
+    local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n'
+    if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
+        repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
+            || fail "cannot read repository metadata for $REPOSITORY"
+    fi
+    [[ $repository_id =~ ^[1-9][0-9]*$ ]] || fail 'cannot determine repository ID'
+    # Skip queued/waiting/pending runs that cannot have artifacts, and scan
+    # enough history to look past bursts of superseded cancelled dispatches.
+    runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=100 \
+        | jq -r --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" '
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                    and .event == "workflow_dispatch"
+                    and (.status == "completed" or .status == "in_progress")
+                    and .repository.id == $repo and .head_repository.id == $repo
+                    and (.head_sha | type) == "string")]
+            | sort_by(.id) | reverse | .[:$limit][]
+            | [.id, .head_sha, .status, (.conclusion // "-")] | @tsv
+        ') || fail 'cannot list qualified release runs'
+    while IFS=$'\t' read -r run sha status conclusion; do
+        [[ $run =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        lists=$((lists + 1))
+        ((lists <= QUALIFIED_ARTIFACT_LISTS)) || break
+        # Match reuse_qualified_artifact uniqueness: ignore duplicate artifact
+        # names within a run and extract exact attempt numbers for each platform.
+        artifacts=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
+            | jq -r --arg sha "$sha" --argjson run "$run" --argjson repo "$repository_id" '
+                [.artifacts[] | select(.expired == false and (.workflow_run as $source
                     | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
                     and $source.head_sha == $sha and $source.head_branch == "main"))]
-                | select(length == 1) | .[0].id
+                | group_by(.name) | map(select(length == 1) | .[0].name) as $unique
+                | [([$unique[] | capture("^qualified-linux-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end),
+                   ([$unique[] | capture("^qualified-macos-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end)]
+                | @tsv
             ') || fail "cannot list prepared release artifacts for run $run"
-        [[ $artifact =~ ^[1-9][0-9]*$ ]] || continue
-        output "run_id=$run" "artifact_id=$artifact"
-        notice "Reusing the smoke-tested Linux bundle for $commit from release run $run."
-        return
+        IFS=$'\t' read -r linux_attempts macos_attempts <<< "$artifacts"
+        [[ $linux_attempts == - ]] && linux_attempts=''
+        [[ $macos_attempts == - ]] && macos_attempts=''
+        [[ -n $linux_attempts || -n $macos_attempts ]] || continue
+        if [[ $seen != *$'\n'"$sha"$'\n'* ]]; then
+            seen+="$sha"$'\n'
+            order+=("$sha")
+        fi
+        # A completed+success run proves every non-skipped job succeeded; for
+        # in-progress, failed or cancelled runs, verify each attempt's job
+        # succeeded just as prepared-bundle does.
+        if [[ -n $linux_attempts && $linux_ready != *$'\n'"$sha"$'\n'* ]]; then
+            if [[ $status == completed && $conclusion == success ]]; then
+                linux_ready+="$sha"$'\n'
+            else
+                for attempt in ${linux_attempts//,/ }; do
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$sha") \
+                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+                    if [[ -n $span ]]; then
+                        linux_ready+="$sha"$'\n'
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -n $macos_attempts && $macos_ready != *$'\n'"$sha"$'\n'* ]]; then
+            if [[ $status == completed && $conclusion == success ]]; then
+                macos_ready+="$sha"$'\n'
+            else
+                for attempt in ${macos_attempts//,/ }; do
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$sha" \
+                        'Qualify the Apple Silicon bundle (fallback)') \
+                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+                    if [[ -n $span ]]; then
+                        macos_ready+="$sha"$'\n'
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ $linux_ready == *$'\n'"$sha"$'\n'* && $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
+            both_ready=0
+            for candidate in "${order[@]}"; do
+                [[ $linux_ready == *$'\n'"$candidate"$'\n'* && $macos_ready == *$'\n'"$candidate"$'\n'* ]] \
+                    && both_ready=$((both_ready + 1))
+            done
+            ((both_ready < QUALIFIED_READY_LIMIT)) || break
+        fi
     done <<< "$runs"
-    notice "No prepared Linux bundle for $commit. Building and smoke-testing the tag."
+    for sha in ${order[@]+"${order[@]}"}; do
+        [[ $linux_ready == *$'\n'"$sha"$'\n'* ]] || continue
+        if [[ $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
+            printf '%s\ttrue\n' "$sha"
+        else
+            printf '%s\tfalse\n' "$sha"
+        fi
+    done
 }
 
 sign() {
@@ -306,9 +589,12 @@ case ${1:-} in
     keygen) (($# == 1)) || fail 'usage: keygen'; keygen ;;
     admit) (($# == 2)) || fail 'usage: admit TAG'; admit "$2" ;;
     require-desktop-source) (($# == 3)) || fail 'usage: require-desktop-source COMMIT VERSION'; require_desktop_source "$2" "$3" ;;
+    require-update-sources) (($# == 3)) || fail 'usage: require-update-sources COMMIT VERSION'; require_update_sources "$2" "$3" ;;
+    require-live-sources) (($# == 2)) || fail 'usage: require-live-sources COMMIT'; require_live_sources "$2" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
-    prepared-bundle) (($# == 2)) || fail 'usage: prepared-bundle COMMIT'; prepared_bundle "$2" ;;
+    prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
+    qualified-commits) (($# == 1)) || fail 'usage: qualified-commits'; qualified_commits ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
     -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0" ;;
     *) fail 'use release-actions --help for usage' ;;

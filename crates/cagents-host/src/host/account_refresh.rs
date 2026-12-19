@@ -1,4 +1,4 @@
-//! Keep automatic routing's shared cache warm while the daemon hosts agents.
+//! Run foreground account checks and keep routing's cache warm while hosting agents.
 
 use std::{
     collections::BTreeSet,
@@ -7,12 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::account::{
-    Account,
-    cache::Cache,
-    home::Homes,
-    probe,
-    registry::{Registry, Store},
+use crate::{
+    account::{
+        Account,
+        cache::Cache,
+        home::Homes,
+        probe,
+        registry::{Registry, Store},
+    },
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
 use super::{agent_execution, client, service, state::SharedHost};
@@ -20,6 +23,32 @@ use super::{agent_execution, client, service, state::SharedHost};
 const RECHECK: Duration = Duration::from_secs(30);
 const INTERVAL: Duration = Duration::from_secs(30 * 60);
 const JITTER: Duration = Duration::from_secs(2 * 60);
+
+/// Client threads run foreground reads outside the control gate, but the
+/// daemon joins those threads on exit. Drop outstanding probes on shutdown
+/// just as on timeout, so their process groups are stopped before returning.
+pub(super) fn run_foreground<T>(
+    host: &SharedHost,
+    read: impl Future<Output = T>,
+) -> Result<T, ProtocolError> {
+    let mut shutdown = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .watch_shutdown()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+        })?;
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => Err(ProtocolError::daemon_shutdown_committed()),
+            result = read => Ok(result),
+        }
+    })
+}
 
 pub(super) struct Refresh(probe::BackgroundProbes);
 
@@ -91,7 +120,7 @@ fn admits_refresh(host: &SharedHost) -> bool {
     // This optional work can wait for any account operation. A path-specific
     // check would have to resolve homes and their ancestors across filesystems.
     !crate::daemon::termination_requested()
-        && !state.shutting_down
+        && !state.shutting_down()
         && state.startup_ready_from_state()
         && state
             .account_lifecycle
@@ -238,39 +267,43 @@ mod tests {
         assert!(tick(start, &mut next).is_empty(), "no hosted agents");
 
         let id = TerminalId::new();
-        host.lock().unwrap().chats.insert(
-            id,
+        host.lock().unwrap().chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = Session {
+                id,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: Launch {
+                    provider: Provider::Codex,
+                    recipe: LaunchRecipe {
+                        program: "codex".into(),
+                        arguments: Vec::new(),
+                        working_directory: dir,
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let __handle = Handle::fixture_waiting_remote();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             Record {
-                execution_instance: uuid::Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
-                session: Session {
-                    id,
-                    proof: None,
-                    terminal: None,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    launch: Launch {
-                        provider: Provider::Codex,
-                        recipe: LaunchRecipe {
-                            program: "codex".into(),
-                            arguments: Vec::new(),
-                            working_directory: dir,
-                            environment: Default::default(),
-                            unset_environment: Default::default(),
-                        },
-                        session_id: None,
-                        draft_model: None,
-                    },
-                },
-                handle: Handle::fixture_waiting_remote(),
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         store
             .update(|registry| registry.set_default(&codex))
             .unwrap();
@@ -297,7 +330,7 @@ mod tests {
                     .expect("registry I/O is outside admission");
                 loads.set(loads.get() + 1);
                 if loads.get() == 2 {
-                    host.lock().unwrap().shutting_down = true;
+                    host.lock().unwrap().set_shutting_down(true);
                 }
                 store.try_load()
             },
@@ -306,7 +339,7 @@ mod tests {
         .unwrap();
         assert_eq!(loads.get(), 2);
         assert_eq!(next, start + 2 * INTERVAL);
-        host.lock().unwrap().shutting_down = false;
+        host.lock().unwrap().set_shutting_down(false);
 
         host.lock().unwrap().chats.remove(&id);
         assert!(tick(start + 2 * INTERVAL, &mut next).is_empty());

@@ -68,12 +68,7 @@ pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
 /// Settle feedback interrupted between its candidate-store and workspace
 /// writes before handing the mailbox to the courier. This never sends it.
 pub(super) fn repair_pending_feedback(host: &SharedHost) {
-    let candidates = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .candidates
-        .clone();
-    if let Some(candidates) = candidates
+    if let Some(candidates) = host.services().candidates()
         && let Err(error) = candidates.repair_pending_feedback(host)
     {
         tracing::warn!(%error, "could not inspect interrupted candidate feedback");
@@ -1067,8 +1062,7 @@ impl Drop for RefreshProbe<'_> {
 }
 
 fn pull_request_worktrees(host: &SharedHost, project: Option<&Path>) -> Vec<PullRequestWorktree> {
-    let work = host.lock().unwrap_or_else(|p| p.into_inner()).work.clone();
-    work.map_or_else(Vec::new, |work| {
+    host.services().work().map_or_else(Vec::new, |work| {
         work.candidate_pull_request_worktrees(project)
     })
 }
@@ -1120,6 +1114,11 @@ fn actor(host: &SharedHost, authority: &Authority) -> Result<Actor, ProtocolErro
             }
         })?;
     match identity {
+        (Origin::Child { .. }, Some(session))
+            if agent_execution::presenter::person_in(authority, session) =>
+        {
+            Ok(Actor::User)
+        }
         (Origin::Child { parent }, Some(session)) => Ok(Actor::Session {
             lineage: parent,
             session,

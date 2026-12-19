@@ -147,7 +147,7 @@ fn a_fence_heavy_document_beside_a_long_transcript() {
         let clock = Instant::now();
         let items = crate::code_fence::parse(&source);
         let mut fences = crate::code_fence::Fences::default();
-        fences.sync(crate::settings::EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(crate::settings::SyntaxTheme::Auto, [&items]);
         let elapsed = clock.elapsed();
         println!(
             "document cycle {cycle}: first parse {:.3} ms",
@@ -473,8 +473,8 @@ impl Pane {
         {
             runtime.opened.edit().insert(turn.key.clone(), true);
         }
-        let previous = runtime.cache.remove(id);
-        runtime.cache.insert(
+        let previous = runtime.cache.edit().remove(id);
+        runtime.cache.edit().insert(
             id.to_owned(),
             CachedItem::updated(
                 &item.content,
@@ -1107,7 +1107,7 @@ fn preparing_a_window_one_message_after_another() {
             session,
             Connection::Live(handle),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         let clock = Instant::now();
         preparation::drain_fixture(&mut runtime);
@@ -1385,7 +1385,6 @@ fn a_reveal_of_a_hidden_full_window() {
 /// Each workload is shown and settled, then hidden while it stays warm; the
 /// heap that cooling it releases is what keeping it warm cost. Run it alone:
 /// the heap count is process-wide.
-#[cfg(not(feature = "integrated-browser"))]
 #[test]
 #[ignore = "a measurement, not a check; see the module documentation"]
 fn what_a_warm_hidden_chat_holds() {

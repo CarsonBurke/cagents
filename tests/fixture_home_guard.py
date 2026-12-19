@@ -96,14 +96,19 @@ CASES = (
 )
 
 SCENES = (
-    "account-forecast-scene.sh", "activity-timeline-scene.sh", "account-switch-busy-scene.sh",
+    "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
+    "activity-timeline-scene.sh",
+    "account-switch-busy-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
-    "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "reasoning-row-scene.sh",
+    "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
+    "plan-card-scene.sh",
+    "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
-    "spawn-placement-scene.sh", "transcript-rhythm-scene.sh", "unnamed-agent-thread-scene.sh",
+    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "transcript-rhythm-scene.sh",
+    "unnamed-agent-thread-scene.sh",
     "update-resume-scene.sh", "waiting-agent-scene.sh",
 )
 
@@ -1486,6 +1491,8 @@ class NewWriterContracts(Home):
             (["regression-turn", str(self.home), str(self.home / "project")],
              "CODEX_HOME", self.home / "home/.codex"),
             (["board", str(self.home)], "fixture project", self.home / "home/projects/acme-api"),
+            (["hero-projects", str(self.home)], "HOME", self.home / "home"),
+            (["hero-homes", str(self.home)], "HOME", self.home / "home"),
         ):
             with self.subTest(step=arguments[0]):
                 self.assert_untouched([sys.executable, "-I", scene, *arguments], variable, path)

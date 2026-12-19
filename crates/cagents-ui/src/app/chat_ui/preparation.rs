@@ -68,7 +68,7 @@ struct Request {
     provider: Provider,
     growing: bool,
     version: u64,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     reader_proofs: Arc<HashMap<u64, reader_source::Proof>>,
     /// How pull request links read in what this parses.
     labels: Arc<pull_request_links::Labels>,
@@ -625,7 +625,7 @@ impl State {
         &mut self,
         target: Target,
         source: &Arc<prompt::LocalSource>,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) {
         if self
             .local_error
@@ -966,7 +966,7 @@ impl State {
         &mut self,
         item: &Arc<chat::Item>,
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
         self.stage_reusing(
@@ -990,7 +990,7 @@ impl State {
             Option<Arc<super::logical_prose::ReferenceRows>>,
         ),
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
         reusable: impl FnOnce() -> syntax_fences::WorkerFences,
     ) -> bool {
@@ -1124,7 +1124,7 @@ impl State {
         previous: &Arc<chat::Item>,
         current: &Arc<chat::Item>,
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         preparing: bool,
         provisional: bool,
         retired: &mut MetadataRetirement,
@@ -1369,6 +1369,7 @@ pub(super) struct Prepared {
     links: Arc<[pull_request_links::Named]>,
     document: prose_document::Data,
     reasoning: Option<super::reasoning::Preview>,
+    message_preview: Option<String>,
     prompt: Option<Box<prompt::Prepared>>,
     literal: Option<literal_content::Prepared>,
     coordination: Option<coordination::Prepared>,
@@ -1478,6 +1479,7 @@ impl Prepared {
             retire_document,
         ));
         cached.reasoning = self.reasoning;
+        cached.message_preview = self.message_preview;
         cached.literal = self.literal.map(literal_content::Prepared::install);
         drop(previous_literal);
         cached.coordination = self
@@ -2263,6 +2265,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             parsed: Parsed::default(),
             document: prose_document::Data::snapshot(&markdown::Content::default()),
             reasoning: None,
+            message_preview: None,
             prompt: Some(prompt),
             literal: None,
             links: Arc::default(),
@@ -2350,9 +2353,11 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
     } else {
         canonical.readers = None;
     }
-    let coordinated = chat::coordination::recognize(item, request.provider)
-        .map(|reading| coordination::Prepared::prepare(reading, &request.labels, &shared.cancelled))
-        .transpose()?;
+    let coordinated = coordination::Prepared::prepare(
+        chat::coordination::recognize(item, request.provider),
+        &request.labels,
+        &shared.cancelled,
+    )?;
     if let Some(coordinated) = &coordinated {
         for (index, content) in coordinated.contents().enumerate() {
             if shared.cancelled.load(Ordering::Relaxed) {
@@ -2439,6 +2444,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         *shared.canonical.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
     }
     let reasoning = super::reasoning::Preview::of(&item.content);
+    let message_preview = super::coordination::delivery_preview(&item.content);
     let parsed_in = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     shared.parsed_in.store(parsed_in.max(1), Ordering::Relaxed);
     Ok(Prepared {
@@ -2446,6 +2452,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         parsed,
         document,
         reasoning,
+        message_preview,
         prompt,
         literal,
         links,

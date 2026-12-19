@@ -48,12 +48,13 @@ class FakeBridge : BridgeTransport {
 
     suspend fun accept(): FakeConnection = incoming.receive()
 
-    /** Accepts a connection and completes the handshake. */
-    suspend fun acceptWelcomed(): FakeConnection = accept().apply {
+    /** Accepts a connection and completes the handshake, from a computer serving [features]. */
+    suspend fun acceptWelcomed(vararg features: String): FakeConnection = accept().apply {
         val hello = next()
         assertEquals("hello", hello["type"]!!.jsonPrimitive.content)
         assertEquals(1, hello["api_min"]!!.jsonPrimitive.int)
-        send("""{"type":"welcome","api":1,"server_version":"0.2.3","host":"workstation","later_field":true}""")
+        val served = if (features.isEmpty()) "" else features.joinToString(",", ""","features":[""", "]") { "\"$it\"" }
+        send("""{"type":"welcome","api":1,"server_version":"0.2.3","host":"workstation","later_field":true$served}""")
     }
 }
 

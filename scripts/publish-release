@@ -103,7 +103,7 @@ manifest_version() {
 if [[ -z $VERSION ]]; then
     VERSION=$(manifest_version < "$ROOT_DIR/Cargo.toml")
     for manifest in crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml \
-        crates/cagents-dictate/Cargo.toml; do
+        crates/cagents-dictate/Cargo.toml crates/cagents-browser/Cargo.toml; do
         [[ -f $ROOT_DIR/$manifest ]] || continue
         [[ $(manifest_version < "$ROOT_DIR/$manifest") == "$VERSION" ]] \
             || fail "checkout cagents and $manifest versions differ"
@@ -150,6 +150,13 @@ BUNDLED_EDITOR=0
 if checkout_git cat-file -e "$SOURCE_COMMIT:crates/ceditor/build.rs" 2>/dev/null; then
     BUNDLED_EDITOR=1
 fi
+# The full archive ships the CEF browser host, and the runtime it loads, from
+# the release that added the table of the libraries it needs.
+BROWSER_HOST=0
+if checkout_git cat-file -e "$SOURCE_COMMIT:packaging/cef-runtime-depends" 2>/dev/null; then
+    BROWSER_HOST=1
+    manifests+=(crates/cagents-browser/Cargo.toml)
+fi
 for manifest in "${manifests[@]}"; do
     tagged_version=$(checkout_git show "$SOURCE_COMMIT:$manifest" | manifest_version)
     [[ $tagged_version == "$VERSION" ]] || fail "$manifest at $TAG does not declare version $VERSION"
@@ -158,15 +165,10 @@ done
 FULL_ARCHIVE=cagents-$VERSION-$TARGET.tar.gz
 FULL_DEB=cagents_${VERSION}_amd64.deb
 FULL_SIZES=cagents-$VERSION-sizes.txt
-COMPARISON=cagents-$VERSION-artifact-comparison.txt
-BROWSERLESS_ARCHIVE=cagents-browserless-$VERSION-$TARGET.tar.gz
-BROWSERLESS_DEB=cagents-browserless_${VERSION}_amd64.deb
-BROWSERLESS_SIZES=cagents-browserless-$VERSION-sizes.txt
 EDITOR_ARCHIVE=ceditor-$VERSION-$TARGET.tar.gz
 PAYLOADS=(
-    "$FULL_ARCHIVE" "$FULL_DEB" "$FULL_SIZES" "$COMPARISON"
-    "$BROWSERLESS_ARCHIVE" "$BROWSERLESS_DEB" "$BROWSERLESS_SIZES"
-    "$EDITOR_ARCHIVE" SHA256SUMS-browserless SHA256SUMS-ceditor install.sh
+    "$FULL_ARCHIVE" "$FULL_DEB" "$FULL_SIZES"
+    "$EDITOR_ARCHIVE" SHA256SUMS-ceditor install.sh
 )
 APPIMAGE_PAYLOADS=("cagents-$VERSION-x86_64.AppImage" cagents-x86_64.AppImage)
 APPIMAGE=false
@@ -301,26 +303,12 @@ while IFS=$'\t' read -r earlier apple_silicon; do
     EARLIER_COMMITS[$earlier]=$earlier_commit
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
-# Read the protocol at the verified tag, never from the working tree.
-release_protocol_at() {
-    local source protocol
-    source=$(checkout_git show "$1:src/terminal/ipc.rs") || fail "$2 has no src/terminal/ipc.rs"
-    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$source")
-    [[ $protocol =~ ^[1-9][0-9]*$ ]] || fail "cannot read the daemon protocol at $2"
-    printf '%s\n' "$protocol"
-}
-
-if ! "$VERIFY_ONLY" && ((${#EARLIER[@]})); then
-    target_protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
-    source_options=(--target-protocol "$target_protocol")
+if ! "$VERIFY_ONLY"; then
+    published_sources=()
     for entry in "${EARLIER[@]}"; do
-        earlier=${entry% *}
-        earlier_protocol=$(release_protocol_at "${EARLIER_COMMITS[$earlier]}" "$earlier")
-        source_options+=(--published-source "$earlier" "$earlier_protocol")
+        published_sources+=("${entry% *}" "${EARLIER_COMMITS[${entry% *}]}")
     done
-    checkout_git show "$SOURCE_COMMIT:src/update/source.rs" |
-        "$ROOT_DIR/scripts/check-update-sources" "${source_options[@]}" \
-        || fail "$TAG drops a published live-update source"
+    require_published_update_sources "$SOURCE_COMMIT" "$TAG" "${published_sources[@]}"
 fi
 
 PREVIOUS_GENERATION=1
@@ -380,7 +368,6 @@ check_manifest() {
 
 check_checksums() {
     check_manifest "$1" SHA256SUMS "${LINUX_PAYLOADS[@]}"
-    check_manifest "$1" SHA256SUMS-browserless "$BROWSERLESS_ARCHIVE" "$BROWSERLESS_DEB" "$BROWSERLESS_SIZES"
     check_manifest "$1" SHA256SUMS-ceditor "$EDITOR_ARCHIVE"
     if "$MACOS_IMAGE"; then
         check_manifest "$1" SHA256SUMS-macos "$MACOS_ARCHIVE" install-macos.sh "${MACOS_IMAGES[@]}"
@@ -483,10 +470,14 @@ check_metadata() {
 }
 
 # Validate the complete member set and types without extracting or running code.
-# Only the browserless alias and standalone editor's links may be links.
+# Only the standalone editor's links may be links. The full archive's
+# bin/browser/ holds the CEF browser host and the runtime files of the pinned
+# CEF distribution, whose names a CEF bump may change: like install.sh, admit
+# plain names there and in its locales/, and require the files Chromium cannot
+# start without.
 check_archive() {
     local directory=$1 archive=$2 product=$3 desktop=$4
-    local root=$product-$VERSION file parent expected actual mode owner size date time name rest
+    local root=$product-$VERSION file parent expected actual mode owner size date time name rest browser=0
     local -a files directories executables
     if [[ $product == ceditor ]]; then
         files=(bin/ceditor lib/ceditor/current
@@ -513,13 +504,19 @@ check_archive() {
         if [[ $product == cagents ]]; then
             files+=(bin/cagents-uninstall)
             executables+=(bin/cagents-uninstall)
+            if ((BROWSER_HOST)); then
+                browser=1
+                files+=(bin/browser/cagents-browser bin/browser/libcef.so bin/browser/icudtl.dat
+                    bin/browser/v8_context_snapshot.bin bin/browser/resources.pak
+                    bin/browser/chrome_100_percent.pak bin/browser/chrome_200_percent.pak
+                    bin/browser/locales/en-US.pak share/doc/cagents/CEF-CREDITS.html)
+                executables+=(bin/browser/cagents-browser)
+            fi
             if ((BUNDLED_EDITOR)); then
                 files+=(bin/ceditor share/applications/io.github.cagents.ceditor.desktop
                     share/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg)
                 executables+=(bin/ceditor)
             fi
-        else
-            files+=(bin/cagents-browserless)
         fi
     fi
     directories=("$root/")
@@ -533,6 +530,21 @@ check_archive() {
     expected=$({ printf '%s\n' "${directories[@]}" | sort -u; printf "$root/%s\n" "${files[@]}"; } | sort)
     tar -tzf "$directory/$archive" > "$WORK_DIR/archive-members" \
         || fail "cannot read archive: $archive"
+    if ((browser)); then
+        # The runtime files beyond the required ones, once each, by name alone.
+        local plain='[A-Za-z0-9][A-Za-z0-9._-]*'
+        [[ -z $(sort "$WORK_DIR/archive-members" | uniq -d) ]] || fail "duplicate archive members: $archive"
+        # CEF's distribution files the packager leaves out: the SUID sandbox
+        # helper, its credits (shipped as share/doc/cagents/CEF-CREDITS.html),
+        # headers, scripts/cef-dist's inventory, and the locales directory name.
+        for file in chrome-sandbox CREDITS.html archive.json include locales; do
+            ! grep -qxF "$root/bin/browser/$file" "$WORK_DIR/archive-members" \
+                || fail "the browser tree must not ship $file: $archive"
+        done
+        LC_ALL=C grep -E "^${root//./\\.}/bin/browser/($plain|locales/$plain)\$" \
+            "$WORK_DIR/archive-members" > "$WORK_DIR/browser-members" || :
+        expected=$({ printf '%s\n' "$expected"; cat "$WORK_DIR/browser-members"; } | sort -u)
+    fi
     actual=$(sort "$WORK_DIR/archive-members")
     [[ $actual == "$expected" ]] || fail "unexpected, missing, or duplicate archive members: $archive"
     tar --numeric-owner --full-time -tvzf "$directory/$archive" > "$WORK_DIR/archive-types" \
@@ -552,10 +564,10 @@ check_archive() {
                 [[ $product == ceditor && $mode == -rw-r--r-- && $size == 22 && -z $rest ]] \
                     || fail "invalid editor companion marker in $archive"
                 ;;
-            "$root/bin/cagents-browserless")
-                [[ $product == cagents-browserless && $mode == l* && $rest == '-> cagents' ]] \
-                    || fail "invalid browserless alias in $archive"
-                ;;
+            "$root/bin/browser/cagents-browser") [[ $mode == -rwxr-xr-x && -z $rest ]] \
+                || fail "invalid browser host in $archive" ;;
+            "$root/bin/browser/"*) [[ $mode == -rw-r--r-- && -z $rest ]] \
+                || fail "invalid browser runtime member in $archive: $name" ;;
             *) [[ $mode == -* && -z $rest ]] || fail "non-regular file member in $archive: $name" ;;
         esac
         [[ $mode != *s* && $mode != *S* && $mode != *t* && $mode != *T* ]] \
@@ -701,7 +713,6 @@ check_asset_set "$DIST_DIR"
 check_checksums "$DIST_DIR"
 check_metadata "$DIST_DIR"
 check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
-check_archive "$DIST_DIR" "$BROWSERLESS_ARCHIVE" cagents-browserless dev.cagents.Cagents.Browserless
 check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
 if "$MACOS"; then check_macos_archive "$DIST_DIR"; fi
 if "$ANDROID"; then
@@ -711,6 +722,7 @@ if [[ -z $PROMOTE ]]; then
     smoke_args=(--dist "$DIST_DIR" --version "$VERSION")
     if [[ -n $SMOKE_ROOTFS ]]; then smoke_args+=(--rootfs "$SMOKE_ROOTFS"); fi
     if ((! BUNDLED_EDITOR)); then smoke_args+=(--legacy-editor-layout); fi
+    if ((! BROWSER_HOST)); then smoke_args+=(--without-browser-host); fi
     "$ROOT_DIR/scripts/smoke-release-artifacts" "${smoke_args[@]}"
 fi
 
@@ -832,17 +844,23 @@ NEWEST_EARLIER=
 if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
 LINUX_RESTART=' --restart-daemon'
 if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
+# The signed notes lead with the summary the tagged source had. The body
+# leads with SUMMARY instead, so it takes only their changes after it.
+if [[ -n $SUMMARY ]]; then
+    CHANGES=$("$ROOT_DIR/scripts/release-metadata" commit-notes --metadata "$DIST_DIR/release-metadata.json" \
+        --version "$VERSION") || fail "cannot read the changes in the notes of $TAG"
+fi
 {
     printf '%s\n%s\n\n' "$RELEASE_MARKER" "$BUNDLE_MARKER"
     # Commit subjects and summaries can name people; quoted, a name notifies no one.
     {
         if [[ -n $SUMMARY ]]; then
             printf '%s\n' "$SUMMARY"
-            if [[ -n $(jq -r '.notes' "$DIST_DIR/release-metadata.json") ]]; then
-                printf '\n## Every change\n\n'
-            fi
+            if [[ -n $CHANGES ]]; then printf '\n## Every change\n\n%s\n' "$CHANGES"; fi
+            printf '\n'
+        else
+            jq -r '.notes' "$DIST_DIR/release-metadata.json"
         fi
-        jq -r '.notes' "$DIST_DIR/release-metadata.json"
     } | sed -E 's/(^|[[:space:](])@([A-Za-z0-9][-A-Za-z0-9]*)/\1`@\2`/g'
     cat <<EOF
 

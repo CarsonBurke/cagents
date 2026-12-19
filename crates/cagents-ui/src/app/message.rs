@@ -1,0 +1,773 @@
+//! Top-level UI `Message` enum and `SourceControlRead` payload.
+
+use super::*;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    MarkdownFencesReady,
+    Device(device_ui::Action),
+    DeviceUpdate(device_update_ui::Action),
+    Phone(phone_ui::Action),
+    ReviewFilePanelToggle {
+        card: CardId,
+        collapsed: bool,
+    },
+    ReviewFilePanelResize {
+        card: CardId,
+        width: f32,
+    },
+    ReviewFilePanelResizeFinished,
+    Palette(palette_ui::Action),
+    ResumeConversation(resume_ui::Action),
+    RunCommand(workspace_widget::GlobalShortcut),
+    /// A worktree snapshot for the source-control panel.
+    ///
+    /// `key` is the binding the request was made against. The panel rebinds
+    /// whenever the focused card names a different worktree, so a result whose
+    /// key is no longer the bound one is a read of a tree nobody is looking at
+    /// and is dropped rather than rendered.
+    SourceControlLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<SourceControlRead, String>,
+    },
+    DirectoryFilesLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        /// The panel the read built, or `None` when it found the folder as
+        /// the panel already shows it.
+        result: Result<Option<Box<SourceControlModel>>, String>,
+    },
+    /// A worktree snapshot for an open secondary inspector whose worktree
+    /// differs from the window's primary bound worktree.
+    SecondarySourceControlLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<SourceControlRead, String>,
+    },
+    SecondaryDirectoryFilesLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<Option<Box<SourceControlModel>>, String>,
+    },
+    /// One page of the bound worktree's history.
+    SourceControlHistory {
+        generation: u64,
+        key: ActiveWorktreeKey,
+        page: u32,
+        head: crate::repository::Oid,
+        result: Result<Vec<CommitSummary>, String>,
+    },
+    /// A finished stage, unstage, discard, commit, or push.
+    ///
+    /// `report` is `None` when the mutation did everything it was asked to do.
+    /// Every outcome triggers a re-snapshot rather than an optimistic edit:
+    /// the only authority on what the index holds is Git.
+    SourceControlMutated {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        report: Option<String>,
+        /// A commit that succeeded clears the message input; one that did not
+        /// must keep it, because the text is the user's work.
+        committed: bool,
+    },
+    /// A stage Git was not asked to run, because conflicted paths in it still
+    /// hold conflict markers. The mutation ends as if it reported nothing,
+    /// and the user is asked whether to mark them resolved regardless.
+    StageNeedsConfirmation {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        selection: Vec<PathSelection>,
+        paths: Vec<RepoPath>,
+    },
+    NewTerminal,
+    /// Opens an editor pane on the worktree the sidebar shows.
+    NewEditor,
+    TerminalFailure(terminal_failure::Action),
+    TerminalSave(terminal_save::Action),
+    TerminalIdsReserved(crate::device::DeviceKey, Vec<TerminalId>),
+    SavedTerminal(saved_terminal::Action),
+    TerminalStarted {
+        card: CardId,
+        intent: TerminalStartIntent,
+        terminal: TerminalId,
+        result: Result<Box<StartedTerminal>, String>,
+    },
+    /// The final screen of a restored ended terminal, or `None` when the
+    /// daemon no longer holds one.
+    RetainedTerminalAttached {
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<Option<TerminalSurface>, String>,
+    },
+    /// A background restore either attached a terminal or checked that its
+    /// saved recipe is available to relaunch when someone opens the card.
+    RestoredAgentAttached {
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<RestoredAgentAttachment, String>,
+    },
+    /// An attach-only rejoin of a terminal that lost its connection was
+    /// answered (see `terminal_rejoin`).
+    TerminalRejoined {
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<Box<StartedTerminal>, terminal_rejoin::Refused>,
+    },
+    /// The timer armed for this instant to look again for terminals that
+    /// could not reach their daemon fired (see `terminal_rejoin`).
+    TerminalRejoinDue(Instant),
+    /// The reader asked a lost terminal's pane to look again now.
+    TerminalRejoinNow(CardId),
+    TerminalHandoffsCommitted {
+        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+    },
+    /// A terminal another client just created.
+    HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    /// The daemon's full inventory after the observer connects.
+    HostedTerminalSnapshot(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    HostedTerminalLineageObserved {
+        query: uuid::Uuid,
+        result: Result<Vec<crate::terminal::ipc::TerminalDescriptor>, String>,
+    },
+    TerminalWake {
+        card: CardId,
+        generation: u64,
+    },
+    TerminalError {
+        card: CardId,
+        message: String,
+    },
+    /// Files or text dropped on a terminal pane.
+    TerminalDropped {
+        card: CardId,
+        payload: crate::file_drop::Payload,
+        input: cagents_terminal_client::PendingInput,
+    },
+    OpenRepository,
+    RepositorySelected(Result<PathBuf, String>),
+    RepositoryLocationResolved {
+        project_id: ProjectId,
+        result: Result<repository_loaded::PickedRepository, String>,
+    },
+    DeviceProjectLoaded {
+        project_id: ProjectId,
+        generation: u64,
+        result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
+    },
+    /// Enters the device project still waiting to be entered, once the
+    /// dialog or save that held its entry back is gone.
+    EnterDeviceProject,
+    /// What a device's gh read of a project's GitHub came to.
+    DeviceGitHubRead {
+        project_id: ProjectId,
+        result: Result<crate::repository::GitHubRead, String>,
+    },
+    RepositoryLoaded {
+        open_cards: bool,
+        project_id: ProjectId,
+        generation: u64,
+        result: Result<Box<LoadedRepository>, String>,
+    },
+    PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
+    InitialWorktreeProtection {
+        request: u64,
+        read: Arc<std::sync::Mutex<Option<crate::worktree_cleanup::InitialWindowProtection>>>,
+    },
+    AttachedWorktreePrsResolved {
+        project_id: ProjectId,
+        generation: u64,
+        worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
+        recent: Vec<crate::github::PullRequest>,
+        archived: Vec<ArchivedWorktreePr>,
+        expected: HashMap<crate::model::WorktreeId, Option<SidebarPullRequest>>,
+    },
+    /// One shared sidebar model update, from the daemon observer or publisher.
+    WorkspaceModelObserved(Box<workspace_model_sync::ModelUpdate>),
+    /// The first of the shared model updates waiting for the window. The
+    /// update takes the rest from the observer's channel, applies them in
+    /// order and reconciles once; see [`Cagents::apply_workspace_model_updates`].
+    WorkspaceModelArrived(ingress::Arrival<workspace_model_sync::ModelUpdate>),
+    Repository(RepositoryAction),
+    OperationRecovery(crate::operation_recovery::Action),
+    ResolvedDiffBasis {
+        card: CardId,
+        basis: DiffBasis,
+    },
+    Sidebar(SidebarAction),
+    /// A source-control or files action triggered from `CardId`'s inspector,
+    /// carrying the originating pane so editor panes open beside it and widget
+    /// focus targets its own scoped controls.
+    InspectorSidebar(CardId, SidebarAction),
+    /// Folds the Attention list's In progress section, once a probe of the
+    /// drawn rows has said whether one of them had keyboard focus.
+    FoldInProgress {
+        refocus: bool,
+    },
+    /// The person chose this pane: its tab, its row, a command or a link
+    /// to it. See [`Cagents::placement_anchor`].
+    FocusCard(CardId),
+    /// A pane's own widget took the keyboard, which a hover handoff does
+    /// too, so this focuses the pane without choosing it.
+    PaneWidgetFocused(CardId),
+    /// A field outside the strip kept the keyboard when the pointer entered
+    /// this pane.
+    HoverKeyboardHeldOutside(CardId),
+    AcknowledgeVisiblePane {
+        card: CardId,
+        epoch: u64,
+    },
+    MovePaneToChannel {
+        card: CardId,
+        channel: crate::model::ChannelId,
+    },
+    /// Shows a pane moved to another project's channel in a new channel of
+    /// the project it works in (#6630).
+    MovePaneBack {
+        card: CardId,
+        project: ProjectId,
+    },
+    PaneDropToChannel {
+        generation: u64,
+        card: CardId,
+        channel: crate::model::ChannelId,
+    },
+    TerminalReviewMode {
+        card: CardId,
+        terminal: crate::model::TerminalId,
+        active: bool,
+    },
+    ResizeCard {
+        card: CardId,
+        width: f32,
+    },
+    ResizeCardFinished(CardId),
+    CyclePaneWidth,
+    /// Gives the panes equal widths, as many side by side as fit.
+    FitPanes,
+    CloseCard(CardId),
+    CloseCardUnasked(CardId),
+    Slots(slots::Action),
+    WindowCloseRequested(window::Id),
+    WindowCloseSaved {
+        attempt: u64,
+        result: Result<(), String>,
+    },
+    TerminationRequested,
+    CancelTransientWorkClose,
+    ReturnToDeviceBeforeClose,
+    ReturnToAutomationBeforeClose,
+    DiscardAutomationAndClose(u64),
+    ReturnToCommandBeforeClose,
+    DiscardCommandAndClose(u64),
+    /// iced has removed a window, and winit has queued its destruction.
+    WindowClosed(window::Id),
+    NewWindow,
+    NewWindowOpened {
+        saved: Result<SettingsSaved, String>,
+        result: Result<(), String>,
+    },
+    SharedPreferencesObserved {
+        generation: u64,
+        settings: Box<AppSettings>,
+    },
+    SettingsSaved {
+        generation: u64,
+        result: Result<SettingsSaved, String>,
+    },
+    StartupWindowOpened(window::Id),
+    /// The traffic lights' extent in points, or `None` if AppKit drew none.
+    #[cfg(target_os = "macos")]
+    WindowControlsMeasured(Option<sidebar::WindowControls>),
+    StartupReported(Result<(), String>),
+    VerifyStartupPanes,
+    StartupStateInspected(startup_gate::Inspection),
+    LateStartupStateInspected(Box<startup_gate::LateInspection>),
+    StartupPanesSaved(Result<SettingsSaved, String>, Result<(), String>),
+    UiUpdate(instance::UiUpdateRequest),
+    #[cfg(target_os = "linux")]
+    UiUpdateRechecked(
+        instance::UiUpdateRequest,
+        Result<SettingsSaved, String>,
+        Result<(), String>,
+    ),
+    UiUpdateWatchdog(u64),
+    UiUpdateFlushed {
+        generation: u64,
+        committing: bool,
+        response: std::sync::mpsc::SyncSender<String>,
+        saved: Result<SettingsSaved, String>,
+        result: Result<(), String>,
+    },
+    CommitClose(CardId),
+    ConfirmTerminalClose,
+    CancelTerminalClose,
+    ConfirmChatClose,
+    CancelChatClose,
+    /// Ticks or clears "Don't ask again" in the open question of this kind.
+    DontAskAgain(settings::Confirmation, bool),
+    TerminalCloseFinished {
+        card: CardId,
+        terminal: TerminalId,
+        proof: HostSessionProof,
+        generation: u64,
+        outcome: Box<terminal_close::CloseOutcome>,
+    },
+    CompletedTerminalClosed {
+        card: CardId,
+        session: Box<TerminalSession>,
+        /// The close may stop what the terminal still runs.
+        allow_active: bool,
+        result: Result<Box<terminal_close::CompletedCloseOutcome>, String>,
+    },
+    /// A closed pane's terminal was released in the background, or not yet
+    /// (see `terminal_release`).
+    TerminalReleased {
+        card: CardId,
+        terminal: TerminalId,
+        outcome: terminal_release::ReleaseOutcome,
+    },
+    /// The timer for releasing closed panes' terminals again fired.
+    TerminalReleaseDue(Instant),
+    SaveAndCloseRepository(CardId),
+    OverwriteAndCloseRepository(CardId),
+    DiscardAndCloseRepository(CardId),
+    CancelRepositoryClose,
+    Viewport {
+        generation: u64,
+        event: WorkspaceViewportEvent,
+    },
+    #[cfg(feature = "latency-harness")]
+    LatencyRedraw {
+        generation: crate::performance::Generation,
+        at: Instant,
+    },
+    #[cfg(feature = "latency-harness")]
+    LatencyFixtureStep,
+    Frame(Instant),
+    LifecycleSweep,
+    /// A sweep timer fired, carrying the generation it was armed for; a
+    /// generation that has since been superseded is discarded.
+    LifecycleSweepElapsed(u64),
+    /// The delay on saving a change of navigation alone has passed, for the
+    /// save armed with this generation; a superseded one is discarded.
+    NavigationSaveDue(u64),
+    WindowViewSaveDue,
+    WindowViewSaved(Result<(), String>),
+    ReplicaCaptureDue(u64),
+    /// The delay on saving runtime-reported card titles has passed.
+    ReportedTitleSaveDue,
+    /// Reconcile the repositories whose background loads finished since the
+    /// last reconciliation; see [`Cagents::defer_repository_reconciliation`].
+    RepositoryReconciliationDue,
+    WorkspaceSwitcherSelected {
+        since: Instant,
+        index: usize,
+    },
+    /// The pointer left row `index` of the switcher held open since `since`.
+    WorkspaceSwitcherLeft {
+        since: Instant,
+        index: usize,
+    },
+    /// The pointer is at `at` over the switcher held open since `since`,
+    /// before it has been seen to move.
+    WorkspaceSwitcherPointed {
+        since: Instant,
+        at: iced::Point,
+    },
+    WorkspaceSwitcherActivate {
+        since: Instant,
+        index: usize,
+    },
+    /// The modifier holding the workspace switcher open since this instant
+    /// was released.
+    WorkspaceSwitcherReleased(Instant),
+    /// The scrim around the workspace switcher held open since this instant
+    /// was clicked.
+    WorkspaceSwitcherDismissed(Instant),
+    /// The switcher's selection, held open since this instant, may have
+    /// rested long enough to bring its pane up for the preview.
+    WorkspaceSwitcherRested(Option<Instant>),
+    /// The list of the switcher held open since `since` was scrolled to
+    /// `offset`, in a view `viewport` tall, by the wheel or its scrollbar,
+    /// far enough to need other rows built.
+    WorkspaceSwitcherScrolled {
+        since: Instant,
+        offset: f32,
+        viewport: f32,
+    },
+    #[cfg(target_os = "linux")]
+    InitializeBrowserFactory,
+    #[cfg(target_os = "linux")]
+    BrowserFactoryReady {
+        generation: uuid::Uuid,
+        result: Result<BrowserFactoryBinding, crate::capability::BrowserUnavailable>,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserFactoryPoll(uuid::Uuid),
+    #[cfg(target_os = "linux")]
+    BrowserFactoryProbed {
+        generation: uuid::Uuid,
+        operation: uuid::Uuid,
+        result: crate::browser::CapabilityProbe,
+    },
+    /// A surface's scale changed. Only the main window's counts.
+    WindowScaleFactorChanged(window::Id, f32),
+    /// A surface's logical size. Only the main window's is the size the
+    /// application lays itself out in.
+    WindowResized {
+        window: window::Id,
+        size: iced::Size,
+    },
+    WindowEdgeState {
+        window: window::Id,
+        filled: bool,
+        right_edge_tiled: bool,
+    },
+    WindowFilled(window::Id, bool),
+    ActivateUi {
+        token: Option<String>,
+    },
+    ActivateSession {
+        session: TerminalId,
+        token: Option<String>,
+    },
+    OpenBrowserFromPage(Url),
+    OpenBrowserInSystem(CardId),
+    BrowserSystemOpened {
+        card: CardId,
+        browser: crate::model::BrowserId,
+        opened: bool,
+    },
+    OpenLink(CardId, Url, LinkOpenGesture),
+    OpenDocumentLink(CardId, String),
+    PreviewLocalFile(CardId),
+    OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
+    ExternalLinkOpened(Result<(), String>),
+    /// A file link opened in its system application: the file's name,
+    /// whether the device dialog asked for it, and what the opener reported.
+    SystemFileOpened {
+        name: String,
+        in_dialog: bool,
+        result: Result<file_manager::Opened, String>,
+    },
+    /// Bytes of a device file being opened here that have arrived, of how
+    /// many.
+    DeviceFileProgress(uuid::Uuid, u64, u64),
+    /// A device file being opened here was copied to this computer, or why
+    /// it wasn't.
+    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    /// A device file's copy, open in this computer's app, changed, or its
+    /// save back to the device came to something.
+    DeviceCopy(device_copy::Event),
+    /// A copy of an image the app stores itself was kept for another app to
+    /// open, or why it wasn't: the image's label and receipt.
+    StoredImageKept {
+        label: String,
+        reference: cagents::chat::ImageReference,
+        result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
+    },
+    FileRevealed(Result<file_manager::RevealOutcome, String>),
+    NewBrowser,
+    ExternalUrlOpened(Result<(), String>),
+    /// A page meant for a browser pane went to the system browser instead,
+    /// because the integrated browser wasn't available for `reason`.
+    #[cfg(target_os = "linux")]
+    BrowserFallbackOpened {
+        result: Result<(), String>,
+        reason: crate::capability::BrowserUnavailable,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserBack(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserForward(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserReload(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserStop(CardId),
+    #[cfg(target_os = "linux")]
+    FocusBrowserAddress(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserImport(browser_import_ui::Action),
+    #[cfg(target_os = "linux")]
+    BrowserMenu {
+        popup: window::Id,
+        action: browser_menu::Action,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserClipboard(browser_clipboard::Action),
+    #[cfg(target_os = "linux")]
+    ChromePopup(chrome_popup::Action),
+    #[cfg(target_os = "linux")]
+    ChromeTip(chrome_tip::Action),
+    BrowserAgent(browser_agents::Action),
+    RetryCard(CardId),
+    /// Enter pressed on an ended terminal's final screen.
+    RelaunchFromEndedScreen(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserAddressChanged {
+        card: CardId,
+        value: String,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserNavigate(CardId),
+    #[cfg(target_os = "linux")]
+    BrowserDocument(CardId, browser_document::Action),
+    #[cfg(target_os = "linux")]
+    BrowserDownload(browser_downloads::Action),
+    #[cfg(target_os = "linux")]
+    BrowserDownloadEvent {
+        id: crate::browser::DownloadId,
+        update: crate::browser::DownloadUpdate,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserDocumentOpened(Result<(), String>),
+    #[cfg(target_os = "linux")]
+    BrowserAddressFocus {
+        card: CardId,
+        focused: bool,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserEvent {
+        card: CardId,
+        /// The profile of the runtime that reported it.
+        profile: Option<crate::browser::Profile>,
+        event: BrowserEvent,
+    },
+    #[cfg(target_os = "linux")]
+    BrowserError {
+        card: CardId,
+        message: String,
+    },
+    ClipboardReadFailed,
+    #[cfg(target_os = "linux")]
+    ClipboardRead {
+        card: CardId,
+        source: u64,
+        request: DelegateRequestId,
+        value: iced::runtime::clipboard::ReadResult<String>,
+    },
+    WorktreeBranchChanged(String),
+    WorktreeBaseChanged(String),
+    WorktreeDestinationChanged(String),
+    ToggleWorktreeAdvanced,
+    WorktreeSetupLoaded {
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    },
+    ToggleWorktreeSetupSkip,
+    TrustWorktreeSetup,
+    WorktreeSetupTrusted {
+        project_id: ProjectId,
+        fingerprint: String,
+        result: Result<(), String>,
+    },
+    WorktreeSetupPrepared {
+        worktree: PathBuf,
+        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
+    },
+    WorktreeInputResolved {
+        project_id: ProjectId,
+        operation_id: crate::model::OperationId,
+        result: Result<Box<CreateWorktreeRequest>, WorktreeInputError>,
+    },
+    SubmitWorktree,
+    WorktreeProgress(crate::repository::WorktreeProgressEvent),
+    WorktreeElapsed,
+    WorktreeOperationFinished {
+        operation: crate::model::OperationId,
+        generation: u64,
+        result: Result<Box<crate::repository::WorktreeOperationReport>, String>,
+    },
+    WorktreeOperationsRehydrated(Result<Vec<crate::repository::WorktreeOperationReport>, String>),
+    PrWorktreeCreated {
+        origin: Box<pr_checkout_ui::PrCheckoutOrigin>,
+        repository: PathBuf,
+        worktree: WorktreeRecord,
+        warnings: Vec<crate::process::ProcessFailure>,
+    },
+    WorktreeCreated {
+        project_id: ProjectId,
+        repository: PathBuf,
+        worktree: WorktreeRecord,
+        warnings: Vec<crate::process::ProcessFailure>,
+    },
+    PullRequestBaseChanged(String),
+    PullRequestHeadChanged(String),
+    PullRequestTitleChanged(String),
+    PullRequestBodyChanged(iced::widget::text_editor::Action),
+    PullRequestBodyCursor(iced::widget::text_editor::Cursor),
+    PullRequestDraftChanged(bool),
+    PullRequestRetryConfirmed(bool),
+    PullRequestDictate,
+    PullRequestDictationStop,
+    PullRequestDictationDiscard,
+    PullRequestDictationDownload,
+    PullRequestDictationDismiss,
+    SubmitPullRequest,
+    PullRequestCreated {
+        dialog: Box<PullRequestDialog>,
+        generation: u64,
+        result: Result<PullRequestCreationOutcome, String>,
+    },
+    RestorePullRequestDialog {
+        dialog: PullRequestDialog,
+        generation: u64,
+    },
+    CancelDialog,
+    KeyEvent {
+        event: keyboard::Event,
+        /// Whether a widget already consumed this keystroke. The shell's
+        /// fallback chains must stand down when it did, or Escape typed to
+        /// clear a terminal selection also closes the inspector behind it.
+        captured: bool,
+    },
+    FocusAdjacent(crate::workspace::FocusDirection),
+    FocusProjectSearch,
+    TerminalFind(terminal_ui::Action),
+    TerminalTransfer(terminal_transfer::Action),
+    ZoomFont {
+        card: CardId,
+        delta: i8,
+        editor: bool,
+    },
+    /// Opens or closes the focused pane's inspector.
+    ToggleContextInspector,
+    /// Closes the inspector of every pane in the strip if any is open, and
+    /// opens them all otherwise.
+    ToggleAllInspectors,
+    /// Opens or closes this pane's inspector.
+    TogglePaneInspector(CardId),
+    /// Collapses this pane's inspector from over its content.
+    ClosePaneInspector(CardId),
+    ContextSection(context_sections::Action),
+    ContextInspector(InspectorAction),
+    /// A quick action from the top of a pane's inspector.
+    InspectorToolbar(inspector_toolbar::Action),
+    SelectSettingsCategory(SettingsCategory),
+    SettingsSearchChanged(String),
+    SelectConflictLayout(cagents_ui_settings::ConflictLayout),
+    KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
+    SettingsChanged {
+        field: SettingsField,
+        value: String,
+    },
+    /// Retains the typed draft until its per-field debounce expires.
+    SettingsDraftChanged {
+        field: SettingsField,
+        value: String,
+    },
+    SettingsAutosave {
+        field: SettingsField,
+        generation: u64,
+    },
+    ProjectUi(project_ui::Action),
+    PullRequestUi(pull_request_ui::Action),
+    /// A mounted inspector's conversation's agents and automations, read
+    /// again; see [`chat_activity`].
+    ChatActivity(chat_activity::Read),
+    PullRequestCheckoutReady {
+        card: CardId,
+        preparation: crate::model::OperationId,
+        project: ProjectId,
+        generation: u64,
+        target: Box<pull_request_review::CheckoutTarget>,
+        result: Result<Box<pull_request_review::checkout::PreparedCheckout>, String>,
+    },
+    PullRequestReview {
+        card: CardId,
+        action: pull_request_review::Action,
+    },
+    NativeWindowAction(cosmic::app::Action),
+    ChatUi(chat_ui::Action),
+    UpdateUi(update_ui::Action),
+    UpdateResume(update_resume::Action),
+    MovedPane(pane_follow::Action),
+    MissingCheckout(channel_ui::missing_checkout::Action),
+    ChromeUi(chrome_ui::Action),
+    ChannelUi(channel_ui::Action),
+    SidebarSelection(sidebar_selection_ui::Action),
+    CandidatesSelection(candidates_selection_ui::Action),
+    BranchUi(branch_ui::Action),
+    CommitUi(history_ui::Action),
+    RefreshUi(refresh_ui::Action),
+    ReviewRequests(review_request_ui::Action),
+    GitUi(git_ui::Action),
+    NotificationUi(notification_ui::Action),
+    DaemonHealth(crate::daemon_health::State),
+    DeviceHealth(device_health::DeviceStates),
+    /// The saved devices were read for the window to observe them.
+    DeviceMirrorsListed(Result<Vec<crate::device::DeviceEndpoint>, String>),
+    /// A run of another device's shared model updates.
+    DeviceModelArrived(device_mirrors::Arrived),
+    /// This computer woke after sleeping this long (see `computer_wake`).
+    ComputerWoke(std::time::Duration),
+    /// The desktop's text-cursor blink and reduced-motion preferences.
+    CursorBlink(crate::desktop_cursor_blink::Preferences),
+    DaemonHealthUi(daemon_health_ui::Action),
+    AccountUi(account_ui::Action),
+    AutomationUi(crate::automation_ui::Action),
+    AutomationPaneOpened(automation_pane::Opened),
+    AutomationPaneHoverReady(CardId),
+    /// The saved commands: their cached list and the pane's Commands view.
+    Commands(command_ui::Action),
+    PromptAnswering(crate::prompt_answering_ui::Action),
+    AutomationReceived {
+        sequence: u64,
+        result: Arc<Result<crate::automations::Response, String>>,
+        receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
+    },
+    WorkUi(crate::work_ui::Action),
+    /// A new reading of this window's device's load (used directly in tests).
+    DeviceLoad(device_load_ui::DeviceLoad),
+    /// A watcher-published availability transition (`Waiting`/`Unavailable` <->
+    /// `Live`) whose new reading is already stored in `device_ui.load`; wakes
+    /// the view to rebuild without overwriting newer live readings.
+    DeviceLoadTransition,
+    WorktreesUi(crate::worktrees_ui::Action),
+    CandidatesUi(crate::candidates_ui::Action),
+    AgentsUi(crate::agents_ui::Action),
+    AutomationApproval(automation_approval::Action),
+    /// The shell's light or dark mode changed, so a rendered document page no
+    /// longer matches the surface it sits on.
+    DocumentToneStale,
+    /// Opens the confirmation; `ConfirmResetSettings` performs the reset.
+    ResetSettings,
+    ConfirmResetSettings,
+    CancelResetSettings,
+    SessionSaveHealthChanged(SessionSaveHealthEvent),
+    Lsp(LspEvent),
+    LanguageServersReaped,
+    /// The exit stopped waiting for outstanding daemon replies.
+    ExitDaemonRequestsTimedOut,
+    RetrySessionSave,
+    RetrySharedViewSeeds,
+    SessionRecovery(session_recovery::Action),
+    AcknowledgeSessionRecovery,
+    DismissStatus,
+    /// Dismisses exactly one logged notice; a stale id is a no-op.
+    DismissNotice(u64),
+    RetrySharedWorktreeClose(u64),
+    DismissAllNotices,
+    /// The earliest confirmation in the notice log is due to retire.
+    ExpireNotices,
+    /// The retiring notices control has finished its conditional focus handoff.
+    NoticeControlRetired,
+}
+
+/// What a source-control reload read, compared with the snapshot the panel
+/// was built from.
+#[derive(Debug, Clone)]
+pub enum SourceControlRead {
+    /// The worktree differs from what the panel shows. The reader built the
+    /// replacement model, so the UI thread only installs it.
+    Changed(Box<SourceControlModel>),
+    /// The read equals the snapshot the panel shows, so its model stands.
+    /// `digest` is what this read hashed to, which can differ from the
+    /// model's when a file was touched without being edited.
+    Unchanged {
+        digest: Option<crate::repository::SnapshotDigest>,
+    },
+}

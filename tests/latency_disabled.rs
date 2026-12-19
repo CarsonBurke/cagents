@@ -1,8 +1,6 @@
 //! Dedicated binary isolates the allocator probe from the application tests.
-//! Servo owns the process allocator, so this probe runs in the isolated CLI,
-//! host, and browserless UI lanes rather than the integrated-browser lane.
 //! The opt-in latency harness intentionally uses an allocating recorder.
-#![cfg(not(any(feature = "integrated-browser", feature = "latency-harness")))]
+#![cfg(not(feature = "latency-harness"))]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},

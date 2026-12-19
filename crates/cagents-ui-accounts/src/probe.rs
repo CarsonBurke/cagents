@@ -143,6 +143,17 @@ enum Settlement {
     Abandoned,
 }
 
+/// What [`ProbeOwner::admit`] weighs before deciding: the trigger as it
+/// counts, and whether it admits a read.
+struct Gate {
+    trigger: Trigger,
+    periodic: bool,
+    full_observed_at: Option<Millis>,
+    interval: Millis,
+    invalidated: bool,
+    admitted: bool,
+}
+
 #[must_use = "carry out the probe admission decision"]
 pub enum Admission {
     Read(Request),
@@ -328,15 +339,15 @@ impl ProbeOwner {
             .filter(|plan| plan.inventory_revision == self.inventory_revision)
     }
 
-    /// Called once provider policy, presence, and reset gates allow a read.
-    /// The shell coalesces deferred work across accounts of a provider.
-    pub fn admit(
-        &mut self,
-        trigger: Trigger,
-        now: Millis,
-        focused: bool,
-        provider_busy: bool,
-    ) -> Admission {
+    /// Whether `trigger` would admit a read now, as [`Self::admit`] decides
+    /// it, before provider policy, presence and coalescing; nothing starts.
+    /// A surface coming into view asks this to skip finding the accounts
+    /// again when none of their figures would be read.
+    pub fn due(&self, trigger: Trigger, now: Millis, focused: bool) -> bool {
+        self.gate(trigger, now, focused).admitted
+    }
+
+    fn gate(&self, trigger: Trigger, now: Millis, focused: bool) -> Gate {
         let snapshot = self.snapshot();
         let trigger = match trigger {
             Trigger::Tick if snapshot.is_some_and(|snapshot| reset_since(snapshot, now)) => {
@@ -360,6 +371,33 @@ impl ProbeOwner {
         } else {
             self.schedule.should_probe(trigger, now, focused)
         };
+        Gate {
+            trigger,
+            periodic,
+            full_observed_at,
+            interval,
+            invalidated,
+            admitted,
+        }
+    }
+
+    /// Called once provider policy, presence, and reset gates allow a read.
+    /// The shell coalesces deferred work across accounts of a provider.
+    pub fn admit(
+        &mut self,
+        trigger: Trigger,
+        now: Millis,
+        focused: bool,
+        provider_busy: bool,
+    ) -> Admission {
+        let Gate {
+            trigger,
+            periodic,
+            full_observed_at,
+            interval,
+            invalidated,
+            admitted,
+        } = self.gate(trigger, now, focused);
         if !admitted {
             return if periodic && focused && invalidated && self.schedule.in_flight(now) {
                 Admission::Queue(trigger)

@@ -50,11 +50,11 @@ focus = [row[0] for row in window.execute('SELECT focused_card_id FROM workspace
 assert agent and agent[0] in focus, (sys.argv[1], 'did not receive keyboard activation', focus)
 CHECK
 }
-evidence cli project open "$fx/project"
+evidence cli project open "$fx/home/project"
 evidence cli project open "$fx/casmi"
-channel=$(evidence cli --json channel spawn --repository "$fx/project" --title 'Backoff implementation' | jq -er '.data.channel.id')
+channel=$(evidence cli --json channel spawn --repository "$fx/home/project" --title 'Backoff implementation' | jq -er '.data.channel.id')
 spawn() {
-    evidence cli --json agent spawn --provider claude --model haiku --surface chat --repository "$fx/project" --channel "$channel" "$@"
+    evidence cli --json agent spawn --provider claude --model haiku --surface chat --repository "$fx/home/project" --channel "$channel" "$@"
 }
 parent=$(spawn --name lead --prompt 'Review PR #2689 before it merges.' | jq -er '.data.agent.id')
 sleep 3

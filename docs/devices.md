@@ -126,11 +126,48 @@ A phone runs `cagents daemon bridge --mobile` instead, which speaks the
 stable, versioned [mobile API](mobile-api.md) rather than the daemon's
 internal protocol.
 
-The connections of one window or command share authenticated SSH transports
-through OpenSSH connection multiplexing, so only the first pays the SSH
-handshake. cagents keeps these control sockets in its private runtime directory
-and sets `ControlMaster`, `ControlPath`, and `ControlPersist` itself for those
-connections, over any in your SSH configuration; your own SSH sessions and
+A window or command carries its connections to a device over one SSH session,
+and the sessions of all your windows and commands of a cagents instance ride
+one OpenSSH connection per device, so only the first pays the SSH handshake.
+Its control socket is in `ssh/` in cagents' private runtime directory, which
+cagents uses only while no other user can enter it. A window starts the shared
+connection when none is open, on Linux in a systemd user scope of its own so
+that it outlives the window; where no such scope can be had, and for commands
+and windows started in a cagents terminal or by an agent, cagents only joins a
+connection that is open and otherwise connects on its own. Nothing stops the
+shared connection: it ends 3 minutes after its last session, or once its
+keepalives find the device gone. When a session through it stops answering,
+or does not reach the device within 8 seconds, new sessions start a fresh
+shared connection, and the old one ends by itself. If your SSH configuration
+sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
+these sessions add no control options and use your own multiplexing instead.
+The shared connection carries as many sessions as the device's sshd allows
+(`MaxSessions`, 10 by default); each window holds one or two and each command
+one while it runs. A session beyond that limit is refused by the connection
+and SSH connects it on its own, as before; raise `MaxSessions` on the device
+to share more.
+
+When a dial finds a device unreachable over the network (the connection timed
+out or was refused, no route, or a name that does not resolve), every window
+and command of the instance learns it. Background reconnects then fail at once
+with SSH's reason rather than dial again, for 15 seconds, then 30, then a
+minute after further failures, or from 2 seconds doubling when the dial failed
+at once. A connection you start yourself still dials, unless it was waiting
+for a dial begun after it that found the device down. While a window starts
+the shared connection, or while a device may still be down, one dial goes at a
+time: the others wait up to 16 seconds for it to log in, or for what it finds,
+rather than dial beside it. Otherwise commands, and windows that do not start
+the shared connection, connect side by side.
+A refused login or an unknown host key is not shared, since another process
+may have the key or agent this one lacked. Nor is a network failure of a dial
+that began before another session reached the device.
+
+A device whose cagents predates multiplexed sessions gets a stream per
+connection instead. The streams of one window or command share authenticated
+SSH transports through OpenSSH connection multiplexing, so only the first pays
+the SSH handshake. cagents keeps these control sockets in its private runtime
+directory and sets `ControlMaster`, `ControlPath`, and `ControlPersist` itself
+for those connections, over any in your SSH configuration; your own SSH sessions and
 control sockets are untouched. It stops the transports when the window or
 command exits, and one left behind by a crash ends a minute after its last
 stream. Each transport carries eight streams, below sshd's default
@@ -284,6 +321,28 @@ way. Allowing agents on a device therefore lets sessions here run commands
 there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
+
+Mail comes back on its own. The replies a session gets from the device's
+agents and sessions, and the `send parent` messages its agents there send it,
+arrive in the session here as soon as they are sent, as messages from this
+computer's own sessions do: in a conversation as its next prompt, or in a
+terminal through its hook or `cagents inbox`. A conversation sees each marked
+`sent from build-host`. The session answers with `cagents reply`, as it would
+anything else, and its reply goes to the device at once. `cagents reply
+--wait` waits for the answer as it does between sessions here, and an agent on
+the device can wait for this session's answer while this computer is
+connected. A reply whose answer was lost on the way is sent again, and the
+device keeps it once. When the device cannot be reached, the reply fails with
+the reason; send it again once the device is back.
+
+This computer's daemon keeps a connection open to each device that allows
+agents here, and the device sends the mail down it as it arrives. The
+daemon reaches the device over SSH as cagents does for you, and never starts
+the daemon there. Mail sent while the device is out of reach waits there and
+arrives once the connection is made again: after a pause that grows while the
+device stays out of reach, and at once when you link or allow it again. Denying agents or unlinking the device ends
+the connection; a computer the device forgets can no longer collect its mail
+there.
 
 | Command | What it does |
 | --- | --- |

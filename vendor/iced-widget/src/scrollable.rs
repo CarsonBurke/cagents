@@ -1035,6 +1035,8 @@ where
                         return;
                     }
 
+                    let is_lines =
+                        matches!(*delta, mouse::ScrollDelta::Lines { .. });
                     let delta = match *delta {
                         mouse::ScrollDelta::Lines { x, y } => {
                             let is_shift_pressed =
@@ -1062,24 +1064,40 @@ where
                             -Vector::new(x, y)
                         }
                     };
-                    state.scroll(
-                        self.direction.align(delta),
-                        bounds,
-                        content_bounds,
-                    );
+                    let aligned = self.direction.align(delta);
 
-                    let has_scrolled = notify_scroll(
-                        state,
-                        &self.on_scroll,
-                        bounds,
-                        content_bounds,
-                        shell,
-                    );
+                    if is_lines && !crate::core::animation::reduced_motion() {
+                        let started = state.wheel_scroll(
+                            self.direction,
+                            aligned,
+                            bounds,
+                            content_bounds,
+                        );
+                        let in_transaction = state.last_scrolled.is_some();
 
-                    let in_transaction = state.last_scrolled.is_some();
+                        if started {
+                            state.last_scrolled = Some(Instant::now());
+                            shell.capture_event();
+                            shell.request_redraw();
+                        } else if in_transaction {
+                            shell.capture_event();
+                        }
+                    } else {
+                        state.scroll(aligned, bounds, content_bounds);
 
-                    if has_scrolled || in_transaction {
-                        shell.capture_event();
+                        let has_scrolled = notify_scroll(
+                            state,
+                            &self.on_scroll,
+                            bounds,
+                            content_bounds,
+                            shell,
+                        );
+
+                        let in_transaction = state.last_scrolled.is_some();
+
+                        if has_scrolled || in_transaction {
+                            shell.capture_event();
+                        }
                     }
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(
@@ -1091,6 +1109,7 @@ where
                         return;
                     };
 
+                    state.wheel_animation.cancel_all();
                     state.interaction = Interaction::AutoScrolling {
                         origin,
                         current: origin,
@@ -1114,6 +1133,7 @@ where
                                 return;
                             };
 
+                            state.wheel_animation.cancel_all();
                             state.interaction =
                                 Interaction::TouchScrolling(position);
                         }
@@ -1204,6 +1224,7 @@ where
                     state.keyboard_modifiers = *modifiers;
                 }
                 Event::Window(window::Event::RedrawRequested(now)) => {
+                    state.last_redraw = Some(*now);
                     if let Interaction::AutoScrolling {
                         origin,
                         current,
@@ -1281,13 +1302,31 @@ where
                         }
                     }
 
-                    let _ = notify_viewport(
-                        state,
-                        &self.on_scroll,
-                        bounds,
-                        content_bounds,
-                        shell,
-                    );
+                    if state.wheel_animation.is_active() {
+                        state.advance_wheel_animation(
+                            *now,
+                            bounds,
+                            content_bounds,
+                        );
+                        let _ = notify_scroll(
+                            state,
+                            &self.on_scroll,
+                            bounds,
+                            content_bounds,
+                            shell,
+                        );
+                        if state.wheel_animation.is_active() {
+                            shell.request_redraw();
+                        }
+                    } else {
+                        let _ = notify_viewport(
+                            state,
+                            &self.on_scroll,
+                            bounds,
+                            content_bounds,
+                            shell,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1324,7 +1363,12 @@ where
             self.last_status = Some(status);
         }
 
-        if last_offsets != (state.offset_x, state.offset_y)
+        let is_redraw = matches!(
+            event,
+            Event::Window(window::Event::RedrawRequested(_))
+        );
+
+        if (!is_redraw && last_offsets != (state.offset_x, state.offset_y))
             || self
                 .last_status
                 .is_some_and(|last_status| last_status != status)
@@ -2071,6 +2115,231 @@ fn notify_viewport<Message>(
     true
 }
 
+/// Duration of one smooth mouse-wheel notch glide.
+const WHEEL_ANIMATION_DURATION: Duration = Duration::from_millis(135);
+
+/// Maximum delay between `WheelScrolled` and its first `RedrawRequested` for
+/// which the animation starts from the input timestamp (eliminating a 1-frame
+/// start delay while keeping synthetic clocks and post-stall frames smooth).
+const WHEEL_START_SYNC_WINDOW: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy)]
+struct AxisAnimation {
+    start: f32,
+    target: f32,
+    /// Initial tangent `dp/du` in logical pixels per animation duration.
+    initial_tangent: f32,
+    queued_at: Instant,
+    started_at: Option<Instant>,
+    last_u: f32,
+}
+
+impl AxisAnimation {
+    fn fresh(start: f32, target: f32, now: Instant) -> Self {
+        let delta = target - start;
+        Self {
+            start,
+            target,
+            initial_tangent: 3.0 * delta,
+            queued_at: now,
+            started_at: None,
+            last_u: 0.0,
+        }
+    }
+
+    fn tangent_at(&self, u: f32) -> f32 {
+        let u = u.clamp(0.0, 1.0);
+        let delta = self.target - self.start;
+        (1.0 - u) * (self.initial_tangent * (1.0 - 3.0 * u) + 6.0 * delta * u)
+    }
+
+    fn position_at(&self, u: f32) -> f32 {
+        if u >= 1.0 {
+            return self.target;
+        }
+        let u = u.clamp(0.0, 1.0);
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let delta = self.target - self.start;
+        let pos = self.start
+            + delta * (3.0 * u2 - 2.0 * u3)
+            + self.initial_tangent * (u3 - 2.0 * u2 + u);
+        pos.clamp(self.start.min(self.target), self.start.max(self.target))
+    }
+
+    fn retarget(
+        current_anim: Option<Self>,
+        current: f32,
+        delta: f32,
+        max_scroll: f32,
+        last_redraw: Option<Instant>,
+        wall_now: Instant,
+    ) -> (Option<Self>, bool) {
+        if !max_scroll.is_finite()
+            || max_scroll <= 0.0
+            || !current.is_finite()
+            || !delta.is_finite()
+            || delta == 0.0
+        {
+            return (current_anim, false);
+        }
+
+        if let Some(anim) = current_anim
+            && (anim.target - current) * delta > 0.0
+        {
+            let new_target = (anim.target + delta).clamp(0.0, max_scroll);
+            if (new_target - anim.target).abs() <= f32::EPSILON {
+                return (Some(anim), false);
+            }
+            if anim.started_at.is_none() {
+                let new_delta = new_target - anim.start;
+                return (
+                    Some(Self {
+                        start: anim.start,
+                        target: new_target,
+                        initial_tangent: 3.0 * new_delta,
+                        queued_at: anim.queued_at,
+                        started_at: None,
+                        last_u: 0.0,
+                    }),
+                    true,
+                );
+            }
+            let new_delta = new_target - current;
+            if new_delta.abs() <= f32::EPSILON {
+                return (None, false);
+            }
+            let initial_tangent = if (anim.target - current).abs() < 1.0 {
+                3.0 * new_delta
+            } else {
+                let limit = 3.0 * new_delta;
+                anim.tangent_at(anim.last_u)
+                    .clamp(limit.min(0.0), limit.max(0.0))
+            };
+            let started_at = last_redraw.filter(|&lr| {
+                wall_now.saturating_duration_since(lr)
+                    <= WHEEL_START_SYNC_WINDOW
+            });
+            return (
+                Some(Self {
+                    start: current,
+                    target: new_target,
+                    initial_tangent,
+                    queued_at: wall_now,
+                    started_at,
+                    last_u: 0.0,
+                }),
+                true,
+            );
+        }
+
+        let new_target = (current + delta).clamp(0.0, max_scroll);
+        if (new_target - current).abs() <= f32::EPSILON {
+            return (None, false);
+        }
+        (Some(Self::fresh(current, new_target, wall_now)), true)
+    }
+
+    fn advance(&mut self, now: Instant, max_scroll: f32) -> (f32, bool) {
+        if !max_scroll.is_finite() || max_scroll <= 0.0 {
+            return (0.0, false);
+        }
+        if crate::core::animation::reduced_motion() {
+            return (self.target.clamp(0.0, max_scroll), false);
+        }
+        let current = self.position_at(self.last_u);
+        if self.target > max_scroll || current > max_scroll {
+            let old_tangent = self.tangent_at(self.last_u);
+            let clamped_current = current.min(max_scroll);
+            let clamped_target = self.target.min(max_scroll);
+            let delta = clamped_target - clamped_current;
+            if delta.abs() <= f32::EPSILON {
+                return (clamped_target, false);
+            }
+            let limit = 3.0 * delta;
+            self.start = clamped_current;
+            self.target = clamped_target;
+            self.initial_tangent =
+                old_tangent.clamp(limit.min(0.0), limit.max(0.0));
+            self.started_at = Some(now);
+            self.last_u = 0.0;
+        }
+        let started_at = match self.started_at {
+            Some(started) => started,
+            None => {
+                let started = if now >= self.queued_at
+                    && now.saturating_duration_since(self.queued_at)
+                        <= WHEEL_START_SYNC_WINDOW
+                {
+                    self.queued_at
+                } else {
+                    now
+                };
+                self.started_at = Some(started);
+                started
+            }
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        let u = (elapsed.as_secs_f32()
+            / WHEEL_ANIMATION_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+        self.last_u = u;
+        if u >= 1.0 {
+            return (self.target, false);
+        }
+        (self.position_at(u).clamp(0.0, max_scroll), true)
+    }
+
+    fn shift(&mut self, delta: f32, new_current: f32, max_scroll: f32) -> bool {
+        if max_scroll <= 0.0 {
+            return false;
+        }
+        let shifted_start = self.start + delta;
+        let shifted_target = self.target + delta;
+        if shifted_start >= 0.0
+            && shifted_start <= max_scroll
+            && shifted_target >= 0.0
+            && shifted_target <= max_scroll
+        {
+            self.start = shifted_start;
+            self.target = shifted_target;
+            return true;
+        }
+        let clamped_target = shifted_target.clamp(0.0, max_scroll);
+        let remaining = clamped_target - new_current;
+        if remaining.abs() <= f32::EPSILON {
+            return false;
+        }
+        let limit = 3.0 * remaining;
+        self.initial_tangent = self
+            .tangent_at(self.last_u)
+            .clamp(limit.min(0.0), limit.max(0.0));
+        self.start = new_current;
+        self.target = clamped_target;
+        self.started_at = None;
+        self.queued_at = Instant::now();
+        self.last_u = 0.0;
+        true
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WheelAnimation {
+    x: Option<AxisAnimation>,
+    y: Option<AxisAnimation>,
+}
+
+impl WheelAnimation {
+    fn is_active(&self) -> bool {
+        self.x.is_some() || self.y.is_some()
+    }
+
+    fn cancel_all(&mut self) {
+        self.x = None;
+        self.y = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct State {
     offset_y: Offset,
@@ -2079,6 +2348,8 @@ struct State {
     keyboard_modifiers: keyboard::Modifiers,
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
+    last_redraw: Option<Instant>,
+    wheel_animation: WheelAnimation,
     is_scrollbar_visible: bool,
     touch_press_start: Option<Point>,
     suppress_touch_hover: bool,
@@ -2106,6 +2377,8 @@ impl Default for State {
             keyboard_modifiers: keyboard::Modifiers::default(),
             last_notified: None,
             last_scrolled: None,
+            last_redraw: None,
+            wheel_animation: WheelAnimation::default(),
             is_scrollbar_visible: true,
             touch_press_start: None,
             suppress_touch_hover: false,
@@ -2130,12 +2403,46 @@ impl operation::Scrollable for State {
         )
     }
 
+    fn target_offset(
+        &self,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> Option<AbsoluteOffset> {
+        let current = self.absolute_offset(bounds, content_bounds)?;
+        let max_x = (content_bounds.width - bounds.width).max(0.0);
+        let max_y = (content_bounds.height - bounds.height).max(0.0);
+        Some(AbsoluteOffset {
+            x: self
+                .wheel_animation
+                .x
+                .map_or(current.x, |anim| anim.target.clamp(0.0, max_x)),
+            y: self
+                .wheel_animation
+                .y
+                .map_or(current.y, |anim| anim.target.clamp(0.0, max_y)),
+        })
+    }
+
+    fn is_wheel_animating(&self) -> bool {
+        self.wheel_animation.is_active()
+    }
+
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
         State::snap_to(self, offset);
     }
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
         State::scroll_to(self, offset);
+    }
+
+    fn anchor_to(
+        &mut self,
+        offset: AbsoluteOffset<Option<f32>>,
+        delta: AbsoluteOffset,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) {
+        State::anchor_to(self, offset, delta, bounds, content_bounds);
     }
 
     fn scroll_by(
@@ -2249,6 +2556,8 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        self.wheel_animation.cancel_all();
+
         if bounds.height < content_bounds.height {
             self.offset_y = Offset::Absolute(
                 (self.offset_y.absolute(bounds.height, content_bounds.height)
@@ -2266,12 +2575,91 @@ impl State {
         }
     }
 
+    fn wheel_scroll(
+        &mut self,
+        direction: Direction,
+        delta: Vector<f32>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+
+        if direction.vertical().is_some()
+            && bounds.height < content_bounds.height
+            && delta.y != 0.0
+        {
+            let max_y = content_bounds.height - bounds.height;
+            let current_y =
+                self.offset_y.absolute(bounds.height, content_bounds.height);
+            let (next_anim, moved) = AxisAnimation::retarget(
+                self.wheel_animation.y,
+                current_y,
+                delta.y,
+                max_y,
+                self.last_redraw,
+                now,
+            );
+            self.wheel_animation.y = next_anim;
+            if moved {
+                self.offset_y = Offset::Absolute(current_y);
+                changed = true;
+            }
+        }
+
+        if direction.horizontal().is_some()
+            && bounds.width < content_bounds.width
+            && delta.x != 0.0
+        {
+            let max_x = content_bounds.width - bounds.width;
+            let current_x =
+                self.offset_x.absolute(bounds.width, content_bounds.width);
+            let (next_anim, moved) = AxisAnimation::retarget(
+                self.wheel_animation.x,
+                current_x,
+                delta.x,
+                max_x,
+                self.last_redraw,
+                now,
+            );
+            self.wheel_animation.x = next_anim;
+            if moved {
+                self.offset_x = Offset::Absolute(current_x);
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    fn advance_wheel_animation(
+        &mut self,
+        now: Instant,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) {
+        if let Some(mut anim) = self.wheel_animation.y {
+            let max_y = (content_bounds.height - bounds.height).max(0.0);
+            let (pos, active) = anim.advance(now, max_y);
+            self.offset_y = Offset::Absolute(pos);
+            self.wheel_animation.y = active.then_some(anim);
+        }
+
+        if let Some(mut anim) = self.wheel_animation.x {
+            let max_x = (content_bounds.width - bounds.width).max(0.0);
+            let (pos, active) = anim.advance(now, max_x);
+            self.offset_x = Offset::Absolute(pos);
+            self.wheel_animation.x = active.then_some(anim);
+        }
+    }
+
     fn scroll_y_to(
         &mut self,
         percentage: f32,
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        self.wheel_animation.y = None;
         self.offset_y = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
@@ -2282,38 +2670,100 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        self.wheel_animation.x = None;
         self.offset_x = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
 
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
         if let Some(x) = offset.x {
+            self.wheel_animation.x = None;
             self.offset_x = Offset::Relative(x.clamp(0.0, 1.0));
         }
 
         if let Some(y) = offset.y {
+            self.wheel_animation.y = None;
             self.offset_y = Offset::Relative(y.clamp(0.0, 1.0));
         }
     }
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
         if let Some(x) = offset.x {
+            self.wheel_animation.x = None;
             self.offset_x = Offset::Absolute(x.max(0.0));
         }
 
         if let Some(y) = offset.y {
+            self.wheel_animation.y = None;
             self.offset_y = Offset::Absolute(y.max(0.0));
         }
     }
 
-    /// Scroll by the provided [`AbsoluteOffset`].
+    fn anchor_to(
+        &mut self,
+        offset: AbsoluteOffset<Option<f32>>,
+        delta: AbsoluteOffset,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) {
+        if let Some(x) = offset.x {
+            let max_x = (content_bounds.width - bounds.width).max(0.0);
+            let clamped = x.max(0.0);
+            self.offset_x = Offset::Absolute(clamped);
+            if let Some(mut anim) = self.wheel_animation.x {
+                let active =
+                    anim.shift(delta.x, clamped.min(max_x), max_x);
+                self.wheel_animation.x = active.then_some(anim);
+            }
+        }
+
+        if let Some(y) = offset.y {
+            let max_y = (content_bounds.height - bounds.height).max(0.0);
+            let clamped = y.max(0.0);
+            self.offset_y = Offset::Absolute(clamped);
+            if let Some(mut anim) = self.wheel_animation.y {
+                let active =
+                    anim.shift(delta.y, clamped.min(max_y), max_y);
+                self.wheel_animation.y = active.then_some(anim);
+            }
+        }
+    }
+
+    /// Scroll by the provided [`AbsoluteOffset`], shifting any active wheel
+    /// animation's origin and target alongside the current offset.
     fn scroll_by(
         &mut self,
         offset: AbsoluteOffset,
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
-        self.scroll(Vector::new(offset.x, offset.y), bounds, content_bounds);
+        if bounds.height < content_bounds.height {
+            let max_y = content_bounds.height - bounds.height;
+            let current_y =
+                self.offset_y.absolute(bounds.height, content_bounds.height);
+            let next_y = (current_y + offset.y).clamp(0.0, max_y);
+            self.offset_y = Offset::Absolute(next_y);
+            if let Some(mut anim) = self.wheel_animation.y {
+                let active = anim.shift(offset.y, next_y, max_y);
+                self.wheel_animation.y = active.then_some(anim);
+            }
+        } else {
+            self.wheel_animation.y = None;
+        }
+
+        if bounds.width < content_bounds.width {
+            let max_x = content_bounds.width - bounds.width;
+            let current_x =
+                self.offset_x.absolute(bounds.width, content_bounds.width);
+            let next_x = (current_x + offset.x).clamp(0.0, max_x);
+            self.offset_x = Offset::Absolute(next_x);
+            if let Some(mut anim) = self.wheel_animation.x {
+                let active = anim.shift(offset.x, next_x, max_x);
+                self.wheel_animation.x = active.then_some(anim);
+            }
+        } else {
+            self.wheel_animation.x = None;
+        }
     }
 
     /// Unsnaps the current scroll position, if snapped, given the bounds of the
@@ -3033,5 +3483,490 @@ mod tests {
                 }
             }
         }
+    }
+
+    use std::sync::RwLock;
+
+    static REDUCED_MOTION_LOCK: RwLock<()> = RwLock::new(());
+
+    struct ReducedMotionGuard;
+    impl ReducedMotionGuard {
+        fn enable() -> Self {
+            crate::core::animation::set_reduced_motion(true);
+            Self
+        }
+    }
+    impl Drop for ReducedMotionGuard {
+        fn drop(&mut self) {
+            crate::core::animation::set_reduced_motion(false);
+        }
+    }
+
+    #[test]
+    fn wheel_notch_animates_smoothly_and_lands_exact_with_zero_overshoot() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        assert!(state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 0.0);
+
+        let t0 = Instant::now() + Duration::from_secs(1);
+        state.advance_wheel_animation(t0, bounds, content_bounds);
+        assert!(state.wheel_animation.is_active());
+        let mut prev = state.offset_y.absolute(400.0, 2_000.0);
+        assert_eq!(prev, 0.0);
+
+        let mut mid_frames = 0;
+        for step in 1..=8 {
+            let now = t0 + Duration::from_millis(step * 16);
+            state.advance_wheel_animation(now, bounds, content_bounds);
+            let cur = state.offset_y.absolute(400.0, 2_000.0);
+            assert!(cur >= prev, "monotonic: {cur} < {prev}");
+            assert!(cur <= 60.0, "no overshoot: {cur} > 60.0");
+            if cur > 0.0 && cur < 60.0 {
+                mid_frames += 1;
+            }
+            prev = cur;
+        }
+        assert!(mid_frames >= 5, "expected smooth intermediate frames, got {mid_frames}");
+        assert!(state.wheel_animation.is_active());
+
+        // Settles at exact target once duration elapses.
+        state.advance_wheel_animation(
+            t0 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            content_bounds,
+        );
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 60.0);
+    }
+
+    #[test]
+    fn rapid_notches_retarget_smoothly_and_reversal_pivots_from_current() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        let t0 = Instant::now() + Duration::from_secs(1);
+        state.last_redraw = Some(t0);
+        state.advance_wheel_animation(t0, bounds, content_bounds);
+        let t1 = t0 + Duration::from_millis(32);
+        state.last_redraw = Some(t1);
+        state.advance_wheel_animation(t1, bounds, content_bounds);
+        let mid = state.offset_y.absolute(400.0, 2_000.0);
+        assert!(mid > 10.0 && mid < 55.0);
+
+        // Second notch in the same direction extends target to 120.0 without jumping backwards.
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        let t2 = t1 + Duration::from_millis(16);
+        state.last_redraw = Some(t2);
+        state.advance_wheel_animation(t2, bounds, content_bounds);
+        let after_retarget = state.offset_y.absolute(400.0, 2_000.0);
+        assert!(after_retarget > mid && after_retarget < 120.0);
+
+        // Reversing direction targets current - 60.0 (clamped to 0.0), not old_target - 60.0.
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, -60.0),
+            bounds,
+            content_bounds,
+        ));
+        let expected_rev = (after_retarget - 60.0).max(0.0);
+        let t3 = t2 + Duration::from_millis(200);
+        state.advance_wheel_animation(t3, bounds, content_bounds);
+        state.advance_wheel_animation(
+            t3 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            content_bounds,
+        );
+        assert!(!state.wheel_animation.is_active());
+        assert!(
+            (state.offset_y.absolute(400.0, 2_000.0) - expected_rev).abs() < 1e-3,
+            "expected {expected_rev}, got {}",
+            state.offset_y.absolute(400.0, 2_000.0)
+        );
+    }
+
+    #[test]
+    fn direct_scroll_and_programmatic_jumps_cancel_wheel_animation() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use super::{AbsoluteOffset, RelativeOffset};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        );
+        assert!(state.wheel_animation.is_active());
+        state.scroll(crate::core::Vector::new(0.0, 12.0), bounds, content_bounds);
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 12.0);
+
+        state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        );
+        assert!(state.wheel_animation.is_active());
+        state.scroll_to(AbsoluteOffset { x: None, y: Some(300.0) });
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 300.0);
+
+        state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        );
+        assert!(state.wheel_animation.is_active());
+        state.snap_to(RelativeOffset { x: None, y: Some(0.5) });
+        assert!(!state.wheel_animation.is_active());
+
+        state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        );
+        assert!(state.wheel_animation.is_active());
+        state.scroll_y_to(0.25, bounds, content_bounds);
+        assert!(!state.wheel_animation.is_active());
+    }
+
+    #[test]
+    fn scroll_by_and_anchor_to_shift_both_current_and_target_without_cancelling() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use super::AbsoluteOffset;
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+        state.scroll_to(AbsoluteOffset { x: None, y: Some(100.0) });
+
+        state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        );
+        let t0 = Instant::now() + Duration::from_secs(1);
+        state.advance_wheel_animation(t0, bounds, content_bounds);
+        state.advance_wheel_animation(
+            t0 + Duration::from_millis(40),
+            bounds,
+            content_bounds,
+        );
+        let mid = state.offset_y.absolute(400.0, 2_000.0);
+        assert!(mid > 100.0 && mid < 160.0);
+
+        // Relative scroll_by shifts current and target by +200.0.
+        state.scroll_by(
+            AbsoluteOffset { x: 0.0, y: 200.0 },
+            bounds,
+            content_bounds,
+        );
+        assert!(state.wheel_animation.is_active());
+        assert!((state.offset_y.absolute(400.0, 2_000.0) - (mid + 200.0)).abs() < 1e-3);
+
+        // anchor_to shifts both by +100.0 more.
+        let grown = area(2_100.0);
+        state.anchor_to(
+            AbsoluteOffset {
+                x: None,
+                y: Some(mid + 300.0),
+            },
+            AbsoluteOffset { x: 0.0, y: 100.0 },
+            bounds,
+            grown,
+        );
+        assert!(state.wheel_animation.is_active());
+
+        // Animation finishes at original target + 200 + 100 = 460.0.
+        state.advance_wheel_animation(
+            t0 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            grown,
+        );
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_100.0), 460.0);
+    }
+
+    #[test]
+    fn boundary_notches_do_not_start_animation() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        // At top (0.0), scrolling up (-60.0) does not animate.
+        assert!(!state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, -60.0),
+            bounds,
+            content_bounds,
+        ));
+        assert!(!state.wheel_animation.is_active());
+
+        // At bottom (1600.0), scrolling down (+60.0) does not animate.
+        state.scroll_to(super::AbsoluteOffset {
+            x: None,
+            y: Some(1_600.0),
+        });
+        assert!(!state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        assert!(!state.wheel_animation.is_active());
+    }
+
+    #[test]
+    fn reduced_motion_snaps_in_flight_wheel_animation_immediately() {
+        let _lock = REDUCED_MOTION_LOCK.write().unwrap();
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        assert!(state.wheel_animation.is_active());
+
+        let _guard = ReducedMotionGuard::enable();
+        let t0 = Instant::now() + Duration::from_secs(1);
+        state.advance_wheel_animation(t0, bounds, content_bounds);
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 60.0);
+    }
+
+    #[test]
+    fn content_shrink_mid_animation_preserves_smooth_glide_down_and_up() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use super::AbsoluteOffset;
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let bounds = area(400.0);
+        let tall = area(2_000.0);
+
+        // Case 1: Scrolling down toward 560, content shrinks so max_scroll=545 (< target, > current).
+        let mut down = State::default();
+        down.scroll_to(AbsoluteOffset {
+            x: None,
+            y: Some(500.0),
+        });
+        assert!(down.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            tall,
+        ));
+        let t0 = Instant::now() + Duration::from_secs(1);
+        down.advance_wheel_animation(t0, bounds, tall);
+        let t1 = t0 + Duration::from_millis(20);
+        down.advance_wheel_animation(t1, bounds, tall);
+        let mid_down = down.offset_y.absolute(400.0, 2_000.0);
+        assert!(mid_down > 500.0 && mid_down < 540.0);
+
+        // Shrink content so max_scroll = 545.0: old positive tangent is preserved (not inverted!).
+        let shrunk_down = area(945.0);
+        let t2 = t1 + Duration::from_millis(16);
+        down.advance_wheel_animation(t2, bounds, shrunk_down);
+        assert!(down.wheel_animation.is_active());
+        let anim = down.wheel_animation.y.unwrap();
+        assert!(
+            anim.initial_tangent >= 0.0,
+            "shrinking target downward must keep non-negative tangent: {}",
+            anim.initial_tangent
+        );
+        let pos_after_shrink = down.offset_y.absolute(400.0, 945.0);
+        assert!(pos_after_shrink >= mid_down && pos_after_shrink <= 545.0);
+        down.advance_wheel_animation(
+            t2 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            shrunk_down,
+        );
+        assert!(!down.wheel_animation.is_active());
+        assert_eq!(down.offset_y.absolute(400.0, 945.0), 545.0);
+
+        // Case 2: Scrolling up from 600 -> 540, content shrinks so max_scroll=570 (< current, > target).
+        let mut up = State::default();
+        up.scroll_to(AbsoluteOffset {
+            x: None,
+            y: Some(600.0),
+        });
+        assert!(up.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, -60.0),
+            bounds,
+            tall,
+        ));
+        up.advance_wheel_animation(t0, bounds, tall);
+        up.advance_wheel_animation(t1, bounds, tall);
+        let mid_up = up.offset_y.absolute(400.0, 2_000.0);
+        assert!(mid_up > 570.0 && mid_up < 600.0);
+
+        let shrunk_up = area(970.0);
+        up.advance_wheel_animation(t2, bounds, shrunk_up);
+        assert!(up.wheel_animation.is_active());
+        let anim_up = up.wheel_animation.y.unwrap();
+        assert!(
+            anim_up.initial_tangent <= 0.0,
+            "shrinking current while scrolling up must keep non-positive tangent: {}",
+            anim_up.initial_tangent
+        );
+        let pos_up = up.offset_y.absolute(400.0, 970.0);
+        assert!(pos_up <= 570.0 && pos_up >= 540.0);
+        up.advance_wheel_animation(
+            t2 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            shrunk_up,
+        );
+        assert!(!up.wheel_animation.is_active());
+        assert_eq!(up.offset_y.absolute(400.0, 970.0), 540.0);
+    }
+
+    #[test]
+    fn coalesced_pre_frame_notches_and_horizontal_lines_animate_smoothly() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Both {
+            vertical: Scrollbar::new(),
+            horizontal: Scrollbar::new(),
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let content_bounds =
+            Rectangle::new(Point::ORIGIN, Size::new(2_000.0, 2_000.0));
+        let mut state = State::default();
+
+        // Three notches coalesce before any RedrawRequested frame runs.
+        for _ in 0..3 {
+            assert!(state.wheel_scroll(
+                direction,
+                crate::core::Vector::new(60.0, 60.0),
+                bounds,
+                content_bounds,
+            ));
+        }
+        assert!(state.wheel_animation.x.is_some());
+        assert!(state.wheel_animation.y.is_some());
+        assert_eq!(state.wheel_animation.x.unwrap().target, 180.0);
+        assert_eq!(state.wheel_animation.y.unwrap().target, 180.0);
+
+        let t0 = Instant::now() + Duration::from_secs(1);
+        state.advance_wheel_animation(t0, bounds, content_bounds);
+        state.advance_wheel_animation(
+            t0 + Duration::from_millis(45),
+            bounds,
+            content_bounds,
+        );
+        let mid_x = state.offset_x.absolute(400.0, 2_000.0);
+        let mid_y = state.offset_y.absolute(400.0, 2_000.0);
+        assert!(mid_x > 20.0 && mid_x < 180.0);
+        assert!(mid_y > 20.0 && mid_y < 180.0);
+
+        state.advance_wheel_animation(
+            t0 + super::WHEEL_ANIMATION_DURATION,
+            bounds,
+            content_bounds,
+        );
+        assert!(!state.wheel_animation.is_active());
+        assert_eq!(state.offset_x.absolute(400.0, 2_000.0), 180.0);
+        assert_eq!(state.offset_y.absolute(400.0, 2_000.0), 180.0);
+    }
+
+    #[test]
+    fn non_finite_delta_and_post_stall_retarget_stay_smooth() {
+        let _lock = REDUCED_MOTION_LOCK.read().unwrap();
+        use crate::core::time::{Duration, Instant};
+
+        let direction = Direction::Vertical(Scrollbar::new());
+        let (bounds, content_bounds) = (area(400.0), area(2_000.0));
+        let mut state = State::default();
+
+        // NaN / Infinity deltas are ignored without starting an animation.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!state.wheel_scroll(
+                direction,
+                crate::core::Vector::new(0.0, bad),
+                bounds,
+                content_bounds,
+            ));
+            assert!(!state.wheel_animation.is_active());
+        }
+
+        // Stale last_redraw (> WHEEL_START_SYNC_WINDOW in the past) must not
+        // snap a retargeted notch in a single frame.
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        let stale = Instant::now() - Duration::from_millis(250);
+        state.last_redraw = Some(stale);
+        state.advance_wheel_animation(stale, bounds, content_bounds);
+        state.advance_wheel_animation(
+            stale + Duration::from_millis(30),
+            bounds,
+            content_bounds,
+        );
+        state.last_redraw = Some(stale + Duration::from_millis(30));
+
+        // Retarget now (220ms after last_redraw): started_at should clear to None.
+        assert!(state.wheel_scroll(
+            direction,
+            crate::core::Vector::new(0.0, 60.0),
+            bounds,
+            content_bounds,
+        ));
+        assert!(
+            state.wheel_animation.y.unwrap().started_at.is_none(),
+            "stale last_redraw must not be reused as started_at"
+        );
+        let now = Instant::now();
+        state.advance_wheel_animation(now, bounds, content_bounds);
+        assert!(
+            state.wheel_animation.is_active(),
+            "post-stall retarget must still animate instead of snapping in 1 frame"
+        );
     }
 }

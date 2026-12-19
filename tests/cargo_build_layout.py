@@ -226,6 +226,30 @@ class CargoBuildLayout(unittest.TestCase):
         self.write(self.build / "debug/deps/rmeta-other/full.rmeta")
         self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
 
+    def test_an_empty_stray_directory_and_an_archive_scratch_are_debris_to_a_caller_handling_it(self):
+        """What hid every build host slot's debug profile from the sweep: an
+        empty extensions/ some program run from the profile made beside
+        itself, and the scratch directory rustc assembles an archive in."""
+        fingerprint, library, dependencies, output = self.legacy(unit_hash="0123456789abcdef")
+        (self.build / "debug/extensions").mkdir()
+        scratch = self.write(self.build / "debug/deps/.tmp7vnekn.temp-archive/lib.rmeta").parent
+        self.assert_unknown(self.directories.profile("debug"))
+        # Only a caller that passes over empty strays reads past extensions/.
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+        profile = self.directories.profile("debug", allow_unfingerprinted=True, pass_empty_strays=True)
+        self.assertEqual(profile.layout, "legacy")
+        self.assertEqual(profile.scratch, (scratch,))
+        self.assertEqual([unit.parts for unit in profile.units],
+                         [(fingerprint, library, dependencies, output.parent)])
+        (self.build / "debug/extensions").rmdir()
+        # The archive scratch alone is debris only to a caller handling it.
+        self.assert_unknown(self.directories.profile("debug"))
+        self.assertEqual(self.directories.profile("debug", allow_unfingerprinted=True).scratch, (scratch,))
+        # A stray directory holding anything is still unknown.
+        self.write(self.build / "debug/extensions/manifest.json")
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True,
+                                                     pass_empty_strays=True))
+
     def test_an_examples_outputs_belong_to_its_unit_and_the_uplifted_copy_to_none(self):
         unit_hash = "0123456789abcdef"
         fingerprint = self.write(self.build / f"debug/.fingerprint/some-crate-{unit_hash}/example-demo").parent

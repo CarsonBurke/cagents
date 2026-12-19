@@ -312,6 +312,130 @@ impl OutputIntent {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTerminalActionsProps {
+    pub(super) process_name: String,
+    pub(super) relaunch: TerminalRelaunch,
+    pub(super) relaunch_explanation: String,
+    pub(super) may_open_conversation: bool,
+    pub(super) diagnostics: super::terminal_failure::TerminalDiagnosticsProps,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTimeCaption {
+    pub(super) label: String,
+    pub(super) tooltip: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTerminalFooterProps {
+    pub(super) report: TerminalEndReport,
+    /// Preformatted relative time caption and full-timestamp tooltip computed
+    /// outside the pure builder so minute/hour/midnight/timezone transitions
+    /// invalidate automatically and the pure builder never reads wall clock.
+    pub(super) ended_time: Option<EndedTimeCaption>,
+    pub(super) output_intent: Option<OutputIntent>,
+    pub(super) actions: Option<EndedTerminalActionsProps>,
+}
+
+pub(super) fn ended_terminal_footer_view<'a>(
+    card: CardId,
+    props: &EndedTerminalFooterProps,
+) -> Element<'a, Message> {
+    let mut summary: Vec<Element<'a, Message>> = vec![
+        crate::ui_controls::badge(props.report.status.clone(), props.report.outcome.tone()),
+        design::heading(props.report.headline.clone())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    ];
+    if let Some(ended_time) = &props.ended_time {
+        summary.push(crate::interaction::tooltip(
+            design::caption(ended_time.label.clone())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            ended_time.tooltip.clone(),
+        ));
+    }
+    let summary = widget::row::with_children(summary)
+        .spacing(space::M)
+        .align_y(Alignment::Center);
+
+    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    if let Some(intent) = props.output_intent.clone().map(Box::new) {
+        actions.push(crate::ui_controls::owned(
+            intent.clone(),
+            crate::ui_controls::icon_button(Icon::OpenFile, "Open saved output")
+                .on_press(Message::OpenTerminalOutput(intent))
+                .id(card_control_id(card, "ended.output")),
+        ));
+    }
+    if let Some(action_props) = &props.actions {
+        actions.push(
+            crate::ui_controls::button::secondary("Close")
+                .id(card_control_id(card, "ended.close"))
+                .name(format!("Close {}", action_props.process_name))
+                .on_press(Message::CloseCard(card))
+                .into(),
+        );
+        // The final screen keeps keyboard focus, and Enter there presses
+        // this; the tooltip is where that is said without crowding the row.
+        actions.push(crate::interaction::tooltip(
+            crate::ui_controls::button::primary(action_props.relaunch.label())
+                .keep_room_for(
+                    action_props
+                        .may_open_conversation
+                        .then_some(TerminalRelaunch::OpenConversation.label()),
+                )
+                .id(card_control_id(card, "ended.relaunch"))
+                .on_press(action_props.relaunch.message(card)),
+            crate::interaction::RichTip::new(action_props.relaunch_explanation.clone())
+                .shortcut("Enter"),
+        ));
+    }
+
+    let mut rows: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(vec![
+            widget::container(summary)
+                .width(Length::Fill)
+                .clip(true)
+                .into(),
+            widget::row::with_children(actions)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(space::L)
+        .align_y(Alignment::Center)
+        .into(),
+    ];
+    // The pane's own controls draw the same named diagnostics; drawn
+    // twice in one tree, their state would be shared between both.
+    if let Some(action_props) = &props.actions {
+        rows.push(super::terminal_failure::terminal_diagnostic_controls_view(
+            card,
+            &action_props.diagnostics,
+        ));
+    }
+
+    widget::container(widget::column::with_children(rows).spacing(space::S))
+        .padding([space::S, space::L])
+        .width(Length::Fill)
+        // A narrow card gives the summary up first, then clips the actions
+        // rather than spilling them over its neighbour.
+        .clip(true)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::raised(theme))),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
 impl Cagents {
     /// The primary action an ended terminal's card offers.
     pub(super) fn terminal_relaunch(
@@ -382,7 +506,7 @@ impl Cagents {
         for card in cards {
             if !matches!(self.cards.get(&card), Some(CardRuntime::Completed))
                 || self.terminal_close_pending(card)
-                || self.closed_terminal_cards.contains(&card)
+                || self.terminal_close_state.closed_cards.contains(&card)
             {
                 continue;
             }
@@ -392,19 +516,21 @@ impl Cagents {
             // A sign-in's screen can hold a pasted authorization code, which
             // is why it keeps no saved output either; it stays gone.
             if crate::account::login::is_sign_in(&session.launch) {
-                self.retained_outputs
+                self.terminal_recovery
+                    .retained_outputs
                     .entry(session.id)
                     .or_insert(RetainedOutput::Withheld);
                 continue;
             }
-            match self.retained_outputs.get(&session.id) {
+            match self.terminal_recovery.retained_outputs.get(&session.id) {
                 None => {}
                 Some(RetainedOutput::Unreachable { retry_at }) if *retry_at <= now => {}
                 Some(_) => continue,
             }
-            self.retained_outputs
+            self.terminal_recovery
+                .retained_outputs
                 .insert(session.id, RetainedOutput::Attaching);
-            let sender = self.terminal_wake_tx.clone();
+            let sender = self.terminal_adoption.wake_tx.clone();
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
                 let terminal = session.id;
@@ -434,14 +560,18 @@ impl Cagents {
         // while the daemon answered; then this screen belongs to nobody.
         let current = matches!(self.cards.get(&card), Some(CardRuntime::Completed))
             && !self.terminal_close_pending(card)
-            && !self.closed_terminal_cards.contains(&card)
+            && !self.terminal_close_state.closed_cards.contains(&card)
             && self
                 .ended_terminal(card)
                 .is_some_and(|session| session.id == terminal);
         let outcome = match result {
             Ok(Some(surface)) if current => {
-                self.retained_outputs.remove(&terminal);
+                self.terminal_recovery.retained_outputs.remove(&terminal);
                 let previous = self.card_keyboard_focus(card);
+                let _ = surface.set_theme(
+                    self.effective_terminal_theme(),
+                    self.settings.terminal_minimum_contrast,
+                );
                 self.cards.insert(card, CardRuntime::Terminal(surface));
                 let mut tasks = vec![self.drain_terminal(card, 0)];
                 // If the relaunch button held focus, give it to the screen so
@@ -450,7 +580,7 @@ impl Cagents {
                 return Task::batch(tasks);
             }
             Ok(Some(surface)) => {
-                self.retained_outputs.remove(&terminal);
+                self.terminal_recovery.retained_outputs.remove(&terminal);
                 self.retire_terminal_surface(surface, false);
                 return Task::none();
             }
@@ -462,9 +592,49 @@ impl Cagents {
                 }
             }
         };
-        self.retained_outputs.insert(terminal, outcome);
+        self.terminal_recovery
+            .retained_outputs
+            .insert(terminal, outcome);
         // The primary action stays mounted when the screen is unavailable.
         Task::none()
+    }
+
+    pub(super) fn ended_terminal_footer_props(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+        pane_offers_actions: bool,
+    ) -> EndedTerminalFooterProps {
+        let report = terminal_end_report(session);
+        let ended_time = report
+            .at_unix_ms
+            .filter(|at| *at > 0)
+            .and_then(|at| u64::try_from(at).ok())
+            .and_then(crate::ui_controls::timestamp_ms)
+            .map(|at| {
+                let calendar = crate::ui_controls::Calendar::now();
+                EndedTimeCaption {
+                    label: calendar.recent(at).text,
+                    tooltip: calendar.full(at),
+                }
+            });
+        let output_intent = OutputIntent::new(card, session);
+        let actions = (!pane_offers_actions).then(|| {
+            let relaunch = self.terminal_relaunch(card, session);
+            EndedTerminalActionsProps {
+                process_name: terminal_process_name(session).into_owned(),
+                relaunch,
+                relaunch_explanation: relaunch.explanation(session),
+                may_open_conversation: self.terminal_relaunch_may_open_conversation(card, session),
+                diagnostics: self.terminal_diagnostics_props(card),
+            }
+        });
+        EndedTerminalFooterProps {
+            report,
+            ended_time,
+            output_intent,
+            actions,
+        }
     }
 
     /// The footer an ended terminal shows under its final screen: how the
@@ -472,106 +642,17 @@ impl Cagents {
     /// or one a Retry is checking, the pane's own controls already offer
     /// Close, the next attempt and the diagnostics, so the footer keeps only
     /// how the process ended and its saved output.
+    #[cfg(test)]
     pub(super) fn ended_terminal_footer<'a>(
         &self,
         card: CardId,
         session: &TerminalSession,
         pane_offers_actions: bool,
     ) -> Element<'a, Message> {
-        let report = terminal_end_report(session);
-        let relaunch = self.terminal_relaunch(card, session);
-
-        let mut summary: Vec<Element<'a, Message>> = vec![
-            crate::ui_controls::badge(report.status, report.outcome.tone()),
-            design::heading(report.headline)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        ];
-        if let Some(at) = report
-            .at_unix_ms
-            .filter(|at| *at > 0)
-            .and_then(|at| u64::try_from(at).ok())
-            .and_then(crate::ui_controls::timestamp_ms)
-        {
-            summary.push(crate::ui_controls::time_caption(
-                &crate::ui_controls::Calendar::now(),
-                at,
-            ));
-        }
-        let summary = widget::row::with_children(summary)
-            .spacing(space::M)
-            .align_y(Alignment::Center);
-
-        let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
-        if let Some(intent) = OutputIntent::new(card, session).map(Box::new) {
-            actions.push(crate::ui_controls::owned(
-                intent.clone(),
-                crate::ui_controls::icon_button(Icon::OpenFile, "Open saved output")
-                    .on_press(Message::OpenTerminalOutput(intent))
-                    .id(card_control_id(card, "ended.output")),
-            ));
-        }
-        if !pane_offers_actions {
-            actions.push(
-                crate::ui_controls::button::secondary("Close")
-                    .id(card_control_id(card, "ended.close"))
-                    .name(format!("Close {}", terminal_process_name(session)))
-                    .on_press(Message::CloseCard(card))
-                    .into(),
-            );
-            // The final screen keeps keyboard focus, and Enter there presses
-            // this; the tooltip is where that is said without crowding the row.
-            actions.push(crate::interaction::tooltip(
-                crate::ui_controls::button::primary(relaunch.label())
-                    .keep_room_for(
-                        self.terminal_relaunch_may_open_conversation(card, session)
-                            .then_some(TerminalRelaunch::OpenConversation.label()),
-                    )
-                    .id(card_control_id(card, "ended.relaunch"))
-                    .on_press(relaunch.message(card)),
-                crate::interaction::RichTip::new(relaunch.explanation(session)).shortcut("Enter"),
-            ));
-        }
-
-        let mut rows: Vec<Element<'a, Message>> = vec![
-            widget::row::with_children(vec![
-                widget::container(summary)
-                    .width(Length::Fill)
-                    .clip(true)
-                    .into(),
-                widget::row::with_children(actions)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(space::L)
-            .align_y(Alignment::Center)
-            .into(),
-        ];
-        // The pane's own controls draw the same named diagnostics; drawn
-        // twice in one tree, their state would be shared between both.
-        if !pane_offers_actions {
-            rows.push(self.terminal_diagnostic_controls(card));
-        }
-
-        widget::container(widget::column::with_children(rows).spacing(space::S))
-            .padding([space::S, space::L])
-            .width(Length::Fill)
-            // A narrow card gives the summary up first, then clips the actions
-            // rather than spilling them over its neighbour.
-            .clip(true)
-            .class(cosmic::theme::Container::custom(|theme| {
-                widget::container::Style {
-                    background: Some(iced::Background::Color(design::raised(theme))),
-                    border: iced::Border {
-                        color: design::hairline(theme),
-                        width: design::BORDER_WIDTH,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }))
-            .into()
+        ended_terminal_footer_view(
+            card,
+            &self.ended_terminal_footer_props(card, session, pane_offers_actions),
+        )
     }
 
     /// What an ended card shows where its final screen would be, while the
@@ -581,7 +662,8 @@ impl Cagents {
         card: CardId,
         session: Option<&TerminalSession>,
     ) -> Element<'a, Message> {
-        let outcome = session.and_then(|session| self.retained_outputs.get(&session.id));
+        let outcome =
+            session.and_then(|session| self.terminal_recovery.retained_outputs.get(&session.id));
         let detail = match outcome {
             Some(RetainedOutput::Discarded) => {
                 "The terminal host no longer holds its final screen."
@@ -841,7 +923,7 @@ mod tests {
         // Dropping the task never connects to a daemon.
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Attaching)
         );
 
@@ -851,7 +933,7 @@ mod tests {
             result: Ok(None),
         });
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Discarded)
         );
         // The card keeps its place and its end; nothing asks again.
@@ -859,7 +941,7 @@ mod tests {
         assert!(app.ended_terminal(card).is_some());
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Discarded)
         );
     }
@@ -875,7 +957,7 @@ mod tests {
             result: Err("daemon unreachable".into()),
         });
         assert!(matches!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(RetainedOutput::Unreachable { .. })
         ));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
@@ -896,12 +978,12 @@ mod tests {
         // The next visibility pass, moments later, does not ask again.
         drop(app.attach_retained_outputs([card]));
         assert!(matches!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(RetainedOutput::Unreachable { .. })
         ));
 
         // Once the pause has passed, it does.
-        app.retained_outputs.insert(
+        app.terminal_recovery.retained_outputs.insert(
             terminal,
             RetainedOutput::Unreachable {
                 retry_at: Instant::now(),
@@ -909,7 +991,7 @@ mod tests {
         );
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Attaching)
         );
     }
@@ -924,7 +1006,7 @@ mod tests {
         session.launch.arguments = vec!["auth".into(), "login".into()];
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Withheld)
         );
     }
@@ -935,7 +1017,7 @@ mod tests {
         let card = app.workspace.focused().unwrap();
         app.cards.insert(card, CardRuntime::Loading);
         drop(app.attach_retained_outputs([card]));
-        assert!(app.retained_outputs.is_empty());
+        assert!(app.terminal_recovery.retained_outputs.is_empty());
     }
 
     #[test]

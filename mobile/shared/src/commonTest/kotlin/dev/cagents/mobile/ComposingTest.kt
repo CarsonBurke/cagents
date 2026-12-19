@@ -1,10 +1,11 @@
 package dev.cagents.mobile
 
-import dev.cagents.mobile.client.busyModeCaption
-import dev.cagents.mobile.client.busyModeSwitch
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.sendNowCaption
+import dev.cagents.mobile.client.sendLabel
+import dev.cagents.mobile.client.sendModeDetail
+import dev.cagents.mobile.client.sendModeHint
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.client.suggestions
 import dev.cagents.mobile.protocol.Catalog
@@ -79,11 +80,12 @@ class ComposingTest {
     }
 
     @Test
-    fun theBusyLineSaysWhatSendDoesAndTheOtherWay() {
-        assertEquals("Sends now, steering the agent", busyModeCaption(SendMode.Steer))
-        assertEquals("Queue instead", busyModeSwitch(SendMode.Queue))
-        assertEquals("Steer instead", busyModeSwitch(SendMode.Steer))
-        assertEquals("Waits until this turn ends", busyModeCaption(SendMode.Queue))
+    fun sendSaysWhatItDoesInTheDesktopsWords() {
+        assertEquals("Steer this turn", sendModeHint(SendMode.Steer))
+        assertEquals("Queue for the next turn", sendModeHint(SendMode.Queue))
+        assertEquals("Steer the active turn", sendLabel(SendMode.Steer))
+        assertEquals("Send message", sendLabel(SendMode.Send))
+        assertEquals("Sends when this turn ends", sendModeDetail(SendMode.Queue))
     }
 
     @Test

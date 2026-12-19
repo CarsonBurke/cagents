@@ -47,6 +47,11 @@ download of that archive, the next build of that key or the next prune, which
 also removes a build missing its library or headers. A cached archive that no
 longer matches `upstream/SHA256SUMS` is downloaded again.
 
+The script asks `ZIG` (or `zig` on `PATH`) for `zig env` from the crate's
+directory, then runs the executable it reports. A mise shim picks its version
+from the working directory, and `zig build` runs in the unpacked release under
+the target directory, so the shim there could fail or pick another Zig.
+
 Cargo reruns the script when the Zig executable it used is replaced. Putting a
 different Zig first on `PATH` takes effect at the script's next rerun; set
 `ZIG` to switch immediately.

@@ -192,7 +192,7 @@ impl Cagents {
         label: &'static str,
     ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
-        self.terminal_transfers.insert(
+        self.terminal_ui.transfers.insert(
             id,
             Transfer {
                 card,
@@ -216,13 +216,14 @@ impl Cagents {
 
     pub(super) fn cancel_stale_terminal_transfers(&mut self) {
         let stale: Vec<_> = self
-            .terminal_transfers
+            .terminal_ui
+            .transfers
             .iter()
             .filter(|(_, transfer)| !self.transfer_is_live(transfer))
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
-            self.terminal_transfers.remove(&id);
+            self.terminal_ui.transfers.remove(&id);
             self.resolve_notice(NoticeKey::TerminalTransfer(id));
         }
     }
@@ -255,7 +256,7 @@ impl Cagents {
             }
             Action::Read { id, key, contents } => {
                 self.cancel_stale_terminal_transfers();
-                let Some(transfer) = self.terminal_transfers.get_mut(&id) else {
+                let Some(transfer) = self.terminal_ui.transfers.get_mut(&id) else {
                     return Task::none();
                 };
                 match contents {
@@ -282,7 +283,11 @@ impl Cagents {
                         self.transfer_files(id, dropped, "the copied files")
                     }
                     Ok(Some(Clipboard::Text(text))) => {
-                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        let transfer = self
+                            .terminal_ui
+                            .transfers
+                            .remove(&id)
+                            .expect("active paste");
                         let card = transfer.card;
                         let input = transfer.finish();
                         // Apply the same input gates as an ordinary terminal paste at delivery.
@@ -292,7 +297,7 @@ impl Cagents {
                             ControlFlow::Continue(Message::TerminalFind(
                                 terminal_ui::Action::Paste(card, text),
                             )) => {
-                                self.terminal_context = None;
+                                self.terminal_ui.context = None;
                                 self.paste_terminal_text(card, text, Some(&input))
                             }
                             ControlFlow::Break(task) => {
@@ -306,14 +311,22 @@ impl Cagents {
                         }
                     }
                     Ok(None) | Err(_) if key.is_some() => {
-                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        let transfer = self
+                            .terminal_ui
+                            .transfers
+                            .remove(&id)
+                            .expect("active paste");
                         self.report_terminal_input(
                             transfer.finish().key(key.expect("held keystroke")),
                         );
                         Task::none()
                     }
                     result => {
-                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        let transfer = self
+                            .terminal_ui
+                            .transfers
+                            .remove(&id)
+                            .expect("active paste");
                         let input = transfer.finish();
                         if let Err(error) = result {
                             let discarded = input.discard_following();
@@ -338,7 +351,7 @@ impl Cagents {
             }
             Action::Kept { id, result, note } => {
                 self.cancel_stale_terminal_transfers();
-                let Some(transfer) = self.terminal_transfers.remove(&id) else {
+                let Some(transfer) = self.terminal_ui.transfers.remove(&id) else {
                     return Task::none();
                 };
                 self.resolve_notice(NoticeKey::TerminalTransfer(id));
@@ -423,7 +436,8 @@ impl Cagents {
         label: &'static str,
     ) -> Task<Message> {
         let transfer = self
-            .terminal_transfers
+            .terminal_ui
+            .transfers
             .get_mut(&id)
             .expect("active file transfer");
         transfer.label = label;
@@ -465,9 +479,10 @@ impl Cagents {
     }
 
     fn announce_transfer(&mut self, id: uuid::Uuid, progress: Option<(u64, u64, Option<&str>)>) {
-        let (Some(device), Some(transfer)) =
-            (crate::device::selected(), self.terminal_transfers.get(&id))
-        else {
+        let (Some(device), Some(transfer)) = (
+            crate::device::selected(),
+            self.terminal_ui.transfers.get(&id),
+        ) else {
             return;
         };
         let label = transfer.label;
@@ -696,7 +711,7 @@ mod tests {
             Dropped::Items(vec![Item::File("/tmp/report.txt".into())]),
             "the dropped files",
         ));
-        assert!(app.terminal_transfers.is_empty());
+        assert!(app.terminal_ui.transfers.is_empty());
         assert!(!app.notice_stands(NoticeKey::TerminalTransfer(id)));
         assert!(app.status.as_ref().is_some_and(|status| {
             status
@@ -742,15 +757,15 @@ mod tests {
         let input = terminal.reserve_input().unwrap();
         let id = app.begin_transfer(card, input.clone(), "the pasted image");
         app.settings.confirm_multiline_paste = true;
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
 
         drop(app.handle_terminal_transfer(Action::Read {
             id,
             key: None,
             contents: Ok(Some(Clipboard::Text("first line\nsecond line".into()))),
         }));
-        assert!(app.terminal_paste.is_none());
-        assert!(app.terminal_transfers.is_empty());
+        assert!(app.terminal_ui.paste.is_none());
+        assert!(app.terminal_ui.transfers.is_empty());
         assert!(!input.belongs_to(&terminal));
     }
 
@@ -771,7 +786,7 @@ mod tests {
         app.cards
             .insert(card, CardRuntime::Terminal(original.clone()));
         let id = app.begin_transfer(card, original.reserve_input().unwrap(), "the pasted image");
-        let cancellation = app.terminal_transfers[&id].cancellation.clone();
+        let cancellation = app.terminal_ui.transfers[&id].cancellation.clone();
         let (replacement, _replacement_receiver) = surface();
         app.cards.insert(card, CardRuntime::Terminal(replacement));
         app.settings.confirm_multiline_paste = true;
@@ -781,8 +796,8 @@ mod tests {
             key: None,
             contents: Ok(Some(Clipboard::Text("first line\nsecond line".into()))),
         }));
-        assert!(app.terminal_paste.is_none());
-        assert!(app.terminal_transfers.is_empty());
+        assert!(app.terminal_ui.paste.is_none());
+        assert!(app.terminal_ui.transfers.is_empty());
         assert!(cancellation.check().is_err());
     }
 }

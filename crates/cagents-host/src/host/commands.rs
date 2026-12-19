@@ -75,18 +75,11 @@ pub(super) fn manage(
                 .and_then(|agent| agent.name)
                 .or_else(|| {
                     let session = session?;
-                    let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state
-                        .chats
-                        .get(&session)
-                        .and_then(|chat| chat.handle.title())
-                        .or_else(|| {
-                            state
-                                .terminals
-                                .get(&session)
-                                .and_then(|terminal| terminal.conversation_title())
-                                .map(str::to_owned)
-                        })
+                    host.chat_presentation().title(session).or_else(|| {
+                        host.presentation()
+                            .hosted_terminal(session)
+                            .and_then(|(_, title, ..)| title)
+                    })
                 })
                 .and_then(|name| crate::names::normalize_card_name(&name))
                 .unwrap_or_else(|| "Agent conversation".into())
@@ -187,9 +180,7 @@ pub(super) fn manage(
 }
 
 fn notify(host: &SharedHost, message: ServerMessage) {
-    host.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .notify_window_watchers(message);
+    host.watchers().notify_window_watchers(message);
 }
 
 fn denied() -> RunError {
@@ -203,10 +194,15 @@ fn caller(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<(Origin, Option<crate::model::TerminalId>), RunError> {
-    agent_execution::checked_caller(host, authority).map_err(|error| match error {
-        AuthorityError::Denied(message) => RunError::PermissionDenied(message),
-        AuthorityError::Failed(message) => RunError::Unavailable(message),
-    })
+    let (origin, session) =
+        agent_execution::checked_caller(host, authority).map_err(|error| match error {
+            AuthorityError::Denied(message) => RunError::PermissionDenied(message),
+            AuthorityError::Failed(message) => RunError::Unavailable(message),
+        })?;
+    if session.is_some_and(|id| agent_execution::presenter::person_in(authority, id)) {
+        return Ok((Origin::User, None));
+    }
+    Ok((origin, session))
 }
 
 pub(super) enum Preparation {
@@ -374,6 +370,7 @@ pub(super) fn accept(
     let ceiling =
         agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
     let mut existing_ceilings = Vec::new();
+    let mut reservation = None;
     let (destination, routing) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
@@ -388,7 +385,8 @@ pub(super) fn accept(
         (Destination::Existing(id), route)
     } else {
         let directory = crate::workspace_model::primary_checkout(project).to_path_buf();
-        let (spec, route) = accounts::select(
+        let (spec, route, reserved) = accounts::select(
+            host,
             &definition,
             &execution::Target {
                 repository: project.clone(),
@@ -398,6 +396,7 @@ pub(super) fn accept(
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;
+        reservation = Some(reserved);
         (Destination::New(spec), Some(route))
     };
     let foreground = host
@@ -425,6 +424,7 @@ pub(super) fn accept(
             idempotency_key: request.idempotency_key.to_string(),
         },
         &run,
+        reservation,
     )?;
     if matches!(
         outcome,

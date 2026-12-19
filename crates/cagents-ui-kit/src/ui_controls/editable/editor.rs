@@ -4,6 +4,7 @@
 use super::*;
 use cosmic::iced::{advanced::text::highlighter::PlainText, widget::text_editor};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 pub struct TextEditor<'a, Message> {
     inner: cosmic::iced::widget::TextEditor<'a, PlainText, Message, Theme, Renderer>,
@@ -16,7 +17,30 @@ pub struct TextEditor<'a, Message> {
     padding: Padding,
     padding_fade: Option<PaddingFade<'a>>,
     suggestions: Option<Combobox>,
+    text_size: Option<f32>,
+    chips: Vec<InlineChip<'a, Message>>,
 }
+/// Something drawn in the text in place of a token, such as an image's
+/// `[Image N]` reference: the token's text is laid out as one atomic box as
+/// wide as the chip, and the chip, a widget of its own, stands over it. The
+/// text stays as written, to be selected, copied, edited and sent; the chip
+/// takes the pointer and its own keyboard stop.
+pub struct InlineChip<'a, Message> {
+    /// The text the chip stands for.
+    pub token: String,
+    /// Optional label announced in the editor's accessible line text in place
+    /// of `token`, so assistive tools read the chip's label rather than the
+    /// raw underlying token.
+    pub label: Option<String>,
+    /// How wide the chip is, which its box takes in the line.
+    pub width: f32,
+    /// The chip, laid out within `width` and the line's height, and centred
+    /// in its box.
+    pub element: Element<'a, Message>,
+}
+/// Room on each side of a chip, inside its box, so the caret beside it and
+/// the glyphs around it never touch it.
+const CHIP_MARGIN: f32 = 1.0;
 /// Text scrolled into the editor's vertical padding, and the surface it fades
 /// into there. See [`TextEditor::fade_into_padding`].
 struct PaddingFade<'a> {
@@ -32,11 +56,30 @@ struct EditorState {
     /// The focus this editor let go when it became disabled, which it takes
     /// back once it is enabled again unless the person has moved on since.
     lent_focus: Cell<bool>,
+    /// Which chip each child tree after the editor's belongs to: its token
+    /// and which occurrence of that token it is, so that a chip keeps its
+    /// own hover and focus when another before it goes.
+    chips: Vec<(String, usize)>,
+}
+
+/// Each chip's token and which occurrence of that token it is.
+fn chip_keys<Message>(chips: &[InlineChip<'_, Message>]) -> Vec<(String, usize)> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    chips
+        .iter()
+        .map(|chip| {
+            let occurrence = seen.entry(chip.token.as_str()).or_default();
+            *occurrence += 1;
+            (chip.token.clone(), *occurrence - 1)
+        })
+        .collect()
 }
 impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     pub fn new(name: impl Into<Cow<'a, str>>, content: &'a text_editor::Content<Renderer>) -> Self {
         Self {
-            inner: cosmic::iced::widget::text_editor(content),
+            // Chips are set with the editor that shows them, so the boxes
+            // of chips no longer given go with them.
+            inner: cosmic::iced::widget::text_editor(content).inline_boxes(Arc::from([])),
             content,
             name: name.into(),
             id: None,
@@ -47,6 +90,8 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
             padding: Padding::new(5.0),
             padding_fade: None,
             suggestions: None,
+            text_size: None,
+            chips: Vec::new(),
         }
     }
     /// An editor that keeps keyboard focus while its keys move a highlight
@@ -104,7 +149,26 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         self
     }
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
+        let size = size.into();
+        self.text_size = Some(size.0);
         self.inner = self.inner.size(size);
+        self
+    }
+    /// Draws `chips` in place of their tokens; see [`InlineChip`]. Each
+    /// stands over one occurrence of its token, in order, so a token written
+    /// twice takes two chips. An editor given chips has no other highlighter.
+    pub fn inline_chips(mut self, chips: Vec<InlineChip<'a, Message>>) -> Self {
+        // The box is in EM of the editor's text, which the composer sets;
+        // iced's default otherwise.
+        let size = self.text_size.unwrap_or(14.0);
+        let mut tokens: Vec<(String, f32)> = Vec::new();
+        for chip in &chips {
+            if !tokens.iter().any(|(token, _)| *token == chip.token) {
+                tokens.push((chip.token.clone(), (chip.width + 2.0 * CHIP_MARGIN) / size));
+            }
+        }
+        self.inner = self.inner.inline_boxes(tokens.into());
+        self.chips = chips;
         self
     }
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
@@ -279,12 +343,15 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             identity: State::new(self.id.clone(), &self.name),
             lines: RefCell::default(),
             lent_focus: Cell::default(),
+            chips: chip_keys(&self.chips),
         })
     }
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(
+        std::iter::once(Tree::new(
             &self.inner as &dyn Widget<Message, Theme, Renderer>,
-        )]
+        ))
+        .chain(self.chips.iter().map(|chip| Tree::new(&chip.element)))
+        .collect()
     }
     fn diff(&mut self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<EditorState>();
@@ -295,6 +362,20 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         }
         self.inner.set_id(state.identity.id.clone());
         tree.children[0].diff(&mut self.inner as &mut dyn Widget<Message, Theme, Renderer>);
+        let keys = chip_keys(&self.chips);
+        let state = tree.state.downcast_mut::<EditorState>();
+        if state.chips != keys {
+            let old_keys = std::mem::replace(&mut state.chips, keys.clone());
+            let mut old: std::collections::HashMap<_, _> =
+                old_keys.into_iter().zip(tree.children.drain(1..)).collect();
+            for (key, chip) in keys.iter().zip(&self.chips) {
+                let child = old.remove(key).unwrap_or_else(|| Tree::new(&chip.element));
+                tree.children.push(child);
+            }
+        }
+        for (child, chip) in tree.children[1..].iter_mut().zip(&mut self.chips) {
+            child.diff(chip.element.as_widget_mut());
+        }
     }
     fn id(&self) -> Option<Id> {
         // Keep the native editor as the sole owner of its named runtime state.
@@ -317,8 +398,12 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         renderer: &Renderer,
         rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
     ) {
-        self.inner
-            .drag_destinations(&tree.children[0], layout, renderer, rectangles);
+        self.inner.drag_destinations(
+            &tree.children[0],
+            editor_layout(layout),
+            renderer,
+            rectangles,
+        );
     }
     fn layout(
         &mut self,
@@ -328,7 +413,48 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
     ) -> layout::Node {
         self.inner
             .set_id(tree.state.downcast_ref::<EditorState>().identity.id.clone());
-        self.inner.layout(&mut tree.children[0], renderer, limits)
+        let editor = self.inner.layout(&mut tree.children[0], renderer, limits);
+        let size = editor.size();
+        let mut children = vec![editor];
+        if !self.chips.is_empty() {
+            // Each chip stands over the next drawn box of its token; one
+            // whose box is not drawn, scrolled away, takes no room.
+            let mut boxes: Vec<Option<(String, Rectangle)>> = self
+                .content
+                .inline_boxes()
+                .into_iter()
+                .map(|placed| {
+                    let line = self.content.line(placed.line)?;
+                    Some((line.text.get(placed.range)?.to_owned(), placed.bounds))
+                })
+                .collect();
+            let origin = Vector::new(self.padding.left, self.padding.top);
+            for (chip, tree) in self.chips.iter_mut().zip(&mut tree.children[1..]) {
+                let placed = boxes.iter_mut().find_map(|placed| {
+                    placed
+                        .as_ref()
+                        .is_some_and(|(token, _)| *token == chip.token)
+                        .then(|| placed.take().map(|(_, bounds)| bounds))
+                        .flatten()
+                });
+                children.push(match placed {
+                    Some(bounds) => {
+                        let node = chip.element.as_widget_mut().layout(
+                            tree,
+                            renderer,
+                            &layout::Limits::new(Size::ZERO, Size::new(chip.width, bounds.height)),
+                        );
+                        let chip_size = node.size();
+                        node.move_to(cosmic::iced::Point::new(
+                            origin.x + bounds.x + (bounds.width - chip_size.width) / 2.0,
+                            origin.y + bounds.y + (bounds.height - chip_size.height) / 2.0,
+                        ))
+                    }
+                    None => layout::Node::new(Size::ZERO),
+                });
+            }
+        }
+        layout::Node::with_children(size, children)
     }
     fn draw(
         &self,
@@ -340,15 +466,51 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let editor = editor_layout(layout);
         self.inner.draw(
             &tree.children[0],
             renderer,
             theme,
             style,
-            layout,
+            editor,
             cursor,
             viewport,
         );
+        if !self.chips.is_empty() {
+            // Where the editor draws text: the text area and the overscan
+            // bands its fade covers, so a chip scrolled into them goes as the
+            // text around it does.
+            let own = self.inner.current_style(theme);
+            let text = layout.bounds().shrink(self.padding);
+            let overscan = self
+                .padding_fade
+                .as_ref()
+                .map_or((0.0, 0.0), |fade| (fade.above, fade.below));
+            let drawn = text_editor::overscan_bounds(
+                text,
+                self.padding,
+                overscan,
+                own.border.width,
+                style.scale_factor as f32,
+            );
+            if let Some(clip) = drawn.intersection(viewport) {
+                // A layer above the editor's: within one layer, the
+                // renderer draws text over quads and images.
+                cosmic::iced::advanced::Renderer::with_layer(renderer, clip, |renderer| {
+                    for ((chip, tree), layout) in self
+                        .chips
+                        .iter()
+                        .zip(&tree.children[1..])
+                        .zip(layout.children().skip(1))
+                        .filter(|(_, layout)| placed(layout))
+                    {
+                        chip.element
+                            .as_widget()
+                            .draw(tree, renderer, theme, style, layout, cursor, &clip);
+                    }
+                });
+            }
+        }
         let Some(fade) = &self.padding_fade else {
             return;
         };
@@ -394,8 +556,28 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.inner
-            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        for ((chip, tree), layout) in self
+            .chips
+            .iter()
+            .zip(&tree.children[1..])
+            .zip(layout.children().skip(1))
+            .filter(|(_, layout)| placed(layout))
+        {
+            let interaction = chip
+                .element
+                .as_widget()
+                .mouse_interaction(tree, layout, cursor, viewport, renderer);
+            if interaction != mouse::Interaction::None {
+                return interaction;
+            }
+        }
+        self.inner.mouse_interaction(
+            &tree.children[0],
+            editor_layout(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
     }
     fn operate(
         &mut self,
@@ -404,8 +586,25 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.inner
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        self.inner.operate(
+            &mut tree.children[0],
+            editor_layout(layout),
+            renderer,
+            operation,
+        );
+        // The chips follow the text in the focus order, in the order the
+        // caller gives them.
+        for ((chip, tree), layout) in self
+            .chips
+            .iter_mut()
+            .zip(&mut tree.children[1..])
+            .zip(layout.children().skip(1))
+            .filter(|(_, layout)| placed(layout))
+        {
+            chip.element
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
         // A focus request reaches a disabled editor as any other; it takes
         // none.
         self.drop_focus_if_disabled(tree);
@@ -418,15 +617,33 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.inner.overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let mut layouts = layout.children();
+        let editor = layouts.next().expect("the editor's layout");
+        let (own, chips) = tree.children.split_at_mut(1);
+        let mut overlays: Vec<_> = self
+            .inner
+            .overlay(&mut own[0], editor, renderer, viewport, translation)
+            .into_iter()
+            .collect();
+        for ((chip, tree), layout) in self.chips.iter_mut().zip(chips).zip(layouts) {
+            if !placed(&layout) {
+                continue;
+            }
+            overlays.extend(chip.element.as_widget_mut().overlay(
+                tree,
+                layout,
+                renderer,
+                viewport,
+                translation,
+            ));
+        }
+        match overlays.len() {
+            0 => None,
+            1 => overlays.pop(),
+            _ => Some(overlay::Group::with_children(overlays).overlay()),
+        }
     }
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, pointer: mouse::Cursor) -> A11yTree {
         let state = tree.state.downcast_ref::<EditorState>();
         let mut ids = state.lines.borrow_mut();
         ids.resize_with(self.content.line_count(), Id::unique);
@@ -453,12 +670,17 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         if self.on_action.is_some() && self.on_cursor.is_some() {
             node.add_action(Action::SetTextSelection);
         }
+        let replacements = self.accessible_chip_replacements();
         let cursor = self.content.cursor();
         let convert = |position: text_editor::Position| -> Option<TextPosition> {
             let line = self.content.line(position.line)?;
             Some(TextPosition {
                 node: A11yId::from(ids.get(position.line)?.clone()).into(),
-                character_index: byte_to_character(&line.text, position.column),
+                character_index: raw_byte_to_accessible_char(
+                    &line.text,
+                    position.column,
+                    &replacements,
+                ),
             })
         };
         if let (Some(anchor), Some(focus)) = (
@@ -473,17 +695,33 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .enumerate()
             .map(|(index, line)| {
                 let mut run = Node::new(Role::TextRun);
-                let text = format!("{}{}", line.text, line.ending.as_str());
+                let (accessible, _) = accessible_line(&line.text, &replacements);
+                let text = format!("{}{}", accessible, line.ending.as_str());
                 run.set_character_lengths(character_lengths(&text));
                 run.set_value(text);
                 run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
                 A11yTree::leaf(run, ids[index].clone())
             })
             .collect::<Vec<_>>();
-        A11yTree::node_with_child_tree(
+        let editor = A11yTree::node_with_child_tree(
             A11yNode::new(node, state.identity.id.clone()),
             A11yTree::join(children.into_iter()),
-        )
+        );
+        if self.chips.is_empty() {
+            return editor;
+        }
+        // The chips follow the editor, in the order the caller gives them.
+        let chips = self
+            .chips
+            .iter()
+            .zip(&tree.children[1..])
+            .zip(layout.children().skip(1))
+            .filter(|(_, layout)| placed(layout))
+            .map(|((chip, tree), layout)| {
+                chip.element.as_widget().a11y_nodes(layout, tree, pointer)
+            })
+            .collect::<Vec<_>>();
+        A11yTree::join(std::iter::once(editor).chain(chips))
     }
     fn update(
         &mut self,
@@ -514,15 +752,19 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                             Some(ActionData::SetTextSelection(selection)),
                         ) => {
                             if let Some(callback) = &self.on_cursor {
+                                let replacements = self.accessible_chip_replacements();
                                 let convert =
                                     |position: TextPosition| -> Option<text_editor::Position> {
                                         let row = ids.iter().position(|id| {
                                             NodeId::from(A11yId::from(id.clone())) == position.node
                                         })?;
                                         let line = self.content.line(row)?;
-                                        let text = format!("{}{}", line.text, line.ending.as_str());
-                                        let column =
-                                            position_to_byte(&text, position.character_index)?;
+                                        let column = accessible_char_to_raw_byte(
+                                            &line.text,
+                                            line.ending.as_str(),
+                                            position.character_index,
+                                            &replacements,
+                                        )?;
                                         if column <= line.text.len() {
                                             Some(text_editor::Position { line: row, column })
                                         } else if row + 1 < ids.len() {
@@ -599,10 +841,44 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                 .focus();
             shell.request_redraw();
         }
+        // A chip takes what is pressed on it, and its own keys, before the
+        // text under it would place the caret.
+        let captured = shell.is_event_captured();
+        for ((chip, tree), layout) in self
+            .chips
+            .iter_mut()
+            .zip(&mut tree.children[1..])
+            .zip(layout.children().skip(1))
+            .filter(|(_, layout)| placed(layout))
+        {
+            chip.element.as_widget_mut().update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
+        if !captured && shell.is_event_captured() {
+            // A press on a chip opens it and leaves the keyboard in the
+            // text, even when the keyboard was on that chip.
+            let pressed = matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+            );
+            if pressed && self.on_action.is_some() {
+                use cosmic::iced::advanced::widget::operation::Focusable;
+                let editor = tree.children[0]
+                    .state
+                    .downcast_mut::<text_editor::State<PlainText>>();
+                if !editor.is_focused() {
+                    editor.focus();
+                    shell.request_redraw();
+                }
+            }
+            return;
+        }
         self.inner.update(
             &mut tree.children[0],
             event,
-            layout,
+            editor_layout(layout),
             cursor,
             renderer,
             clipboard,
@@ -610,6 +886,118 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             viewport,
         );
     }
+}
+
+/// The native editor's layout, the first of the wrapper's.
+fn editor_layout(layout: Layout<'_>) -> Layout<'_> {
+    layout.children().next().expect("the editor's layout")
+}
+
+/// Whether a chip stands over a drawn box, rather than waiting, unplaced,
+/// for its token to be scrolled into view.
+fn placed(layout: &Layout<'_>) -> bool {
+    let size = layout.bounds().size();
+    size.width > 0.0 && size.height > 0.0
+}
+
+impl<Message> TextEditor<'_, Message> {
+    fn accessible_chip_replacements(&self) -> Vec<(&str, &str)> {
+        let mut replacements: Vec<(&str, &str)> = Vec::new();
+        for chip in &self.chips {
+            let Some(label) = chip.label.as_deref() else {
+                continue;
+            };
+            if !chip.token.is_empty() && !replacements.iter().any(|(token, _)| *token == chip.token)
+            {
+                replacements.push((chip.token.as_str(), label));
+            }
+        }
+        replacements
+    }
+}
+
+/// Replaces inline chip tokens in `raw` with their accessible labels and
+/// records the starting byte offset in `raw` for each accessible character
+/// (plus a trailing `raw.len()` sentinel).
+fn accessible_line(raw: &str, replacements: &[(&str, &str)]) -> (String, Vec<usize>) {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        return (raw.to_owned(), Vec::new());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut char_to_byte = Vec::with_capacity(raw.len() + 1);
+    let mut byte = 0;
+    while byte < raw.len() {
+        let rest = &raw[byte..];
+        if let Some((token, label)) = replacements
+            .iter()
+            .find(|(token, _)| rest.starts_with(*token))
+        {
+            for ch in label.chars() {
+                out.push(ch);
+                char_to_byte.push(byte);
+            }
+            byte += token.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            char_to_byte.push(byte);
+            byte += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    char_to_byte.push(raw.len());
+    (out, char_to_byte)
+}
+
+fn raw_byte_to_accessible_char(
+    raw: &str,
+    byte_column: usize,
+    replacements: &[(&str, &str)],
+) -> usize {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        return byte_to_character(raw, byte_column);
+    }
+    let clamped = byte_column.min(raw.len());
+    let mut byte = 0;
+    let mut chars = 0;
+    while byte < clamped {
+        let rest = &raw[byte..];
+        if let Some((token, label)) = replacements
+            .iter()
+            .find(|(token, _)| rest.starts_with(*token))
+        {
+            if clamped < byte + token.len() {
+                return chars;
+            }
+            chars += label.chars().count();
+            byte += token.len();
+        } else if let Some(ch) = rest.chars().next() {
+            chars += 1;
+            byte += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    chars
+}
+
+fn accessible_char_to_raw_byte(
+    raw: &str,
+    ending: &str,
+    character_index: usize,
+    replacements: &[(&str, &str)],
+) -> Option<usize> {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        let text = format!("{raw}{ending}");
+        return position_to_byte(&text, character_index);
+    }
+    let (_, char_to_byte) = accessible_line(raw, replacements);
+    let body_chars = char_to_byte.len().saturating_sub(1);
+    if character_index <= body_chars {
+        return char_to_byte.get(character_index).copied();
+    }
+    let extra = character_index - body_chars;
+    position_to_byte(ending, extra).map(|offset| raw.len() + offset)
 }
 
 impl<Message> TextEditor<'_, Message> {

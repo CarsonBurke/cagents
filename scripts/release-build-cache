@@ -33,7 +33,7 @@ reclaim_release_runs() (
         for entry in "$run"/*; do
             [[ ! -L $entry ]] || continue 2
             case ${entry##*/} in
-                build-tmp|build-var-tmp|dist|provision-tmp|rootfs)
+                build-tmp|build-var-tmp|dist|provision-tmp|rootfs|sccache-bin)
                     [[ -d $entry ]] || continue 2 ;;
                 group|notes.md|passwd|prepare-appimage-runtime|release-build|resolv.conf|ubuntu-base.tar.gz)
                     [[ -f $entry ]] || continue 2 ;;
@@ -76,6 +76,10 @@ checkout_release_source() (
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -euo pipefail
     fail() { printf 'release-build-cache: %s\n' "$*" >&2; exit 1; }
+    if (($# == 1)) && [[ $1 == --print-cache-id ]]; then
+        printf '%s\n' "$CACHE_ID"
+        exit 0
+    fi
     (($# == 1)) || fail 'expected the path to an existing release builder cache'
     CACHE=$1
     [[ -f $CACHE/.cagents-release-cache || -f $CACHE/.cagents-release-cache.pending ]] || exit 0

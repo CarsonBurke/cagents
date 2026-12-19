@@ -37,6 +37,7 @@ fn browser_pane((id, browser): (CardId, BrowserId), title: &str) -> Pane {
         id,
         title: title.into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -119,6 +120,7 @@ impl RestoredWorkspace {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let mut view = View::empty(unrelated_channel);
         view.revision = 1;
@@ -147,7 +149,7 @@ impl RestoredWorkspace {
                 )],
                 vec![],
             ));
-            app.repository_generations.insert(project.id, 1);
+            app.repository_load.generations.insert(project.id, 1);
             app.workspace_model.projects.push(ModelProject {
                 repository: repository.clone(),
                 name: format!("project-{index}"),
@@ -162,6 +164,7 @@ impl RestoredWorkspace {
                 ordinal: index as u32 + 2,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
             let mut channel = View::empty(project.channel);
             channel.revision = 3;
@@ -194,7 +197,7 @@ impl RestoredWorkspace {
             vec![],
             vec![],
         ));
-        app.repository_generations.insert(unknown, 1);
+        app.repository_load.generations.insert(unknown, 1);
         let durable = Arc::make_mut(&mut app.durable);
         for (id, project_id, ordinal) in [
             (self.unshared, self.projects[0].id, 9),
@@ -236,6 +239,7 @@ impl RestoredWorkspace {
                     },
                     repository: None,
                     worktrees: vec![],
+                    canonical_paths: HashMap::new(),
                     github: GitHubAvailability::NotAssociated,
                     review_binding: None,
                     head_repositories: HashMap::new(),

@@ -26,12 +26,12 @@ use crate::chat::local_time;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod cache;
+pub mod capacity;
 pub mod claude;
 pub mod codex;
 #[cfg(feature = "host")]
 pub mod handoff;
 pub mod history;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod home;
 pub mod info;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -47,7 +47,6 @@ pub use resets::{ResetKind, ResetScope, UsageReset};
 pub mod probe;
 pub mod provider_install;
 pub mod reference;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod registry;
 pub mod remote;
 pub mod routing;
@@ -533,7 +532,8 @@ fn legacy_claude_default(
 /// Set in the environment of every terminal cagents starts
 /// (`CAGENTS_TERMINAL_ID`) and of every conversation agent it hosts
 /// ([`crate::agent_execution::AUTHORITY_ENV`]).
-const LAUNCH_MARKERS: [&str; 2] = ["CAGENTS_TERMINAL_ID", crate::agent_execution::AUTHORITY_ENV];
+pub(crate) const LAUNCH_MARKERS: [&str; 2] =
+    ["CAGENTS_TERMINAL_ID", crate::agent_execution::AUTHORITY_ENV];
 
 /// Forgets the provider homes this process inherited from an account
 /// cagents selected (see [`inherited_selections`]), so that neither it nor

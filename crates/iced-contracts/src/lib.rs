@@ -685,3 +685,417 @@ mod subscription_events {
         );
     }
 }
+
+#[cfg(test)]
+mod smooth_wheel_contracts {
+    use iced_core::animation;
+    use iced_core::widget::operation::{
+        Scrollable,
+        scrollable::{AbsoluteOffset, RelativeOffset},
+    };
+    use iced_core::{Point, Rectangle, Size};
+
+    struct DummyScrollable {
+        offset: AbsoluteOffset,
+    }
+
+    impl Scrollable for DummyScrollable {
+        fn absolute_offset(&self, _: Rectangle, _: Rectangle) -> Option<AbsoluteOffset> {
+            Some(self.offset)
+        }
+
+        fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
+            if let Some(x) = offset.x {
+                self.offset.x = x;
+            }
+            if let Some(y) = offset.y {
+                self.offset.y = y;
+            }
+        }
+
+        fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
+            if let Some(x) = offset.x {
+                self.offset.x = x;
+            }
+            if let Some(y) = offset.y {
+                self.offset.y = y;
+            }
+        }
+
+        fn scroll_by(&mut self, offset: AbsoluteOffset, _: Rectangle, _: Rectangle) {
+            self.offset.x += offset.x;
+            self.offset.y += offset.y;
+        }
+    }
+
+    #[test]
+    fn reduced_motion_preference_round_trips() {
+        assert!(!animation::reduced_motion());
+        animation::set_reduced_motion(true);
+        assert!(animation::reduced_motion());
+        animation::set_reduced_motion(false);
+        assert!(!animation::reduced_motion());
+    }
+
+    #[test]
+    fn scrollable_operation_defaults_preserve_existing_implementors() {
+        let mut dummy = DummyScrollable {
+            offset: AbsoluteOffset { x: 10.0, y: 25.0 },
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let content = Rectangle::new(Point::ORIGIN, Size::new(400.0, 2000.0));
+
+        assert!(!dummy.is_wheel_animating());
+        assert_eq!(
+            dummy.target_offset(bounds, content),
+            Some(AbsoluteOffset { x: 10.0, y: 25.0 })
+        );
+        dummy.anchor_to(
+            AbsoluteOffset {
+                x: None,
+                y: Some(120.0),
+            },
+            AbsoluteOffset { x: 0.0, y: 95.0 },
+            bounds,
+            content,
+        );
+        assert_eq!(dummy.offset, AbsoluteOffset { x: 10.0, y: 120.0 });
+    }
+}
+
+/// First-class subtree isolation and scoped layout-invalidation primitives in
+/// `iced-core` (#8080).
+#[cfg(test)]
+mod isolated_subtree_primitives {
+    use iced_core::layout::{self, Layout};
+    use iced_core::widget::operation;
+    use iced_core::widget::tree::{NAMED, State, Tag, Tree};
+    use iced_core::widget::{Id, Widget};
+    use iced_core::{Length, Rectangle, Shell, Size, mouse, renderer};
+
+    struct NamedLeaf {
+        id: Id,
+        initial: u32,
+    }
+
+    impl Widget<(), (), ()> for NamedLeaf {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+        fn tag(&self) -> Tag {
+            Tag::of::<u32>()
+        }
+        fn state(&self) -> State {
+            State::new(self.initial)
+        }
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+        fn layout(&mut self, _: &mut Tree, _: &(), _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut (),
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    struct Wrapper {
+        id: Option<Id>,
+        isolated: bool,
+        child: Box<dyn Widget<(), (), ()>>,
+    }
+
+    impl Widget<(), (), ()> for Wrapper {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+        fn tag(&self) -> Tag {
+            Tag::of::<Self>()
+        }
+        fn id(&self) -> Option<Id> {
+            self.id.clone()
+        }
+        fn set_id(&mut self, id: Id) {
+            self.id = Some(id);
+        }
+        fn children(&self) -> Vec<Tree> {
+            let child = if self.isolated {
+                Tree::new_isolated(self.child.as_ref())
+            } else {
+                Tree::new(self.child.as_ref())
+            };
+            vec![child]
+        }
+        fn diff(&mut self, tree: &mut Tree) {
+            if self.isolated {
+                tree.children[0].diff_isolated(self.child.as_mut());
+            } else {
+                tree.children[0].diff(self.child.as_mut());
+            }
+        }
+        fn layout(&mut self, _: &mut Tree, _: &(), _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut (),
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    /// Mimics transparent wrappers like `iced_widget::Container` or
+    /// `iced_core::element::Map` that forward `tag`, `state`, `children`, and
+    /// `diff` directly to their inner widget.
+    struct TransparentProxy {
+        inner: Box<dyn Widget<(), (), ()>>,
+    }
+
+    impl Widget<(), (), ()> for TransparentProxy {
+        fn size(&self) -> Size<Length> {
+            self.inner.size()
+        }
+        fn tag(&self) -> Tag {
+            self.inner.tag()
+        }
+        fn state(&self) -> State {
+            self.inner.state()
+        }
+        fn children(&self) -> Vec<Tree> {
+            self.inner.children()
+        }
+        fn diff(&mut self, tree: &mut Tree) {
+            self.inner.diff(tree);
+        }
+        fn layout(&mut self, _: &mut Tree, _: &(), _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut (),
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn isolated_subtree_blocks_outer_take_all_named_and_survives_named_parent_move() {
+        NAMED.with(|n| n.borrow_mut().clear());
+        // Named outer container (like VirtualCard's id_container) -> transparent proxy -> isolated wrapper -> named leaf.
+        let root = Wrapper {
+            id: Some(Id::new("card-outer")),
+            isolated: false,
+            child: Box::new(TransparentProxy {
+                inner: Box::new(Wrapper {
+                    id: None,
+                    isolated: true,
+                    child: Box::new(NamedLeaf {
+                        id: Id::new("inner-leaf"),
+                        initial: 7,
+                    }),
+                }),
+            }),
+        };
+        let mut tree = Tree::new(&root as &dyn Widget<(), (), ()>);
+        assert!(!tree.children[0].isolated_named);
+        assert!(tree.children[0].children[0].isolated_named);
+        *tree.children[0].children[0].state.downcast_mut::<u32>() = 42;
+
+        // Taking named states at the window level captures `card-outer` and moves
+        // the isolated child intact without descending into `inner-leaf`.
+        let extracted = tree.take_all_named();
+        assert!(extracted.contains_key("card-outer"));
+        assert!(!extracted.contains_key("inner-leaf"));
+
+        // Restoring cached named states puts `card-outer` and the untouched
+        // isolated subtree back with its live state.
+        NAMED.with(|n| *n.borrow_mut() = extracted);
+        tree.restore_cached_named_states();
+        assert!(NAMED.with(|n| n.borrow().is_empty()));
+        assert!(tree.children[0].children[0].isolated_named);
+        assert_eq!(
+            *tree.children[0].children[0].state.downcast_ref::<u32>(),
+            42
+        );
+    }
+
+    #[test]
+    fn isolated_child_directly_under_named_parent_stays_private() {
+        NAMED.with(|n| n.borrow_mut().clear());
+        // Named outer wrapper whose direct child is itself a named isolated root.
+        let root = Wrapper {
+            id: Some(Id::new("outer-named")),
+            isolated: true,
+            child: Box::new(NamedLeaf {
+                id: Id::new("inner-root"),
+                initial: 11,
+            }),
+        };
+        let mut tree = Tree::new(&root as &dyn Widget<(), (), ()>);
+        assert!(tree.children[0].isolated_named);
+        *tree.children[0].state.downcast_mut::<u32>() = 88;
+
+        let extracted = tree.take_all_named();
+        assert!(extracted.contains_key("outer-named"));
+        assert!(!extracted.contains_key("inner-root"));
+
+        NAMED.with(|n| *n.borrow_mut() = extracted);
+        tree.restore_cached_named_states();
+        assert!(NAMED.with(|n| n.borrow().is_empty()));
+        assert!(tree.children[0].isolated_named);
+        assert_eq!(*tree.children[0].state.downcast_ref::<u32>(), 88);
+    }
+
+    #[test]
+    fn diff_isolated_preserves_isolation_across_root_tag_change() {
+        NAMED.with(|n| n.borrow_mut().clear());
+        let initial = NamedLeaf {
+            id: Id::new("leaf"),
+            initial: 3,
+        };
+        let mut child = Tree::new_isolated(&initial as &dyn Widget<(), (), ()>);
+        assert!(child.isolated_named);
+
+        let mut replacement = Wrapper {
+            id: None,
+            isolated: false,
+            child: Box::new(NamedLeaf {
+                id: Id::new("leaf"),
+                initial: 9,
+            }),
+        };
+        child.diff_isolated(&mut replacement as &mut dyn Widget<(), (), ()>);
+        assert!(child.isolated_named);
+        assert_eq!(*child.children[0].state.downcast_ref::<u32>(), 3);
+
+        child.diff_in_place_isolated(&mut replacement as &mut dyn Widget<(), (), ()>);
+        assert!(child.isolated_named);
+        assert_eq!(*child.children[0].state.downcast_ref::<u32>(), 3);
+        NAMED.with(|n| n.borrow_mut().clear());
+    }
+
+    #[test]
+    fn diff_isolated_and_in_place_preserve_outer_named_map_even_on_panic() {
+        NAMED.with(|n| n.borrow_mut().clear());
+        let mut outer_leaf = NamedLeaf {
+            id: Id::new("outer-state"),
+            initial: 99,
+        };
+        let mut outer_tree = Tree::new(&outer_leaf as &dyn Widget<(), (), ()>);
+        let outer_named = outer_tree.take_all_named();
+        NAMED.with(|n| *n.borrow_mut() = outer_named);
+
+        let mut inner = NamedLeaf {
+            id: Id::new("inner-state"),
+            initial: 5,
+        };
+        let mut inner_tree = Tree::new(&inner as &dyn Widget<(), (), ()>);
+        *inner_tree.state.downcast_mut::<u32>() = 17;
+
+        // `diff_isolated` reconciles `inner-state` using its own private scope
+        // while leaving `outer-state` untouched in the outer `NAMED` map.
+        inner.initial = 100;
+        inner_tree.diff_isolated(&mut inner as &mut dyn Widget<(), (), ()>);
+        assert_eq!(*inner_tree.state.downcast_ref::<u32>(), 17);
+        assert!(NAMED.with(|n| n.borrow().contains_key("outer-state")));
+
+        // `diff_in_place_isolated` reconciles a named leaf in place without
+        // sweeping and leaves `outer-state` intact.
+        inner_tree.diff_in_place_isolated(&mut inner as &mut dyn Widget<(), (), ()>);
+        assert_eq!(*inner_tree.state.downcast_ref::<u32>(), 17);
+        assert!(NAMED.with(|n| n.borrow().contains_key("outer-state")));
+
+        // Even if a widget panics inside `diff_isolated`, `NamedGuard` restores
+        // the enclosing window's `NAMED` map during unwind.
+        struct PanicOnDiff;
+        impl Widget<(), (), ()> for PanicOnDiff {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Shrink, Length::Shrink)
+            }
+            fn diff(&mut self, _: &mut Tree) {
+                panic!("simulated diff panic");
+            }
+            fn layout(&mut self, _: &mut Tree, _: &(), _: &layout::Limits) -> layout::Node {
+                layout::Node::new(Size::ZERO)
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut (),
+                _: &(),
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut panicker = PanicOnDiff;
+            inner_tree.diff_isolated(&mut panicker as &mut dyn Widget<(), (), ()>);
+        }));
+        assert!(unwind.is_err());
+        assert!(NAMED.with(|n| n.borrow().contains_key("outer-state")));
+
+        // Outer named state still reconciles cleanly afterward.
+        outer_leaf.initial = 1;
+        outer_tree.diff(&mut outer_leaf as &mut dyn Widget<(), (), ()>);
+        assert_eq!(*outer_tree.state.downcast_ref::<u32>(), 99);
+        NAMED.with(|n| n.borrow_mut().clear());
+    }
+
+    #[test]
+    fn shell_track_layout_invalidation_preserves_prior_flag() {
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        assert!(!shell.track_layout_invalidation(|_| {}));
+        assert!(!shell.is_layout_invalid());
+
+        assert!(shell.track_layout_invalidation(|s| s.invalidate_layout()));
+        assert!(shell.is_layout_invalid());
+
+        // Subsequent non-invalidating child returns false while keeping outer flag true.
+        assert!(!shell.track_layout_invalidation(|_| {}));
+        assert!(shell.is_layout_invalid());
+    }
+
+    #[test]
+    fn operation_track_layout_invalidation_nests_and_isolates_siblings() {
+        let (_, outer_changed) = operation::track_layout_invalidation(|| {
+            let (_, sibling_a) = operation::track_layout_invalidation(|| {});
+            let (_, sibling_b) = operation::track_layout_invalidation(|| {
+                operation::invalidate_layout();
+            });
+            let (_, sibling_c) = operation::track_layout_invalidation(|| {});
+            assert!(!sibling_a);
+            assert!(sibling_b);
+            assert!(!sibling_c);
+        });
+        assert!(outer_changed);
+
+        let (_, clean) = operation::track_layout_invalidation(|| {});
+        assert!(!clean);
+    }
+}

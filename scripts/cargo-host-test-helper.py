@@ -195,6 +195,31 @@ def prepare(cargo, arguments):
         for package in metadata.get("packages", []):
             if package["name"] in parts and package is not library and "test-support" in package.get("features", {}):
                 build += ["--features", f"{package['name']}/test-support"]
+        # Forward unconditional dev-dependency features on the daemon's normal
+        # external dependencies (such as tokio/test-util) using weak dependency
+        # syntax (?/) so Cargo reuses the compiled library graph for
+        # `cargo test --no-run` instead of rebuilding cagents and every host
+        # crate a second time, without force-enabling an optional dependency of
+        # the same name on the shared library.
+        normal_deps = {
+            dependency.get("rename") or dependency["name"]
+            for dependency in daemon.get("dependencies", [])
+            if dependency.get("kind") in (None, "normal")
+            and not dependency.get("path")
+            and not dependency.get("optional")
+            and not dependency.get("target")
+        }
+        dev_features = sorted({
+            f"{dependency.get('rename') or dependency['name']}?/{feature}"
+            for dependency in daemon.get("dependencies", [])
+            if dependency.get("kind") == "dev"
+            and not dependency.get("target")
+            and not dependency.get("path")
+            and (dependency.get("rename") or dependency["name"]) in normal_deps
+            for feature in dependency.get("features", [])
+        })
+        for feature in dev_features:
+            build += ["--features", feature]
     selection += ["--bin", "cagentsd"]
     if legacy_cli:
         selection += ["--bin", "cagents"]

@@ -39,6 +39,9 @@ struct Geometry {
     /// The popup's last layout, in window coordinates once `global`.
     popup: Option<layout::Node>,
     global: bool,
+    /// Whether a surface that took the keyboard over it, such as the command
+    /// palette, asked the open popup to close.
+    raised: Raised,
 }
 
 struct ComposerPopover<'a, Message> {
@@ -113,6 +116,12 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        if self.popup.is_some() {
+            tree.state
+                .downcast_mut::<Geometry>()
+                .raised
+                .offer(layout.bounds(), None, operation);
+        }
         self.anchor
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -128,6 +137,11 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Asked to close by what took its place, it closes as a press
+        // outside closes it.
+        if tree.state.downcast_mut::<Geometry>().raised.take() && self.popup.is_some() {
+            shell.publish(self.on_close.clone());
+        }
         if self.popup.is_some()
             && matches!(
                 event,

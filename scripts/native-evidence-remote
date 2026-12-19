@@ -101,9 +101,9 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   checkout otherwise builds through its own gate, as
                   `mise run dev` does, reusing what that built, and the
                   executables go to HOST; a revision builds on HOST.
-                  --integrated builds the UI with the embedded browser, on
-                  HOST, as it does for both sides of a pair. --cef also builds
-                  the CEF browser host there, and the side runs CEF panes.
+                  --integrated builds the UI with the embedded browser and its
+                  CEF browser host on HOST, as it does for both sides of a
+                  pair. --cef passes --cef explicitly.
   shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
                   --lossless keeps every pixel, and --notification draws the
@@ -114,8 +114,11 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   go to DIR/raw/; a shot in DIR/shots/ edited since it was
                   brought back is kept, never overwritten.
   where           Print the task and checkouts on HOST.
-  clean           Remove the task's session, checkouts, refs and directory
-                  from HOST; the shots here are kept.
+  clean [--if-idle]
+                  Remove the task's session, checkouts, refs and directory
+                  from HOST; the shots here are kept. With --if-idle, a task
+                  with a session running is left as it is (status 75), as
+                  scripts/land-pr leaves one when it cleans a merged PR's.
   start, relaunch, open-window, stop, status, cli, env, drive, nested,
   notification, save-seed, seed, seed-device
                   As in native-evidence, run on HOST. In cli and env
@@ -123,7 +126,8 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
 
 Each build records which local checkout and commit it came from in
 DIR/sources.tsv, beside shots/manifest.tsv, whose revisions are the commits
-copied to HOST.
+copied to HOST, and HOST in DIR/host, so scripts/land-pr can clean the tasks
+of a PR it lands.
 USAGE
 }
 
@@ -143,7 +147,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 command=${1:-}
-[ -n "$command" ] || { usage >&2; exit 2; }
+# Before anything is made, so a mistyped command leaves nothing behind.
+case $command in
+    pair | wait | cancel | clean | build | start | shot | fetch | where | relaunch | open-window | stop | status | \
+        cli | env | drive | nested | notification | save-seed | seed | seed-device) ;;
+    *) usage >&2; exit 2 ;;
+esac
 shift
 [ -n "$host" ] || die 'name the host with --remote or CAGENTS_EVIDENCE_REMOTE' 2
 [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]] || die "unsupported host name: $host" 2
@@ -156,6 +165,12 @@ task=$(realpath -m -- "$task")
 name=${task##*/}
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,17}$ ]] ||
     die "the task directory's name must be 1-18 letters, digits, dots, hyphens or underscores, starting with a letter or digit: $name" 2
+# As native-evidence refuses one: a relative --task given in a checkout would
+# leave the task's shots and lock in it.
+source "$tool_root/scripts/git-ancestry.sh"
+if marker=$(find_git_marker_in_ancestry "$task"); then
+    die "task directory must be outside Git ancestry; found $marker. Use ~/.local/state/cev/TASK." 2
+fi
 
 # The repository on HOST that receives the sources. By default the same path
 # as this one, which is how the build host is set up.
@@ -616,9 +631,14 @@ $(app_settings)"'
 }
 
 # The caller's settings native-evidence passes to the app, such as
-# WGPU_BACKEND=gl for the OpenGL fallback.
+# WGPU_BACKEND=gl for the OpenGL fallback, or CAGENTS_BROWSER_FRAMES=software
+# for the CEF browser's software frames, or CAGENTS_BROWSER_SANDBOX=off for
+# its pages outside Chromium's sandbox.
 app_settings() {
-    [ -z "${WGPU_BACKEND+x}" ] || printf 'export WGPU_BACKEND=%q\n' "$WGPU_BACKEND"
+    local name
+    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX; do
+        [ -z "${!name+x}" ] || printf 'export %s=%q\n' "$name" "${!name}"
+    done
 }
 
 # A fresh login needs the caller's compiler settings when it compiles a
@@ -668,6 +688,7 @@ record_source() {
         printf '%s\t%s\t%s\t%s\n' "$side" "$source_checkout" "$source_head" "$source_commit"
     } >"$sources.new"
     mv -- "$sources.new" "$sources"
+    printf '%s\n' "$host" >"$task/host"
 }
 
 cmd_build() {
@@ -775,9 +796,25 @@ $locked_prelude"'
 
 # Removes everything this task keeps on HOST: its session, if any, its
 # checkouts, the refs that pinned their commits, and its task directory. The
-# screenshots here stay.
+# screenshots here stay. With --if-idle, a running session keeps it all.
 cmd_clean() {
+    local if_idle=false
+    case ${1:-} in
+        '') ;;
+        --if-idle) if_idle=true ;;
+        *) die "unknown clean option: $1" 2 ;;
+    esac
     on_host "$locked_prelude"'
+        if [ "$1" = true ] && [ -x "$tool/scripts/native-evidence" ]; then
+            # A session that is lost, with no supervisor, is no use; stop cleans it up.
+            case $(evidence status 2>/dev/null | sed -n 1p) in
+                "session: none" | "session: lost"*) ;;
+                *)
+                    echo "native-evidence-remote: task $name has a session running on $(uname -n), so it was left as it is" >&2
+                    exit 75
+                    ;;
+            esac
+        fi
         if [ -x "$tool/scripts/native-evidence" ] && ! evidence stop >/dev/null; then
             echo "native-evidence-remote: the session did not stop, so nothing was removed" >&2
             exit 1
@@ -791,7 +828,7 @@ cmd_clean() {
             while IFS= read -r ref; do git -C "$repository" update-ref -d "$ref"; done
         rm -rf -- "$task"
         rm -f -- "$owner_record"
-    '
+    ' "$if_idle"
     rm -f -- "$task/pair-before"
     rm -rf -- "$task/pair-job"
     printf 'removed task %s from %s; its shots here are kept in %s\n' "$name" "$host" "$task/shots"
@@ -951,7 +988,8 @@ cmd_pair() {
         fi
         printf 'running %s on %s\n' "$side" "$host"
         status=0
-        on_host --long "$locked_prelude"'
+        on_host --long "$locked_prelude
+$(app_settings)"'
             side=$1 expected=$2 body=$3 keep=$4 route=$5
             shift 5
             verify_build_revision "$side" "$expected"
@@ -1061,7 +1099,7 @@ cmd_pair_job() {
         esac
         previous=$argument
     done
-    key=$({ printf '%s\0' "$PWD" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
+    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
         sha256sum | cut -d' ' -f1)
     if job_process >/dev/null; then
         [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||
@@ -1155,7 +1193,7 @@ case $command in
         ;;
     wait) cmd_wait "$@" ;;
     cancel) cmd_cancel ;;
-    clean) cmd_clean ;;
+    clean) cmd_clean "$@" ;;
     build) cmd_build "$@" ;;
     start) cmd_start "$@" ;;
     shot)

@@ -237,7 +237,20 @@ fn configure_remote_fixture(fixture: &Fixture, failing_ssh: bool) {
     fs::create_dir_all(&config).unwrap();
     fs::write(config.join("devices.json"),serde_json::to_vec(&serde_json::json!({"devices":[{"name":"fixture","host":"fixture-host","executable":fixture.cli}]})).unwrap()).unwrap();
     let ssh = fixture.root.path().join("bin/ssh");
-    fs::write(&ssh,if failing_ssh {"#!/bin/sh\nprintf 'genuine ssh failure\\n' >&2\nexit 255\n"} else {"#!/bin/sh\nset -eu\nlast=''\nfor arg do last=$arg; done\nprintf '%s\\n' \"$last\" >> \"$HOME/../ssh-calls\"\nexec /bin/sh -c \"$last\"\n"}).unwrap();
+    let script = if failing_ssh {
+        "#!/bin/sh\nprintf 'genuine ssh failure\\n' >&2\nexit 255\n"
+    } else {
+        r#"#!/bin/sh
+set -eu
+: > "$HOME/../ssh-invoked"
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
+last=''
+for arg do last=$arg; done
+printf '%s\n' "$last" >> "$HOME/../ssh-calls"
+exec /bin/sh -c "$last"
+"#
+    };
+    fs::write(&ssh, script).unwrap();
     fs::set_permissions(ssh, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -594,7 +607,7 @@ fn protocol_version_is_local_before_device_selection_or_service_preparation() {
             );
             assert!(output.stderr.is_empty());
             assert!(!fixture.root.path().join("spawned").exists());
-            assert!(!fixture.root.path().join("ssh-calls").exists());
+            assert!(!fixture.root.path().join("ssh-invoked").exists());
         }
     }
 }
@@ -638,7 +651,7 @@ fn local_lifecycle_refuses_remote_selection_before_local_or_remote_effects() {
             );
             assert!(output.stdout.is_empty());
             assert!(!fixture.root.path().join("spawned").exists());
-            assert!(!fixture.root.path().join("ssh-calls").exists());
+            assert!(!fixture.root.path().join("ssh-invoked").exists());
         }
     }
     assert_eq!(
@@ -846,6 +859,7 @@ fn remote_status_explains_an_old_cli_that_rejects_the_no_start_flag() {
         fixture.root.path().join("bin/ssh"),
         r#"#!/bin/sh
 set -eu
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
 last=''
 for arg do last=$arg; done
 case "$last" in
@@ -892,6 +906,7 @@ fn a_device_cli_without_multiplexing_still_answers() {
         fixture.root.path().join("bin/ssh"),
         r#"#!/bin/sh
 set -eu
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
 last=''
 for arg do last=$arg; done
 printf '%s\n' "$last" >> "$HOME/../ssh-calls"

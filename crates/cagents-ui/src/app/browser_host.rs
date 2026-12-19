@@ -27,22 +27,22 @@ pub(super) fn presentation_title<'a>(kind: &CardKind, title: &'a str) -> &'a str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoadState {
     Loading,
-    #[cfg(any(feature = "integrated-browser", test))]
+    #[cfg(any(target_os = "linux", test))]
     Ready,
     Failed,
     Unavailable,
-    #[cfg(any(feature = "integrated-browser", test))]
+    #[cfg(any(target_os = "linux", test))]
     Suspended,
 }
 impl LoadState {
     fn label(self) -> &'static str {
         match self {
             Self::Loading => "Loading",
-            #[cfg(any(feature = "integrated-browser", test))]
+            #[cfg(any(target_os = "linux", test))]
             Self::Ready => "Ready",
             Self::Failed => "Failed",
             Self::Unavailable => "Unavailable",
-            #[cfg(any(feature = "integrated-browser", test))]
+            #[cfg(any(target_os = "linux", test))]
             Self::Suspended => "Suspended",
         }
     }
@@ -266,11 +266,11 @@ impl Cagents {
     pub(super) fn browser_unavailable_reason(
         &self,
     ) -> Option<crate::capability::BrowserUnavailable> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         {
             self.browser_backend.unavailable()
         }
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -286,7 +286,7 @@ impl Cagents {
         match self.cards.get(&card) {
             Some(CardRuntime::Failed(_)) => LoadState::Failed,
             Some(CardRuntime::Loading) | None => LoadState::Loading,
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) => match browser.lifecycle {
                 BrowserLifecycle::Restoring => LoadState::Loading,
                 BrowserLifecycle::Hibernating | BrowserLifecycle::Hibernated => {
@@ -312,7 +312,7 @@ impl Cagents {
             return None;
         };
         // What the pane shows, which a pane standing in runs apart.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let session = self.browser_stand_in(card).unwrap_or(session);
         Some((session.id, session.current_url.clone()))
     }
@@ -349,6 +349,49 @@ impl Cagents {
             TransientNotice::error("Could not open in the system browser")
         });
     }
+}
+
+/// The one-time notice that browser pages run outside Chromium's sandbox,
+/// for `why`. `host` is the browser host's executable, which an AppArmor
+/// profile names.
+#[cfg(target_os = "linux")]
+pub(super) fn unsandboxed_notice(
+    why: cagents_browser::protocol::Unsandboxed,
+    host: Option<&std::path::Path>,
+) -> TransientNotice {
+    use cagents_browser::protocol::Unsandboxed;
+    let fix = match why {
+        Unsandboxed::AppArmor => format!(
+            "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
+            host.map_or_else(
+                || "the browser host, cagents-browser".to_owned(),
+                |host| host.display().to_string()
+            )
+        ),
+        Unsandboxed::UsernsCloneOff => "The kernel setting kernel.unprivileged_userns_clone is 0, which turns off the user namespaces the sandbox needs. Set it to 1, then restart cagents.".to_owned(),
+        Unsandboxed::NoUserNamespaces => "The kernel setting user.max_user_namespaces is 0, which turns off the user namespaces the sandbox needs. Raise it, then restart cagents.".to_owned(),
+        Unsandboxed::Refused => "The system refused the user namespaces the sandbox needs, as containers and Flatpak do. Run cagents outside them to use the sandbox.".to_owned(),
+        Unsandboxed::Root => "cagents is running as root, where Chromium can't sandbox pages. Run it as your own user.".to_owned(),
+        Unsandboxed::TurnedOff => "CAGENTS_BROWSER_SANDBOX=off turned it off. Unset it, then restart cagents.".to_owned(),
+    };
+    TransientNotice::warning("Browser pages are running without Chromium's sandbox")
+        .with_details(format!(
+            "{fix} Until then, a page that exploits a flaw in Chromium could reach your files."
+        ))
+        .with_key(NoticeKey::BrowserSandbox)
+}
+
+/// The one-time notice that the browser profile stores cookies without a
+/// system keyring (`basic`), telling the person how to enable one.
+#[cfg(target_os = "linux")]
+pub(super) fn cookies_without_keyring_notice() -> TransientNotice {
+    TransientNotice::warning("Cookies are stored without the system keyring")
+        .with_details(
+            "Set up a Secret Service keyring (with a default collection) or KWallet, then \
+             restart cagents. Your profile will move to the keyring automatically without \
+             losing your sign-ins.",
+        )
+        .with_key(NoticeKey::BrowserKeyring)
 }
 
 #[cfg(test)]
@@ -844,5 +887,45 @@ mod tests {
         assert!(description.contains("Open in system browser"));
         assert!(!format!("{accessible:?}").contains("secret"));
         assert!(!format!("{accessible:?}").contains("private"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_unsandboxed_notice_says_how_to_turn_the_sandbox_on() {
+        use cagents_browser::protocol::Unsandboxed;
+        let host = std::path::Path::new("/opt/cagents/bin/browser/cagents-browser");
+        let notice = unsandboxed_notice(Unsandboxed::AppArmor, Some(host));
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(notice.key, Some(NoticeKey::BrowserSandbox));
+        let details = notice.details.unwrap();
+        assert!(details.contains(".deb"), "{details}");
+        assert!(
+            details.contains("/opt/cagents/bin/browser/cagents-browser"),
+            "{details}"
+        );
+        assert!(details.ends_with("could reach your files."), "{details}");
+        let details = unsandboxed_notice(Unsandboxed::UsernsCloneOff, None)
+            .details
+            .unwrap();
+        assert!(
+            details.contains("kernel.unprivileged_userns_clone"),
+            "{details}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_no_keyring_notice_explains_how_to_enable_one() {
+        let notice = cookies_without_keyring_notice();
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(notice.key, Some(NoticeKey::BrowserKeyring));
+        assert_eq!(
+            notice.message,
+            "Cookies are stored without the system keyring"
+        );
+        let details = notice.details.as_deref().expect("actionable details");
+        assert!(details.contains("Secret Service"), "{details}");
+        assert!(details.contains("KWallet"), "{details}");
+        assert!(details.contains("restart cagents"), "{details}");
     }
 }

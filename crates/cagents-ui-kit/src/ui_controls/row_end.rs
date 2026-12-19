@@ -69,6 +69,8 @@ pub fn row_end<'a, Message: 'a>(
         title: title.into(),
         marks,
         gap: 0.0,
+        end_inset: 0.0,
+        height: Length::Shrink,
         actions: None,
     }
 }
@@ -78,6 +80,8 @@ pub struct RowEnd<'a, Message> {
     title: Element<'a, Message>,
     marks: Option<Element<'a, Message>>,
     gap: f32,
+    end_inset: f32,
+    height: Length,
     actions: Option<(Element<'a, Message>, Region, RowFill)>,
 }
 
@@ -85,6 +89,21 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
     /// Between the title and marks that are present.
     pub fn gap(mut self, gap: f32) -> Self {
         self.gap = gap;
+        self
+    }
+
+    /// Insets the resting title and marks by `inset` from the row's trailing
+    /// edge while keeping revealed actions and their cover flush to that edge,
+    /// with the row's right corner radius.
+    pub fn end_inset(mut self, inset: f32) -> Self {
+        self.end_inset = inset.max(0.0);
+        self
+    }
+
+    /// How tall the row end is. [`Length::Fill`] lets the actions' cover span
+    /// the full height of the row that holds it.
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
         self
     }
 
@@ -116,6 +135,8 @@ impl<'a, Message: 'a> From<RowEnd<'a, Message>> for Element<'a, Message> {
         Element::new(RowEndWidget {
             children: [row.title, row.marks.unwrap_or_else(empty), actions],
             gap: row.gap,
+            end_inset: row.end_inset,
+            height: row.height,
             reveal,
         })
     }
@@ -127,6 +148,8 @@ struct RowEndWidget<'a, Message> {
     /// child's state.
     children: [Element<'a, Message>; 3],
     gap: f32,
+    end_inset: f32,
+    height: Length,
     reveal: Option<(Region, RowFill)>,
 }
 
@@ -164,10 +187,11 @@ impl<Message> RowEndWidget<'_, Message> {
         };
         let top = bounds.y.min(actions.y);
         let bottom = (bounds.y + bounds.height).max(actions.y + actions.height);
+        let x = (start - LEAD).max(bounds.x);
         Rectangle {
-            x: start - LEAD,
+            x,
             y: top,
-            width: bounds.x + bounds.width - (start - LEAD),
+            width: bounds.x + bounds.width - x,
             height: bottom - top,
         }
     }
@@ -217,7 +241,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
+        Size::new(Length::Fill, self.height)
     }
 
     fn layout(
@@ -232,26 +256,27 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         let [title_tree, marks_tree, actions_tree] = &mut tree.children[..] else {
             unreachable!("three children");
         };
+        let resting_max = (max.width - self.end_inset).max(0.0);
         let marks = marks.as_widget_mut().layout(
             marks_tree,
             renderer,
-            &layout::Limits::new(Size::ZERO, max),
+            &layout::Limits::new(Size::ZERO, Size::new(resting_max, max.height)),
         );
         let marks_width = marks.size().width;
         let gap = if marks_width > 0.0 { self.gap } else { 0.0 };
-        let room = (max.width - marks_width - gap).max(0.0);
+        let room = (resting_max - marks_width - gap).max(0.0);
         let title = title.as_widget_mut().layout(
             title_tree,
             renderer,
             &layout::Limits::with_compression(Size::ZERO, Size::new(room, max.height), compression),
         );
-        let natural = title.size().width.min(room) + gap + marks_width;
+        let natural = title.size().width.min(room) + gap + marks_width + self.end_inset;
         // The actions show over the row rather than in it, so its height is
         // the title's and the marks': revealing them grows nothing.
         let height = title.size().height.max(marks.size().height);
         // The row fills what it is given, unless it is asked to shrink or
         // given no end, when it is as wide as what it shows.
-        let size = limits.resolve(Length::Fill, Length::Shrink, Size::new(natural, height));
+        let size = limits.resolve(Length::Fill, self.height, Size::new(natural, height));
         // Marks wider than the row overflow its end rather than its start.
         let size = Size {
             width: if size.width.is_finite() {
@@ -268,7 +293,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         );
         let centred = |node: &layout::Node| (size.height - node.size().height) / 2.0;
         let title_y = centred(&title);
-        let marks_at = Point::new(size.width - marks_width, centred(&marks));
+        let marks_at = Point::new(size.width - self.end_inset - marks_width, centred(&marks));
         let actions_at = Point::new(size.width - actions.size().width, centred(&actions));
         layout::Node::with_children(
             size,
@@ -333,11 +358,24 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                 };
             }
             let revealed = self.revealed(tree);
+            let actions_live = self
+                .reveal
+                .as_ref()
+                .is_some_and(|(region, _)| region.actions_live())
+                || tree.state.downcast_ref::<State>().focused;
             tree.state.downcast_mut::<State>().revealed = revealed;
             // Hidden, the actions answer the keyboard, which reaches them only
             // through focus, but not the pointer, which presses the row.
+            // Revealed by hover, they do not take a pointer press until they
+            // have been shown for at least a frame, so a first touch tap on an
+            // unhovered row only reveals them (#8205).
             let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
-            let to_actions = if revealed || !pointer {
+            let press = matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            );
+            let to_actions = if !pointer || (revealed && (!press || actions_live)) {
                 cursor
             } else {
                 mouse::Cursor::Unavailable
@@ -373,8 +411,9 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         }
         if let Some((region, _)) = &self.reveal {
             // A press over the row that nothing in it takes presses the
-            // row's button, which the region spans.
-            let row = !shell.is_event_captured() && region.hovered();
+            // row's button, which the region spans. A non-button filled_region
+            // keeps its hover fill during a press, so its action cover must too.
+            let row = !shell.is_event_captured() && region.hovered() && region.pressable();
             track_press(tree.state.downcast_mut(), event, row);
         }
     }
@@ -457,25 +496,39 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         // A layer of its own draws the fill over the title's text, which a
         // quad in the title's layer would go beneath. Actions shown only for
         // keyboard focus are on the row's resting fill.
-        let pressed = tree.state.downcast_ref::<State>().pressed;
+        let pressed = region.pressable() && tree.state.downcast_ref::<State>().pressed;
         renderer.with_layer(clip, |renderer| {
             let color = fill.color(theme, region.hovered(), pressed);
+            let lead_width = LEAD.min(cover.width);
             let lead = Rectangle {
-                width: LEAD,
+                width: lead_width,
                 ..cover
             };
             crate::interaction::fade_into_end(renderer, lead, color);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: cover.x + LEAD,
-                        width: cover.width - LEAD,
-                        ..cover
+            let opaque_width = (cover.width - lead_width).max(0.0);
+            if opaque_width > 0.0 {
+                let radius = if self.end_inset > 0.0 {
+                    let r = theme.cosmic().corner_radii.radius_s;
+                    [0.0, r[1], r[2], 0.0].into()
+                } else {
+                    0.0.into()
+                };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: cover.x + lead_width,
+                            width: opaque_width,
+                            ..cover
+                        },
+                        border: cosmic::iced::Border {
+                            radius,
+                            ..Default::default()
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                color,
-            );
+                    color,
+                );
+            }
             self.children[ACTIONS].as_widget().draw(
                 &tree.children[ACTIONS],
                 renderer,
@@ -698,6 +751,8 @@ mod tests {
         let mut widget = RowEndWidget {
             children: [title(), fixed(20.0, 12.0), fixed(60.0, 28.0)],
             gap: GAP,
+            end_inset: 0.0,
+            height: Length::Shrink,
             reveal: Some((region, fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
@@ -770,6 +825,8 @@ mod tests {
         let mut widget = RowEndWidget {
             children: [title(), fixed(20.0, 12.0), fixed(60.0, 28.0)],
             gap: GAP,
+            end_inset: 0.0,
+            height: Length::Shrink,
             reveal: Some((region.clone(), fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
@@ -799,5 +856,226 @@ mod tests {
         let cover = widget.cover(layout);
         assert_eq!(cover.x, WIDTH - 60.0 - LEAD);
         assert_eq!(cover.x + cover.width, WIDTH);
+    }
+
+    /// With `end_inset`, resting title and marks stop inset from the trailing
+    /// edge while revealed actions and their cover sit flush against the edge.
+    #[test]
+    fn end_inset_keeps_resting_content_inset_and_actions_flush() {
+        let region = Region::new();
+        let inset = 8.0;
+        let [row, title, marks, actions] = laid_out(
+            row_end(title(), Some(fixed(20.0, 12.0)))
+                .gap(GAP)
+                .end_inset(inset)
+                .height(Length::Fill)
+                .actions(fixed(28.0, 28.0), &region, fill()),
+        );
+        assert_eq!(row.width, WIDTH);
+        assert_eq!(row.height, 40.0);
+        assert_eq!(marks.x + marks.width, WIDTH - inset);
+        assert_eq!(title.width, WIDTH - inset - 20.0 - GAP);
+        assert_eq!(
+            actions.x + actions.width,
+            WIDTH,
+            "revealed actions sit flush against the trailing edge"
+        );
+        let [_, title_plain, _, actions_plain] = laid_out(
+            row_end(super::tests::title(), None)
+                .gap(GAP)
+                .end_inset(inset)
+                .actions(fixed(28.0, 28.0), &region, fill()),
+        );
+        assert_eq!(title_plain.width, WIDTH - inset);
+        assert_eq!(actions_plain.x + actions_plain.width, WIDTH);
+    }
+
+    /// Pressing a `filled_region` row with hover-revealed actions keeps the
+    /// row background and the action cover in the exact same fill colour
+    /// instead of darkening only the action strip.
+    #[test]
+    fn pressing_a_filled_region_row_keeps_row_and_action_cover_in_one_fill() {
+        use cosmic::iced::advanced::{Renderer as _, clipboard};
+
+        let theme = Theme::dark();
+        let fill = RowFill {
+            ground: |_| Color::BLACK,
+            selected: false,
+        };
+        let region = Region::new();
+        let mut element: Element<'_, ()> = super::super::hover_reveal::filled_region(
+            row_end(fixed(40.0, 12.0), None)
+                .height(Length::Fill)
+                .actions(fixed(48.0, 28.0), &region, fill),
+            &region,
+            fill,
+            0.0,
+        );
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let extent = Rectangle::with_size(Size::new(WIDTH, 40.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(extent.size(), extent.size()),
+        );
+        let layout = Layout::new(&node);
+        let pointer = mouse::Cursor::Available(Point::new(20.0, 20.0));
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut clipboard = clipboard::Null;
+        // Hover then press on the non-action part of the row.
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(20.0, 20.0),
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                pointer,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            pointer,
+            &extent,
+        );
+        let size = Size::new(WIDTH as u32, 40);
+        use cosmic::iced::advanced::renderer::Headless;
+        let pixels = renderer.screenshot(size, 1.0, Color::BLACK);
+        let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+            let offset = ((y * size.width + x) * 4) as usize;
+            pixels[offset..offset + 4].try_into().unwrap()
+        };
+        let row_fill = pixel_at(10, 20);
+        let action_cover = pixel_at(size.width - 10, 20);
+        assert_ne!(
+            row_fill[..3],
+            [0, 0, 0],
+            "hovered filled_region row must paint over black ground"
+        );
+        assert_eq!(
+            row_fill, action_cover,
+            "row fill and action cover must match while a press is held"
+        );
+    }
+
+    /// A first tap on an unhovered row arrives as a cursor move followed by a
+    /// press at the same point before any frame has drawn the revealed actions:
+    /// it must only reveal the actions without firing an action button, while a
+    /// later press after a frame draws does fire the action (#8205).
+    #[test]
+    fn first_tap_on_unhovered_row_reveals_actions_without_pressing_them() {
+        use cosmic::iced::advanced::{Renderer as _, clipboard};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Msg {
+            Remove,
+        }
+
+        let theme = Theme::dark();
+        let fill = RowFill {
+            ground: |_| Color::BLACK,
+            selected: false,
+        };
+        let region = Region::new();
+        let remove =
+            widget::button::custom(widget::Space::new().width(48).height(28)).on_press(Msg::Remove);
+        let mut element: Element<'_, Msg> = super::super::hover_reveal::filled_region(
+            row_end(widget::Space::new().width(40).height(12), None)
+                .height(Length::Fill)
+                .actions(remove, &region, fill),
+            &region,
+            fill,
+            0.0,
+        );
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let extent = Rectangle::with_size(Size::new(WIDTH, 40.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(extent.size(), extent.size()),
+        );
+        let layout = Layout::new(&node);
+        let over_remove = Point::new(WIDTH - 16.0, 20.0);
+        let cursor = mouse::Cursor::Available(over_remove);
+        let mut clipboard = clipboard::Null;
+
+        // First tap: move + press + release at the action point on an unhovered
+        // row (no frame drawn yet) must reveal actions without firing Remove.
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: over_remove,
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert!(
+            messages.is_empty(),
+            "first tap on an unhovered row must not fire a hidden action: {messages:?}"
+        );
+        assert!(region.hovered(), "first tap reveals the row's actions");
+
+        // Paint one frame showing the revealed actions.
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            cursor,
+            &extent,
+        );
+
+        // Second tap after the actions have been shown fires Remove cleanly.
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert_eq!(
+            messages,
+            vec![Msg::Remove],
+            "second tap after a shown frame presses the revealed action"
+        );
     }
 }

@@ -14,10 +14,12 @@ mod claude_permissions;
 mod claude_titles;
 pub mod codex;
 mod elicitation;
+mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;
 mod saved;
+mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
@@ -740,6 +742,98 @@ impl MetadataWake<'_> {
     }
 }
 
+/// Provider-specific launch and live-session metadata exposed through the
+/// provider-neutral [`Adapter::provider_metadata`] boundary rather than
+/// per-provider trait methods.
+#[derive(Clone, Default)]
+pub enum ProviderMetadata {
+    #[default]
+    None,
+    Claude {
+        prepared_identity: Option<claude::PreparedIdentity>,
+    },
+    Codex {
+        idle_policy: Option<codex::IdleResumePolicy>,
+    },
+    Antigravity {
+        transcript_home: Option<AntigravityTranscriptHome>,
+        startup_policy: Option<acp::antigravity::StartupPermissionPolicy>,
+        login_version: Option<String>,
+    },
+}
+
+impl ProviderMetadata {
+    pub fn prepared_claude_identity(&self) -> Option<claude::PreparedIdentity> {
+        match self {
+            Self::Claude { prepared_identity } => prepared_identity.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn codex_idle_policy(&self) -> Option<codex::IdleResumePolicy> {
+        match self {
+            Self::Codex { idle_policy } => idle_policy.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
+        match self {
+            Self::Antigravity {
+                transcript_home, ..
+            } => transcript_home.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        match self {
+            Self::Antigravity { startup_policy, .. } => startup_policy.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn antigravity_login_version(&self) -> Option<&str> {
+        match self {
+            Self::Antigravity { login_version, .. } => login_version.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn into_antigravity_login_version(self) -> Option<String> {
+        match self {
+            Self::Antigravity { login_version, .. } => login_version,
+            _ => None,
+        }
+    }
+}
+
+/// Provider-specific continuity state captured when an actor stops, exposed
+/// through the provider-neutral [`Adapter::stopped_continuity`] boundary.
+#[derive(Clone, Default)]
+pub enum StoppedContinuity {
+    #[default]
+    None,
+    Claude(claude::ResumeSettings),
+    Antigravity(acp::antigravity::StartupPermissionPolicy),
+}
+
+impl StoppedContinuity {
+    pub fn claude_settings(&self) -> Option<claude::ResumeSettings> {
+        match self {
+            Self::Claude(settings) => Some(settings.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        match self {
+            Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,
 /// unbounded transcript storage, credentials, or global mutable state live here.
 pub trait Adapter: Send {
@@ -747,41 +841,28 @@ pub trait Adapter: Send {
         false
     }
 
-    /// An enforced launch restriction the provider's mode does not report.
-    /// A conversation with one cannot give a child a mode above Ask.
-    fn delegation_restriction(&self) -> Option<&'static str> {
-        None
+    /// Enforced launch restrictions the provider's mode does not report
+    /// (for example Antigravity's sandbox, strict review, or permission rules).
+    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+        Vec::new()
     }
 
-    /// A read-only view of the account directory pinned by saved transcript facts.
-    fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
-        None
+    /// Provider-specific launch and live-session metadata needed by the runtime
+    /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
+    /// account metadata).
+    fn provider_metadata(&self) -> ProviderMetadata {
+        ProviderMetadata::None
     }
 
-    /// The private permission configuration pinned when the actor was prepared.
-    fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
-        None
-    }
-
-    /// Private Antigravity permission evidence when the local actor stops.
-    /// The adapter can preserve a policy even if sign-in failed before open.
-    fn stopped_antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
-        None
-    }
-
-    fn stopped_claude_settings(&self) -> Option<claude::ResumeSettings> {
-        None
+    /// Provider-specific continuity evidence captured when the local actor
+    /// stops.
+    fn stopped_continuity(&self) -> StoppedContinuity {
+        StoppedContinuity::None
     }
 
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
-
-    /// Private launch selection, distinct from a provider-confirmed session.
-    /// Only a provider with a retained bootstrap contract supplies this value.
-    fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
-        None
-    }
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -807,10 +888,6 @@ pub trait Adapter: Send {
     /// The current conversation can be reopened safely after an idle close.
     fn can_reopen_after_idle_retirement(&self) -> bool {
         true
-    }
-    /// Exact Codex policy reported by the provider when it opened the thread.
-    fn codex_idle_policy(&self) -> Option<codex::IdleResumePolicy> {
-        None
     }
     /// Ask for provider-specific evidence needed before accepting an idle close.
     fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
@@ -924,11 +1001,6 @@ pub trait Adapter: Send {
     /// message is answered as the provider closes.
     fn busy_only_for_courier(&self) -> bool {
         false
-    }
-    /// The initialized Antigravity process can reread its file sign-in.
-    /// Runtime uses this version when checking its exact launch account.
-    fn antigravity_login_version(&self) -> Option<&str> {
-        None
     }
 
     /// An earlier provider operation can still start work before this
@@ -1080,6 +1152,16 @@ impl QueuedInput {
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_chat(launch).map(|created| pinned(launch, created))
+}
+
+/// The process `launch` would start, for its environment alone: nothing is
+/// read that only the start itself needs, such as Oh My Pi's settings.
+pub fn create_for_environment(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    match launch.provider {
+        crate::agent::Provider::Omp => omp::create_unread(launch),
+        _ => create_chat(launch),
+    }
+    .map(|created| pinned(launch, created))
 }
 
 /// The provider's own adapter for `launch`, before the launch's pins apply.

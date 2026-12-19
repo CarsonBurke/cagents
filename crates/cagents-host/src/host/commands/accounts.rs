@@ -1,7 +1,12 @@
 //! Command launch selection uses ordinary account defaults and local evidence.
-use super::super::agent_execution::account_selection::AccountSelection;
+use super::super::agent_execution::account_selection::{
+    AccountSelection, ReservationGuard, Routing,
+};
 use crate::{
-    account::{AccountId, routing::AdmissionBlock},
+    account::{
+        AccountId,
+        routing::{self, AdmissionBlock},
+    },
     agent::{self, Provider},
     agent_execution::{Spec, Surface, Target, permission::Ceiling},
     commands::{
@@ -10,14 +15,23 @@ use crate::{
     },
 };
 
+/// Chooses the command's account and reserves it for the launch, which the
+/// caller hands to the accepted run.
 pub(super) fn select(
+    host: &crate::host::state::SharedHost,
     definition: &Definition,
     target: &Target,
     ceiling: Option<&Ceiling>,
     override_account: Option<&AccountId>,
-) -> Result<(Spec, RoutingDecision), RunError> {
+) -> Result<(Spec, RoutingDecision, ReservationGuard), RunError> {
+    let reservations = std::sync::Arc::clone(host.account_reservations());
     let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
-    select_from(definition, target, ceiling, override_account, &accounts)
+    let mut routing = Routing::lock(&reservations);
+    let accounts = accounts.with_load(host, &mut routing);
+    let (spec, decision) = select_from(definition, target, ceiling, override_account, &accounts)?;
+    let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
+    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
+    Ok((spec, decision, reservation))
 }
 
 fn select_from(
@@ -78,7 +92,7 @@ fn select_from(
         };
         for id in candidates {
             spec.account = id.cloned();
-            let Ok(account) = accounts.select(&spec) else {
+            let Ok(routing::Selected { account, score }) = accounts.select_scored(&spec) else {
                 refusals.push(
                     provider,
                     spec.account.clone(),
@@ -103,11 +117,11 @@ fn select_from(
                         model: spec.model.clone(),
                         effort: spec.reasoning_effort.clone(),
                         variant_index,
-                        window: None,
-                        reason: if override_account.is_some() {
-                            RoutingReason::UserOverride
-                        } else {
-                            RoutingReason::SelectedAccount
+                        window: score.as_ref().map(|score| score.window),
+                        reason: match (override_account, &score) {
+                            (Some(_), _) => RoutingReason::UserOverride,
+                            (None, Some(score)) => RoutingReason::capacity(score),
+                            (None, None) => RoutingReason::SelectedAccount,
                         },
                         refused: refusals.candidates,
                     };

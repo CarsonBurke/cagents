@@ -2,12 +2,20 @@
 //! processors, memory and home disk, each as a ring and a percentage.
 //!
 //! The daemon on the device sends a reading only when a figure shown here
-//! moves, so a steady device redraws nothing.
+//! moves, so a steady device redraws nothing. Steady-state live updates
+//! (`Live` -> `Live`) write into a per-window [`SharedDeviceLoad`] and ask for
+//! a draw-only frame (`window::Action::RedrawAll`) without rebuilding the
+//! window's view or re-laying out open chat panes.
 use super::*;
 use crate::device::{DeviceEndpoint, registry};
 use crate::device_stats::{CRITICAL_PERCENT, DeviceStats, WARNING_PERCENT};
 use crate::interaction::{RichTip, TipRow};
 use cosmic::iced::futures::SinkExt;
+use std::cell::RefCell;
+use std::sync::{
+    RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// What the window knows of its device's load.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -20,15 +28,126 @@ pub enum DeviceLoad {
     Unavailable(String),
 }
 
+/// How an incoming device load reading relates to the previous one.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum LoadChange {
+    /// Identical to the current reading: no wakeup needed.
+    Unchanged,
+    /// Steady-state `Live` -> `Live` update: the shared cell is updated in
+    /// place and only needs a redraw, not a view rebuild or workspace layout.
+    LiveUpdated,
+    /// Availability or variant transition (`Waiting`/`Unavailable` <-> `Live`,
+    /// or `Waiting` <-> `Unavailable`): route through
+    /// `Message::DeviceLoadTransition` so the view rebuilds cleanly without
+    /// carrying a payload that could overwrite a newer live reading.
+    Transition,
+}
+
+/// Per-window live device load shared between the background watcher,
+/// `Cagents`, and the status bar's [`DeviceLoadStatus`] widget.
+#[derive(Clone, Debug)]
+pub struct SharedDeviceLoad(Arc<SharedDeviceLoadInner>);
+
+#[derive(Debug)]
+struct SharedDeviceLoadInner {
+    load: RwLock<DeviceLoad>,
+    generation: AtomicU64,
+}
+
+impl Default for SharedDeviceLoad {
+    fn default() -> Self {
+        Self::new(DeviceLoad::Waiting)
+    }
+}
+
+impl SharedDeviceLoad {
+    pub fn new(initial: DeviceLoad) -> Self {
+        Self(Arc::new(SharedDeviceLoadInner {
+            load: RwLock::new(initial),
+            generation: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn get(&self) -> DeviceLoad {
+        self.0
+            .load
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    /// Updates the stored reading and classifies whether a view rebuild is
+    /// required or a draw-only refresh suffices.
+    pub(super) fn apply(&self, next: DeviceLoad) -> LoadChange {
+        let mut guard = self
+            .0
+            .load
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == next {
+            return LoadChange::Unchanged;
+        }
+        let stay_live = matches!((&*guard, &next), (DeviceLoad::Live(_), DeviceLoad::Live(_)));
+        *guard = next;
+        self.0.generation.fetch_add(1, Ordering::Release);
+        if stay_live {
+            LoadChange::LiveUpdated
+        } else {
+            LoadChange::Transition
+        }
+    }
+
+    /// Sets the reading from `Cagents::update(Message::DeviceLoad(..))`.
+    pub(super) fn set(&self, next: DeviceLoad) {
+        let _ = self.apply(next);
+    }
+}
+
+impl PartialEq<DeviceLoad> for SharedDeviceLoad {
+    fn eq(&self, other: &DeviceLoad) -> bool {
+        *self
+            .0
+            .load
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == *other
+    }
+}
+
+/// Owns the window's live device-load watch task. Dropping it immediately
+/// hangs up the daemon connection and aborts the task stream so a hidden
+/// status bar neither polls nor wakes the UI thread.
+pub(super) struct LoadWatch {
+    _task: iced::task::Handle,
+    link: Arc<Mutex<Link>>,
+}
+
+impl Drop for LoadWatch {
+    fn drop(&mut self) {
+        close_link(&self.link);
+    }
+}
+
+/// What the background watch stream hands to the iced runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchUpdate {
+    Rebuild,
+    Redraw,
+}
+
 /// One figure as the bar draws it.
 struct Gauge {
-    label: &'static str,
     percent: Option<u8>,
 }
 
 /// How much a figure asks for attention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Level {
+    #[default]
     Unknown,
     Normal,
     Warning,
@@ -53,16 +172,11 @@ impl Gauge {
             Level::Normal | Level::Unknown => None,
         }
     }
-
-    /// The figure beside the ring, in ordinary ink: the ring's tone already
-    /// says a reading is high.
-    fn text_class(&self) -> cosmic::theme::Text {
-        match self.level() {
-            Level::Critical | Level::Warning | Level::Normal => cosmic::theme::Text::Default,
-            Level::Unknown => cosmic::theme::Text::Custom(design::muted_text),
-        }
-    }
 }
+
+const GAUGE_LABELS: [&str; 3] = ["CPU", "RAM", "Disk"];
+const ITEM_GAP: f32 = space::XXS * 2.0;
+const GROUP_GAP: f32 = space::S + space::XXS;
 
 fn gauges(load: &DeviceLoad) -> [Gauge; 3] {
     let stats = match load {
@@ -71,17 +185,14 @@ fn gauges(load: &DeviceLoad) -> [Gauge; 3] {
     };
     [
         Gauge {
-            label: "CPU",
             percent: stats.and_then(|stats| stats.cpu).map(|cpu| cpu.percent),
         },
         Gauge {
-            label: "RAM",
             percent: stats
                 .and_then(|stats| stats.memory)
                 .and_then(|memory| memory.percent()),
         },
         Gauge {
-            label: "Disk",
             percent: stats
                 .and_then(|stats| stats.disk)
                 .and_then(|disk| disk.percent()),
@@ -146,14 +257,20 @@ pub(super) fn detail(load: &DeviceLoad, device: &str) -> RichTip<'static> {
 }
 
 impl Cagents {
-    /// One connection per window watches its device while the status bar
-    /// shows. Hiding the bar drops the subscription, which hangs up, and the
-    /// daemon stops reading the device once no window watches.
-    pub(super) fn device_load_subscription(&self) -> Subscription<Message> {
+    /// Starts or stops this window's device-load watch to match whether the
+    /// status bar is shown. Hiding the bar drops the [`LoadWatch`], which hangs
+    /// up at once so the daemon stops sampling and no redraws fire.
+    pub(super) fn sync_device_load_watch(&mut self) -> Task<Message> {
         if !self.settings.show_status_bar {
-            return Subscription::none();
+            self.device_ui.load_watch = None;
+            return Task::none();
         }
-        Subscription::run_with(registry().primary(), watch_load).map(Message::DeviceLoad)
+        if self.device_ui.load_watch.is_some() {
+            return Task::none();
+        }
+        let (task, watch) = watch_load_task(registry().primary(), self.device_ui.load.clone());
+        self.device_ui.load_watch = Some(watch);
+        task
     }
 
     /// The device's load for the status bar: read-only, beside the device
@@ -163,66 +280,336 @@ impl Cagents {
         let selected = crate::device::selected()
             .map(|device| device.name.as_str())
             .unwrap_or("local");
-        let load = &self.device_ui.load;
-        let items: Vec<Element<'_, Message>> = gauges(load)
-            .into_iter()
-            .map(|gauge| {
-                let ring = match gauge.percent {
-                    Some(percent) => crate::ui_controls::budget_radial_toned(
-                        f32::from(percent) / 100.0,
-                        gauge.tone(),
-                    ),
-                    // An empty ring: there is a figure here, just none known.
-                    None => crate::ui_controls::budget_radial_toned(0.0, None),
-                };
-                let value = gauge
-                    .percent
-                    .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
-                let mut parts = vec![ring];
-                if !compact {
-                    parts.push(
-                        design::caption(gauge.label)
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .into(),
-                    );
-                }
-                parts.push(
-                    design::caption(value)
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                        .class(gauge.text_class())
-                        .into(),
-                );
-                widget::row::with_children(parts)
-                    .spacing(space::XXS * 2.0)
-                    .align_y(Alignment::Center)
-                    .into()
-            })
-            .collect();
-        let detail = detail(load, super::device_ui::device_label(selected));
-        crate::interaction::tooltip_above(
-            crate::ui_controls::labelled(
-                widget::container(
-                    widget::row::with_children(items)
-                        .spacing(space::S + space::XXS)
-                        .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([0.0, space::S])),
-                detail.plain(),
-            ),
-            detail,
+        let device = super::device_ui::device_label(selected).to_owned();
+        let load = self.device_ui.load.clone();
+        let gen_load = load.clone();
+        let tip_load = load.clone();
+        let tip_device = device.clone();
+        crate::interaction::tooltip_above_live(
+            Element::new(DeviceLoadStatus {
+                load,
+                device,
+                compact,
+            }),
+            move || gen_load.generation(),
+            move || detail(&tip_load.get(), &tip_device).into(),
         )
     }
 }
 
-/// The device's readings, from a thread that holds the subscription's
-/// connection and reconnects after the daemon or the device goes away.
-fn watch_load(
-    endpoint: &DeviceEndpoint,
-) -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> + use<> {
-    let endpoint = *endpoint;
+type CaptionParagraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
+
+fn shape_caption(content: &str, font: cosmic::iced::Font) -> CaptionParagraph {
+    use iced::{
+        Pixels, Size,
+        advanced::text::{self, Paragraph as _},
+    };
+    CaptionParagraph::with_text(text::Text {
+        content,
+        bounds: Size::new(f32::INFINITY, f32::INFINITY),
+        size: Pixels(design::TEXT_CAPTION),
+        line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
+        font,
+        align_x: text::Alignment::Left,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsize: text::Ellipsize::None,
+    })
+}
+
+fn font_system_version() -> iced::advanced::graphics::text::Version {
+    iced::advanced::graphics::text::font_system()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .version()
+}
+
+/// Retained widget state for [`DeviceLoadStatus`]: keeps a stable a11y node
+/// identity, cached ring geometry, static label paragraphs, and generation-
+/// keyed value paragraphs so live readings redraw without rebuilding or
+/// re-laying out the window.
+struct DeviceLoadWidgetState {
+    a11y_id: iced_accessibility::Id,
+    rings: [crate::ui_controls::RadialGaugeCache; 3],
+    text: RefCell<TextCache>,
+}
+
+impl Default for DeviceLoadWidgetState {
+    fn default() -> Self {
+        Self {
+            a11y_id: iced_accessibility::Id::unique(),
+            rings: Default::default(),
+            text: RefCell::new(TextCache::default()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TextCache {
+    metrics: Option<CaptionMetrics>,
+    #[cfg(test)]
+    metrics_builds: usize,
+    drawn_generation: Option<u64>,
+    values: [Option<CaptionParagraph>; 3],
+    value_levels: [Level; 3],
+    ring_specs: [(f32, Option<design::Tone>); 3],
+}
+
+struct CaptionMetrics {
+    font_version: iced::advanced::graphics::text::Version,
+    font: cosmic::iced::Font,
+    labels: [CaptionParagraph; 3],
+    label_widths: [f32; 3],
+    value_slot_width: f32,
+    line_height: f32,
+}
+
+impl CaptionMetrics {
+    fn measure(
+        font_version: iced::advanced::graphics::text::Version,
+        font: cosmic::iced::Font,
+    ) -> Self {
+        use iced::advanced::text::Paragraph as _;
+        let labels = GAUGE_LABELS.map(|label| shape_caption(label, font));
+        let label_widths = [
+            labels[0].min_bounds().width,
+            labels[1].min_bounds().width,
+            labels[2].min_bounds().width,
+        ];
+        let full = shape_caption("100%", font).min_bounds();
+        let dash = shape_caption("—", font).min_bounds();
+        let value_slot_width = full.width.max(dash.width).ceil();
+        let line_height = full.height.max(dash.height).max(design::LINE_CAPTION);
+        Self {
+            font_version,
+            font,
+            labels,
+            label_widths,
+            value_slot_width,
+            line_height,
+        }
+    }
+}
+
+impl TextCache {
+    fn ensure_metrics(&mut self) -> &CaptionMetrics {
+        let font_version = font_system_version();
+        let font = cosmic::font::default();
+        let stale = self
+            .metrics
+            .as_ref()
+            .is_none_or(|cached| cached.font_version != font_version || cached.font != font);
+        if stale {
+            self.metrics = Some(CaptionMetrics::measure(font_version, font));
+            #[cfg(test)]
+            {
+                self.metrics_builds += 1;
+            }
+            self.drawn_generation = None;
+        }
+        self.metrics.as_ref().expect("caption metrics initialized")
+    }
+
+    fn sync_values(&mut self, load: &SharedDeviceLoad) {
+        let generation = load.generation();
+        if self.drawn_generation == Some(generation) && self.values[0].is_some() {
+            return;
+        }
+        let font = self
+            .metrics
+            .as_ref()
+            .map_or_else(cosmic::font::default, |metrics| metrics.font);
+        let current = load.get();
+        for (slot, gauge) in gauges(&current).into_iter().enumerate() {
+            let value = gauge
+                .percent
+                .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
+            self.values[slot] = Some(shape_caption(&value, font));
+            self.value_levels[slot] = gauge.level();
+            self.ring_specs[slot] = match gauge.percent {
+                Some(percent) => (f32::from(percent) / 100.0, gauge.tone()),
+                None => (0.0, None),
+            };
+        }
+        self.drawn_generation = Some(generation);
+    }
+}
+
+/// Custom status-bar widget that draws CPU, RAM, and Disk radial gauges and
+/// percentages directly from [`SharedDeviceLoad`].
+///
+/// Each value occupies a fixed slot wide enough for `"100%"` (and `"—"`), so
+/// live readings never change the widget's bounds, never shift adjacent status
+/// controls, and update cleanly on a draw-only frame.
+struct DeviceLoadStatus {
+    load: SharedDeviceLoad,
+    device: String,
+    compact: bool,
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for DeviceLoadStatus
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<DeviceLoadWidgetState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(DeviceLoadWidgetState::default())
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        _renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let state = tree.state.downcast_ref::<DeviceLoadWidgetState>();
+        let mut text = state.text.borrow_mut();
+        // Reuse caption metrics while the font system version and default font
+        // are unchanged so unrelated window layouts do zero text shaping.
+        let metrics = text.ensure_metrics();
+        let gauges_width: f32 = (0..3)
+            .map(|slot| {
+                let label = if self.compact {
+                    0.0
+                } else {
+                    metrics.label_widths[slot] + ITEM_GAP
+                };
+                design::RADIAL_GAUGE_SIZE + ITEM_GAP + label + metrics.value_slot_width
+            })
+            .sum();
+        let width = 2.0 * space::S + gauges_width + 2.0 * GROUP_GAP;
+        let height = design::RADIAL_GAUGE_SIZE.max(metrics.line_height);
+        iced::advanced::layout::atomic(limits, width.ceil(), height.ceil())
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::text::Renderer as _;
+
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        let state = tree.state.downcast_ref::<DeviceLoadWidgetState>();
+        let mut text = state.text.borrow_mut();
+        text.ensure_metrics();
+        text.sync_values(&self.load);
+        let metrics = text.metrics.as_ref().expect("caption metrics initialized");
+
+        let muted = design::muted_text(theme).color.unwrap_or(style.text_color);
+        let ring_y = bounds.y + (bounds.height - design::RADIAL_GAUGE_SIZE) / 2.0;
+        let text_y = bounds.y + (bounds.height - metrics.line_height) / 2.0;
+
+        let mut x = bounds.x + space::S;
+        for slot in 0..3 {
+            let (fraction, tone) = text.ring_specs[slot];
+            let ring_bounds = iced::Rectangle::new(
+                iced::Point::new(x, ring_y),
+                iced::Size::new(design::RADIAL_GAUGE_SIZE, design::RADIAL_GAUGE_SIZE),
+            );
+            state.rings[slot].draw(renderer, theme, ring_bounds, &clip, fraction, tone);
+            x += design::RADIAL_GAUGE_SIZE + ITEM_GAP;
+
+            if !self.compact {
+                renderer.fill_paragraph(
+                    &metrics.labels[slot],
+                    iced::Point::new(x, text_y),
+                    muted,
+                    clip,
+                );
+                x += metrics.label_widths[slot] + ITEM_GAP;
+            }
+
+            let value_color = match text.value_levels[slot] {
+                Level::Unknown => muted,
+                Level::Normal | Level::Warning | Level::Critical => style.text_color,
+            };
+            if let Some(paragraph) = &text.values[slot] {
+                renderer.fill_paragraph(paragraph, iced::Point::new(x, text_y), value_color, clip);
+            }
+            x += metrics.value_slot_width + GROUP_GAP;
+        }
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        _cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::accesskit::{Node, Rect, Role};
+
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::Image);
+        node.set_label(detail(&self.load.get(), &self.device).plain());
+        node.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        ));
+        iced_accessibility::A11yTree::leaf(
+            node,
+            tree.state
+                .downcast_ref::<DeviceLoadWidgetState>()
+                .a11y_id
+                .clone(),
+        )
+    }
+}
+
+fn watch_update_to_task(update: WatchUpdate) -> Task<Message> {
+    match update {
+        WatchUpdate::Rebuild => cosmic::task::message(Message::DeviceLoadTransition),
+        WatchUpdate::Redraw => iced::runtime::task::effect(iced::runtime::Action::Window(
+            iced::runtime::window::Action::RedrawAll,
+        )),
+    }
+}
+
+/// Builds the abortable watch task and its drop-closing [`LoadWatch`] handle.
+fn watch_load_task(
+    endpoint: DeviceEndpoint,
+    shared: SharedDeviceLoad,
+) -> (Task<Message>, LoadWatch) {
+    let link = Arc::new(Mutex::new(Link::default()));
+    let stream = watch_load_stream(endpoint, shared, link.clone());
+    let (task, handle) = iced::Task::run(stream, |update| update)
+        .then(watch_update_to_task)
+        .abortable();
+    (
+        task,
+        LoadWatch {
+            _task: handle.abort_on_drop(),
+            link,
+        },
+    )
+}
+
+/// The device's readings, from a thread that holds the watcher's connection and
+/// reconnects after the daemon or the device goes away.
+fn watch_load_stream(
+    endpoint: DeviceEndpoint,
+    shared: SharedDeviceLoad,
+    link: Arc<Mutex<Link>>,
+) -> impl cosmic::iced::futures::Stream<Item = WatchUpdate> + use<> {
     cosmic::iced::stream::channel(2, async move |mut output| {
         let (sender, receiver) = async_channel::bounded(1);
-        let link = Arc::new(Mutex::new(Link::default()));
         let held = link.clone();
         let spawned = std::thread::Builder::new()
             .name("cagents-device-load".into())
@@ -268,26 +655,43 @@ fn watch_load(
                 }
             });
         if let Err(error) = spawned {
-            let _ = output
-                .send(DeviceLoad::Unavailable(format!(
-                    "The device's load could not be watched: {error}"
-                )))
-                .await;
+            let unavailable =
+                DeviceLoad::Unavailable(format!("The device's load could not be watched: {error}"));
+            let transition = {
+                let guard = lock(&link);
+                !guard.closed && matches!(shared.apply(unavailable), LoadChange::Transition)
+            };
+            if transition {
+                let _ = output.send(WatchUpdate::Rebuild).await;
+            }
             return;
         }
-        let _closed = CloseOnDrop(link);
+        let _closed = CloseOnDrop(link.clone());
         while let Ok(load) = receiver.recv().await {
-            if output.send(load).await.is_err() {
+            // Check `link.closed` and publish into `shared` under `link`'s lock
+            // so a dropped `LoadWatch` can never race with a newer watch to
+            // overwrite `shared` with a stale sample.
+            let update = {
+                let guard = lock(&link);
+                if guard.closed {
+                    break;
+                }
+                match shared.apply(load) {
+                    LoadChange::Unchanged => continue,
+                    LoadChange::LiveUpdated => WatchUpdate::Redraw,
+                    LoadChange::Transition => WatchUpdate::Rebuild,
+                }
+            };
+            if output.send(update).await.is_err() {
                 break;
             }
         }
     })
 }
 
-/// What the subscription and its thread share. Closing and publishing the
-/// connection's hangup happen under one lock, so a subscription dropped while
-/// the thread connects can never leave it blocked on a connection nobody
-/// will end.
+/// What the watch task and its thread share. Closing and publishing the
+/// connection's hangup happen under one lock, so dropping the watch while the
+/// thread connects can never leave it blocked on a connection nobody will end.
 #[derive(Default)]
 struct Link {
     closed: bool,
@@ -296,6 +700,14 @@ struct Link {
 
 fn lock(link: &Mutex<Link>) -> std::sync::MutexGuard<'_, Link> {
     link.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn close_link(link: &Mutex<Link>) {
+    let mut link = lock(link);
+    link.closed = true;
+    if let Some(hangup) = link.hangup.take() {
+        hangup.hang_up();
+    }
 }
 
 /// What one connection has shown the window.
@@ -352,17 +764,13 @@ fn watch(
     }
 }
 
-/// Ends the watch when the subscription goes: the window closed or hid its
-/// status bar.
+/// Ends the watch when the stream goes: the window closed or hid its status
+/// bar.
 struct CloseOnDrop(Arc<Mutex<Link>>);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        let mut link = lock(&self.0);
-        link.closed = true;
-        if let Some(hangup) = link.hangup.take() {
-            hangup.hang_up();
-        }
+        close_link(&self.0);
     }
 }
 
@@ -562,5 +970,361 @@ mod tests {
             detail(&DeviceLoad::Waiting, "This device").plain(),
             "Reading this computer's load…"
         );
+    }
+
+    #[test]
+    fn live_to_live_updates_do_not_rebuild_while_availability_transitions_do() {
+        let shared = SharedDeviceLoad::default();
+        assert_eq!(shared.generation(), 0);
+
+        let first = reading(12, 40, 25);
+        assert_eq!(shared.apply(first.clone()), LoadChange::Transition);
+        assert_eq!(shared.generation(), 1);
+
+        // Identical sample produces no wakeup.
+        assert_eq!(shared.apply(first), LoadChange::Unchanged);
+        assert_eq!(shared.generation(), 1);
+
+        // Steady-state Live -> Live is draw-only (no view rebuild).
+        let second = reading(85, 92, 25);
+        assert_eq!(shared.apply(second.clone()), LoadChange::LiveUpdated);
+        assert_eq!(shared.generation(), 2);
+        assert_eq!(shared.get(), second);
+
+        // Live -> Unavailable triggers a view rebuild.
+        let lost = DeviceLoad::Unavailable("fw16 isn't reporting".into());
+        assert_eq!(shared.apply(lost), LoadChange::Transition);
+        assert_eq!(shared.generation(), 3);
+
+        // Unavailable -> Live triggers a view rebuild.
+        let recovered = reading(18, 41, 25);
+        assert_eq!(shared.apply(recovered), LoadChange::Transition);
+        assert_eq!(shared.generation(), 4);
+    }
+
+    #[test]
+    fn queued_transition_message_never_clobbers_newer_live_reading() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let before = crate::app::terminal_output_tests::projections();
+
+        // Waiting -> Live(s1) updates shared cell and queues DeviceLoadTransition.
+        let s1 = reading(12, 40, 25);
+        assert_eq!(app.device_ui.load.apply(s1), LoadChange::Transition);
+        // Before UI drains DeviceLoadTransition, Live(s2) arrives on the watcher.
+        let s2 = reading(77, 81, 25);
+        assert_eq!(
+            app.device_ui.load.apply(s2.clone()),
+            LoadChange::LiveUpdated
+        );
+
+        // Draining the earlier transition message rebuilds without overwriting s2.
+        drop(app.update(Message::DeviceLoadTransition));
+        assert_eq!(app.device_ui.load.get(), s2);
+        assert_eq!(crate::app::terminal_output_tests::projections(), before);
+    }
+
+    #[test]
+    fn device_load_widget_updates_a11y_values_and_open_tooltip_without_relayout() {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use cosmic::iced::{Event, Point, Rectangle, Size, Vector, window};
+        use std::time::{Duration, Instant};
+
+        let shared = SharedDeviceLoad::new(reading(9, 40, 25));
+        let gen_load = shared.clone();
+        let tip_load = shared.clone();
+        let mut element: Element<'_, Message> = crate::interaction::tooltip_above_live(
+            Element::new(DeviceLoadStatus {
+                load: shared.clone(),
+                device: "This device".to_owned(),
+                compact: false,
+            }),
+            move || gen_load.generation(),
+            move || detail(&tip_load.get(), "This device").into(),
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(600.0, 200.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let initial_node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        // Read initial a11y label and stable identity.
+        let first_a11y = element.as_widget().a11y_nodes(
+            Layout::new(&initial_node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let [first_root] = first_a11y.root().as_slice() else {
+            panic!("expected single a11y leaf: {first_a11y:?}");
+        };
+        assert!(first_root.node().label().unwrap().contains("CPU: 9%"));
+        let stable_id = first_root.id().clone();
+
+        // Draw once with initial reading.
+        let theme = cosmic::Theme::dark();
+        let style = cosmic::iced::advanced::renderer::Style::default();
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &style,
+            Layout::new(&initial_node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+
+        // Hover to open the tooltip.
+        let hover_point = Point::new(
+            initial_node.size().width / 2.0,
+            initial_node.size().height / 2.0,
+        );
+        let cursor = mouse::Cursor::Available(hover_point);
+        let mut messages = Vec::new();
+        let mut dispatch = |event: Event, element: &mut Element<'_, Message>, tree: &mut Tree| {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&initial_node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        };
+        let t0 = Instant::now();
+        dispatch(
+            Event::Window(window::Event::Focused),
+            &mut element,
+            &mut tree,
+        );
+        dispatch(
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: hover_point,
+            }),
+            &mut element,
+            &mut tree,
+        );
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(t0 + Duration::from_secs(2))),
+            &mut element,
+            &mut tree,
+        );
+        assert!(
+            element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&initial_node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .is_some(),
+            "tooltip overlay should open on hover"
+        );
+
+        // Push a new live reading (with swap + critical CPU + warning RAM) WITHOUT
+        // rebuilding `element` or calling `layout()` on the base widget.
+        let updated = DeviceLoad::Live(DeviceStats {
+            cpu: Some(Cpu {
+                percent: 100,
+                cores: 16,
+                load_centi: 1240,
+            }),
+            memory: Some(Memory {
+                used: 13_600_000_000,
+                total: 16_000_000_000,
+                swap_used: 1_200_000_000,
+                swap_total: 8_000_000_000,
+            }),
+            disk: Some(Disk {
+                used: 238_000_000_000,
+                total: 1_982_200_000_000,
+            }),
+        });
+        assert_eq!(shared.apply(updated.clone()), LoadChange::LiveUpdated);
+
+        // Redraw using the SAME layout node (no relayout, no rebuild).
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &style,
+            Layout::new(&initial_node),
+            cursor,
+            &viewport,
+        );
+
+        // Verify internal widget state refreshed its levels & ring specs on draw.
+        let inner_state = tree.children[0]
+            .state
+            .downcast_ref::<DeviceLoadWidgetState>();
+        let text = inner_state.text.borrow();
+        assert_eq!(text.drawn_generation, Some(shared.generation()));
+        assert_eq!(
+            text.value_levels,
+            [Level::Critical, Level::Warning, Level::Normal]
+        );
+        assert!((text.ring_specs[0].0 - 1.0).abs() < f32::EPSILON);
+        assert!(text.ring_specs[0].1.is_some());
+        drop(text);
+
+        // Verify a11y label updated live with the exact same stable identity.
+        let updated_a11y = element.as_widget().a11y_nodes(
+            Layout::new(&initial_node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let [updated_root] = updated_a11y.root().as_slice() else {
+            panic!("expected single a11y leaf: {updated_a11y:?}");
+        };
+        assert_eq!(updated_root.id(), &stable_id);
+        let label = updated_root.node().label().expect("updated label");
+        assert!(
+            label.contains("CPU: 100%, 16 cores · load average 12.4"),
+            "{label}"
+        );
+        assert!(
+            label.contains("Memory: 13.6 GB of 16.0 GB, swap 1.2 GB"),
+            "{label}"
+        );
+        assert!(label.contains("Home disk: 238 GB of 1.98 TB"), "{label}");
+
+        // Verify the open tooltip overlay still lays out and draws cleanly with
+        // the updated reading (and no messages/rebuilds were emitted).
+        {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&initial_node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("open tooltip stays open after live update");
+            let mut nested = cosmic::iced::advanced::overlay::Nested::new(overlay);
+            let overlay_node = nested.layout(&renderer, viewport.size());
+            assert!(overlay_node.size().width > 0.0 && overlay_node.size().height > 0.0);
+            nested.draw(
+                &mut renderer,
+                &theme,
+                &style,
+                Layout::new(&overlay_node),
+                cursor,
+            );
+        }
+        assert!(messages.is_empty());
+
+        // Verify layout bounds stay identical even if re-measured across Waiting, 9%, and 100%,
+        // and that repeated layouts with unchanged font version reuse cached CaptionMetrics
+        // and drawn_generation without reshaping.
+        let drawn_before = tree.children[0]
+            .state
+            .downcast_ref::<DeviceLoadWidgetState>()
+            .text
+            .borrow()
+            .drawn_generation;
+        let builds_before = tree.children[0]
+            .state
+            .downcast_ref::<DeviceLoadWidgetState>()
+            .text
+            .borrow()
+            .metrics_builds;
+        assert_eq!(builds_before, 1);
+
+        let after_node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(initial_node.size(), after_node.size());
+        {
+            let text = tree.children[0]
+                .state
+                .downcast_ref::<DeviceLoadWidgetState>()
+                .text
+                .borrow();
+            assert_eq!(
+                text.metrics_builds, 1,
+                "layout must reuse cached CaptionMetrics when font version is unchanged"
+            );
+            assert_eq!(
+                text.drawn_generation, drawn_before,
+                "layout must preserve drawn_generation when metrics did not change"
+            );
+        }
+
+        shared.set(DeviceLoad::Waiting);
+        let waiting_node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(initial_node.size(), waiting_node.size());
+        assert_eq!(
+            tree.children[0]
+                .state
+                .downcast_ref::<DeviceLoadWidgetState>()
+                .text
+                .borrow()
+                .metrics_builds,
+            1
+        );
+    }
+
+    #[test]
+    fn hiding_status_bar_stops_watch_and_emits_no_redraws() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = false;
+        drop(app.sync_device_load_watch());
+        assert!(app.device_ui.load_watch.is_none());
+
+        app.settings.show_status_bar = true;
+        drop(app.sync_device_load_watch());
+        let link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("watch started when status bar visible")
+            .link
+            .clone();
+        assert!(!lock(&link).closed);
+
+        // Hiding the status bar drops LoadWatch and immediately marks the link closed.
+        app.settings.show_status_bar = false;
+        drop(app.sync_device_load_watch());
+        assert!(app.device_ui.load_watch.is_none());
+        assert!(lock(&link).closed);
+    }
+
+    #[test]
+    fn watch_task_emits_rebuild_for_transitions_and_redraw_all_for_live_ticks() {
+        use cosmic::iced::futures::{StreamExt, stream};
+
+        let updates = vec![
+            WatchUpdate::Rebuild,
+            WatchUpdate::Redraw,
+            WatchUpdate::Rebuild,
+        ];
+        let task: Task<Message> =
+            iced::Task::run(stream::iter(updates), |update| update).then(watch_update_to_task);
+        let actions: Vec<_> = cosmic::iced::futures::executor::block_on(
+            iced::runtime::task::into_stream(task)
+                .expect("task stream")
+                .collect(),
+        );
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(
+            actions[0],
+            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
+        ));
+        assert!(matches!(
+            actions[1],
+            iced::runtime::Action::Window(iced::runtime::window::Action::RedrawAll)
+        ));
+        assert!(matches!(
+            actions[2],
+            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
+        ));
     }
 }

@@ -425,6 +425,127 @@ fn multiple_image_inputs_follow_caret_order_without_renumbering() {
     });
 }
 
+/// Codex reads an image itself when the model takes images; any other file,
+/// and an image for a model that takes none, goes by its absolute path,
+/// which the agent opens with its own tools. Reading the turn back, or
+/// taking it back from the queue, gives the files the reader attached.
+#[test]
+fn any_file_goes_by_its_path_and_comes_back_as_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04\x14\x00\x06\x00").unwrap();
+    let shot = directory.path().join("shot.png");
+    std::fs::write(&shot, crate::chat::protocol::file_references::tests::PIXEL).unwrap();
+    let caption = |path: &std::path::Path| json!({"type":"text","text":super::super::file_references::caption(path).unwrap()});
+    let mut adapter = adapter();
+    adapter.cwd = directory.path().to_owned();
+    assert!(
+        adapter.capabilities().attachments,
+        "no image modality needed"
+    );
+    let attachments = vec![
+        Attachment::file("10Gmail121226B (2) (1).xlsx"),
+        Attachment::file(&shot),
+    ];
+    let without_images = adapter
+        .input("Total these".into(), attachments.clone())
+        .unwrap();
+    assert_eq!(
+        without_images,
+        [
+            json!({"type":"text","text":"Total these"}),
+            caption(&sheet),
+            caption(&shot),
+        ]
+    );
+    adapter
+        .modalities
+        .insert("model".into(), vec!["image".into()]);
+    let input = adapter.input("Total these".into(), attachments).unwrap();
+    assert_eq!(
+        input,
+        [
+            json!({"type":"text","text":"Total these"}),
+            caption(&sheet),
+            json!({"type":"localImage","path":shot.to_str().unwrap()}),
+        ]
+    );
+
+    let items = parse_item(
+        &json!({"type":"userMessage","id":"files","content":without_images}),
+        true,
+        "turn",
+    )
+    .unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Total these"));
+    assert_eq!(items[1].content.attached_file(), sheet.to_str());
+    assert!(
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")
+    );
+    assert!(
+        matches!(&items[2].content, ItemContent::Image { path, reference: None, .. } if path == shot.to_str().unwrap())
+    );
+
+    let mut step = Step::default();
+    adapter
+        .queue_page(
+            &json!({"data":[{"id":"queued-files","input":input}],"nextCursor":null}),
+            &mut step,
+        )
+        .unwrap();
+    let queued = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::QueueChanged(messages) => messages.first(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(queued.text, "Total these");
+    assert_eq!(
+        queued
+            .attachments
+            .iter()
+            .map(|attachment| attachment.path.clone())
+            .collect::<Vec<_>>(),
+        [sheet, shot]
+    );
+}
+
+/// A stored image sent by its path, to a model that takes no images, keeps
+/// the label the reader knows it by.
+#[test]
+fn a_stored_image_sent_by_its_path_keeps_its_reference() {
+    crate::chat::attachment_assets::with_test_image(|attachment| {
+        let reference = attachment.reference.clone().unwrap();
+        let adapter = adapter();
+        let text = format!("What is in {}?", reference.token());
+        let input = adapter
+            .input(text.clone(), vec![attachment.clone()])
+            .unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(
+            input[1]["text"],
+            super::super::image_references::caption(&reference).unwrap()
+        );
+        assert_eq!(
+            input[2],
+            json!({"type":"text","text":super::super::file_references::caption(&attachment.path).unwrap()})
+        );
+        let items = parse_item(
+            &json!({"type":"userMessage","id":"stored","content":input}),
+            true,
+            "turn",
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(
+            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, .. } if restored == &reference && path == attachment.path.to_str().unwrap())
+        );
+    });
+}
+
 #[test]
 fn image_only_legacy_and_foreign_references_keep_their_distinct_contracts() {
     crate::chat::attachment_assets::with_test_image(|attachment| {
@@ -456,12 +577,14 @@ fn image_only_legacy_and_foreign_references_keep_their_distinct_contracts() {
             !error.contains("Attachment is not a file"),
             "foreign origin is refused before path access: {error}"
         );
+        // A model that takes no images is given the image by its path.
         adapter.modalities.clear();
-        assert!(
-            adapter
-                .input(String::new(), vec![attachment])
-                .unwrap_err()
-                .contains("does not advertise image")
+        let by_path = adapter
+            .input(String::new(), vec![attachment.clone()])
+            .unwrap();
+        assert_eq!(
+            by_path.last().unwrap()["text"],
+            super::super::file_references::caption(&attachment.path).unwrap()
         );
     });
 }
@@ -2720,6 +2843,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        permission_mode: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -2789,6 +2913,7 @@ fn adapter() -> Codex {
         courier_refused_turn: None,
         cursor: None,
         history_initialized: false,
+        received_live_plan: false,
         history_loading: false,
         history_refresh: false,
         queue_available: true,
@@ -2808,6 +2933,7 @@ fn adapter() -> Codex {
         is_child: false,
         child_failure: None,
         child_buffer: BTreeMap::new(),
+        reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
         listing_generation: 0,
         parent_child: None,
@@ -4643,6 +4769,8 @@ const MULTI_AGENT_V2_HISTORY: &str = include_str!(concat!(
 ));
 const V2_PARENT: &str = "01a2142a-9e64-7492-a3fc-7c4b358aabaf";
 const V2_CHILD: &str = "01a2142a-ab4f-7361-8a6d-5f43bc4850c0";
+const V2_TURN: &str = "01a2142a-9ff4-76b2-bfc6-f2d78ce3ec67";
+const V2_CHILD_TURN: &str = "01a2142a-ab53-7952-b7a0-5605c20ff1a5";
 
 fn v2_parent() -> Codex {
     let mut parent = adapter();
@@ -4754,6 +4882,193 @@ fn a_started_subagent_activity_discovers_its_child_and_routes_the_childs_frames(
     }));
     assert!(rest.iter().all(|step| resumes(step).is_empty()));
     assert_eq!(parent.children.len(), 1);
+}
+
+/// The report rows `events` carry from `child`, with their text.
+fn reports_from<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    child: &str,
+) -> Vec<(String, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                id,
+                content:
+                    ItemContent::Delivery {
+                        kind: chat::DeliveryKind::Report,
+                        sender,
+                        body,
+                        ..
+                    },
+                ..
+            }) if sender == child => Some((id.clone(), body.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn summary_reads(step: &Step) -> Vec<(Value, String)> {
+    step.writes
+        .iter()
+        .filter(|write| {
+            write["method"] == "thread/turns/list" && write["params"]["itemsView"] == "summary"
+        })
+        .map(|write| {
+            (
+                write["id"].clone(),
+                write["params"]["threadId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_subagents_report_reaches_its_parent_with_the_childs_final_answer() {
+    let mut parent = v2_parent();
+    let steps: Vec<Step> = MULTI_AGENT_V2_LIVE
+        .lines()
+        .map(|line| parent.receive(serde_json::from_str(line).unwrap()).unwrap())
+        .collect();
+    let report = format!("{V2_TURN}/subagent-completed-{V2_CHILD_TURN}");
+    // Where Codex says the child's turn reached the parent, before the child's
+    // transcript has been read: the heading, and one read of its answers.
+    let drawn = reports_from(steps.iter().flat_map(|step| &step.events), V2_CHILD);
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn
+            .iter()
+            .all(|(id, body)| *id == report && body.is_empty())
+    );
+    let reads: Vec<_> = steps.iter().flat_map(summary_reads).collect();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(_, child)| child.as_str())
+            .collect::<Vec<_>>(),
+        [V2_CHILD],
+        "one read, however often the activity is reported"
+    );
+    // The child's read releases its stream, whose final answer fills the row.
+    let resume = &resumes(steps.iter().find(|step| !resumes(step).is_empty()).unwrap())[0].0;
+    let released = parent
+        .receive(
+            json!({"id":resume,"result":{"thread":{"id":V2_CHILD,"parentThreadId":V2_PARENT,
+            "agentNickname":"Arendt","status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}}}),
+        )
+        .unwrap();
+    assert_eq!(
+        reports_from(&released.events, V2_CHILD),
+        [(report.clone(), "ok".to_owned())]
+    );
+    // The summary that answers later finds nothing left to fill.
+    let late = parent
+        .receive(
+            json!({"id":reads[0].0,"result":{"data":[{"id":V2_CHILD_TURN,"items":[
+            {"type":"agentMessage","phase":"final_answer","text":"ok"}]}],"nextCursor":null}}),
+        )
+        .unwrap();
+    assert!(reports_from(&late.events, V2_CHILD).is_empty());
+}
+
+#[test]
+fn a_report_the_child_never_streamed_is_read_from_its_turn_summaries() {
+    let mut parent = v2_parent();
+    let completed = |id: &str| {
+        json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"parent-turn",
+            "item":{"type":"subAgentActivity","id":format!("subagent-completed-{id}"),
+                "kind":"completed","agentThreadId":"child","agentPath":"/root/review",
+                "completedAtMs":1797031747750u64}}})
+    };
+    let first = parent.receive(completed("t1")).unwrap();
+    let second = parent.receive(completed("t2")).unwrap();
+    let reads: Vec<_> = summary_reads(&first)
+        .into_iter()
+        .chain(summary_reads(&second))
+        .collect();
+    assert_eq!(reads.len(), 1);
+    let answered = parent
+        .receive(json!({"id":reads[0].0,"result":{"data":[
+            {"id":"t2","items":[{"type":"agentMessage","phase":"final_answer","text":"Second."}]},
+            {"id":"t1","items":[{"type":"agentMessage","phase":"final_answer","text":"First."}]}
+        ],"nextCursor":null}}))
+        .unwrap();
+    assert_eq!(
+        reports_from(&answered.events, "child"),
+        [
+            (
+                "parent-turn/subagent-completed-t1".to_owned(),
+                "First.".to_owned()
+            ),
+            (
+                "parent-turn/subagent-completed-t2".to_owned(),
+                "Second.".to_owned()
+            ),
+        ]
+    );
+    // A refused read leaves the rows their headings and the session running.
+    let third = parent.receive(completed("t3")).unwrap();
+    let read = &summary_reads(&third)[0].0;
+    let refused = parent
+        .receive(json!({"id":read,"error":{"code":-32600,"message":"thread not found"}}))
+        .unwrap();
+    assert!(reports_from(&refused.events, "child").is_empty());
+}
+
+#[test]
+fn only_the_root_reads_what_subagents_reported() {
+    // A subagent's own requests are relayed through its root's, where its
+    // reads would escape the root's budget; the root fills its rows instead.
+    let mut child = v2_parent();
+    child.is_child = true;
+    let step = child
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"turn",
+            "item":{"type":"subAgentActivity","id":"subagent-completed-g1","kind":"completed",
+                "agentThreadId":"grandchild","agentPath":"/root/review/nested"}}}),
+        )
+        .unwrap();
+    assert!(summary_reads(&step).is_empty());
+    assert_eq!(reports_from(&step.events, "grandchild").len(), 1);
+}
+
+#[test]
+fn a_message_to_a_subagent_is_a_step_without_its_encrypted_text() {
+    let mut parent = v2_parent();
+    let step = parent
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"turn",
+            "item":{"type":"subAgentActivity","id":"call_1","kind":"interacted",
+                "agentThreadId":"child","agentPath":"/root/review"}}}),
+        )
+        .unwrap();
+    let rows: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                content:
+                    ItemContent::Tool {
+                        name,
+                        input,
+                        output,
+                        status,
+                    },
+                ..
+            }) => Some((name.as_str(), input.as_str(), output.as_str(), *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            "sendMessage",
+            "",
+            r#"{"child":{"agentPath":"/root/review"}}"#,
+            ToolStatus::Succeeded
+        )]
+    );
 }
 
 #[test]
@@ -6768,11 +7083,127 @@ fn permission_picker_updates_both_codex_policies() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
-    let custom = adapter.receive(json!({"method":"thread/settings/updated","params":{
-        "threadId":"thread-exact",
-        "threadSettings": {"approvalPolicy":"on-failure","sandboxPolicy":{"type":"workspaceWrite"}}
-    }})).unwrap();
-    assert!(custom.events.contains(&Event::PermissionMode(None)));
+    // A pair that isn't a named mode is named as a launch spells it, and is
+    // offered beside the named modes while the thread runs in it.
+    let updated = |adapter: &mut Codex, approval: Value, sandbox: &str| {
+        adapter
+            .receive(json!({"method":"thread/settings/updated","params":{
+                "threadId":"thread-exact",
+                "threadSettings": {"approvalPolicy":approval,"sandboxPolicy":{"type":sandbox}}
+            }}))
+            .unwrap()
+    };
+    for (approval, sandbox, mode) in [
+        ("on-failure", "workspaceWrite", "on-failure/workspace-write"),
+        (
+            "on-request",
+            "dangerFullAccess",
+            "on-request/danger-full-access",
+        ),
+        ("never", "workspaceWrite", "never/workspace-write"),
+        ("untrusted", "readOnly", "untrusted/read-only"),
+    ] {
+        let custom = updated(&mut adapter, json!(approval), sandbox);
+        assert!(
+            custom
+                .events
+                .contains(&Event::PermissionMode(Some(mode.into())))
+        );
+        let offered = ["readOnly", "workspaceWrite", "yolo", mode];
+        assert!(
+            custom
+                .events
+                .contains(&Event::Capabilities(adapter.capabilities()))
+        );
+        assert_eq!(adapter.capabilities().permission_modes, offered);
+        // Chosen again, it changes nothing, so the sandbox keeps its
+        // network access and writable roots.
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        assert!(step.writes.is_empty(), "{mode}");
+    }
+    // A pair is set as Codex takes it.
+    let step = adapter
+        .command(Command::SetPermissionMode {
+            mode: "on-failure/workspace-write".into(),
+        })
+        .unwrap();
+    assert_eq!(step.writes[0]["params"]["approvalPolicy"], "on-failure");
+    assert_eq!(
+        step.writes[0]["params"]["sandboxPolicy"]["type"],
+        "workspaceWrite"
+    );
+    adapter
+        .receive(json!({"id":step.writes[0]["id"], "result":{}}))
+        .unwrap();
+    // An update of other settings keeps the pair.
+    let model_only = adapter
+        .receive(json!({"method":"thread/settings/updated","params":{
+            "threadId":"thread-exact",
+            "threadSettings": {"model":"fixture-model"}
+        }}))
+        .unwrap();
+    assert!(
+        !model_only
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionMode(_)))
+    );
+    assert!(
+        adapter
+            .capabilities()
+            .permission_modes
+            .contains(&"untrusted/read-only".to_owned())
+    );
+    // While a choice is on its way, choosing the mode it leaves is sent, as
+    // it may undo the first.
+    let away = adapter
+        .command(Command::SetPermissionMode {
+            mode: "yolo".into(),
+        })
+        .unwrap();
+    let back = adapter
+        .command(Command::SetPermissionMode {
+            mode: "untrusted/read-only".into(),
+        })
+        .unwrap();
+    assert_eq!(back.writes[0]["params"]["approvalPolicy"], "untrusted");
+    for step in [away, back] {
+        adapter
+            .receive(json!({"id":step.writes[0]["id"], "result":{}}))
+            .unwrap();
+    }
+    // A named mode's pair offers only the named modes again.
+    let named = updated(&mut adapter, json!("never"), "dangerFullAccess");
+    assert!(
+        named
+            .events
+            .contains(&Event::PermissionMode(Some("yolo".into())))
+    );
+    assert_eq!(
+        adapter.capabilities().permission_modes,
+        ["readOnly", "workspaceWrite", "yolo"]
+    );
+    // A policy or sandbox cagents doesn't know names no mode.
+    let granular = updated(
+        &mut adapter,
+        json!({"granular": {"sandbox_approval": true}}),
+        "workspaceWrite",
+    );
+    assert!(granular.events.contains(&Event::PermissionMode(None)));
+    let external = updated(&mut adapter, json!("never"), "externalSandbox");
+    assert!(external.events.contains(&Event::PermissionMode(None)));
+    for unknown in ["sometimes/read-only", "never/full", "never"] {
+        assert!(
+            adapter
+                .command(Command::SetPermissionMode {
+                    mode: unknown.into()
+                })
+                .is_err(),
+            "{unknown}"
+        );
+    }
     adapter.observe_scalar_busy(true);
     assert!(
         adapter
@@ -8214,6 +8645,7 @@ fn file_change_rename_points_at_the_destination_and_keeps_the_source() {
                 from: "src/old.rs".into()
             },
             diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+            patch_too_large: false,
         }
     );
     assert_eq!(changes[1].kind, ChangeKind::Updated);
@@ -8224,6 +8656,50 @@ fn file_change_rename_points_at_the_destination_and_keeps_the_source() {
         panic!("A file change kind this build does not know is still a file change");
     };
     assert_eq!(changes[0].kind, ChangeKind::Updated);
+}
+
+#[test]
+fn an_added_or_deleted_file_given_as_its_content_becomes_its_patch() {
+    let item = json!({"id":"0","type":"fileChange","status":"completed","changes":[
+        {"path":"src/fresh.rs","kind":{"type":"add"},"diff":"fn fresh() {}\n\n@@ not a hunk\n"},
+        {"path":"src/gone.rs","kind":{"type":"delete"},"diff":"gone"},
+        {"path":"fix.patch","kind":{"type":"add"},"diff":"@@ -1 +1 @@\n-a\n+b\n"},
+        {"path":"src/empty.rs","kind":{"type":"add"},"diff":""}
+    ]});
+    let items = parse_item(&item, true, "turn").unwrap();
+    let ItemContent::Changes { changes, .. } = &items[0].content else {
+        panic!("A Codex fileChange is a change");
+    };
+    let diffs: Vec<&str> = changes.iter().map(|change| change.diff.as_str()).collect();
+    assert_eq!(
+        diffs,
+        [
+            "@@ -0,0 +1,3 @@\n+fn fresh() {}\n+\n+@@ not a hunk\n",
+            "@@ -1,1 +0,0 @@\n-gone\n",
+            // A file that is itself a patch is added as it reads.
+            "@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n",
+            "",
+        ]
+    );
+}
+
+#[test]
+fn an_added_file_that_reads_as_a_patch_is_every_line_of_its_content() {
+    let patch = "@@ -1 +1 @@\n-a\n+b\n";
+    assert_eq!(
+        changed_lines(patch, Some("add")),
+        ["+@@ -1 +1 @@", "+-a", "++b"]
+    );
+    assert_eq!(
+        changed_lines(patch, Some("delete")),
+        ["-@@ -1 +1 @@", "--a", "-+b"]
+    );
+    assert_eq!(changed_lines(patch, Some("update")), ["-a", "+b"]);
+    // The turn's diff adds the same lines, so the item explains it.
+    assert_eq!(
+        changed_lines("@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n", None),
+        changed_lines(patch, Some("add"))
+    );
 }
 
 fn only_tool(value: Value, done: bool) -> (String, String, String, ToolStatus) {
@@ -8375,12 +8851,37 @@ fn codex_events_read_as_what_happened() {
         (done.0.as_str(), done.3),
         ("Wait 1m 30s", ToolStatus::Succeeded)
     );
-    // Only a subagent's start is a row, the spawn call that started it;
-    // how it goes on is reported on the subagent.
-    for kind in ["interacted", "interrupted", "completed"] {
+    // What the conversation did with a subagent reads as the coordination
+    // step it was: a message without its encrypted text, or an interruption.
+    for (kind, name) in [
+        ("interacted", "sendMessage"),
+        ("interrupted", "interruptAgent"),
+    ] {
         let activity = json!({"id":"a","type":"subAgentActivity","kind":kind,"agentThreadId":"child","agentPath":"/root/review"});
-        assert!(parse_item(&activity, true, "turn").unwrap().is_empty());
+        let (tool, input, output, status) = only_tool(activity, true);
+        assert_eq!(
+            (tool.as_str(), input.as_str(), status),
+            (name, "", ToolStatus::Succeeded)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({"child":{"agentPath":"/root/review"}})
+        );
     }
+    // A completion is the subagent's report, from the child's turn its ID
+    // names; one that names none says nothing a reader could open.
+    let completed = json!({"id":"subagent-completed-child-turn","type":"subAgentActivity","kind":"completed","agentThreadId":"child","agentPath":"/root/review"});
+    let [report] = parse_item(&completed, true, "turn")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(matches!(&report.content, ItemContent::Delivery {
+        kind: chat::DeliveryKind::Report, from, sender, body, ..
+    } if from.is_empty() && sender == "child" && body.is_empty()));
+    assert_eq!(report.role, Role::User);
+    let unnamed =
+        json!({"id":"a","type":"subAgentActivity","kind":"completed","agentThreadId":"child"});
+    assert!(parse_item(&unnamed, true, "turn").unwrap().is_empty());
     let started = json!({"id":"a","type":"subAgentActivity","kind":"started","agentThreadId":"child","agentPath":"/root/review","model":"gpt-6-luna","reasoningEffort":"low"});
     let (name, input, output, status) = only_tool(started, true);
     assert_eq!(
@@ -9778,6 +10279,67 @@ fn a_published_plan_arrives_as_its_steps() {
         "the raw payload still reaches the transcript"
     );
 }
+
+#[test]
+fn reopened_codex_thread_recovers_last_plan_from_rollout_unless_live_plan_arrived() {
+    const THREAD_ID: &str = "019b2c3d-4e5f-7000-8000-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("sessions/2026/12/18");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout_path = day.join(format!("rollout-2026-12-18T10-00-00-{THREAD_ID}.jsonl"));
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":THREAD_ID}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call",
+            "call_id":"plan-1",
+            "name":"update_plan",
+            "arguments":"{\"plan\":[{\"step\":\"Recovered step\",\"status\":\"in_progress\"}]}"
+        }}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&rollout_path, lines).unwrap();
+
+    let mut restored = adapter();
+    restored.thread = Some(THREAD_ID.into());
+    restored.expected_home = dir.path().to_path_buf();
+    let mut step = Step::default();
+    restored
+        .page(&json!({"data":[],"nextCursor":null}), &mut step, false)
+        .unwrap();
+    let plan = step.events.iter().find_map(|event| match event {
+        Event::Plan { steps } => Some(steps.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        plan,
+        Some(vec![PlanStep {
+            text: "Recovered step".into(),
+            status: PlanState::Active,
+        }])
+    );
+
+    // A live plan update received before initial history completes is newer and
+    // must not be replaced by the rollout's older snapshot.
+    let mut live = adapter();
+    live.thread = Some(THREAD_ID.into());
+    live.expected_home = dir.path().to_path_buf();
+    live.receive(json!({"method":"turn/plan/updated","params":{"threadId":THREAD_ID,"turnId":"turn","plan":[{"step":"Live step","status":"in_progress"}]}}))
+        .unwrap();
+    let mut step = Step::default();
+    live.page(&json!({"data":[],"nextCursor":null}), &mut step, false)
+        .unwrap();
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Plan { .. })),
+        "initial history must not overwrite a fresher live plan"
+    );
+}
 #[test]
 fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
     let mut adapter = adapter();
@@ -11051,4 +11613,47 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         }}))
         .unwrap();
     assert!(!codex.can_reopen_after_idle_retirement());
+}
+
+#[test]
+fn live_file_change_bounds_oversized_patches_with_flag_instead_of_rejecting_item() {
+    let mut codex = adapter();
+    codex.thread = Some("parent".into());
+    let huge = format!("@@ -0,0 +1 @@\n+{}\n", "x".repeat(MAX_ITEM_BYTES));
+    let step = codex
+        .receive(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc-huge",
+                    "status": "completed",
+                    "changes": [
+                        {"path": "/repo/small.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "/repo/huge.rs", "kind": {"type": "update"}, "diff": huge}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+    let item = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Item(item) if item.id == "turn-1/fc-huge" => Some(item),
+            _ => None,
+        })
+        .expect("bounded fileChange item");
+    let ItemContent::Changes { changes, .. } = &item.content else {
+        panic!("expected Changes");
+    };
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].path, "/repo/small.rs");
+    assert!(!changes[0].diff.is_empty());
+    assert!(!changes[0].patch_too_large);
+    assert_eq!(changes[1].path, "/repo/huge.rs");
+    assert!(changes[1].diff.is_empty());
+    assert!(changes[1].patch_too_large);
 }

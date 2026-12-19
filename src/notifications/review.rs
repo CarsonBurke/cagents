@@ -70,7 +70,7 @@ fn verify_current(request: &ReviewRequest) -> Result<(), String> {
         .is_none_or(|current| current.id != request.request)
     {
         return Err(
-            "This review request is no longer current. Refresh the repository's review requests."
+            "This review request is no longer current. Reopen it once review requests update."
                 .into(),
         );
     }

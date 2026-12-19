@@ -17,6 +17,7 @@ pub mod permission;
 pub mod resume;
 pub mod schedule;
 pub mod terminal_hook;
+pub mod topology;
 pub mod transcript;
 
 use serde::{Deserialize, Serialize};
@@ -139,13 +140,27 @@ pub fn console_agent(recipe: &crate::model::LaunchRecipe) -> Option<AgentId> {
 /// A session capability injected by the daemon, never copied into a public
 /// launch recipe or diagnostic. The daemon checks the socket peer before
 /// allowing connections without a session credential to act for the user.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Authority(Option<String>);
+pub struct Authority {
+    token: Option<String>,
+    /// Who presented it, as the daemon saw on the connection it came by.
+    #[serde(skip)]
+    presenter: Option<std::sync::Arc<Presenter>>,
+}
+
+/// The same credential, whoever presented it.
+impl PartialEq for Authority {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token
+    }
+}
+
+impl Eq for Authority {}
 
 impl std::fmt::Debug for Authority {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(if self.0.is_some() {
+        formatter.write_str(if self.token.is_some() {
             "Authority::Session(<redacted>)"
         } else {
             "Authority::User"
@@ -155,7 +170,7 @@ impl std::fmt::Debug for Authority {
 
 impl Authority {
     pub fn from_environment() -> Self {
-        Self(match std::env::var(AUTHORITY_ENV) {
+        Self::from_token(match std::env::var(AUTHORITY_ENV) {
             Ok(token) => Some(token),
             Err(std::env::VarError::NotPresent) => None,
             // Presence must not become User scope. Empty credentials already
@@ -164,11 +179,72 @@ impl Authority {
         })
     }
     pub fn session(token: String) -> Self {
-        Self(Some(token))
+        Self::from_token(Some(token))
+    }
+    fn from_token(token: Option<String>) -> Self {
+        Self {
+            token,
+            presenter: None,
+        }
     }
     pub fn token(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.token.as_deref()
     }
+    /// Who presented this authority, when the daemon could tell.
+    pub fn presenter(&self) -> Option<&Presenter> {
+        self.presenter.as_deref()
+    }
+    /// Records who presented this authority. Only the daemon calls this, for
+    /// a request that arrived on a connection whose process it inspected.
+    pub fn presented_by(&mut self, presenter: std::sync::Arc<Presenter>) {
+        self.presenter = Some(presenter);
+    }
+}
+
+/// One live agent CLI observed in the presenting process's ancestry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedAgent {
+    pub launch: crate::model::LaunchRecipe,
+    /// Kernel `(pid, start_time_ticks)` of this agent process when observed
+    /// from the OS process tree. `None` only in synthetic unit tests.
+    pub process: Option<(i32, u64)>,
+}
+
+impl PresentedAgent {
+    pub fn launch(launch: crate::model::LaunchRecipe) -> Self {
+        Self {
+            launch,
+            process: None,
+        }
+    }
+}
+
+/// What the daemon saw of the process that opened a connection from inside
+/// one of its terminals, read from the kernel's process tree when the
+/// connection opened. Nothing a client sends can set it.
+///
+/// It lets the daemon tell apart, among the processes that inherit a
+/// terminal's [`Authority`], the person typing in a shell they opened from an
+/// agent CLI running in that shell, and hold each agent CLI to its own
+/// permission mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presenter {
+    /// The terminal whose first process the presenting process descends
+    /// from, without having left its process tree.
+    pub terminal: TerminalId,
+    /// The launch and process identity of each agent CLI between the
+    /// presenting process and that first process, both included, innermost
+    /// first.
+    pub agents: Vec<PresentedAgent>,
+    /// Whether the final entry in [`Self::agents`] is the terminal's own first
+    /// process (whose settings-derived ceiling was snapshotted when cagents
+    /// launched it as a provider CLI), rather than a process observed inside a
+    /// shell or beneath another process.
+    pub root_is_agent: bool,
+    /// The terminal is a plain shell the person opened and no agent CLI runs
+    /// between it and the presenting process, so the person is the one
+    /// acting.
+    pub person: bool,
 }
 
 /// Internal acceptance failures; these are never serialized onto the wire.
@@ -384,15 +460,62 @@ pub struct Submit {
 /// key can claim to carry a message.
 pub const MESSAGE_RUN_KEY: &str = "cagents-message:";
 
+/// Prefixes the idempotency key of a run an agent session gave an agent it
+/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. The
+/// daemon writes it when it accepts the run, where it knows who asked, so
+/// the run is delivered as that session's message rather than as the
+/// person's words. Clients cannot use it, as with [`MESSAGE_RUN_KEY`].
+pub const OWNER_RUN_KEY: &str = "cagents-owner:";
+
+/// The key a run `session` asked for is kept under: the session, then the
+/// caller's own `key`, or its digest where the two would not fit in a key.
+/// The same request always maps to the same key, so a retry finds its run.
+pub fn owner_run_key(session: TerminalId, key: &str) -> String {
+    format!("{OWNER_RUN_KEY}{session}:{}", owner_run_tail_of(key))
+}
+
+/// The part of an owner run key after its session, for the caller's `key`:
+/// the key itself, or its digest where the two would not fit in 256 bytes.
+/// A session ID always has the same length, so the choice depends on the
+/// key alone, and runs of one key from different sessions share their tail.
+pub fn owner_run_tail_of(key: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::Digest as _;
+    if OWNER_RUN_KEY.len() + OWNER_RUN_SESSION_LEN + 1 + key.len() <= 256 {
+        return key.into();
+    }
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}").into()
+}
+
+/// The length of a session ID as an owner run key writes it.
+pub const OWNER_RUN_SESSION_LEN: usize = 36;
+
+/// The session whose message a run is, from its key; see [`owner_run_key`].
+pub fn owner_run_session(key: &str) -> Option<TerminalId> {
+    let (session, _) = key.strip_prefix(OWNER_RUN_KEY)?.split_once(':')?;
+    session.parse().ok()
+}
+
+/// The part of an owner run `key` after its session: the caller's key or its
+/// digest ([`owner_run_tail_of`]). `None` for any other key.
+pub fn owner_run_tail(key: &str) -> Option<&str> {
+    let (session, tail) = key.strip_prefix(OWNER_RUN_KEY)?.split_once(':')?;
+    (session.len() == OWNER_RUN_SESSION_LEN && session.parse::<TerminalId>().is_ok())
+        .then_some(tail)
+}
+
 impl Submit {
     /// [`Submit::validate`] for a request a client made, whose idempotency
     /// key cannot use the daemon's reserved message-run namespace.
     pub fn validate_client(&self) -> Result<(), String> {
         self.validate()?;
-        if self.idempotency_key.starts_with(MESSAGE_RUN_KEY) {
-            return Err(format!(
-                "Idempotency keys starting with {MESSAGE_RUN_KEY} are reserved for messages"
-            ));
+        for reserved in [MESSAGE_RUN_KEY, OWNER_RUN_KEY] {
+            if self.idempotency_key.starts_with(reserved) {
+                return Err(format!(
+                    "Idempotency keys starting with {reserved} are reserved for messages"
+                ));
+            }
         }
         Ok(())
     }
@@ -1008,6 +1131,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_key_from_any_session_shares_its_tail() {
+        let (first, second) = (TerminalId::new(), TerminalId::new());
+        assert_eq!(first.to_string().len(), OWNER_RUN_SESSION_LEN);
+        for key in ["follow-up", "a:b", &"k".repeat(205), &"k".repeat(206)] {
+            let tail = owner_run_tail_of(key);
+            assert!(owner_run_key(first, key).len() <= 256);
+            assert_eq!(owner_run_tail(&owner_run_key(first, key)), Some(&*tail));
+            assert_eq!(owner_run_tail(&owner_run_key(second, key)), Some(&*tail));
+        }
+        assert_eq!(owner_run_tail_of(&"k".repeat(205)), "k".repeat(205));
+        assert!(owner_run_tail_of(&"k".repeat(206)).starts_with("sha256:"));
+        assert_eq!(owner_run_tail("follow-up"), None);
+        assert_eq!(owner_run_tail(&format!("{OWNER_RUN_KEY}x:follow-up")), None);
+    }
+
+    #[test]
     fn browser_origin_appends_a_tag_and_projects_as_user_for_older_ipc_peers() {
         use crate::terminal_ipc::{
             CANDIDATE_LINE_PROTOCOL, PROTOCOL_VERSION, ServerMessage, ServerResponse, encoding_for,
@@ -1315,8 +1454,13 @@ mod tests {
         for alias in ["never", "on-request", "untrusted"] {
             assert_eq!(request(Provider::Muse, alias).validate(), Ok(()));
         }
+        // Antigravity's bypass is a switch of its launch, named by its
+        // meaning (#7753).
+        assert_eq!(
+            request(Provider::Antigravity, "bypassPermissions").validate(),
+            Ok(())
+        );
         for (provider, foreign) in [
-            (Provider::Antigravity, "bypassPermissions"),
             (Provider::Antigravity, "never"),
             (Provider::Muse, "plan"),
             (Provider::Muse, "acceptEdits"),
@@ -1331,7 +1475,7 @@ mod tests {
         }
         assert_eq!(
             request(Provider::Antigravity, "never").validate(),
-            Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto or plan".into())
+            Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, plan or bypassPermissions".into())
         );
         // Muse's "Deny unmatched actions" has no terminal option, but is a
         // mode of its native conversation.

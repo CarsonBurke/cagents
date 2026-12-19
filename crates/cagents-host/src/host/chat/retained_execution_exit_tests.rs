@@ -86,7 +86,8 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
@@ -115,7 +116,7 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = original.lock().unwrap().chats[&id].handle.clone();
+    let handle = original.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     // Fixture teardown retains the exact issued process identities; it never
     // signals a remembered PID after its incarnation is no longer current.
@@ -279,7 +280,7 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let healthy_handle = successor.lock().unwrap().chats[&healthy_id].handle.clone();
+    let healthy_handle = successor.lock().unwrap().chats[&healthy_id].handle();
     let healthy_identity = healthy_handle.actor_identity().unwrap();
     let _healthy_cleanup = Cleanup(healthy_identity.record.clone());
     wait(
@@ -340,7 +341,9 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
             "unproved exit must never fall back to live adoption"
         );
         assert!(
-            state.chats[&healthy_id].handle.same_actor(&healthy_handle),
+            state.chats[&healthy_id]
+                .handle()
+                .same_actor(&healthy_handle),
             "unproved sibling must preserve the healthy actor's exact attachment"
         );
     }
@@ -348,7 +351,7 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
         Handle::inspect_retained_retirement(&healthy_identity.record, &next).unwrap(),
         chat::runtime::RetirementInspection::Running
     ));
-    let healthy_source = successor.lock().unwrap().chats[&healthy_id].session.clone();
+    let healthy_source = successor.lock().unwrap().chats[&healthy_id].session();
     process(
         &successor,
         0,

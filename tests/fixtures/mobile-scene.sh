@@ -13,6 +13,7 @@
 #   tests/fixtures/mobile-scene.sh live         # the agents; again, only those missing
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
 #   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
+#   tests/fixtures/mobile-scene.sh timeline     # optional: longer finished and failed turns
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -302,9 +303,67 @@ JSON
     rm -f -- "$frames"
 }
 
+# Turns long enough to read as the desktop's timeline does: a finished one
+# that plans, reads, searches, runs a failing then a passing test, edits two
+# files and adds a third, then answers with a wide code block; and one that
+# fails partway, after its first steps.
+cmd_timeline() {
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-tl-@TURN@-a","message":{"id":"m-tl-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The tax export rounds each line, so its total can differ from the invoice's by a cent. I'll make it round once, as the invoice now does."}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-plan","message":{"id":"m-tl-@TURN@-plan","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-todo","name":"TodoWrite","input":{"todos":[{"content":"Find where the export rounds","status":"completed","activeForm":"Finding where the export rounds"},{"content":"Round once, at the export total","status":"completed","activeForm":"Rounding once at the total"},{"content":"Compare last month's invoices","status":"completed","activeForm":"Comparing last month's invoices"}]}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-plan-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-todo","is_error":false,"content":"Todos have been modified successfully."}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-b","message":{"id":"m-tl-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-read","name":"Read","input":{"file_path":"src/tax/export.rs"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-b-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-read","is_error":false,"content":"     1\tuse rust_decimal::Decimal;\n     2\t\n     3\tpub fn export_total(lines: &[Line]) -> Decimal {\n     4\t    lines.iter().map(|l| l.tax.round_dp(2)).sum()\n     5\t}"}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-c","message":{"id":"m-tl-@TURN@-c","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-grep","name":"Grep","input":{"pattern":"round_dp\\(","path":"src","output_mode":"content"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-c-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-grep","is_error":false,"content":"src/invoice.rs:14:    lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)\nsrc/tax/export.rs:4:    lines.iter().map(|l| l.tax.round_dp(2)).sum()"}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-d","message":{"id":"m-tl-@TURN@-d","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-test1","name":"Bash","input":{"command":"cargo test -p billing tax_export","description":"Run the tax export tests"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-d-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-test1","is_error":true,"content":"running 3 tests\ntest tax_export::matches_invoice ... FAILED\ntest tax_export::empty ... ok\ntest tax_export::single ... ok\n\ntest result: FAILED. 2 passed; 1 failed"}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-e","message":{"id":"m-tl-@TURN@-e","role":"assistant","content":[{"type":"text","text":"It fails as expected: the export's total is a cent above the invoice's. Rounding once fixes both."}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-f","message":{"id":"m-tl-@TURN@-f","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-edit1","name":"Edit","input":{"file_path":"src/tax/export.rs","old_string":"pub fn export_total(lines: &[Line]) -> Decimal {\n    lines.iter().map(|l| l.tax.round_dp(2)).sum()\n}","new_string":"pub fn export_total(lines: &[Line]) -> Decimal {\n    // Round once, at the total, as the invoice does.\n    lines\n        .iter()\n        .map(|l| l.tax)\n        .sum::<Decimal>()\n        .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)\n}"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-f-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-edit1","is_error":false,"content":"The file src/tax/export.rs has been updated successfully."}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-g","message":{"id":"m-tl-@TURN@-g","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-edit2","name":"Edit","input":{"file_path":"src/tax/mod.rs","old_string":"use rust_decimal::Decimal;","new_string":"use rust_decimal::{Decimal, RoundingStrategy};"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-g-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-edit2","is_error":false,"content":"The file src/tax/mod.rs has been updated successfully."}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-h","message":{"id":"m-tl-@TURN@-h","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-write","name":"Write","input":{"file_path":"tests/tax_export_matches.rs","content":"use billing::{invoice, tax};\n\n#[test]\nfn the_export_total_matches_the_invoice() {\n    let lines = fixtures::lines(100, \"0.333\");\n    assert_eq!(tax::export_total(&lines), invoice::total(&lines));\n}\n"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-h-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-write","is_error":false,"content":"File created successfully at: tests/tax_export_matches.rs"}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-i","message":{"id":"m-tl-@TURN@-i","role":"assistant","content":[{"type":"tool_use","id":"m-tl-@TURN@-test2","name":"Bash","input":{"command":"cargo test -p billing","description":"Run the billing tests"}}]}}
+{"type":"user","uuid":"m-tl-@TURN@-i-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tl-@TURN@-test2","is_error":false,"content":"running 12 tests\n............\ntest result: ok. 12 passed; 0 failed"}]}}
+{"type":"assistant","uuid":"m-tl-@TURN@-j","message":{"id":"m-tl-@TURN@-j","role":"assistant","content":[{"type":"text","text":"The export now rounds once, at its total, so it matches the invoice on every one of last month's 1,284 invoices.\n\n```rust\npub fn export_total(lines: &[Line]) -> Decimal {\n    lines.iter().map(|l| l.tax).sum::<Decimal>().round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)\n}\n```\n\nAll 12 billing tests pass, including the new `the_export_total_matches_the_invoice`."}]}}
+{"type":"result","uuid":"m-tl-@TURN@-r","subtype":"success","is_error":false,"result":"The tax export rounds once, at its total."}
+{"_end":true}
+JSON
+    chat billing-service "Tax export" "Make the tax export total match the invoice"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-tlf-@TURN@-a","message":{"id":"m-tlf-@TURN@-a","role":"assistant","content":[{"type":"tool_use","id":"m-tlf-@TURN@-read","name":"Read","input":{"file_path":"eval/tokenizer.py"}}]}}
+{"type":"user","uuid":"m-tlf-@TURN@-a-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlf-@TURN@-read","is_error":false,"content":"     1\timport sentencepiece as spm"}]}}
+{"type":"assistant","uuid":"m-tlf-@TURN@-b","message":{"id":"m-tlf-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-tlf-@TURN@-run","name":"Bash","input":{"command":"python -m eval.drift --old v3 --new v4 --sample 5000","description":"Measure the tokenizer drift"}}]}}
+{"type":"user","uuid":"m-tlf-@TURN@-b-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlf-@TURN@-run","is_error":true,"content":"Traceback (most recent call last):\n  File \"eval/drift.py\", line 41, in <module>\n    old = spm.SentencePieceProcessor(model_file=args.old)\nOSError: Not found: \"v3\": No such file or directory"}]}}
+{"type":"result","uuid":"m-tlf-@TURN@-r","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 Overloaded. The model is busy; try again in a few minutes."]}
+{"_end":true}
+JSON
+    chat glacier-ml "Tokenizer drift" "Measure how far the v4 tokenizer drifts from v3"
+
+    # At work: it read, searched and ran a test that failed, said why, and
+    # holds on a second run of the tests, which stays running.
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-tlw-@TURN@-a","message":{"id":"m-tlw-@TURN@-a","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-read","name":"Read","input":{"file_path":"src/webhooks/verify.rs"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-a-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-read","is_error":false,"content":"     1\tpub fn verify(secret: &str, payload: &[u8], header: &str) -> bool {"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-b","message":{"id":"m-tlw-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-grep","name":"Grep","input":{"pattern":"STRIPE_WEBHOOK_SECRET","path":"src"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-b-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-grep","is_error":false,"content":"src/webhooks/mod.rs:12"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-c","message":{"id":"m-tlw-@TURN@-c","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-t1","name":"Bash","input":{"command":"cargo test -p billing webhooks::verify","description":"Run the signature tests"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-c-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-t1","is_error":true,"content":"test webhooks::verify::rotated_secret ... FAILED\n\ntest result: FAILED. 5 passed; 1 failed"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-d","message":{"id":"m-tlw-@TURN@-d","role":"assistant","content":[{"type":"text","text":"The verifier only tries the newest secret, so deliveries signed before the rotation fail. I'll accept the previous secret for a day and run the tests again."}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-e","message":{"id":"m-tlw-@TURN@-e","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-t2","name":"Bash","input":{"command":"cargo test -p billing webhooks","description":"Run the webhook tests"}}]}}
+{"_sleep":3600}
+JSON
+    chat billing-service "Stripe webhooks" "Find why Stripe webhook signatures fail after the key rotation" working
+    rm -f -- "$frames"
+}
+
 case ${1:-} in
     live) cmd_live ;;
     decisions) cmd_decisions ;;
+    timeline) cmd_timeline ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,26p' "$0" >&2; exit 2 ;;
 esac

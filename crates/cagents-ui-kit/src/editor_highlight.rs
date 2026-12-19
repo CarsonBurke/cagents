@@ -1,7 +1,8 @@
 //! Syntax colouring for the editable buffer.
 //!
-//! Code is coloured by iced's syntect highlighter in the palette the user
-//! chose. Markdown is prose, and a code palette paints it as code: a numbered
+//! Code is coloured by syntect in the palette the settings resolve to, as
+//! iced's highlighter would colour it, which knows only syntect's bundled
+//! palettes and not one generated from the app theme. Markdown is prose, and a code palette paints it as code: a numbered
 //! item, a quote or a task took the colour a theme gives a list or a deleted
 //! line across the whole line, so the writing itself read as an error. A
 //! Markdown buffer is coloured here instead: its words keep the editor's ink,
@@ -13,39 +14,55 @@ use std::{collections::HashMap, ops::Range};
 use cosmic::iced::{
     Color, Font,
     advanced::text::highlighter::{self as text_highlighter, Format},
-    font, highlighter,
 };
 use two_face::re_exports::syntect::{highlighting, parsing};
 
-use crate::diff_view::{SyntaxLease, syntax_lease, syntect_theme};
+use crate::diff_view::{SyntaxLease, syntax_lease};
+use crate::syntax_theme::{emphasized, style_token, syntect_theme, token_font};
 
 /// How many lines one saved parser state covers, as in iced's highlighter: an
 /// edit reparses from the snapshot before it rather than from the top.
 const LINES_PER_SNAPSHOT: usize = 50;
+
+/// The grammar and palette code is highlighted with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Code {
+    /// The palette, in the appearance's tone.
+    pub theme: crate::settings::SyntaxTheme,
+    pub dark: bool,
+    /// The file's extension or the language's name, which picks the grammar.
+    pub token: String,
+}
+
+impl Code {
+    fn palette(&self) -> &'static highlighting::Theme {
+        syntect_theme(self.theme, self.dark)
+    }
+}
 
 /// What the editor highlights a buffer with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
     /// The grammar and palette a code buffer is highlighted with. A Markdown
     /// buffer uses the palette only for the code its fences hold.
-    pub code: highlighter::Settings,
+    pub code: Code,
     /// Whether the buffer is Markdown, which is coloured as prose.
     pub markdown: bool,
     /// The editor's font, which a bold or italic span keeps the family of.
     pub font: Font,
 }
 
-/// The editor's highlighter: iced's for code, and [`MarkdownHighlighter`]
-/// for Markdown.
+/// The editor's highlighter: [`CodeHighlighter`] for code, and
+/// [`MarkdownHighlighter`] for Markdown.
 pub(crate) enum Highlighter {
-    Code(highlighter::Highlighter),
+    Code(CodeHighlighter),
     Markdown(MarkdownHighlighter),
 }
 
 /// A span's highlight, resolved against the theme when it is drawn.
 #[derive(Debug)]
 pub(crate) enum Highlight {
-    Code(highlighter::Highlight),
+    Code(CodeHighlight),
     Markdown(MarkdownHighlight),
 }
 
@@ -58,21 +75,18 @@ impl text_highlighter::Highlighter for Highlighter {
         if settings.markdown {
             Self::Markdown(MarkdownHighlighter::new(settings))
         } else {
-            Self::Code(highlighter::Highlighter::new(&settings.code))
+            Self::Code(CodeHighlighter::new(settings))
         }
     }
 
     fn update(&mut self, settings: &Settings) {
-        match self {
-            Self::Code(code) if !settings.markdown => code.update(&settings.code),
-            _ => *self = Self::new(settings),
-        }
+        *self = Self::new(settings);
     }
 
     fn change_line(&mut self, line: usize) {
         match self {
-            Self::Code(code) => code.change_line(line),
-            Self::Markdown(markdown) => markdown.change_line(line),
+            Self::Code(code) => code.lines.change_line(line),
+            Self::Markdown(markdown) => markdown.lines.change_line(line),
         }
     }
 
@@ -80,6 +94,7 @@ impl text_highlighter::Highlighter for Highlighter {
         match self {
             Self::Code(code) => Box::new(
                 code.highlight_line(line)
+                    .into_iter()
                     .map(|(range, highlight)| (range, Highlight::Code(highlight))),
             ),
             Self::Markdown(markdown) => Box::new(
@@ -93,8 +108,8 @@ impl text_highlighter::Highlighter for Highlighter {
 
     fn current_line(&self) -> usize {
         match self {
-            Self::Code(code) => code.current_line(),
-            Self::Markdown(markdown) => markdown.current_line,
+            Self::Code(code) => code.lines.current_line,
+            Self::Markdown(markdown) => markdown.lines.current_line,
         }
     }
 }
@@ -102,7 +117,7 @@ impl text_highlighter::Highlighter for Highlighter {
 /// The text editor's `highlight_with` format function.
 pub(crate) fn format(highlight: &Highlight, theme: &cosmic::Theme) -> Format<Font> {
     match highlight {
-        Highlight::Code(highlight) => highlight.to_format(),
+        Highlight::Code(highlight) => highlight.format(),
         Highlight::Markdown(highlight) => highlight.format(&Palette::of(theme)),
     }
 }
@@ -161,19 +176,7 @@ impl MarkdownHighlight {
                 Tone::Code => Some(palette.code),
                 Tone::Syntax(color) => Some(color),
             },
-            font: (bold || italic).then_some(Font {
-                weight: if bold {
-                    font::Weight::Bold
-                } else {
-                    self.font.weight
-                },
-                style: if italic {
-                    font::Style::Italic
-                } else {
-                    self.font.style
-                },
-                ..self.font
-            }),
+            font: emphasized(self.font, bold, italic),
         }
     }
 }
@@ -212,39 +215,31 @@ impl Palette {
     }
 }
 
-/// Highlights Markdown source as prose, and the code its fences hold in the
-/// code palette.
-pub(crate) struct MarkdownHighlighter {
+/// A grammar's parse of a buffer, line by line, as iced's highlighter keeps
+/// it: the parser state every [`LINES_PER_SNAPSHOT`] lines, so an edit
+/// reparses from the snapshot before it rather than from the top.
+struct Lines {
     syntaxes: SyntaxLease,
     /// The parser state at the top of the buffer.
     initial: parsing::ParseState,
-    code: highlighting::Highlighter<'static>,
-    font: Font,
     /// The parser state every [`LINES_PER_SNAPSHOT`] lines so far; see
-    /// [`MarkdownHighlighter::change_line`].
+    /// [`Lines::change_line`].
     snapshots: Vec<(parsing::ParseState, parsing::ScopeStack)>,
     current_line: usize,
-    /// Each scope stack's style. Stacks recur throughout a document, and
-    /// classifying one builds its scopes' names.
-    styles: HashMap<Vec<parsing::Scope>, Style>,
 }
 
-impl MarkdownHighlighter {
-    fn new(settings: &Settings) -> Self {
+impl Lines {
+    /// A parse in the grammar `find` picks, or plain text if it picks none.
+    fn new(find: impl FnOnce(&parsing::SyntaxSet) -> Option<&parsing::SyntaxReference>) -> Self {
         let syntaxes = syntax_lease();
-        let markdown = syntaxes
-            .syntaxes()
-            .find_syntax_by_name("Markdown")
+        let syntax = find(syntaxes.syntaxes())
             .unwrap_or_else(|| syntaxes.syntaxes().find_syntax_plain_text());
-        let initial = parsing::ParseState::new(markdown);
+        let initial = parsing::ParseState::new(syntax);
         Self {
             snapshots: vec![(initial.clone(), parsing::ScopeStack::new())],
             initial,
             syntaxes,
-            code: highlighting::Highlighter::new(syntect_theme_for(&settings.code.theme)),
-            font: settings.font,
             current_line: 0,
-            styles: HashMap::new(),
         }
     }
 
@@ -276,7 +271,9 @@ impl MarkdownHighlighter {
         self.snapshots.push(start);
     }
 
-    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, MarkdownHighlight)> {
+    /// Parses the next line, and calls `span` with each nonempty run of it
+    /// and the scopes the run is styled by; see [`style_token`].
+    fn parse(&mut self, line: &str, mut span: impl FnMut(Range<usize>, &[parsing::Scope])) {
         if self.current_line / LINES_PER_SNAPSHOT >= self.snapshots.len() {
             let snapshot = self
                 .snapshots
@@ -294,7 +291,6 @@ impl MarkdownHighlighter {
         let ops = parser
             .parse_line(line, self.syntaxes.syntaxes())
             .unwrap_or_default();
-        let mut spans = Vec::new();
         let mut start = 0;
         // Zero-length operations still carry state from line to line, so
         // every one is applied, as iced's highlighter does.
@@ -304,27 +300,127 @@ impl MarkdownHighlighter {
             .chain(std::iter::once((line.len(), None)))
         {
             if start < end {
-                let style = match self.styles.get(stack.scopes.as_slice()) {
-                    Some(style) => *style,
-                    None => {
-                        let style = classify(&stack.scopes, &self.code);
-                        if self.styles.len() < 4096 {
-                            self.styles.insert(stack.scopes.clone(), style);
-                        }
-                        style
-                    }
-                };
-                spans.push((start..end, style));
+                style_token(&mut stack.scopes, &line[start..end], |scopes| {
+                    span(start..end, scopes);
+                });
             }
             if let Some(op) = op {
                 let _ = stack.apply(op);
             }
             start = end;
         }
+    }
+}
+
+/// Resolves each scope stack once: stacks recur throughout a document, and
+/// resolving one matches every selector of the palette.
+fn cached<T: Copy>(
+    styles: &mut HashMap<Vec<parsing::Scope>, T>,
+    scopes: &[parsing::Scope],
+    resolve: impl FnOnce() -> T,
+) -> T {
+    if let Some(style) = styles.get(scopes) {
+        return *style;
+    }
+    let style = resolve();
+    if styles.len() < 4096 {
+        styles.insert(scopes.to_vec(), style);
+    }
+    style
+}
+
+/// Highlights code in its grammar and the settings' palette, span for span
+/// as iced's highlighter would in a palette it knows.
+pub(crate) struct CodeHighlighter {
+    lines: Lines,
+    palette: highlighting::Highlighter<'static>,
+    font: Font,
+    styles: HashMap<Vec<parsing::Scope>, highlighting::StyleModifier>,
+}
+
+impl CodeHighlighter {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            lines: Lines::new(|syntaxes| syntaxes.find_syntax_by_token(&settings.code.token)),
+            palette: highlighting::Highlighter::new(settings.code.palette()),
+            font: settings.font,
+            styles: HashMap::new(),
+        }
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, CodeHighlight)> {
+        let Self {
+            lines,
+            palette,
+            font,
+            styles,
+        } = self;
+        let mut spans = Vec::new();
+        lines.parse(line, |range, scopes| {
+            let style = cached(styles, scopes, || palette.style_mod_for_stack(scopes));
+            spans.push((range, CodeHighlight { style, font: *font }));
+        });
+        spans
+    }
+}
+
+/// A span of code: its palette's style, and the editor's font, which a bold
+/// or italic span keeps the family of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodeHighlight {
+    style: highlighting::StyleModifier,
+    font: Font,
+}
+
+impl CodeHighlight {
+    /// The span's colour and font, as iced's highlighter draws them but in
+    /// the editor's font.
+    fn format(&self) -> Format<Font> {
+        Format {
+            color: self.style.foreground.map(|color| {
+                Color::from_rgba8(color.r, color.g, color.b, f32::from(color.a) / 255.0)
+            }),
+            font: token_font(self.font, self.style.font_style),
+        }
+    }
+}
+
+/// Highlights Markdown source as prose, and the code its fences hold in the
+/// code palette.
+pub(crate) struct MarkdownHighlighter {
+    lines: Lines,
+    code: highlighting::Highlighter<'static>,
+    font: Font,
+    /// Each scope stack's style. Stacks recur throughout a document, and
+    /// classifying one builds its scopes' names.
+    styles: HashMap<Vec<parsing::Scope>, Style>,
+}
+
+impl MarkdownHighlighter {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            lines: Lines::new(|syntaxes| syntaxes.find_syntax_by_name("Markdown")),
+            code: highlighting::Highlighter::new(settings.code.palette()),
+            font: settings.font,
+            styles: HashMap::new(),
+        }
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, MarkdownHighlight)> {
+        let Self {
+            lines,
+            code,
+            styles,
+            font,
+        } = self;
+        let mut spans = Vec::new();
+        lines.parse(line, |range, scopes| {
+            spans.push((range, cached(styles, scopes, || classify(scopes, code))));
+        });
         if let Some(task) = task_box(line) {
             spans = mark_task_box(spans, task);
         }
-        let font = self.font;
+        let font = *font;
         spans
             .into_iter()
             .filter(|(_, style)| *style != Style::TEXT)
@@ -392,19 +488,6 @@ fn mark_task_box(
     marked
 }
 
-/// The syntect palette for iced's `theme`, which [`Settings::code`] names.
-fn syntect_theme_for(theme: &highlighter::Theme) -> &'static highlighting::Theme {
-    use crate::settings::EditorSyntaxTheme;
-    let (setting, dark) = match theme {
-        highlighter::Theme::SolarizedDark => (EditorSyntaxTheme::SolarizedDark, true),
-        highlighter::Theme::Base16Mocha => (EditorSyntaxTheme::Mocha, true),
-        highlighter::Theme::Base16Ocean => (EditorSyntaxTheme::Ocean, true),
-        highlighter::Theme::Base16Eighties => (EditorSyntaxTheme::Eighties, true),
-        highlighter::Theme::InspiredGitHub => (EditorSyntaxTheme::InspiredGitHub, false),
-    };
-    syntect_theme(setting, dark)
-}
-
 /// The style of a span whose scopes, outermost first, are `scopes`.
 ///
 /// A fence's contents defer to the code palette for the language it names;
@@ -431,21 +514,22 @@ pub(crate) fn classify(scopes: &[parsing::Scope], code: &highlighting::Highlight
             .iter()
             .any(|name| name.starts_with("markup.raw"));
         if fence {
-            let tone = code
-                .style_mod_for_stack(&scopes[embedded..])
-                .foreground
-                .map_or(Tone::Code, |color| {
-                    Tone::Syntax(Color::from_rgba8(
-                        color.r,
-                        color.g,
-                        color.b,
-                        f32::from(color.a) / 255.0,
-                    ))
-                });
+            let style = code.style_mod_for_stack(&scopes[embedded..]);
+            let tone = style.foreground.map_or(Tone::Code, |color| {
+                Tone::Syntax(Color::from_rgba8(
+                    color.r,
+                    color.g,
+                    color.b,
+                    f32::from(color.a) / 255.0,
+                ))
+            });
+            // Weight and slant too, so a comment in a fence is italic as it
+            // is in a file of its language.
+            let font_style = style.font_style.unwrap_or_default();
             return Style {
                 tone,
-                bold: false,
-                italic: false,
+                bold: font_style.contains(highlighting::FontStyle::BOLD),
+                italic: font_style.contains(highlighting::FontStyle::ITALIC),
             };
         }
     }
@@ -506,7 +590,7 @@ pub(crate) fn classify(scopes: &[parsing::Scope], code: &highlighting::Highlight
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cosmic::iced::advanced::text::Highlighter as _;
+    use cosmic::iced::{advanced::text::Highlighter as _, font};
 
     /// The Markdown a user reported reading as errors: every construct the
     /// editor has to draw as prose.
@@ -540,8 +624,9 @@ cargo clean && cargo build --locked
 
     fn settings(markdown: bool, token: &str) -> Settings {
         Settings {
-            code: highlighter::Settings {
-                theme: highlighter::Theme::Base16Ocean,
+            code: Code {
+                theme: crate::settings::SyntaxTheme::Ocean,
+                dark: true,
                 token: token.to_owned(),
             },
             markdown,
@@ -781,32 +866,129 @@ cargo clean && cargo build --locked
         assert_eq!(font(2, "slant").family, settings.font.family);
     }
 
-    /// Another language is still drawn by iced's highlighter, span for span.
+    /// A palette that sets comments in italic, as a named app theme's does,
+    /// keeps the editor's font: the comment changes slant, not family, in a
+    /// file of code and in a Markdown fence alike.
+    #[test]
+    fn an_italic_comment_keeps_the_editor_font_family() {
+        use crate::settings::{AppTheme, SyntaxTheme};
+        for (markdown, token, source, line) in [
+            (false, "rs", "let x = 1; // note\n", 0),
+            (true, "md", "```rust\nlet x = 1; // note\n```\n", 1),
+        ] {
+            let mut settings = settings(markdown, token);
+            settings.code.theme = SyntaxTheme::App(AppTheme::Dracula);
+            settings.font = Font::with_name("Iosevka");
+            let spans = highlights(&settings, source);
+            let comment = spans
+                .spans
+                .iter()
+                .find(|span| span.line == line && spans.text(span).trim() == "note")
+                .unwrap_or_else(|| panic!("{token}: no comment"));
+            let font = format(&comment.highlight, &cosmic::Theme::dark())
+                .font
+                .unwrap_or_else(|| panic!("{token}: the comment is upright"));
+            assert_eq!(font.style, font::Style::Italic, "{token}");
+            assert_eq!(font.family, settings.font.family, "{token}");
+            assert_eq!(font.weight, settings.font.weight, "{token}");
+        }
+    }
+
+    /// Code in every bundled palette is drawn as iced's highlighter draws it,
+    /// span for span, word operators included: the scope they are styled by
+    /// changes nothing a bundled palette sets.
     #[test]
     fn code_is_highlighted_exactly_as_before() {
-        let source = "/// Docs.\npub fn main() -> u32 {\n    let x = \"s\"; // note\n    0\n}\n";
-        let ours = highlights(&settings(false, "rs"), source);
-        let mut iced = highlighter::Highlighter::new(&settings(false, "rs").code);
-        let mut theirs = Vec::new();
-        for (index, line) in source.lines().enumerate() {
-            for (range, highlight) in iced.highlight_line(line) {
-                theirs.push((index, range, highlight.to_format()));
+        use crate::settings::SyntaxTheme;
+        use cosmic::iced::{advanced::text::Highlighter as _, highlighter};
+        let theme = cosmic::Theme::dark();
+        for (token, source) in [
+            (
+                "rs",
+                "/// Docs.\npub fn main() -> u32 {\n    let x = \"s\"; // note\n    for b in v {}\n    let n = v.len() as u32;\n    let f = v.first()?;\n    0\n}\n",
+            ),
+            (
+                "js",
+                "// note\nif (typeof a === 'x' && 'k' in a && a instanceof B) { delete a.k; }\nconst c = new B();\n",
+            ),
+        ] {
+            for (ours, theirs) in [
+                (
+                    SyntaxTheme::SolarizedDark,
+                    highlighter::Theme::SolarizedDark,
+                ),
+                (SyntaxTheme::Mocha, highlighter::Theme::Base16Mocha),
+                (SyntaxTheme::Ocean, highlighter::Theme::Base16Ocean),
+                (SyntaxTheme::Eighties, highlighter::Theme::Base16Eighties),
+                (
+                    SyntaxTheme::InspiredGitHub,
+                    highlighter::Theme::InspiredGitHub,
+                ),
+            ] {
+                let mut settings = settings(false, token);
+                settings.code.theme = ours;
+                let ours_spans = highlights(&settings, source);
+                let mut iced = highlighter::Highlighter::new(&highlighter::Settings {
+                    theme: theirs,
+                    token: token.to_owned(),
+                });
+                let mut expected = Vec::new();
+                for (index, line) in source.lines().enumerate() {
+                    for (range, highlight) in iced.highlight_line(line) {
+                        expected.push((index, range, highlight.to_format()));
+                    }
+                }
+                let actual: Vec<_> = ours_spans
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        (
+                            span.line,
+                            span.range.clone(),
+                            format(&span.highlight, &theme),
+                        )
+                    })
+                    .collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual, expected, "{token} in {ours:?}");
             }
         }
+    }
+
+    /// Under Match app, a named app theme's palette colours code and the
+    /// code in a Markdown fence alike.
+    #[test]
+    fn code_takes_a_named_app_themes_palette() {
+        use crate::settings::{AppTheme, SyntaxTheme};
+        // The generated palette's keyword colour: Dracula's magenta, which
+        // the palette lightens a little to read on every surface.
+        let keyword = highlighting::Highlighter::new(syntect_theme(
+            SyntaxTheme::App(AppTheme::Dracula),
+            true,
+        ))
+        .style_mod_for_stack(&[parsing::Scope::new("keyword.other").unwrap()])
+        .foreground
+        .unwrap();
+        let magenta = Color::from_rgb8(keyword.r, keyword.g, keyword.b);
         let theme = cosmic::Theme::dark();
-        let ours: Vec<_> = ours
-            .spans
-            .iter()
-            .map(|span| {
-                (
-                    span.line,
-                    span.range.clone(),
-                    format(&span.highlight, &theme),
-                )
-            })
-            .collect();
-        assert!(!ours.is_empty());
-        assert_eq!(ours, theirs);
+        for (markdown, token, source, line) in [
+            (false, "rs", "fn main() {}", 0),
+            (true, "md", "```rust\nfn main() {}\n```", 1),
+        ] {
+            let mut settings = settings(markdown, token);
+            settings.code.theme = SyntaxTheme::App(AppTheme::Dracula);
+            let spans = highlights(&settings, source);
+            let keyword = spans
+                .spans
+                .iter()
+                .find(|span| span.line == line && spans.text(span) == "fn")
+                .unwrap();
+            assert_eq!(
+                format(&keyword.highlight, &theme).color,
+                Some(magenta),
+                "{token}"
+            );
+        }
     }
 
     #[test]

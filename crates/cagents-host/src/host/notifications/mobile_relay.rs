@@ -313,7 +313,7 @@ impl Delivery {
         journal: &mut Journal,
         settings: &Settings,
         send: impl FnOnce(Alert) -> Result<(), Failure>,
-    ) -> Result<(), diesel::result::Error> {
+    ) -> rusqlite::Result<()> {
         let now = clock();
         let latest = journal.latest_ordinal()?;
         let Some(mut through) = self.through else {

@@ -486,7 +486,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: read,
+        result: read.map(Box::new),
     });
     settle(&mut runtime, task).await;
     assert!(!runtime.original_read_attested);
@@ -511,7 +511,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: fresh_root,
+        result: fresh_root.map(Box::new),
     });
     settle(&mut runtime, task).await;
     assert!(!runtime.original_read_attested);
@@ -529,7 +529,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: departed,
-        result: stale,
+        result: stale.map(Box::new),
     }));
     assert!(!runtime.original_read_attested);
     std::fs::write(&path, b"binary\0data").unwrap();
@@ -668,6 +668,10 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
     let mut completed_read = None;
     while let Some(action) = stream.next().await {
         if let iced::runtime::Action::Output(action) = action {
+            // The read's label delay is the Reload's other output.
+            if matches!(action, RepositoryAction::ReadingDue { .. }) {
+                continue;
+            }
             assert!(matches!(action, RepositoryAction::FileLoadedAt { .. }));
             assert!(completed_read.replace(action).is_none());
         }
@@ -745,7 +749,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     }
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: Ok(read),
+        result: Ok(Box::new(read)),
     });
     assert_eq!(
         runtime.editor_text().as_deref(),
@@ -775,7 +779,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     .unwrap();
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity,
-        result: Ok(old),
+        result: Ok(Box::new(old)),
     }));
     assert_eq!(runtime.editor_text().as_deref(), Some("disk B"));
 }
@@ -1553,4 +1557,220 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
     let task = runtime.refresh_visible(card);
     settle(&mut runtime, task).await;
     assert_eq!(runtime.diff_basis, opened, "an opened commit stays put");
+}
+
+/// A Git action in a file pane's folder, or a save through a symbolic link,
+/// asks the pane to refresh after a mutation. A file pane reads no file
+/// list, so that refresh used to stay pending and reopen the file after
+/// every later save: the buffer flashed to a spinner and came back with the
+/// caret on the first line and no undo history.
+#[tokio::test]
+async fn mutation_refresh_and_later_saves_keep_a_file_panes_place() {
+    for selected in ["live.txt", "link.txt"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("live.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        std::os::unix::fs::symlink("live.txt", root.path().join("link.txt")).unwrap();
+        let (card, mut runtime) = opened(root.path(), selected).await;
+        assert!(runtime.configure_save_recovery(
+            Default::default(),
+            vec![root.path().canonicalize().unwrap()]
+        ));
+        let at = text_editor::Cursor {
+            position: text_editor::Position { line: 2, column: 3 },
+            selection: None,
+        };
+        if let DocumentState::Editable(document) = &mut runtime.document {
+            document.content.set_cursor(at);
+        }
+        let task = runtime.refresh_after_mutation(card);
+        settle(&mut runtime, task).await;
+        assert!(!runtime.mutation_refresh_pending, "{selected}");
+        assert_eq!(caret(&runtime), at, "{selected}");
+        for (round, expected) in [(1, "thrXee"), (2, "thrXXee")] {
+            let task = runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('X')),
+            });
+            settle(&mut runtime, task).await;
+            let task = runtime.update(RepositoryAction::Save {
+                card,
+                overwrite: false,
+            });
+            settle(&mut runtime, task).await;
+            assert!(!runtime.is_dirty(), "{selected} save {round}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("one\ntwo\n{expected}\n"),
+                "{selected} save {round}"
+            );
+            let DocumentState::Editable(document) = &runtime.document else {
+                panic!("{selected} save {round} reopened the file");
+            };
+            assert!(document.history.can_undo(), "{selected} save {round}");
+            assert_eq!(
+                caret(&runtime).position,
+                text_editor::Position {
+                    line: 2,
+                    column: 3 + round,
+                },
+                "{selected} save {round}"
+            );
+        }
+    }
+}
+
+/// A formatter or an agent usually changes the file in several places at
+/// once. Taken in as one replacement spanning all of them, a caret between
+/// two changes kept its line number and so landed on a different line of
+/// text; each changed run of lines is now its own edit, and the caret, its
+/// selection and Undo follow the text they were on.
+#[tokio::test]
+async fn external_changes_on_both_sides_of_the_caret_keep_it_on_its_text() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.rs");
+    let lines = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+    let original = lines(&["fn a() {", "  one();", "}", "", "fn b() {", "  two();", "}"]);
+    std::fs::write(&path, &original).unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.rs").await;
+    runtime.set_lsp_document(Some(LspDocumentId(0)));
+    let _ = runtime.take_lsp_intents();
+    // `two` selected, on the sixth line.
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(text_editor::Cursor {
+            position: text_editor::Position { line: 5, column: 5 },
+            selection: Some(text_editor::Position { line: 5, column: 2 }),
+        });
+    }
+    // Reformatted: a line added above, the caret's own line untouched, and
+    // the last lines rewritten below it.
+    let formatted = lines(&[
+        "use std::io;",
+        "fn a() {",
+        "    one();",
+        "}",
+        "",
+        "fn b() {",
+        "  two();",
+        "    three();",
+        "}",
+    ]);
+    write_atomically(&path, &formatted);
+    text(card, &mut runtime, &formatted).await;
+    assert_eq!(
+        caret(&runtime),
+        text_editor::Cursor {
+            position: text_editor::Position { line: 6, column: 5 },
+            selection: Some(text_editor::Position { line: 6, column: 2 }),
+        }
+    );
+    // The server hears the changed lines, not a rewritten document.
+    let intents = runtime.take_lsp_intents();
+    assert!(
+        intents
+            .iter()
+            .all(|intent| matches!(intent, LspIntent::Change { .. })),
+        "{intents:?}"
+    );
+    let task = runtime.update(RepositoryAction::Undo { card });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.editor_text().as_deref(), Some(original.as_str()));
+    assert_eq!(
+        caret(&runtime),
+        text_editor::Cursor {
+            position: text_editor::Position { line: 5, column: 5 },
+            selection: Some(text_editor::Position { line: 5, column: 2 }),
+        }
+    );
+}
+
+/// A change only below the caret leaves it alone; a change only above it
+/// moves it by the lines added or removed, keeping its column.
+#[tokio::test]
+async fn external_changes_above_or_below_the_caret_move_it_only_with_its_text() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "a\nb\nc\nd\ne").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    let at = |line, column| text_editor::Cursor {
+        position: text_editor::Position { line, column },
+        selection: None,
+    };
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(at(2, 1));
+    }
+    // Below: the last line, which has no line break, and one more after it.
+    write_atomically(&path, "a\nb\nc\nd\nE\nf\n");
+    text(card, &mut runtime, "a\nb\nc\nd\nE\nf\n").await;
+    assert_eq!(caret(&runtime), at(2, 1));
+    // Above: two lines removed.
+    write_atomically(&path, "c\nd\nE\nf\n");
+    text(card, &mut runtime, "c\nd\nE\nf\n").await;
+    assert_eq!(caret(&runtime), at(0, 1));
+}
+
+/// Lines the change leaves alone at either end are skipped before the diff,
+/// and the lines between them still keep the caret on its text: a change
+/// that shares the end of its line with the text after it, in a file with
+/// CRLF breaks, moves neither the caret nor the break it sits before.
+#[tokio::test]
+async fn changes_between_shared_lines_keep_the_caret_in_crlf_text() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "head\r\nxbc\r\nkeep\r\nybc\r\ntail").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    let at = |line, column| text_editor::Cursor {
+        position: text_editor::Position { line, column },
+        selection: None,
+    };
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(at(2, 4));
+    }
+    let changed = "head\r\nXbc\r\nkeep\r\nYbc\r\ntail";
+    write_atomically(&path, changed);
+    text(card, &mut runtime, changed).await;
+    assert_eq!(caret(&runtime), at(2, 4));
+    // A line added above, whose ending matches the line it joins.
+    let changed = "head\r\nnew bc\r\nXbc\r\nkeep\r\nYbc\r\ntail";
+    write_atomically(&path, changed);
+    text(card, &mut runtime, changed).await;
+    assert_eq!(caret(&runtime), at(3, 4));
+}
+
+/// The lines both texts share are found on bytes, and a shared run of bytes
+/// can end inside a character: `é` and `è` share their first byte, `中` and
+/// `席` their last two, `é` and `©` their last one. None of them may split a
+/// character, and the caret stays on its text through each.
+#[tokio::test]
+async fn changes_inside_multibyte_characters_reload_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "café\nx\n中").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    let at = text_editor::Cursor {
+        position: text_editor::Position { line: 1, column: 1 },
+        selection: None,
+    };
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(at);
+    }
+    for changed in [
+        // Differs after a shared first byte, at the start.
+        "cafè\nx\n中",
+        // Differs before shared last bytes, at the end.
+        "cafè\nx\n席",
+        "cafè\nx\né",
+        "cafè\nx\n©",
+        // Both, around the caret's line.
+        "cafe\u{301}\nx\n©\n",
+    ] {
+        write_atomically(&path, changed);
+        text(card, &mut runtime, changed).await;
+        assert_eq!(caret(&runtime), at, "{changed:?}");
+    }
 }

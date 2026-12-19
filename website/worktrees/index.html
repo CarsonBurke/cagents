@@ -27,7 +27,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="create-title">
+      <section class="section" aria-labelledby="create-title">
         <header class="section-head">
           <h2 id="create-title">Start a task in its own checkout</h2>
           <p class="section-lede">
@@ -36,14 +36,14 @@
             for a chat or a terminal.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Out of your way.</strong> Worktrees go under <code>.worktrees/</code> in the repository by default, hidden from Git without touching your <code>.gitignore</code>.</span></li>
-          <li><span><strong>Agents stay apart.</strong> Each worktree has its own chats and terminals, so parallel agents don't share a checkout.</span></li>
-          <li><span><strong>Crash-safe.</strong> An interrupted creation is checked when cagents restarts, never blindly repeated.</span></li>
+        <ul class="points">
+          <li><h3>Stored in <code>.worktrees/</code></h3><p>New worktrees go in the repository's <code>.worktrees/</code> folder by default, hidden from Git without editing your <code>.gitignore</code>.</p></li>
+          <li><h3>One checkout per agent</h3><p>Each worktree has its own chats and terminals, so parallel agents don't share a checkout.</p></li>
+          <li><h3>Safe after a crash</h3><p>An interrupted creation is checked when cagents restarts, never blindly repeated.</p></li>
         </ul>
       </section>
 
-      <section class="section split" aria-labelledby="board-title">
+      <section class="section" aria-labelledby="board-title">
         <header class="section-head">
           <h2 id="board-title">The Work board answers "what was I doing?"</h2>
           <p class="section-lede">
@@ -52,11 +52,11 @@
             Stale. Cards move by themselves as you commit, push and merge.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Pull requests at a glance.</strong> Each card shows its pull request's number, title, checks and review.</span></li>
-          <li><span><strong>Jump to the session.</strong> A card's chats and terminals are buttons that focus them, in whichever window shows them.</span></li>
-          <li><span><strong>Landed means done.</strong> Merged work with nothing left locally moves to Landed, ready to clean up.</span></li>
-          <li><span><strong>From the command line.</strong> <code>cagents work</code> prints the same board, or JSON with <code>--json</code>.</span></li>
+        <ul class="points">
+          <li><h3>Pull request on every card</h3><p>Each card shows its pull request's number, title, checks and review.</p></li>
+          <li><h3>Jump to the session</h3><p>A card's chats and terminals are buttons that focus them, in whichever window shows them.</p></li>
+          <li><h3>Landed work set aside</h3><p>Merged work with nothing left locally moves to Landed, ready to clean up.</p></li>
+          <li><h3>Also in the CLI</h3><p><code>cagents work</code> prints the same board, or JSON with <code>--json</code>.</p></li>
         </ul>
       </section>
 
@@ -67,10 +67,10 @@
             The Worktrees pane lists each project's checkouts, newest first,
             with the agents working or waiting in each.
           </p>
-          <ul class="checklist">
-            <li><span><strong>The whole state in one row.</strong> Branch or pull request, uncommitted changes, commits ahead and behind, checks and review.</span></li>
-            <li><span><strong>Open it anywhere.</strong> <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command Shift E">⌘⇧E</kbd></span> opens the pane from wherever you are.</span></li>
-            <li><span><strong>Sidebar status.</strong> Worktrees in the sidebar show their pull request's title and checks, and whether an agent is working, waiting or has news.</span></li>
+          <ul class="points">
+            <li><h3>Its state in one row</h3><p>Branch or pull request, uncommitted changes, commits ahead and behind, checks and review.</p></li>
+            <li><h3>Open it from anywhere</h3><p><span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command Shift E">⌘⇧E</kbd></span> opens the pane from wherever you are.</p></li>
+            <li><h3>Status in the sidebar</h3><p>Worktrees in the sidebar show their pull request's title and checks, and whether an agent is working, waiting or has news.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -80,7 +80,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="remove-title">
+      <section class="section" aria-labelledby="remove-title">
         <header class="section-head">
           <h2 id="remove-title">Clean up without losing work</h2>
           <p class="section-lede">
@@ -88,11 +88,11 @@
             changes or commits, and keeps the branch.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Squash merges count.</strong> Work that's already in the default branch is recognised as landed, however it was merged.</span></li>
-          <li><span><strong>Unsaved changes stop it.</strong> Keep them with <code>--snapshot</code>, or say <code>--discard</code> to delete them.</span></li>
-          <li><span><strong>See the plan first.</strong> <code>--dry-run</code> lists what would go, and removes nothing.</span></li>
-          <li><span><strong>Yours to decide.</strong> Agents can read a removal plan, but only you can remove a worktree.</span></li>
+        <ul class="points">
+          <li><h3>Squash merges recognised</h3><p>Work that's already in the default branch is recognised as landed, however it was merged.</p></li>
+          <li><h3>Uncommitted changes stop it</h3><p>Keep them with <code>--snapshot</code>, or say <code>--discard</code> to delete them.</p></li>
+          <li><h3>Dry run first</h3><p><code>--dry-run</code> lists what would go, and removes nothing.</p></li>
+          <li><h3>Only you can remove one</h3><p>Agents can read a removal plan, but only you can remove a worktree.</p></li>
         </ul>
       </section>
 

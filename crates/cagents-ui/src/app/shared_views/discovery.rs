@@ -43,7 +43,7 @@
 use super::settlement::KeyChanges;
 use super::*;
 use crate::revision::next_revision;
-use crate::sidebar::{Revisioned, SidebarProject};
+use crate::sidebar::{Revisioned, SharedRevisioned, SidebarProject};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Startup checks repeatedly ask about admission while the pane and view
@@ -70,7 +70,7 @@ impl StartupScopes {
     pub(super) fn get<'a>(app: &Cagents, cache: &'a mut Option<Self>) -> &'a [Scope] {
         let inputs = StartupScopeInputs {
             roots: app.known_worktree_roots.generation(),
-            projects: Revisioned::revision(&app.sidebar_model.projects),
+            projects: SharedRevisioned::revision(&app.sidebar_model.projects),
             cards: app.durable.cards.revision(),
             filing: Revisioned::revision(&app.durable.card_scopes),
             owners: Revisioned::revision(&app.worktree_owners),
@@ -553,7 +553,7 @@ impl Cagents {
     fn refresh_view_topology(&self, discovery: &mut ViewDiscovery) -> u64 {
         let roots_generation = self.known_worktree_roots.generation();
         let projects = &self.sidebar_model.projects;
-        let projects_revision = Revisioned::revision(projects);
+        let projects_revision = SharedRevisioned::revision(projects);
         if let Some(topology) = &discovery.topology
             && topology.roots_generation == roots_generation
             && (topology.projects_revision.load(Relaxed) == projects_revision
@@ -640,7 +640,13 @@ impl Cagents {
         // Distinct cards seen this pass: when that is every one kept, none
         // is gone.
         let mut seen = 0;
-        for card in self.durable.cards.iter() {
+        // Closed historical tombstones never discover or hold a live view scope.
+        for card in self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+        {
             let listed = channel_cards.contains(&card.id);
             if listed {
                 channeled.insert(card.id, card);
@@ -903,13 +909,28 @@ impl Cagents {
         assert_eq!(projected.cards, complete.cards, "scope members");
         // A scope is settled exactly when it is seeded and its complete panes
         // are its baseline, which then stands for them, with no chat yet to
-        // be published among them.
+        // be published among them. Agents' names don't count: the window
+        // only echoes the registry's, so they never unsettle a scope.
+        let unnamed = |panes: &[Pane]| {
+            panes
+                .iter()
+                .map(|pane| Pane {
+                    agent_title: None,
+                    ..pane.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let same_but_agent_names =
+            |baseline: &[Pane], panes: &[Pane]| unnamed(baseline) == unnamed(panes);
         let settled = complete
             .panes
             .iter()
             .filter(|(scope, panes)| {
                 counters.initialized.contains(*scope)
-                    && counters.baseline.get(*scope) == Some(panes)
+                    && counters
+                        .baseline
+                        .get(*scope)
+                        .is_some_and(|baseline| same_but_agent_names(baseline, panes))
                     && !panes.iter().any(|pane| self.unpublished_pane(pane.id))
             })
             .map(|(scope, _)| scope.clone())
@@ -927,7 +948,17 @@ impl Cagents {
             );
             panes.insert(scope.clone(), counters.baseline[scope].clone());
         }
-        assert_eq!(panes, complete.panes, "scope panes");
+        let unnamed_scopes = |panes: &HashMap<Scope, Vec<Pane>>| {
+            panes
+                .iter()
+                .map(|(scope, panes)| (scope.clone(), unnamed(panes)))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(
+            unnamed_scopes(&panes),
+            unnamed_scopes(&complete.panes),
+            "scope panes"
+        );
     }
 }
 
@@ -1287,7 +1318,7 @@ mod tests {
                     ProjectKind::Folder => ProjectKind::Git,
                 };
                 // Admits a Folder project's root, as a sidebar pass does.
-                app.refresh_sidebar_worktree_panes();
+                drop(app.refresh_sidebar_worktree_panes());
                 "turn a project into a folder or back"
             }
             20 => {
@@ -1908,8 +1939,8 @@ mod tests {
             agent.name = Some(name.to_owned());
             let sequence = app.workspace_model.sequence + 1;
             let identity = app.workspace_model.identity;
-            drop(
-                app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(
+                ModelUpdate::Changed {
                     sequence,
                     edit: ModelEdit::AgentsChanged,
                     changes: EdgeChanges {
@@ -1920,8 +1951,8 @@ mod tests {
                         },
                         ..EdgeChanges::default()
                     },
-                })),
-            );
+                },
+            ))));
         };
 
         app.persist();
@@ -1962,8 +1993,8 @@ mod tests {
         view.panes[0].width_fraction = 0.65;
         let sequence = app.workspace_model.sequence;
         let identity = app.workspace_model.identity;
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::Changed {
                 sequence,
                 edit: ModelEdit::AgentsChanged,
                 changes: EdgeChanges {
@@ -1975,8 +2006,8 @@ mod tests {
                     },
                     ..EdgeChanges::default()
                 },
-            })),
-        );
+            },
+        ))));
         assert_eq!(app.workspace_model.views[0], view);
         assert_eq!(
             app.card_state(view.panes[0].id).unwrap().width_fraction,

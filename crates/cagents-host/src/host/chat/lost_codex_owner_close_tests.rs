@@ -71,7 +71,8 @@ impl Fixture {
         let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
         let store =
             super::super::model::Registry::at(&root.join("lost-codex-owner.sqlite")).unwrap();
-        host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(store)));
+        host.services()
+            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(store))));
         let id = TerminalId::new();
         let allocation = root.join(format!("cagents-codex-{id}"));
         std::fs::create_dir(&allocation).unwrap();
@@ -759,6 +760,7 @@ fn shared_chat_removal_accepts_only_its_original_native_cleanup() {
         id: crate::model::CardId::new(),
         title: "Original chat".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -891,21 +893,30 @@ fn an_open_pane_whose_holder_died_names_what_runs_then_closes() {
         "The provider is still running".into(),
     );
     assert!(handle.owns_work());
-    fixture.host.lock().unwrap().chats.insert(
-        fixture.source.id,
-        super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            console_recipe: None,
-            paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
-            source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            completion_observed: true,
-            returning_terminal: false,
-        },
-    );
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .insert(fixture.source.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = fixture.source.clone();
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            super::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream: __stream,
+            }
+        });
     let close = || {
         let target = {
             let state = fixture.host.lock().unwrap();
@@ -1104,21 +1115,30 @@ fn a_finished_resident_whose_owner_ended_closes() {
     };
     let fixture = Fixture::new(&root);
     let handle = finished_actor(&root);
-    fixture.host.lock().unwrap().chats.insert(
-        fixture.source.id,
-        super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            console_recipe: None,
-            paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
-            source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            completion_observed: true,
-            returning_terminal: false,
-        },
-    );
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .insert(fixture.source.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = fixture.source.clone();
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            super::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream: __stream,
+            }
+        });
     close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
     fixture.assert_settled();
     assert!(!fixture.socket().parent().unwrap().exists());
@@ -1132,13 +1152,7 @@ fn bound_agent(fixture: &Fixture, root: &std::path::Path) -> crate::agent_execut
         Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
     };
     let directory = fixture.source.launch.recipe.working_directory.clone();
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     let mut registry = registry.lock().unwrap();
     registry
         .apply(&crate::workspace_model::ModelEdit::OpenProject {
@@ -1225,12 +1239,14 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                         permission_mode: None,
                         reasoning_effort: None,
                     },
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Daily { hour: 3, minute: 0 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Fresh,
+                    reuse_minutes: None,
                     precheck: None,
                 },
                 1,
@@ -1247,6 +1263,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                 },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap()
@@ -1258,9 +1275,15 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
             .bind_agent(accepted.agent.id, None, source.clone())
             .unwrap();
         store.register_agent_authority(&source).unwrap();
-        store
-            .open_automation_pane(accepted.agent.id, &source)
-            .unwrap();
+        // The firing shows its own pane, as dispatch does. An explicit Open
+        // would hand the conversation to the user (#7600), leaving nothing
+        // for the automation to settle.
+        assert!(
+            store
+                .publish_automation_dispatch(accepted.agent.id, accepted.run.id)
+                .unwrap()
+                .is_some()
+        );
         let started = store
             .update_agent_run(
                 accepted.run.id,
@@ -1310,21 +1333,25 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
     handle.fixture_detached_native_holder(holder);
     assert!(handle.is_completed() && handle.owns_work());
     let id = fixture.source.id;
-    fixture.host.lock().unwrap().chats.insert(
-        id,
+    fixture.host.lock().unwrap().chats.insert(id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = fixture.source.clone();
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
             console_recipe: None,
             paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: true,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let control = fixture.host.lock().unwrap().control_gate.clone();
     let _admission = control.shared();
     let reconcile = || {
@@ -1389,20 +1416,14 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
     assert!(!snapshot.items.is_empty());
     assert!(
         fixture.host.lock().unwrap().chats[&id]
-            .handle
+            .handle()
             .is_read_only_history()
     );
     assert_eq!(capacity(), 0);
 }
 
 fn agent_closed(fixture: &Fixture, id: crate::model::AgentId) -> bool {
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     let registry = registry.lock().unwrap();
     registry.agent(id).unwrap().closed
         && registry
@@ -1627,13 +1648,7 @@ fn a_codex_agent_whose_provider_survives_keeps_the_refusal() {
     let accepted = bound_agent(&fixture, &root);
     fixture.record(exited(i32::MAX - 1), current());
     close_retained_from_pane(&fixture.host, &fixture.source).unwrap_err();
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     assert!(
         !registry
             .lock()
@@ -1711,7 +1726,9 @@ fn codex_start_fixture(root: &std::path::Path) -> Fixture {
         environment
     };
     fixture.source.launch.recipe.environment = environment;
-    fixture.host.lock().unwrap().codex_listeners = CodexListenerRoots::at(root.into());
+    fixture
+        .host
+        .set_codex_listeners(CodexListenerRoots::at(root.into()));
     fixture
 }
 
@@ -1752,10 +1769,11 @@ fn assert_codex_started(fixture: &Fixture, root: &std::path::Path) {
     let (expected, handle) = {
         let state = fixture.host.lock().unwrap();
         let chat = &state.chats[&fixture.source.id];
-        let endpoint = &chat.session.owned_codex_listener.as_ref().unwrap().socket;
+        let session = chat.session();
+        let endpoint = &session.owned_codex_listener.as_ref().unwrap().socket;
         (
             format!("app-server\n--listen\nunix://{}\n", endpoint.display()),
-            chat.handle.clone(),
+            chat.handle(),
         )
     };
     let holder_socket = registry::socket(
@@ -2293,7 +2311,7 @@ fn codex_start_joins_a_served_listener_without_launching() {
         .is_ok()
     );
     let handle = fixture.host.lock().unwrap().chats[&fixture.source.id]
-        .handle
+        .handle()
         .clone();
     handle.close().unwrap();
 }

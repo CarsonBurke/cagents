@@ -7,8 +7,9 @@ use crate::{
     agent::Provider,
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
-        Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
-        SchedulePattern, SessionMode, Summary, Visibility,
+        Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
+        Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
+        prompts::{Decision, Outcome},
     },
     design::space,
     ui_controls::Calendar,
@@ -18,10 +19,26 @@ use cosmic::{
     iced::{Alignment, Length, widget::text_editor},
     widget,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 use uuid::Uuid;
 
+mod draft_view;
+mod formatting;
+use draft_view::*;
+use formatting::*;
+pub use formatting::{
+    confirmation_cancel_id, confirmation_confirm_id, draft_dialog_discard_id,
+    draft_dialog_focus_id, draft_dialog_keep_id, draft_editor_focus_id, open_run_agent_id,
+    question_opener_id, schedule_description, when_description,
+};
+
 const PAGE: usize = 50;
+/// How many of an automation's newest lifecycle receipts are read to find
+/// why it was paused: enough to reach past the edits made since.
+const PAUSE_CAUSE_EVENTS: usize = 20;
 /// Narrower than this, the header's primary command is drawn as an icon so
 /// the header keeps one row.
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
@@ -32,6 +49,39 @@ const LIST_WIDTH: f32 = 240.0;
 /// selection below it, including short split panes.
 const STACKED_LIST_SHARE: f32 = 0.4;
 const SCHEDULES: [&str; 5] = ["Hourly", "Daily", "Weekdays", "Weekly", "Cron"];
+/// What can start an automation's runs, as the editor offers it.
+const TRIGGERS: [&str; 2] = ["On a schedule", "When an agent asks for permission"];
+/// The editor's index of a run started by a permission prompt.
+const PERMISSION_PROMPT: usize = 1;
+const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
+/// The reuse times the editor offers, in minutes; `None` keeps the agent for
+/// as long as it stays open. A saved time not among them is offered too.
+const REUSE_TIMES: [Option<u32>; 7] = [
+    None,
+    Some(15),
+    Some(30),
+    Some(60),
+    Some(4 * 60),
+    Some(24 * 60),
+    Some(7 * 24 * 60),
+];
+
+/// A reuse time as the editor and an automation's page say it.
+pub fn reuse_time_label(minutes: Option<u32>) -> String {
+    const DAY: u32 = 24 * 60;
+    let plural =
+        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+    match minutes {
+        None => "Never".into(),
+        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
+        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
+        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
+        Some(minutes) => plural(minutes, "minute"),
+    }
+}
+/// The decisions an answering automation's page shows until all are asked
+/// for.
+const RECENT_DECISIONS: usize = 10;
 const WEEKDAYS: [&str; 7] = [
     "Monday",
     "Tuesday",
@@ -77,12 +127,18 @@ pub enum Action {
     Browse,
     /// Leaves the open run for the automation or history it was opened from.
     CloseRun,
+    /// Reads what is shown again, in the background: the daemon said
+    /// automations changed, or a read failed and is tried again.
     Tick,
+    /// Reads what is shown again at once, where a read failed: it is tried
+    /// again by itself too, but the person is waiting on it.
     Refresh,
     More,
     Search(String),
     New,
     Select(Uuid),
+    /// Opens a pending automation proposal in the shared approval modal.
+    SelectProposal(Uuid),
     Edit,
     CancelEdit,
     KeepDraft(u64),
@@ -94,10 +150,17 @@ pub enum Action {
     Model(ModelChoice),
     Effort(Option<String>),
     Target(usize),
+    /// Chooses what starts its runs, from [`TRIGGERS`].
+    Trigger(usize),
+    /// Chooses whose prompts it answers, from [`SCOPES`].
+    Scope(usize),
     Schedule(usize),
     Weekday(usize),
     ShowAgent(bool),
     Reuse(bool),
+    /// Chooses how long its agent stays for the next run, from
+    /// [`Draft::reuse_times`].
+    ReuseTime(usize),
     Precheck(bool),
     ToggleAdvanced,
     /// Shows or hides the selected automation's instructions and launch
@@ -111,11 +174,24 @@ pub enum Action {
     Pause,
     RunNow,
     Remove,
+    /// Opens the selected built-in in the editor with its current default
+    /// filled in, to save over the person's edits.
+    RestoreDefault,
+    /// Opens a new automation from the built-in with this key, to add it
+    /// back after it was removed.
+    AddBuiltin(&'static str),
+    /// Shows every decision the selected automation kept about prompts, or
+    /// only the latest again.
+    AllDecisions(bool),
+    /// Opens the session a decision answered. The application handles it.
+    OpenPromptSession(crate::model::TerminalId),
     Confirm(u64),
     CancelConfirmation,
     History,
     AllHistory,
     MoreHistory,
+    /// Shows or hides the open automation's lifecycle receipts, which are
+    /// read as they open and kept current while they show.
     Lifecycle,
     MoreLifecycle,
     Run(Uuid),
@@ -145,6 +221,7 @@ pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
     ReadRun(RunRead),
+    ReviewProposal { id: Uuid, revision: u64 },
 }
 
 /// Run history can reopen a retained chat or a live terminal.
@@ -205,7 +282,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             });
         };
         if let HostedSession::Chat(session) = source
-            && matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.launch.provider.keeps_history_by_session_id()
             && session.launch.session_id.is_none()
             && finished
         {
@@ -254,7 +331,7 @@ impl RunRead {
     }
 }
 
-/// A request in flight. `Reload` rereads the open automation for Refresh,
+/// A request in flight. `Reload` rereads the open automation for a retry,
 /// then replaces its history with the newest page.
 #[derive(Clone, Copy)]
 enum Pending {
@@ -272,11 +349,22 @@ enum Pending {
         id: Uuid,
         append: bool,
     },
+    /// The open automation's newest lifecycle receipts, read by themselves
+    /// to say why the system paused it; see [`State::read_pause_cause`].
+    PauseCause {
+        id: Uuid,
+        updated_ms: u64,
+    },
     RefreshList,
     RefreshLoadedList(LoadedListRefresh),
     RefreshAutomation,
     RefreshHistory {
         scope: Option<Uuid>,
+    },
+    /// The newest lifecycle receipts of the open automation whose receipts
+    /// show, read again by the poll.
+    RefreshLifecycle {
+        id: Uuid,
     },
     RefreshRun {
         background: bool,
@@ -287,6 +375,10 @@ enum Pending {
     },
     ViewRun,
     OpenRun,
+    /// What the selected automation decided about permission prompts.
+    Decisions {
+        id: Uuid,
+    },
 }
 
 impl Pending {
@@ -299,12 +391,27 @@ impl Pending {
             self,
             Self::RefreshList
                 | Self::RefreshLoadedList(_)
+                | Self::PauseCause { .. }
                 | Self::RefreshAutomation
                 | Self::RefreshHistory { .. }
+                | Self::RefreshLifecycle { .. }
                 | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
+                | Self::Decisions { .. }
         )
     }
+}
+
+/// What an automation that answers permission prompts decided, as its page
+/// shows it.
+struct Decisions {
+    automation: Uuid,
+    /// Every decision kept is shown, rather than the latest.
+    all: bool,
+    /// `None` until read.
+    list: Option<Vec<Decision>>,
+    /// Why the last read failed.
+    error: Option<String>,
 }
 
 /// One bounded read through the UUID range the reader explicitly loaded.
@@ -374,10 +481,13 @@ struct DraftValues {
     provider: usize,
     account: Option<usize>,
     target: Option<usize>,
+    trigger: usize,
+    scope: PromptScope,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
     reuse: bool,
+    reuse_minutes: Option<u32>,
     precheck: bool,
     prompt: String,
     shell: String,
@@ -408,12 +518,20 @@ pub struct Draft {
     /// the target's default; a preselection follows the provider and target.
     account_chosen: bool,
     target: Option<usize>,
+    /// What starts its runs: an index into [`TRIGGERS`].
+    trigger: usize,
+    /// Whose prompts it answers, when a permission prompt starts it.
+    scope: PromptScope,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
     reuse: bool,
+    /// How long its agent stays for the next run, when it reuses one.
+    reuse_minutes: Option<u32>,
     precheck: bool,
     advanced: bool,
+    /// The built-in it began as, which saving keeps.
+    builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
     shell: text_editor::Content<cosmic::Renderer>,
     // Indices are frozen against the options with which this draft opened.
@@ -449,10 +567,14 @@ impl Draft {
             account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
+            trigger: 0,
+            scope: PromptScope::default(),
+            builtin: None,
             schedule: 1,
             weekday: 0,
             visibility: Visibility::Headfull,
             reuse: false,
+            reuse_minutes: None,
             precheck: false,
             advanced: false,
             prompt: text_editor::Content::new(),
@@ -462,85 +584,102 @@ impl Draft {
             surface: Surface::Chat,
         };
         if let Some(automation) = existing {
-            let definition = &automation.definition;
             value.base = Some((automation.id, automation.revision));
-            value.surface = definition.agent.surface;
-            value.name = definition.name.clone();
-            value.launch = ModelSelection::saved(
-                definition.agent.model.as_deref(),
-                definition.agent.reasoning_effort.as_deref(),
-            );
-            value.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-            value.advanced = !value.permission.is_empty() || definition.precheck.is_some();
-            value.timezone = definition.schedule.timezone.clone();
-            value.loaded_timezone = Some(definition.schedule.timezone.clone());
-            value.provider = provider_index(definition.agent.provider).unwrap_or_default();
-            value.account = value
-                .accounts
-                .iter()
-                .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
-            // A saved account is never replaced by a default, even when absent.
-            value.account_chosen = true;
-            value.target = value
-                .targets
-                .iter()
-                .position(|entry| entry.target == definition.agent.target);
-            // A removed worktree remains visible as the old choice, but its
-            // next save/enable is revalidated by the daemon and can fail.
-            if value.target.is_none() {
-                value.target = Some(value.targets.len());
-                value.targets.push(TargetChoice {
-                    label: format!(
-                        "{} (saved target)",
-                        crate::ui_controls::display_path(&definition.agent.target.directory)
-                    ),
-                    target: definition.agent.target.clone(),
-                    defaults: BTreeMap::new(),
-                });
-            }
-            value.visibility = definition.visibility.unwrap_or_default();
-            value.reuse = definition.session_mode == SessionMode::Reuse;
-            value.prompt = text_editor::Content::with_text(&definition.prompt);
-            if let Some(precheck) = &definition.precheck {
-                value.precheck = true;
-                value.shell = text_editor::Content::with_text(&precheck.command);
-                value.timeout = precheck.timeout_seconds.to_string();
-            }
-            match &definition.schedule.pattern {
-                SchedulePattern::Hourly { minute } => {
-                    value.schedule = 0;
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Daily { hour, minute } => {
-                    value.schedule = 1;
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Weekdays { hour, minute } => {
-                    value.schedule = 2;
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Weekly {
-                    weekday,
-                    hour,
-                    minute,
-                } => {
-                    value.schedule = 3;
-                    value.weekday = usize::from(*weekday).saturating_sub(1);
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Cron { expression } => {
-                    value.schedule = 4;
-                    value.cron = expression.clone();
-                }
-            }
+            value.fill(&automation.definition);
         }
         value.preselect_account();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
+    }
+
+    /// Shows `definition` in the draft's fields.
+    fn fill(&mut self, definition: &Definition) {
+        self.surface = definition.agent.surface;
+        self.name = definition.name.clone();
+        self.launch = ModelSelection::saved(
+            definition.agent.model.as_deref(),
+            definition.agent.reasoning_effort.as_deref(),
+        );
+        self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
+        self.advanced = (!self.permission.is_empty() && !definition.when.is_event())
+            || definition.precheck.is_some();
+        self.provider = provider_index(definition.agent.provider).unwrap_or_default();
+        self.account = self
+            .accounts
+            .iter()
+            .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
+        // A saved account is never replaced by a default, even when absent;
+        // a built-in's default names none, so the target's is chosen.
+        self.account_chosen = definition.agent.account.is_some();
+        self.target = self
+            .targets
+            .iter()
+            .position(|entry| entry.target == definition.agent.target);
+        // A removed worktree remains visible as the old choice, but its
+        // next save/enable is revalidated by the daemon and can fail.
+        if self.target.is_none() {
+            self.target = Some(self.targets.len());
+            self.targets.push(TargetChoice {
+                label: format!(
+                    "{} (saved target)",
+                    crate::ui_controls::display_path(&definition.agent.target.directory)
+                ),
+                target: definition.agent.target.clone(),
+                defaults: BTreeMap::new(),
+            });
+        }
+        self.visibility = definition.visibility.unwrap_or_default();
+        self.reuse = definition.session_mode == SessionMode::Reuse;
+        self.reuse_minutes = definition.reuse_minutes;
+        self.prompt = text_editor::Content::with_text(&definition.prompt);
+        self.builtin = definition.builtin.clone();
+        self.precheck = definition.precheck.is_some();
+        if let Some(precheck) = &definition.precheck {
+            self.shell = text_editor::Content::with_text(&precheck.command);
+            self.timeout = precheck.timeout_seconds.to_string();
+        }
+        let schedule = match &definition.when {
+            When::Schedule(schedule) => schedule,
+            When::PermissionPrompt { scope } => {
+                self.trigger = PERMISSION_PROMPT;
+                self.scope = *scope;
+                return;
+            }
+        };
+        self.trigger = 0;
+        self.timezone = schedule.timezone.clone();
+        self.loaded_timezone = Some(schedule.timezone.clone());
+        match &schedule.pattern {
+            SchedulePattern::Hourly { minute } => {
+                self.schedule = 0;
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Daily { hour, minute } => {
+                self.schedule = 1;
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Weekdays { hour, minute } => {
+                self.schedule = 2;
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                self.schedule = 3;
+                self.weekday = usize::from(*weekday).saturating_sub(1);
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Cron { expression } => {
+                self.schedule = 4;
+                self.cron = expression.clone();
+            }
+        }
     }
 
     /// Starts a new draft on the provider at `index` rather than the first,
@@ -565,6 +704,13 @@ impl Draft {
                 *index == self.provider
                     || Some(*index) == saved
                     || !turned_off.contains(&AUTOMATION_PROVIDERS[*index])
+                        // One that answers prompts runs read-only, which only
+                        // some providers can.
+                        && (!self.answers_prompts()
+                            || crate::automations::prompts::read_only_mode(
+                                AUTOMATION_PROVIDERS[*index],
+                            )
+                            .is_some())
             })
             .collect()
     }
@@ -583,15 +729,89 @@ impl Draft {
             provider: self.provider,
             account: self.account,
             target: self.target,
+            trigger: self.trigger,
+            scope: self.scope,
             schedule: self.schedule,
             weekday: self.weekday,
             visibility: self.visibility,
             reuse: self.reuse,
+            reuse_minutes: self.reuse_minutes,
             precheck: self.precheck,
             prompt: self.prompt.text(),
             shell: self.shell.text(),
         }
     }
+    /// The reuse times offered: [`REUSE_TIMES`], with the saved and chosen
+    /// times when neither is among them, shortest first after "Never".
+    fn reuse_times(&self) -> Vec<Option<u32>> {
+        let mut times = REUSE_TIMES.to_vec();
+        let saved = self
+            .baseline
+            .as_ref()
+            .and_then(|values| values.reuse_minutes);
+        for time in [saved, self.reuse_minutes] {
+            if !times.contains(&time) {
+                times.push(time);
+            }
+        }
+        times.sort();
+        times
+    }
+
+    /// Whether a permission prompt starts its runs, rather than a schedule.
+    fn answers_prompts(&self) -> bool {
+        self.trigger == PERMISSION_PROMPT
+    }
+
+    /// A new automation from the built-in `key`'s current default, in the
+    /// first target offered.
+    fn from_builtin(
+        targets: &[TargetChoice],
+        accounts: &[AccountChoice],
+        key: &str,
+    ) -> Option<Self> {
+        let mut draft = Self::new(targets, accounts, None);
+        let target = targets.first()?.target.clone();
+        draft.fill(&builtin::default(key, target)?);
+        draft.preselect_account();
+        draft.baseline = Some(draft.values());
+        Some(draft)
+    }
+
+    /// Shows the built-in's current default in place of the person's edits,
+    /// keeping where it runs, its account, how it is shown and a reuse time
+    /// the person chose, as an upgrade would. Saving it is the restore.
+    fn restore_default(&mut self) -> bool {
+        let Some(reference) = self.builtin.clone() else {
+            return false;
+        };
+        let Some(target) = self
+            .target
+            .and_then(|index| self.targets.get(index))
+            .map(|target| target.target.clone())
+        else {
+            return false;
+        };
+        let Some(default) = builtin::default(&reference.key, target.clone()) else {
+            return false;
+        };
+        let reuse_minutes =
+            builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
+                .then_some(self.reuse_minutes);
+        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        self.fill(&default);
+        self.account = account;
+        self.account_chosen = chosen;
+        self.visibility = visibility;
+        if let Some(minutes) = reuse_minutes
+            && self.reuse
+        {
+            self.reuse_minutes = minutes;
+        }
+        self.preselect_account();
+        true
+    }
+
     fn dirty(&self) -> bool {
         self.baseline
             .as_ref()
@@ -693,7 +913,11 @@ impl Draft {
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
         self.launch.check(provider(self.provider), models)?;
-        let schedule = self.schedule()?;
+        let when = if self.answers_prompts() {
+            When::PermissionPrompt { scope: self.scope }
+        } else {
+            When::Schedule(self.schedule()?)
+        };
         let account = self
             .account
             .and_then(|index| self.accounts.get(index))
@@ -712,17 +936,25 @@ impl Draft {
                 target: target.target.clone(),
                 surface: self.surface,
                 model: self.launch.model(),
-                permission_mode: optional(&self.permission),
+                // One that answers prompts runs in the provider's read-only
+                // mode, which the editor shows rather than offers.
+                permission_mode: if self.answers_prompts() {
+                    crate::automations::prompts::read_only_mode(provider(self.provider))
+                        .map(Into::into)
+                } else {
+                    optional(&self.permission)
+                },
                 reasoning_effort: self.launch.effort.clone(),
             },
-            schedule,
+            when,
             visibility: Some(self.visibility),
             session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
                 SessionMode::Fresh
             },
-            precheck: if self.precheck {
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
                     timeout_seconds: self
@@ -733,6 +965,7 @@ impl Draft {
             } else {
                 None
             },
+            builtin: self.builtin.clone(),
         };
         value.validate()?;
         Ok(value)
@@ -759,29 +992,44 @@ enum ListStatus {
     Failed(String),
 }
 
-/// The pane's two peer views. A run opened from one stays inside it, so
-/// leaving the run returns there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+/// The pane's three peer views. A run opened from Automations or Run history
+/// stays inside it, so leaving the run returns there. Commands is drawn by
+/// [`crate::command_ui`], which heads it with the same [`section_tabs`], while
+/// [`State`] owns which section the pane currently shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
     Automations,
     RunHistory,
+    Commands,
 }
 
 impl Section {
-    const ALL: [Self; 2] = [Self::Automations, Self::RunHistory];
+    const ALL: [Self; 3] = [Self::Automations, Self::RunHistory, Self::Commands];
 
     fn label(self) -> &'static str {
         match self {
             Self::Automations => "Automations",
             Self::RunHistory => "Run history",
+            Self::Commands => "Commands",
         }
     }
 
-    /// The tab's accessible name and tooltip.
-    fn description(self) -> &'static str {
+    /// The tab's accessible name and tooltip, given how many agent proposals
+    /// are waiting for approval in each section.
+    fn description(self, waiting: PendingRequests) -> Cow<'static, str> {
         match self {
-            Self::Automations => "Automations and their schedules",
-            Self::RunHistory => "Runs of every automation, including removed ones",
+            Self::Automations if waiting.automations > 0 => format!(
+                "Automations and their schedules, {} waiting for approval",
+                waiting.automations
+            )
+            .into(),
+            Self::Automations => "Automations and their schedules".into(),
+            Self::RunHistory => "Runs of every automation, including removed ones".into(),
+            Self::Commands if waiting.commands > 0 => {
+                format!("Saved commands, {} waiting for approval", waiting.commands).into()
+            }
+            Self::Commands => "Saved commands".into(),
         }
     }
 
@@ -791,16 +1039,78 @@ impl Section {
         match self {
             Self::Automations => "Back to the automation list",
             Self::RunHistory => "Back to Run history",
+            Self::Commands => "Back to commands",
         }
     }
 
-    fn enter(self) -> Action {
+    /// What shows this view, raised to this pane; the application answers
+    /// [`Action::ShowCommands`] by swapping in the Commands view.
+    pub fn enter(self) -> Action {
         match self {
             Self::Automations => Action::Browse,
             Self::RunHistory => Action::AllHistory,
+            Self::Commands => Action::ShowCommands,
         }
     }
 }
+
+/// Pending agent proposals waiting for user approval, counted per section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingRequests {
+    pub automations: usize,
+    pub commands: usize,
+}
+
+/// The pane's view switcher, the same from every view. `current` is selected,
+/// and choosing it raises `root`, which returns from whatever is open beneath
+/// it; any other tab raises what `enter` gives for it. While `busy`, no tab
+/// publishes. Automations and Commands each count the pending proposals
+/// waiting for approval in `waiting`.
+pub fn section_tabs<A: Clone>(
+    current: Section,
+    waiting: PendingRequests,
+    root: Option<A>,
+    busy: bool,
+    enter: impl Fn(Section) -> A,
+) -> Vec<crate::ui_controls::ViewTab<'static, A>> {
+    Section::ALL
+        .into_iter()
+        .map(|section| {
+            let returns = section == current && root.is_some();
+            let on_press = if section == current {
+                root.clone()
+            } else {
+                Some(enter(section))
+            };
+            let pending = match section {
+                Section::Automations => waiting.automations,
+                Section::RunHistory => 0,
+                Section::Commands => waiting.commands,
+            };
+            crate::ui_controls::ViewTab {
+                label: section.label().into(),
+                description: if returns {
+                    section.back().into()
+                } else {
+                    section.description(waiting)
+                },
+                count: (pending > 0).then(|| {
+                    (
+                        pending.to_string().into(),
+                        crate::ui_controls::CountTone::Warning,
+                    )
+                }),
+                selected: section == current,
+                id: None,
+                on_press: on_press.filter(|_| !busy),
+            }
+        })
+        .collect()
+}
+
+/// A list row's status for a pause the system made that nobody has looked
+/// at, in the words the Automations control counts it in.
+const UNSEEN_PAUSE: &str = "Paused until you act";
 
 struct LifecycleNotice {
     id: Uuid,
@@ -819,6 +1129,10 @@ pub struct State {
     sequence: u64,
     pending: Option<(u64, Pending)>,
     rows: Vec<Summary>,
+    /// Pending automation proposals waiting for user approval, mirrored into
+    /// the top of the Automations list and delegating review to the shared
+    /// approval modal.
+    proposals: Vec<crate::automations::ProposalSummary>,
     list_status: ListStatus,
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
@@ -830,7 +1144,6 @@ pub struct State {
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
-    list_changed: bool,
     search: String,
     selected: Option<Automation>,
     /// The automation whose instructions and launch settings are shown. Any
@@ -838,44 +1151,190 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
-    /// The list is to be read by the next poll, behind an automation opened
-    /// from elsewhere before it; see [`State::read_list_later`].
+    /// The list is to be read by the next background read, behind an
+    /// automation opened from elsewhere before it; see
+    /// [`State::read_list_later`].
     list_wanted: bool,
+    /// What is shown may be out of date: the daemon said automations
+    /// changed, a read failed, or one was set aside, since the last
+    /// background read began; see [`State::read_owed`].
+    changed: bool,
+    /// The list's loaded rows past those a background read just read are
+    /// owed, and read by the next [`Action::Tick`] before anything else, so
+    /// a long list doesn't read the open automation again for each page. A
+    /// change told meanwhile stays in `changed`, for a read from the top.
+    list_pages_owed: bool,
+    /// Passes that failed in a row, for how long to wait before trying
+    /// again. A pass is the chain of reads that ends with nothing more
+    /// asked, as one [`Action::Tick`] starts, so a later read in it
+    /// succeeding doesn't hide an earlier one failing.
+    read_failures: u32,
+    /// A read in the current pass failed.
+    pass_failed: bool,
     discard_generation: u64,
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
     lifecycle: Option<crate::automations::LifecyclePage>,
+    /// The automation whose lifecycle receipts are shown.
+    lifecycle_open: Option<Uuid>,
+    /// Why the system paused an automation, as of its last change, read
+    /// from its newest lifecycle receipts by themselves; `None` inside when
+    /// they named no system cause or couldn't be read, so each pause is read
+    /// for once however the read turns out. The Lifecycle list stays as the
+    /// user left it.
+    pause_cause: Option<PauseCause>,
     history_status: HistoryStatus,
     history_next: Option<HistoryCursor>,
-    history_newer: bool,
     history_refresh: Option<HistoryRefresh>,
-    all_history: bool,
+    /// Which of the Automations pane's three peer views is shown (#7937).
+    section: Section,
+    /// The non-Commands section (`Automations` or `RunHistory`) to return to
+    /// when leaving `Section::Commands` without picking an explicit section.
+    last_automation_section: Section,
     run: Option<RunDetail>,
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
     notice: Option<String>,
+    /// A poll of the open automation still owes a read of the list beside
+    /// it, at the end of its own reads.
+    list_owed: bool,
     targets: Vec<TargetChoice>,
     accounts: Vec<AccountChoice>,
     models: Models,
     archived_accounts: Vec<AccountChoice>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
-    /// The commands agents asked to save, counted on the Commands tab.
-    command_requests: usize,
+    /// Pending proposals waiting for approval, counted on the pane's tabs.
+    pending_requests: PendingRequests,
+    /// The automations the system paused that the user hasn't looked at
+    /// since, which Automations counts. Their rows carry the unread mark
+    /// until one is opened.
+    unseen_pauses: BTreeSet<Uuid>,
+    /// The automation the user last opened from the list, until the
+    /// application takes it; see [`State::take_opened`].
+    opened: Option<Uuid>,
+    /// The selected automation's decisions about permission prompts, when
+    /// one starts it.
+    decisions: Option<Decisions>,
+    /// The titles of the sessions open in the window, which name the
+    /// sessions decisions answered.
+    session_titles: HashMap<crate::model::TerminalId, String>,
 }
 
 impl State {
+    /// Which of the Automations pane's three peer views is shown (#7937).
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    /// Whether the Automations pane currently shows its Commands section.
+    pub fn shows_commands(&self) -> bool {
+        self.section == Section::Commands
+    }
+
+    /// Switches the Automations pane to its Commands section, remembering the
+    /// current non-Commands section to return to when leaving Commands.
+    pub fn show_commands(&mut self) {
+        if self.section != Section::Commands {
+            self.last_automation_section = self.section;
+            self.section = Section::Commands;
+        }
+    }
+
+    /// Leaves the Commands section back to whichever Automations view was
+    /// active before entering it (`Automations` or `RunHistory`).
+    pub fn leave_commands(&mut self) {
+        if self.section == Section::Commands {
+            self.section = match self.last_automation_section {
+                Section::RunHistory => Section::RunHistory,
+                Section::Automations | Section::Commands => Section::Automations,
+            };
+        }
+    }
+
+    fn set_section(&mut self, section: Section) {
+        if section != Section::Commands {
+            self.last_automation_section = section;
+        }
+        self.section = section;
+    }
+
+    /// Updates the underlying Automations view section (`Automations` or
+    /// `RunHistory`) without yanking the user away if `Section::Commands` is
+    /// currently visible.
+    fn set_automation_section(&mut self, section: Section) {
+        if self.shows_commands() {
+            self.last_automation_section = section;
+        } else {
+            self.set_section(section);
+        }
+    }
+
+    /// The underlying Automations section (`Automations` or `RunHistory`), even
+    /// while `Section::Commands` is shown over it.
+    fn automation_section(&self) -> Section {
+        if self.shows_commands() {
+            match self.last_automation_section {
+                Section::RunHistory => Section::RunHistory,
+                Section::Automations | Section::Commands => Section::Automations,
+            }
+        } else {
+            self.section
+        }
+    }
+
+    fn is_all_history(&self) -> bool {
+        self.section == Section::RunHistory
+    }
+
     /// Whether the receipt still displays the evidence captured by its explicit open.
     pub fn shows_run_read(&self, read: RunRead) -> bool {
         self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
     }
 
-    /// Has the next poll read the list, unless one already has: for an
-    /// automation opened from elsewhere in the window, whose own read goes
-    /// first so that the list cannot hold it back.
+    /// Has the next background read read the list, unless one already has:
+    /// for an automation opened from elsewhere in the window, whose own read
+    /// goes first so that the list cannot hold it back.
     pub fn read_list_later(&mut self) {
-        self.list_wanted = true;
+        if matches!(self.list_status, ListStatus::Unread) {
+            self.list_wanted = true;
+            self.changed = true;
+        }
+    }
+
+    /// Automations may have changed while nothing could say so, such as
+    /// while the window couldn't watch the daemon, so what is shown is read
+    /// again once nothing holds that back, as soon as failed reads allow.
+    pub fn changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// The daemon says automations, their runs or their receipts changed,
+    /// so what is shown is read again once nothing holds that back. The
+    /// daemon answering is reason to read now rather than wait out earlier
+    /// failures.
+    pub fn told_changed(&mut self) {
+        self.changed = true;
+        self.read_failures = 0;
+    }
+
+    /// Whether what is shown is to be read again with [`Action::Tick`] now:
+    /// it may be out of date, and no read is in flight, nor an editor or a
+    /// question open, which a read would wait for anyway.
+    pub fn read_owed(&self) -> bool {
+        !self.shows_commands()
+            && (self.changed || self.list_pages_owed)
+            && self.pending.is_none()
+            && self.draft.is_none()
+            && self.discard_draft.is_none()
+            && self.confirmation.is_none()
+    }
+
+    /// Background passes that failed in a row since the last that read
+    /// everything it asked for.
+    pub fn read_failures(&self) -> u32 {
+        self.read_failures
     }
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
@@ -1005,8 +1464,8 @@ impl State {
         self.history_refresh = None;
         self.selected = None;
         self.run = None;
-        self.lifecycle = None;
-        self.all_history = false;
+        self.forget_lifecycle();
+        self.set_section(Section::Automations);
         self.clear_error();
         self.notice = None;
         self.lifecycle_notice = Some(LifecycleNotice {
@@ -1054,9 +1513,15 @@ impl State {
             | Action::Select(_)
             | Action::AllHistory
             | Action::Run(_) => true,
-            Action::Edit | Action::Enable | Action::Pause | Action::RunNow | Action::Remove => {
-                self.selected.is_some()
-            }
+            Action::Edit
+            | Action::Enable
+            | Action::Pause
+            | Action::RunNow
+            | Action::Remove
+            | Action::RestoreDefault => self.selected.is_some(),
+            Action::AddBuiltin(_) => true,
+            Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
+            Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
@@ -1069,6 +1534,10 @@ impl State {
             | Action::ShowAgent(..)
             | Action::Reuse(..)
             | Action::Precheck(..) => self.draft.is_some(),
+            Action::ReuseTime(index) => self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| *index < draft.reuse_times().len()),
             Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
                 *index < AUTOMATION_PROVIDERS.len() && *index != draft.provider
             }),
@@ -1167,38 +1636,36 @@ impl State {
         } else {
             last.expect("a full page has a final UUID")
         };
-        // Foreground Save/More can leave a non-prefix display order. Keep its
-        // slots: only the response is ordered, not necessarily our loaded Vec.
-        // Missing or new IDs request Refresh, never automatic removal/growth.
-        let covered_count = self
-            .rows
-            .iter()
-            .filter(|row| refresh.after.is_none_or(|after| row.id > after) && row.id <= covered)
-            .count();
-        let mut matched = 0;
+        // The reply lists every automation in (after, covered], so a loaded
+        // row in that range it leaves out was removed. Foreground Save/More
+        // can leave a non-prefix display order; rows keep their slots.
+        let in_range = |id: Uuid| refresh.after.is_none_or(|after| id > after) && id <= covered;
+        let listed: std::collections::HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
+        self.rows
+            .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            if row.id > refresh.through {
-                // A returned addition beyond the old tail still needs a
-                // refresh cue once the manual list was exhausted. Otherwise
-                // this can simply be an already-unloaded page.
-                self.list_changed |= !self.more;
-                continue;
-            }
             self.forget_slot_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
-                matched += 1;
-            } else {
-                // A Show reply may have added a known non-prefix row. When
-                // more pages remain, unknown IDs beyond the manual cursor
-                // need not be new; they are not a membership census.
-                self.list_changed |= !self.more || self.after.is_some_and(|after| row.id <= after);
+                continue;
             }
+            // An automation the reader would have loaded is new, and joins
+            // the list in order: within the pages read, or anywhere once
+            // every page has been. One beyond them belongs to a page not yet
+            // read, whatever a Show reply added past it.
+            if self.more && self.after.is_none_or(|after| row.id > after) {
+                continue;
+            }
+            let at = self
+                .rows
+                .iter()
+                .position(|loaded| loaded.id > row.id)
+                .unwrap_or(self.rows.len());
+            self.rows.insert(at, row);
         }
-        if matched != covered_count {
-            self.list_changed = true;
-        }
+        self.last_firings
+            .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
         self.list_status = ListStatus::Loaded;
         self.loaded_list_refresh = (!complete).then_some(LoadedListRefresh {
             after: last,
@@ -1206,7 +1673,10 @@ impl State {
         });
     }
 
-    fn note_missing_settled_history(
+    /// Drops the settled runs a complete page through their range no longer
+    /// lists, which the daemon compacted or let expire. A run still active,
+    /// or releasing its agent, stays until a read says how it ended.
+    fn drop_missing_settled_history(
         &mut self,
         before: Option<HistoryKey>,
         page: &crate::automations::HistoryPage,
@@ -1217,41 +1687,79 @@ impl State {
             .next
             .as_ref()
             .map(|cursor| (cursor.created_ms, cursor.id));
-        // A complete, validated page can reveal compaction or expiry inside
-        // its cursor range. Preserve the reader's snapshot until explicit
-        // refresh; missing active ownership never becomes terminal evidence.
-        self.history_newer |= self.history.iter().any(|firing| {
-            !firing.state.is_active()
-                && !firing.release_pending
-                && before.is_none_or(|before| history_key(firing) < before)
-                && through.is_none_or(|through| history_key(firing) >= through)
-                && !returned.contains(&firing.id)
+        self.history.retain(|firing| {
+            firing.state.is_active()
+                || firing.release_pending
+                || before.is_some_and(|before| history_key(firing) >= before)
+                || through.is_some_and(|through| history_key(firing) < through)
+                || returned.contains(&firing.id)
         });
     }
 
-    fn merge_history_rows(&mut self, rows: Vec<Firing>) {
-        // Build once per bounded page, rather than re-finding every loaded
-        // row for every full RunDetail response. No insertion or reordering.
+    /// Takes the newest page of runs into the loaded history: each run it
+    /// lists replaces the one shown, and a run new since joins it in order,
+    /// so the runs already loaded keep their pages beneath. When more runs
+    /// arrived than one page holds, the page no longer reaches the runs
+    /// shown, and it replaces them.
+    fn merge_newest_history(&mut self, page: crate::automations::HistoryPage) {
+        let newest = self.history.iter().map(history_key).max();
+        let reaches = page.next.is_none()
+            || page
+                .firings
+                .iter()
+                .map(history_key)
+                .min()
+                .zip(newest)
+                .is_none_or(|(oldest, newest)| oldest <= newest);
+        if !reaches {
+            self.history = page.firings;
+            self.history_next = page.next;
+            return;
+        }
+        // Runs the person paged in stay; only runs joining at the top push
+        // older ones out, so a pane left open doesn't grow without end.
+        let retained = self
+            .history
+            .len()
+            .max(crate::automations::HISTORY_RETAINED_ROWS);
         let indices: HashMap<_, _> = self
             .history
             .iter()
             .enumerate()
             .map(|(index, firing)| (firing.id, index))
             .collect();
-        let newest = self.history.iter().map(history_key).max();
-        for firing in rows {
-            if let Some(&index) = indices.get(&firing.id) {
-                self.history[index] = firing;
-            } else if newest.is_some_and(|newest| history_key(&firing) > newest) {
-                self.history_newer = true;
+        // A page with nothing after it is every run there is.
+        if page.next.is_none() {
+            self.history_next = None;
+        }
+        for firing in page.firings {
+            match indices.get(&firing.id) {
+                Some(&index) => self.history[index] = firing,
+                None => self.history.push(firing),
             }
+        }
+        self.history
+            .sort_unstable_by_key(|firing| std::cmp::Reverse(history_key(firing)));
+        // The runs pushed out stay a press of "Older runs" away.
+        if self.history.len() > retained {
+            self.history.truncate(retained);
+            self.history_next = self
+                .history
+                .last()
+                .map(|firing| history_cursor(history_key(firing)));
+            self.history_refresh = None;
         }
     }
 
     fn refresh_older_history(&mut self, newest: Option<HistoryKey>, more: bool) -> Option<Effect> {
         let scope = self.selected.as_ref().map(|automation| automation.id);
-        if (!self.all_history && scope.is_none()) || !more {
+        if (self.automation_section() != Section::RunHistory && scope.is_none()) || !more {
             self.history_refresh = None;
+            return None;
+        }
+        if self.shows_commands() {
+            self.history_refresh = None;
+            self.changed = true;
             return None;
         }
         let Some(newest) = newest else {
@@ -1300,7 +1808,8 @@ impl State {
                 return None;
             }
         };
-        // Only one older page is issued per Tick. If it fails or foreground
+        // Only one older page is issued per Tick; the next Tick follows
+        // while loaded runs remain to be read. If it fails or foreground
         // input supersedes it, resume below this actual loaded candidate on a
         // later Tick. It stays visible/unconfirmed and is revisited on wrap;
         // a persistently failing first row cannot starve every later row.
@@ -1363,7 +1872,9 @@ impl State {
         page: crate::automations::HistoryPage,
     ) {
         let current_scope = self.selected.as_ref().map(|automation| automation.id);
-        if current_scope != refresh.scope || (!self.all_history && current_scope.is_none()) {
+        if current_scope != refresh.scope
+            || (self.automation_section() != Section::RunHistory && current_scope.is_none())
+        {
             return;
         }
         let valid = self.valid_history_page(refresh.scope, before, &page);
@@ -1374,7 +1885,7 @@ impl State {
             return;
         }
         self.history_status = HistoryStatus::Loaded;
-        self.note_missing_settled_history(before, &page);
+        self.drop_missing_settled_history(before, &page);
         // A valid response replaces the failure fallback with its actual
         // strict cursor. Empty/exhausted/past-horizon responses end this pass;
         // absent loaded rows never become terminal or disappear.
@@ -1403,14 +1914,407 @@ impl State {
     }
 
     /// How many commands agents asked to save are waiting for approval.
-    pub fn set_command_requests(&mut self, count: usize) {
-        self.command_requests = count;
+    /// Whether the selected automation's decisions are shown, so the
+    /// application keeps the titles of the sessions they name current.
+    pub fn shows_decisions(&self) -> bool {
+        !self.shows_commands() && self.decisions.is_some()
+    }
+
+    pub fn set_session_titles(&mut self, titles: HashMap<crate::model::TerminalId, String>) {
+        self.session_titles = titles;
+    }
+
+    /// Reads the loaded list again: the first page wholesale while that is
+    /// all there is, otherwise the next page of a pass over the pages read.
+    fn read_list(&mut self) -> Option<Effect> {
+        if self.rows.len() <= PAGE {
+            return self.request(
+                Pending::RefreshList,
+                Request::List {
+                    after: None,
+                    limit: PAGE,
+                },
+            );
+        }
+        let refresh = self.loaded_list_refresh.unwrap_or(LoadedListRefresh {
+            after: None,
+            through: self.rows.iter().map(|row| row.id).max()?,
+        });
+        self.request(
+            Pending::RefreshLoadedList(refresh),
+            Request::List {
+                after: refresh.after,
+                limit: PAGE,
+            },
+        )
+    }
+
+    /// The list beside an open automation, read last in each poll of it, so
+    /// automations added, removed or run elsewhere show there too.
+    fn read_list_beside(&mut self) -> Option<Effect> {
+        if !std::mem::take(&mut self.list_owed)
+            || self.selected.is_none()
+            || self.run.is_some()
+            || self.section != Section::Automations
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        self.read_list()
+    }
+
+    /// The poll's reads of an open automation after its runs: decisions,
+    /// lifecycle receipts while shown, why the system paused it, then the
+    /// list beside it.
+    fn read_after_history(&mut self) -> Option<Effect> {
+        if self.shows_commands() {
+            self.changed = true;
+            return None;
+        }
+        self.read_decisions()
+            .or_else(|| self.read_after_decisions())
+    }
+
+    /// The rest of the poll after the open automation's decisions.
+    fn read_after_decisions(&mut self) -> Option<Effect> {
+        self.read_lifecycle()
+            .or_else(|| {
+                (!matches!(self.history_status, HistoryStatus::Failed(_)))
+                    .then(|| self.read_pause_cause())
+                    .flatten()
+            })
+            .or_else(|| self.read_list_beside())
+    }
+
+    /// When a read of the list no longer holds the open automation where it
+    /// would be, it was removed elsewhere: close it and say so.
+    fn notice_selected_removed(&mut self, listed_through: Option<Uuid>, complete: bool) {
+        let Some(selected) = &self.selected else {
+            return;
+        };
+        let id = selected.id;
+        if self.rows.iter().any(|row| row.id == id)
+            || !(complete || listed_through.is_some_and(|through| id <= through))
+        {
+            return;
+        }
+        let name = selected.definition.name.clone();
+        self.forget_lifecycle();
+        self.lifecycle_open = None;
+        self.selected = None;
+        self.decisions = None;
+        self.history.clear();
+        self.history_next = None;
+        self.history_refresh = None;
+        self.history_status = HistoryStatus::Unrequested;
+        self.last_firings.remove(&id);
+        self.clear_error();
+        self.notice = Some(format!(
+            "\u{201c}{name}\u{201d} was removed. Past runs remain in history."
+        ));
+    }
+
+    /// Reads the newest lifecycle receipts again while they show, after the
+    /// poll's other reads of the open automation.
+    fn read_lifecycle(&mut self) -> Option<Effect> {
+        let id = self.selected.as_ref()?.id;
+        if self.lifecycle_open != Some(id)
+            || self.lifecycle_notice.is_some()
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        self.request(
+            Pending::RefreshLifecycle { id },
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAGE,
+            },
+        )
+    }
+
+    /// Takes the newest lifecycle receipts into those shown: a receipt new
+    /// since joins them at the top, so older pages read stay beneath. When
+    /// more arrived than one page holds, the page replaces them.
+    fn merge_newest_lifecycle(&mut self, page: crate::automations::LifecyclePage) {
+        let Some(current) = &mut self.lifecycle else {
+            self.lifecycle = Some(page);
+            return;
+        };
+        let newest = current.events.iter().map(|event| event.sequence).max();
+        let reaches = page.next.is_none()
+            || page
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .min()
+                .zip(newest)
+                .is_none_or(|(oldest, newest)| oldest <= newest);
+        if !reaches {
+            *current = page;
+            return;
+        }
+        if page.next.is_none() {
+            current.earlier_events_unavailable = page.earlier_events_unavailable;
+            current.next = None;
+        }
+        for event in page.events {
+            if !current
+                .events
+                .iter()
+                .any(|existing| existing.sequence == event.sequence)
+            {
+                current.events.push(event);
+            }
+        }
+        current
+            .events
+            .sort_unstable_by_key(|event| std::cmp::Reverse(event.sequence));
+        current
+            .events
+            .truncate(crate::automations::MAX_LIFECYCLE_EVENTS);
+    }
+
+    /// Reads the selected automation's latest decisions about permission
+    /// prompts, or all it kept, if a permission prompt starts it.
+    fn read_decisions(&mut self) -> Option<Effect> {
+        let id = self
+            .selected
+            .as_ref()
+            .filter(|selected| selected.definition.when.is_event())?
+            .id;
+        let decisions = match &mut self.decisions {
+            Some(decisions) if decisions.automation == id => decisions,
+            decisions => decisions.insert(Decisions {
+                automation: id,
+                all: false,
+                list: None,
+                error: None,
+            }),
+        };
+        // One more than is shown says whether there are more.
+        let limit = if decisions.all {
+            crate::automations::prompts::MAX_HISTORY
+        } else {
+            RECENT_DECISIONS + 1
+        };
+        self.request(
+            Pending::Decisions { id },
+            Request::PromptDecisions {
+                automation: Some(id),
+                session: None,
+                limit,
+            },
+        )
+    }
+
+    pub fn set_pending_requests(
+        &mut self,
+        proposals: &[crate::automations::ProposalSummary],
+        command_requests: usize,
+    ) {
+        self.proposals = proposals.to_vec();
+        self.pending_requests = PendingRequests {
+            automations: self.proposals.len(),
+            commands: command_requests,
+        };
+    }
+
+    /// The automations the system paused until the user acts, whose pause
+    /// nobody has looked at yet: each is marked in the list until it is
+    /// opened.
+    pub fn set_unseen_pauses(&mut self, automations: BTreeSet<Uuid>) {
+        self.unseen_pauses = automations;
+    }
+
+    /// The automation the user opened since the last call, if any: one they
+    /// selected, not one a poll read again, and not a selection held back
+    /// while they decide about an unsaved draft.
+    pub fn take_opened(&mut self) -> Option<Uuid> {
+        self.opened.take()
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
-        // The application answers it before this view sees it.
-        if matches!(action, Action::ShowCommands) {
+        // The open automation's runs are the last of its reads, whether it
+        // was opened, refreshed or polled.
+        let completes_detail = matches!(
+            (&action, self.pending),
+            (
+                Action::Received { sequence, result },
+                Some((
+                    expected,
+                    Pending::History { append: false }
+                        | Pending::RefreshHistory { scope: Some(_) }
+                        | Pending::RefreshOlderHistory {
+                            refresh: HistoryRefresh { scope: Some(_), .. },
+                            ..
+                        }
+                ))
+            ) if *sequence == expected && result.is_ok()
+        );
+        // Only a background read reads the list beside an open automation;
+        // anything the person does in between settles what it owed. Ignore
+        // Refresh/Tick while Commands is showing so they don't mutate pending
+        // state, errors, or confirmations behind Commands.
+        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
             return None;
+        }
+        if !matches!(action, Action::Tick | Action::Received { .. }) {
+            self.list_owed = false;
+        }
+        // A read that failed is tried again by itself, later each time it
+        // fails again; nothing else would tell the pane to.
+        let read_answered = match (&action, self.pending) {
+            (Action::Received { sequence, result }, Some((expected, pending)))
+                if *sequence == expected && !pending.command() =>
+            {
+                Some(result.is_ok())
+            }
+            _ => None,
+        };
+        if read_answered == Some(false) {
+            self.pass_failed = true;
+            self.changed = true;
+        }
+        let effect = self.apply(action);
+        // A reply the view refused leaves its error to be read, not
+        // replaced by a read of its own.
+        let effect = if !completes_detail
+            || effect.is_some()
+            || self.pending.is_some()
+            || matches!(self.history_status, HistoryStatus::Failed(_))
+        {
+            effect
+        } else {
+            self.read_pause_cause()
+        };
+        // A read answered with nothing asked after it ends the pass.
+        if read_answered.is_some() && self.pending.is_none() {
+            self.read_failures = if std::mem::take(&mut self.pass_failed) {
+                self.read_failures.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        effect
+    }
+
+    /// Reads, once the open automation's own reads are done, why the system
+    /// paused it when the receipts at hand don't say: the header names the
+    /// cause, which acknowledging its notice on opening would otherwise
+    /// leave only in the Lifecycle list (#7955).
+    fn read_pause_cause(&mut self) -> Option<Effect> {
+        if self.shows_commands()
+            || self.lifecycle_notice.is_some()
+            || self.discard_draft.is_some()
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|selected| !selected.enabled)?;
+        let (id, updated_ms) = (selected.id, selected.updated_ms);
+        if self.current_lifecycle().is_some()
+            || self
+                .pause_cause
+                .is_some_and(|read| read.id == id && read.updated_ms == updated_ms)
+        {
+            return None;
+        }
+        self.request(
+            Pending::PauseCause { id, updated_ms },
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAUSE_CAUSE_EVENTS,
+            },
+        )
+    }
+
+    /// The loaded lifecycle receipts when they reach the open automation's
+    /// last change, and so already say why it is paused.
+    fn current_lifecycle(&self) -> Option<&[crate::automations::LifecycleEvent]> {
+        let selected = self.selected.as_ref()?;
+        let events = &self.lifecycle.as_ref()?.events;
+        events
+            .first()
+            .is_some_and(|newest| {
+                newest.automation == selected.id && newest.occurred_ms >= selected.updated_ms
+            })
+            .then_some(events.as_slice())
+    }
+
+    /// Why the system paused the open automation: from the Lifecycle list
+    /// when it is current, otherwise from the receipts read for the purpose.
+    /// Nothing when it is enabled, the user paused it, or the receipts don't
+    /// reach back to the pause.
+    fn pause_cause(&self) -> Option<crate::automations::LifecycleCause> {
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|selected| !selected.enabled)?;
+        match self.current_lifecycle() {
+            Some(events) => system_pause(events),
+            None => {
+                self.pause_cause
+                    .filter(|read| {
+                        read.id == selected.id && read.updated_ms == selected.updated_ms
+                    })?
+                    .cause
+            }
+        }
+    }
+
+    /// Drops the open automation's lifecycle receipts, and with them what
+    /// was read of its pause, so both are read again when it is shown.
+    fn forget_lifecycle(&mut self) {
+        self.lifecycle = None;
+        self.pause_cause = None;
+    }
+
+    fn apply(&mut self, action: Action) -> Option<Effect> {
+        if matches!(action, Action::ShowCommands) {
+            self.show_commands();
+            return None;
+        }
+        if let Action::SelectProposal(id) = action {
+            if self
+                .pending
+                .is_some_and(|(_, pending)| !pending.background_read())
+            {
+                return None;
+            }
+            let proposal = self.proposals.iter().find(|proposal| proposal.id == id)?;
+            return Some(Effect::ReviewProposal {
+                id: proposal.id,
+                revision: proposal.revision,
+            });
+        }
+        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+            return None;
+        }
+        // Switching back to an Automations view from Commands always reveals
+        // the Automations surface first so any retained draft, notice, or
+        // in-flight mutation is visible rather than hidden behind Commands.
+        // Supersede any stale non-mutating read started before entering
+        // Commands so the clicked tab takes effect cleanly.
+        if self.shows_commands()
+            && matches!(
+                action,
+                Action::Browse | Action::AllHistory | Action::Select(_)
+            )
+        {
+            self.leave_commands();
+            if self.pending.is_some_and(|(_, pending)| !pending.command()) {
+                self.pending = None;
+                self.changed = true;
+            }
         }
         if self.lifecycle_notice.is_some() {
             // This surface is historical only. Retained callbacks from the
@@ -1435,7 +2339,7 @@ impl State {
             let (_, next) = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
                 self.draft = None;
-                return self.update(next);
+                return self.apply(next);
             }
             return None;
         }
@@ -1449,7 +2353,9 @@ impl State {
                 std::sync::Arc::try_unwrap(result).unwrap_or_else(|result| (*result).clone());
             if let Pending::RefreshHistory { scope } = pending {
                 let current_scope = self.selected.as_ref().map(|automation| automation.id);
-                if scope != current_scope || (scope.is_none() && !self.all_history) {
+                if scope != current_scope
+                    || (scope.is_none() && self.automation_section() != Section::RunHistory)
+                {
                     return None;
                 }
                 match &result {
@@ -1465,7 +2371,15 @@ impl State {
             }
             if let Pending::RefreshOlderHistory { refresh, before } = pending {
                 match result {
-                    Ok(Response::History(page)) => self.accept_older_history(refresh, before, page),
+                    Ok(Response::History(page)) => {
+                        self.accept_older_history(refresh, before, page);
+                        // The rest of the loaded runs still settling are read
+                        // by the next background read, which nothing else
+                        // would ask for.
+                        if self.history_refresh.is_some() {
+                            self.changed = true;
+                        }
+                    }
                     result => {
                         let error = result.err().unwrap_or_else(|| {
                             "The older run history reply was inconsistent".into()
@@ -1474,11 +2388,62 @@ impl State {
                         self.set_error(error, false);
                     }
                 }
-                return None;
+                return self.read_after_history();
+            }
+            if let Pending::Decisions { id } = pending {
+                if let Some(decisions) = self
+                    .decisions
+                    .as_mut()
+                    .filter(|decisions| decisions.automation == id)
+                {
+                    match result {
+                        Ok(Response::PromptDecisions(list)) => {
+                            decisions.list = Some(list);
+                            decisions.error = None;
+                        }
+                        Ok(_) => {
+                            decisions.error = Some("The decisions reply was inconsistent".into())
+                        }
+                        Err(error) => decisions.error = Some(error),
+                    }
+                }
+                return self.read_after_decisions();
+            }
+            if let Pending::PauseCause { id, updated_ms } = pending {
+                // A cause that couldn't be read leaves the header as it was;
+                // the Lifecycle list can still be read on request.
+                let cause = match result {
+                    Ok(Response::Audit(page))
+                        if page.events.iter().all(|event| event.automation == id) =>
+                    {
+                        system_pause(&page.events)
+                    }
+                    _ => None,
+                };
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == id)
+                {
+                    self.pause_cause = Some(PauseCause {
+                        id,
+                        updated_ms,
+                        cause,
+                    });
+                }
+                return self.read_list_beside();
             }
             if let Pending::RefreshLoadedList(refresh) = pending {
                 match result {
-                    Ok(Response::Listed(rows)) => self.refresh_loaded_list(refresh, rows),
+                    Ok(Response::Listed(rows)) => {
+                        self.refresh_loaded_list(refresh, rows);
+                        // The pass removes a listed range's missing rows, the
+                        // open automation's among them.
+                        self.notice_selected_removed(None, true);
+                        // The rest of the loaded rows are read next, by
+                        // themselves, which nothing else would ask for.
+                        self.list_pages_owed = self.loaded_list_refresh.is_some();
+                    }
                     result => {
                         let error = result
                             .err()
@@ -1507,16 +2472,28 @@ impl State {
                     // open, so a poll's success must not erase why it did not.
                     let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
+                    // An open automation that can't be read may have been
+                    // removed elsewhere, which the list beside it shows.
+                    // Its error stays until the list says it was removed.
+                    if matches!(pending, Pending::RefreshAutomation) {
+                        let error = self.error.clone();
+                        let read = self.read_list_beside();
+                        self.error = error;
+                        return read;
+                    }
                 }
                 Ok(Response::Listed(rows)) => {
                     self.list_status = ListStatus::Loaded;
                     self.more = rows.len() == PAGE;
                     self.after = rows.last().map(|row| row.id);
+                    let open_row = self.selected.as_ref().and_then(|selected| {
+                        self.rows.iter().find(|row| row.id == selected.id).cloned()
+                    });
                     if !matches!(pending, Pending::List { append: true }) {
                         self.rows.clear();
-                        self.list_changed = false;
                     }
                     self.loaded_list_refresh = None;
+                    self.list_pages_owed = false;
                     for row in rows {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
@@ -1532,6 +2509,20 @@ impl State {
                     }
                     self.last_firings
                         .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
+                    if matches!(pending, Pending::RefreshList) {
+                        let complete = !self.more;
+                        let through = self.after;
+                        self.notice_selected_removed(through, complete);
+                        // An open automation past the page read keeps its row.
+                        if let Some(row) = open_row.filter(|row| {
+                            self.selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.id == row.id)
+                                && !self.rows.iter().any(|listed| listed.id == row.id)
+                        }) {
+                            self.rows.push(row);
+                        }
+                    }
                     // Refreshing with an automation open also reads it and its
                     // newest runs; its poll keeps a stable page instead.
                     if matches!(pending, Pending::List { append: false })
@@ -1543,7 +2534,7 @@ impl State {
                 Ok(Response::Automation(automation)) => {
                     let id = automation.id;
                     if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
-                        self.lifecycle = None;
+                        self.forget_lifecycle();
                     }
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
                         *row = automation.summary(row.last_state);
@@ -1554,14 +2545,17 @@ impl State {
                     self.selected = Some(*automation);
                     if matches!(pending, Pending::Save) {
                         self.draft = None;
-                        self.all_history = false;
+                        self.set_automation_section(Section::Automations);
                         self.history.clear();
-                        self.history_newer = false;
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         self.notice = Some(
                             "Saved. Review the launch settings before enabling or running.".into(),
                         );
+                    }
+                    if self.shows_commands() {
+                        self.changed = true;
+                        return None;
                     }
                     // The loaded page stays until this read succeeds, so a
                     // failed reload leaves the poll refreshing it in place.
@@ -1587,24 +2581,23 @@ impl State {
                     }
                     self.history_status = HistoryStatus::Loaded;
                     if matches!(pending, Pending::RefreshHistory { .. }) {
-                        // Keep the reader's paginated snapshot stable. Automatically
-                        // inserting every new run would grow the mounted list forever
-                        // and create gaps between its newest and older pages.
+                        // New runs join the loaded pages at the top; older
+                        // pages are read again below for runs still settling.
                         let newest = page.firings.iter().map(history_key).min();
                         let more = page.next.is_some();
-                        self.note_missing_settled_history(None, &page);
+                        self.drop_missing_settled_history(None, &page);
                         if self.history.is_empty() {
                             self.history = page.firings;
                             self.history_next = page.next;
-                            self.history_newer = false;
                         } else {
-                            self.merge_history_rows(page.firings);
+                            self.merge_newest_history(page);
                         }
-                        return self.refresh_older_history(newest, more);
+                        return self
+                            .refresh_older_history(newest, more)
+                            .or_else(|| self.read_after_history());
                     }
                     if !matches!(pending, Pending::History { append: true }) {
                         self.history.clear();
-                        self.history_newer = false;
                     }
                     for firing in page.firings {
                         if let Some(current) = self
@@ -1621,6 +2614,18 @@ impl State {
                         std::cmp::Reverse((firing.created_ms, firing.id))
                     });
                     self.history_next = page.next;
+                    if matches!(pending, Pending::History { append: false }) {
+                        return self.read_after_history();
+                    }
+                }
+                Ok(Response::Audit(page))
+                    if matches!(pending, Pending::RefreshLifecycle { id }
+                        if self.lifecycle_open == Some(id)
+                            && self.selected.as_ref().is_some_and(|selected| selected.id == id)
+                            && page.events.iter().all(|event| event.automation == id)) =>
+                {
+                    self.merge_newest_lifecycle(page);
+                    return self.read_list_beside();
                 }
                 Ok(Response::Audit(mut page)) => {
                     if let Pending::Lifecycle { id, append } = pending
@@ -1689,21 +2694,26 @@ impl State {
                     }
                 }
                 Ok(Response::Removed) => {
-                    self.lifecycle = None;
+                    self.forget_lifecycle();
                     if let Some(selected) = self.selected.take() {
                         self.rows.retain(|row| row.id != selected.id);
                         self.last_firings.remove(&selected.id);
                     }
                     self.notice = Some("Automation removed. Past runs remain in history.".into());
                 }
-                Ok(Response::CancellationRequested) => {
-                    self.notice = Some(
-                        "Cancellation requested. Refresh the run for its confirmed outcome.".into(),
-                    )
-                }
+                Ok(Response::CancellationRequested) => self.notice = Some(
+                    "Cancellation requested. The run updates when the cancellation is confirmed."
+                        .into(),
+                ),
                 Ok(Response::Proposal(_) | Response::Proposals(_)) => {
                     self.set_error(
                         "Unexpected automation approval response".into(),
+                        pending.command(),
+                    );
+                }
+                Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
+                    self.set_error(
+                        "Unexpected permission prompt response".into(),
                         pending.command(),
                     );
                 }
@@ -1728,32 +2738,56 @@ impl State {
             // read. Supersede reads using the request sequence; never discard
             // a user's draft, consent, or an in-flight mutation.
             self.selected = None;
-            self.lifecycle = None;
-            self.all_history = false;
+            self.forget_lifecycle();
+            self.set_section(Section::Automations);
             self.run = None;
             self.history.clear();
-            self.history_newer = false;
             self.history_next = None;
             return self.request(Pending::ViewRun, Request::ShowRun { run });
+        }
+        // Hiding the receipts reads nothing, so it is never held up by a
+        // request in flight; one still reading them is dropped.
+        if matches!(action, Action::Lifecycle)
+            && let Some(id) = self.selected.as_ref().map(|selected| selected.id)
+            && self.lifecycle_open == Some(id)
+        {
+            self.lifecycle_open = None;
+            if matches!(
+                self.pending,
+                Some((
+                    _,
+                    Pending::Lifecycle { .. } | Pending::RefreshLifecycle { .. }
+                ))
+            ) {
+                self.pending = None;
+            }
+            return None;
         }
         if let Some((_, pending)) = self.pending {
             if !pending.background_read() || matches!(action, Action::Tick) {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
-            // request) fences off the superseded read's eventual response.
+            // request) fences off the superseded read's eventual response;
+            // what that read was for is read once the input's own is done.
             self.pending = None;
+            self.changed = true;
         }
         if matches!(action, Action::Tick) {
-            if self.draft.is_some() || self.confirmation.is_some() {
+            if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
+            self.pass_failed = false;
+            if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
+                return self.read_list();
+            }
+            self.changed = false;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.
             if std::mem::take(&mut self.list_wanted)
                 && matches!(self.list_status, ListStatus::Unread)
-                && !self.all_history
+                && !self.is_all_history()
             {
                 return self.request(
                     Pending::RefreshList,
@@ -1770,12 +2804,13 @@ impl State {
                 );
             }
             if let Some(automation) = &self.selected {
+                self.list_owed = true;
                 return self.request(
                     Pending::RefreshAutomation,
                     Request::Show { id: automation.id },
                 );
             }
-            if self.all_history {
+            if self.is_all_history() {
                 return self.request(
                     Pending::RefreshHistory { scope: None },
                     Request::History {
@@ -1785,26 +2820,7 @@ impl State {
                     },
                 );
             }
-            if self.rows.len() <= PAGE {
-                return self.request(
-                    Pending::RefreshList,
-                    Request::List {
-                        after: None,
-                        limit: PAGE,
-                    },
-                );
-            }
-            let refresh = self.loaded_list_refresh.unwrap_or(LoadedListRefresh {
-                after: None,
-                through: self.rows.iter().map(|row| row.id).max()?,
-            });
-            return self.request(
-                Pending::RefreshLoadedList(refresh),
-                Request::List {
-                    after: refresh.after,
-                    limit: PAGE,
-                },
-            );
+            return self.read_list();
         }
         if let Action::Confirm(generation) = action {
             let confirmation = self.confirmation.take()?;
@@ -1827,7 +2843,14 @@ impl State {
         }
         if matches!(
             action,
-            Action::New | Action::Select(_) | Action::Edit | Action::CancelEdit
+            Action::Browse
+                | Action::AllHistory
+                | Action::New
+                | Action::Select(_)
+                | Action::Edit
+                | Action::CancelEdit
+                | Action::AddBuiltin(_)
+                | Action::RestoreDefault
         ) && self.draft_dirty()
         {
             self.discard_generation = self.discard_generation.wrapping_add(1);
@@ -1842,13 +2865,15 @@ impl State {
         self.confirmation = None;
         match action {
             Action::Browse => {
-                if self.selected.is_some() || self.run.is_some() || self.all_history {
+                if self.selected.is_some() || self.run.is_some() || self.is_all_history() {
                     self.notice = None;
                 }
+                self.draft = None;
                 self.run = None;
                 self.selected = None;
-                self.lifecycle = None;
-                self.all_history = false;
+                self.forget_lifecycle();
+                self.decisions = None;
+                self.set_section(Section::Automations);
                 return self.request(
                     Pending::List { append: false },
                     Request::List {
@@ -1864,7 +2889,7 @@ impl State {
                         Request::ShowFiring { id: run.firing.id },
                     );
                 }
-                if self.all_history {
+                if self.is_all_history() {
                     return self.request(
                         Pending::History { append: false },
                         Request::History {
@@ -1906,22 +2931,80 @@ impl State {
                 self.draft = Some(draft);
                 self.run = None;
             }
+            Action::AddBuiltin(key) => {
+                self.notice = None;
+                match Draft::from_builtin(&self.targets, &self.accounts, key) {
+                    Some(draft) => {
+                        self.draft = Some(draft);
+                        self.run = None;
+                    }
+                    None => self.set_error("Open a project to add this automation to".into(), true),
+                }
+            }
+            Action::RestoreDefault => {
+                if let Some(selected) = &self.selected {
+                    let mut draft = Draft::new(&self.targets, &self.accounts, Some(selected));
+                    if draft.restore_default() {
+                        self.notice = None;
+                        self.draft = Some(draft);
+                    }
+                }
+            }
+            Action::AllDecisions(all) => {
+                if let Some(decisions) = &mut self.decisions {
+                    decisions.all = all;
+                    if all {
+                        return self.read_decisions();
+                    }
+                }
+            }
+            Action::Trigger(index) if index < TRIGGERS.len() => {
+                if let Some(draft) = &mut self.draft {
+                    draft.trigger = index;
+                    // An answering automation runs on a provider that can
+                    // read only; the first that can replaces one that can't.
+                    if draft.answers_prompts()
+                        && crate::automations::prompts::read_only_mode(provider(draft.provider))
+                            .is_none()
+                        && let Some(index) = AUTOMATION_PROVIDERS.iter().position(|provider| {
+                            crate::automations::prompts::read_only_mode(*provider).is_some()
+                        })
+                    {
+                        draft.provider = index;
+                        draft.account_chosen = false;
+                        draft.preselect_account();
+                        draft.choose_model(ModelChoice::Default, &self.models);
+                    }
+                }
+            }
+            Action::Scope(index) => {
+                if let (Some(draft), Some(scope)) = (&mut self.draft, SCOPES.get(index)) {
+                    draft.scope = *scope;
+                }
+            }
             Action::Select(id) => {
                 if self.selected.as_ref().map(|automation| automation.id) != Some(id)
                     || self.run.is_some()
-                    || self.all_history
+                    || self.is_all_history()
                 {
                     self.notice = None;
                 }
                 self.draft = None;
-                self.all_history = false;
+                self.set_section(Section::Automations);
                 self.selected = None;
-                self.lifecycle = None;
+                self.forget_lifecycle();
+                if self
+                    .decisions
+                    .as_ref()
+                    .is_some_and(|decisions| decisions.automation != id)
+                {
+                    self.decisions = None;
+                }
                 self.history.clear();
-                self.history_newer = false;
                 self.history_status = HistoryStatus::Unrequested;
                 self.history_next = None;
                 self.run = None;
+                self.opened = Some(id);
                 return self.request(Pending::Show, Request::Show { id });
             }
             Action::Edit => {
@@ -2043,6 +3126,13 @@ impl State {
                     draft.reuse = value;
                 }
             }
+            Action::ReuseTime(index) => {
+                if let Some(draft) = &mut self.draft
+                    && let Some(time) = draft.reuse_times().get(index).copied()
+                {
+                    draft.reuse_minutes = time;
+                }
+            }
             Action::Precheck(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.precheck = value;
@@ -2143,6 +3233,13 @@ impl State {
                 if let Some(selected) = &self.selected {
                     let id = selected.id;
                     let append = matches!(action, Action::MoreLifecycle);
+                    if !append {
+                        if self.lifecycle_open == Some(id) {
+                            self.lifecycle_open = None;
+                            return None;
+                        }
+                        self.lifecycle_open = Some(id);
+                    }
                     let before = if append {
                         self.lifecycle.as_ref().and_then(|page| page.next)
                     } else {
@@ -2163,19 +3260,19 @@ impl State {
             }
             Action::History | Action::MoreHistory | Action::AllHistory => {
                 if matches!(action, Action::AllHistory) {
-                    if !self.all_history || self.selected.is_some() || self.run.is_some() {
+                    if !self.is_all_history() || self.selected.is_some() || self.run.is_some() {
                         self.notice = None;
                     }
-                    self.all_history = true;
+                    self.draft = None;
+                    self.set_section(Section::RunHistory);
                     self.history.clear();
-                    self.history_newer = false;
                     self.history_next = None;
                     self.history_status = HistoryStatus::Unrequested;
                     self.selected = None;
-                    self.lifecycle = None;
+                    self.forget_lifecycle();
                     self.run = None;
                 }
-                if self.all_history || self.selected.is_some() {
+                if self.is_all_history() || self.selected.is_some() {
                     let append = matches!(action, Action::MoreHistory);
                     return self.request(
                         Pending::History { append },
@@ -2233,16 +3330,6 @@ impl State {
         crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
     }
 
-    /// Which of the pane's two views is on screen. A run keeps the view it
-    /// was opened from.
-    fn section(&self) -> Section {
-        if self.all_history {
-            Section::RunHistory
-        } else {
-            Section::Automations
-        }
-    }
-
     /// What returns the view on screen to its root, while something is open
     /// beneath it: a run, or a selected automation.
     fn section_root(&self) -> Option<Action> {
@@ -2251,59 +3338,20 @@ impl State {
             Section::Automations => {
                 (self.run.is_some() || self.selected.is_some()).then_some(Action::Browse)
             }
+            Section::Commands => None,
         }
     }
 
-    /// The view switcher's tabs. The view on screen is selected, and choosing
-    /// it again returns from whatever is open beneath it; while a command is
-    /// in flight no tab publishes.
+    /// The view switcher's tabs; while a command is in flight no tab
+    /// publishes.
     fn view_tabs(&self, busy: bool) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
-        let current = self.section();
-        let root = self.section_root();
-        let requests = self.command_requests;
-        let commands = crate::ui_controls::ViewTab {
-            label: "Commands".into(),
-            description: if requests > 0 {
-                format!("Show saved commands, {requests} waiting for approval").into()
-            } else {
-                "Show saved commands".into()
-            },
-            count: (requests > 0).then(|| {
-                (
-                    requests.to_string().into(),
-                    crate::ui_controls::CountTone::Warning,
-                )
-            }),
-            selected: false,
-            id: None,
-            on_press: (!busy).then_some(Action::ShowCommands),
-        };
-        Section::ALL
-            .into_iter()
-            .map(|section| {
-                let returns = section == current && root.is_some();
-                crate::ui_controls::ViewTab {
-                    label: section.label().into(),
-                    description: if returns {
-                        section.back()
-                    } else {
-                        section.description()
-                    }
-                    .into(),
-                    count: None,
-                    selected: section == current,
-                    id: None,
-                    on_press: if busy {
-                        None
-                    } else if section == current {
-                        root.clone()
-                    } else {
-                        Some(section.enter())
-                    },
-                }
-            })
-            .chain(std::iter::once(commands))
-            .collect()
+        section_tabs(
+            self.section(),
+            self.pending_requests,
+            self.section_root(),
+            busy,
+            Section::enter,
+        )
     }
 
     /// The levels above the open run: the view it was opened from, then its
@@ -2318,7 +3366,7 @@ impl State {
         let section = self.section();
         let automation = run.firing.automation;
         let name = match section {
-            Section::RunHistory => None,
+            Section::RunHistory | Section::Commands => None,
             Section::Automations
                 if self
                     .selected
@@ -2338,7 +3386,7 @@ impl State {
                 section.label(),
                 Some(match section {
                     Section::RunHistory => Action::CloseRun,
-                    Section::Automations => Action::Browse,
+                    Section::Automations | Section::Commands => section.enter(),
                 }),
             ),
             (run.definition.name.as_str(), name),
@@ -2411,12 +3459,6 @@ impl State {
             .filter(|_| busy)
             .map(|(_, pending)| progress_label(pending));
         let Some(trail) = trail else {
-            row = row
-                .push(crate::ui_controls::nested_view_tabs(
-                    self.view_tabs(busy),
-                    compact,
-                ))
-                .push(self.refresh_control(progress));
             let new = (!busy).then_some(Action::New);
             // A narrow pane keeps one row by naming the command in its
             // tooltip instead of its label.
@@ -2429,53 +3471,30 @@ impl State {
                     .on_press_maybe(new)
                     .into()
             };
-            return widget::container(row.push(button))
+            // Tabs that need the room keep it: the controls move beneath.
+            let mut toolbar = crate::ui_controls::pane_toolbar(
+                crate::ui_controls::nested_view_tabs(self.view_tabs(busy), compact),
+            );
+            if let Some(progress) = progress {
+                toolbar = toolbar.push(progress_indicator(progress));
+            }
+            let toolbar = toolbar
+                .push(button)
+                .spacing(space::S)
+                .line_spacing(space::XS)
+                .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+            return widget::container(toolbar)
                 .padding([space::S, space::L])
                 .width(Length::Fill)
                 .into();
         };
         row = row.push(trail);
         if let Some(progress) = progress {
-            row = row.push(crate::interaction::tooltip(
-                widget::container(crate::ui_controls::activity_spinner(
-                    14.0,
-                    crate::design::muted_color,
-                ))
-                .center(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE)),
-                progress,
-            ));
+            row = row.push(progress_indicator(progress));
         }
         widget::container(row)
             .padding([space::S, space::L])
             .width(Length::Fill)
-            .into()
-    }
-
-    /// Refresh, which stays the same control while any foreground request
-    /// is in flight, whether Refresh started it or not ("Opening agent…"):
-    /// disabled, with progress in place of its glyph and the request as its
-    /// name, so a keyboard user's focus stays on it. While disabled, its
-    /// tooltip says what it is waiting for.
-    fn refresh_control(&self, progress: Option<&'static str>) -> Element<'_, Action> {
-        let label = progress.unwrap_or(if self.run.is_some() {
-            "Refresh run"
-        } else if self.all_history {
-            "Refresh run history"
-        } else if self.list_changed {
-            "Automation list changed; refresh to show additions or removals"
-        } else {
-            "Refresh automations"
-        });
-        let control = match progress {
-            Some(_) => {
-                crate::ui_controls::activity_button(crate::design::muted_color, label).focus_stop()
-            }
-            None => crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, label)
-                .on_press(Action::Refresh),
-        };
-        control
-            .id(refresh_id())
-            .selected(self.list_changed && self.run.is_none() && !self.all_history)
             .into()
     }
 
@@ -2487,7 +3506,7 @@ impl State {
         let calendar = &Calendar::now();
         let selected_zone = self.selected.as_ref().and_then(|selected| {
             jiff::tz::db()
-                .get(&selected.definition.schedule.timezone)
+                .get(&selected.definition.when.schedule()?.timezone)
                 .ok()
         });
         if let Some(receipt) = &self.lifecycle_notice {
@@ -2511,7 +3530,7 @@ impl State {
             } else {
                 content = content
                     .push(crate::design::heading("This exact receipt is unavailable"))
-                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The original notice remains in Attention."));
+                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The automation's current state is in the Automations list."));
             }
             return crate::interaction::overflow_fade_y(
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(
@@ -2544,7 +3563,7 @@ impl State {
         let list_failure = match &self.list_status {
             ListStatus::Failed(error)
                 if browsing
-                    && !self.all_history
+                    && !self.is_all_history()
                     && self.selected.is_none()
                     && self.rows.is_empty()
                     && !busy =>
@@ -2557,7 +3576,7 @@ impl State {
         let history_failure = match &self.history_status {
             HistoryStatus::Failed(error)
                 if browsing
-                    && (self.all_history || self.selected.is_some())
+                    && (self.is_all_history() || self.selected.is_some())
                     && self.history.is_empty() =>
             {
                 Some(error.as_str())
@@ -2584,6 +3603,7 @@ impl State {
         if let Some(confirmation) = &self.confirmation {
             let question = confirmation.question;
             let remove = question == Question::RemoveAutomation;
+            let answers = confirmation.automation.definition.when.is_event();
             let confirm = if remove {
                 crate::ui_controls::button::destructive("Remove automation")
             } else {
@@ -2593,6 +3613,9 @@ impl State {
                 question,
                 widget::column::with_children(vec![
                     crate::design::title(match question {
+                        Question::EnableAutomation if answers => {
+                            "Let this automation answer permission prompts?"
+                        }
                         Question::EnableAutomation => "Enable scheduled execution?",
                         Question::RunAutomationNow => "Run this automation now?",
                         _ => "Remove this automation?",
@@ -2615,8 +3638,23 @@ impl State {
                     },
                     crate::design::body(if remove {
                         format!(
-                            "It stops running on its schedule. Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            "{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            if answers {
+                                "It stops answering permission prompts."
+                            } else {
+                                "It stops running on its schedule."
+                            },
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS
+                        )
+                    } else if answers {
+                        format!(
+                            "{}. Its agent reads each waiting prompt and the session's recent conversation, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. A prompt it hasn't answered within a minute stays yours, and you can turn it off for any session from its prompt.",
+                            confirmation
+                                .automation
+                                .definition
+                                .when
+                                .event_summary()
+                                .unwrap_or_default()
                         )
                     } else {
                         "The agent may change files and use tools allowed by these permissions. Confirm only this displayed launch configuration.".to_owned()
@@ -2651,40 +3689,107 @@ impl State {
             ));
         } else {
             if self.run.is_none() {
-                if !self.all_history {
+                if !self.is_all_history() {
                     let query = self.search.to_lowercase();
+                    let matching_proposals: Vec<_> = self
+                        .proposals
+                        .iter()
+                        .filter(|proposal| {
+                            query.is_empty()
+                                || proposal.name.to_lowercase().contains(&query)
+                                || proposal
+                                    .repository
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains(&query)
+                        })
+                        .collect();
+                    if !matching_proposals.is_empty() {
+                        listing.push(crate::design::section_heading("Waiting for approval").into());
+                        for proposal in matching_proposals {
+                            listing.push(
+                                widget::button::custom(
+                                    widget::column::with_children(vec![
+                                        crate::design::heading(&proposal.name).into(),
+                                        crate::design::caption(
+                                            "An agent asked to schedule this automation",
+                                        )
+                                        .into(),
+                                        crate::design::caption(crate::ui_controls::display_path(
+                                            &proposal.repository,
+                                        ))
+                                        .into(),
+                                    ])
+                                    .spacing(space::XXS),
+                                )
+                                .name(format!("Review automation request {}", proposal.name))
+                                .class(crate::sidebar::sidebar_button_style(false))
+                                .padding(space::S)
+                                .height(Length::Shrink)
+                                .width(Length::Fill)
+                                .on_press_maybe(
+                                    (!busy).then_some(Action::SelectProposal(proposal.id)),
+                                )
+                                .into(),
+                            );
+                        }
+                        if !self.rows.is_empty() {
+                            listing.push(crate::design::section_heading("Automations").into());
+                        }
+                    }
+                    let proposal_entries = listing.len();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
-                            || [
-                                row.directory.to_string_lossy(),
-                                crate::ui_controls::display_path(&row.directory),
-                            ]
-                            .iter()
-                            .any(|path| path.to_lowercase().contains(&query))
+                            || [row.directory.to_string_lossy(), scope_label(row)]
+                                .iter()
+                                .any(|path| path.to_lowercase().contains(&query))
                     }) {
-                        let next = row
-                            .next
-                            .as_ref()
-                            .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms));
+                        // An event says what starts it; a schedule, when.
+                        let next = match row.event.as_ref().and_then(When::event_summary) {
+                            Some(event) => event.to_owned(),
+                            None => format!(
+                                "Next: {}",
+                                row.next.as_ref().map_or_else(
+                                    || "—".to_owned(),
+                                    |next| moment(calendar, next.due_ms)
+                                )
+                            ),
+                        };
                         let selected = self
                             .selected
                             .as_ref()
                             .is_some_and(|selected| selected.id == row.id);
+                        // A pause the system made and nobody has looked at
+                        // is what Automations counts: it says so, with the
+                        // unread mark, until the row is opened.
+                        let unseen_pause = !row.enabled && self.unseen_pauses.contains(&row.id);
+                        let status: Element<'_, Action> = if unseen_pause {
+                            widget::row::with_children(vec![
+                                crate::sidebar::attention_mark(
+                                    crate::sidebar::AttentionState::Unread,
+                                    crate::design::ROW_ICON_SIZE,
+                                ),
+                                crate::design::caption(UNSEEN_PAUSE).into(),
+                            ])
+                            .spacing(space::XXS)
+                            .align_y(cosmic::iced::Alignment::Center)
+                            .into()
+                        } else {
+                            crate::design::caption(match (row.enabled, &row.builtin) {
+                                (true, None) => "Enabled",
+                                (false, None) => "Paused",
+                                (true, Some(_)) => "Enabled · Built-in",
+                                (false, Some(_)) => "Paused · Built-in",
+                            })
+                            .into()
+                        };
                         let mut row_content = widget::column::with_children(vec![
                             widget::button::custom(
                                 widget::column::with_children(vec![
                                     crate::design::heading(&row.name).into(),
-                                    crate::design::caption(if row.enabled {
-                                        "Enabled"
-                                    } else {
-                                        "Paused"
-                                    })
-                                    .into(),
-                                    crate::design::caption(crate::ui_controls::display_path(
-                                        &row.directory,
-                                    ))
-                                    .into(),
-                                    crate::design::caption(format!("Next: {next}")).into(),
+                                    status,
+                                    crate::design::caption(scope_label(row)).into(),
+                                    crate::design::caption(next).into(),
                                     crate::design::caption(format!(
                                         "Last: {}",
                                         self.last_label(row)
@@ -2693,7 +3798,15 @@ impl State {
                                 ])
                                 .spacing(space::XS),
                             )
-                            .name(format!("Select automation {}", row.name))
+                            .name(if unseen_pause {
+                                format!(
+                                    "Select automation {}, {}",
+                                    row.name,
+                                    UNSEEN_PAUSE.to_lowercase()
+                                )
+                            } else {
+                                format!("Select automation {}", row.name)
+                            })
                             .class(crate::sidebar::sidebar_button_style(selected))
                             .selected(selected)
                             .padding(space::S)
@@ -2709,7 +3822,10 @@ impl State {
                         }
                         listing.push(crate::ui_controls::owned(row.id, row_content));
                     }
-                    if listing.is_empty() && !self.rows.is_empty() {
+                    if listing.len() == proposal_entries
+                        && (!self.rows.is_empty()
+                            || (!self.proposals.is_empty() && proposal_entries == 0))
+                    {
                         listing.push(
                             crate::design::caption(if self.more {
                                 "No loaded automations match."
@@ -2722,6 +3838,34 @@ impl State {
                     if self.more {
                         listing.push(button("Load more automations", Action::More, !busy));
                     }
+                    // A built-in the person removed can be added back, once
+                    // every automation is loaded and none began as it.
+                    let removed_builtins: Vec<&'static str> =
+                        if self.more || !matches!(self.list_status, ListStatus::Loaded) {
+                            Vec::new()
+                        } else {
+                            builtin::KEYS
+                                .iter()
+                                .copied()
+                                .filter(|key| {
+                                    !self.rows.iter().any(|row| {
+                                        row.builtin
+                                            .as_ref()
+                                            .is_some_and(|reference| reference.key == *key)
+                                    })
+                                })
+                                .collect()
+                        };
+                    if !removed_builtins.is_empty() && !self.rows.is_empty() {
+                        listing.push(crate::design::section_heading("Built-in").into());
+                        for key in &removed_builtins {
+                            listing.push(button_owned(
+                                format!("Add {}", builtin::name(key).unwrap_or(key)),
+                                Action::AddBuiltin(key),
+                                !busy && !self.targets.is_empty(),
+                            ));
+                        }
+                    }
                     // A read in flight is announced by the header's progress,
                     // so no statement anticipates the list or selection it is
                     // about to replace. Rows already on screen keep theirs.
@@ -2731,8 +3875,9 @@ impl State {
                         None
                     } else if !self.rows.is_empty() {
                         Some(
-                            crate::ui_controls::placeholder("Select an automation")
-                                .detail("Its schedule, launch settings and runs appear here."),
+                            crate::ui_controls::placeholder("Select an automation").detail(
+                                "What starts it, its launch settings and its runs appear here.",
+                            ),
                         )
                     } else if busy {
                         None
@@ -2748,23 +3893,31 @@ impl State {
                         )
                     } else if self.list_status == ListStatus::Unread {
                         // Another read, such as an alert's run, took the
-                        // list's place before it was read.
+                        // list's place before it was read; the next poll
+                        // reads it.
                         Some(
-                            crate::ui_controls::placeholder("Automations aren't loaded")
-                                .icon(crate::ui_controls::Icon::Alarm.handle())
-                                .action(
-                                    crate::ui_controls::button::secondary("Load automations")
-                                        .on_press(Action::Refresh),
-                                ),
+                            crate::ui_controls::placeholder("Loading automations…")
+                                .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        Some(
-                            crate::ui_controls::placeholder("No automations yet")
-                                .icon(crate::ui_controls::Icon::Alarm.handle())
-                                .detail(
-                                    "Run an agent on a schedule in an open project. Automations keep running while this window is closed.",
+                        let placeholder = crate::ui_controls::placeholder("No automations yet")
+                            .icon(crate::ui_controls::Icon::Alarm.handle())
+                            .detail(
+                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
+                            );
+                        Some(match removed_builtins.first() {
+                            Some(key) => placeholder.action(
+                                crate::ui_controls::button::secondary(format!(
+                                    "Add {}",
+                                    builtin::name(key).unwrap_or(key)
+                                ))
+                                .on_press_maybe(
+                                    (!busy && !self.targets.is_empty())
+                                        .then_some(Action::AddBuiltin(key)),
                                 ),
-                        )
+                            ),
+                            None => placeholder,
+                        })
                     };
                     if let Some(empty) = empty {
                         scrolls = false;
@@ -2773,38 +3926,71 @@ impl State {
                     if let Some(selected) = &self.selected {
                         // Status and actions lead; the instructions and launch
                         // settings, which can run long, unfold on request.
-                        content = content
-                            .push(crate::design::title(selected.definition.name.as_str()))
-                            .push(crate::design::body(format!(
-                                "{} · Next: {}",
-                                if selected.enabled {
-                                    "Enabled"
+                        // Opening it acknowledges the pause's notice, so the
+                        // header says what the notice did.
+                        let state = if selected.enabled {
+                            "Enabled".to_owned()
+                        } else {
+                            self.pause_cause()
+                                .and_then(|cause| cause.pause_reason())
+                                .map_or_else(
+                                    || "Paused".to_owned(),
+                                    |reason| format!("Paused · {reason}"),
+                                )
+                        };
+                        let answers = selected.definition.when.is_event();
+                        content =
+                            content.push(crate::design::title(selected.definition.name.as_str()));
+                        if let Some(reference) = &selected.definition.builtin {
+                            content = content.push(
+                                crate::design::caption(if builtin::unedited(&selected.definition) {
+                                    "Built-in · Follows cagents' updates to it until you edit it"
+                                } else if builtin::latest(&reference.key)
+                                    .is_some_and(|latest| latest > reference.version)
+                                {
+                                    "Built-in · Edited, so it keeps your changes; restore the default to take cagents' newer version"
                                 } else {
-                                    "Paused"
-                                },
-                                selected.next.as_ref().map_or_else(
-                                    || "—".to_owned(),
-                                    |next| next_moment(calendar, next, selected_zone.as_ref())
+                                    "Built-in · Edited, so it keeps your changes"
+                                })
+                                .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                            );
+                            if let Some(description) = builtin::description(&reference.key) {
+                                content = content.push(crate::design::body(description));
+                            }
+                        }
+                        content = content.push(crate::design::body(
+                            match selected.definition.when.event_summary() {
+                                Some(event) => format!("{state} · {event}"),
+                                None => format!(
+                                    "{state} · Next: {}",
+                                    selected.next.as_ref().map_or_else(
+                                        || "—".to_owned(),
+                                        |next| next_moment(calendar, next, selected_zone.as_ref())
+                                    ),
                                 ),
-                            )));
+                            },
+                        ));
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
                         }
-                        content = content.push(
-                            widget::row::with_children(vec![
-                                button("Edit", Action::Edit, !busy),
-                                // Pausing, enabling or running relabels its
-                                // button; the buttons after it stay put.
-                                crate::ui_controls::button::secondary("Pause")
-                                    .instead("Enable…", !selected.enabled)
-                                    .id(question_opener_id(Question::EnableAutomation))
-                                    .on_press_maybe(if selected.enabled {
-                                        (!busy).then_some(Action::Pause)
-                                    } else {
-                                        (!busy && selected.blocked.is_none())
-                                            .then_some(Action::Enable)
-                                    })
-                                    .into(),
+                        let mut actions: Vec<Element<'_, Action>> = vec![
+                            button("Edit", Action::Edit, !busy),
+                            // Pausing, enabling or running relabels its
+                            // button; the buttons after it stay put.
+                            crate::ui_controls::button::secondary("Pause")
+                                .instead("Enable…", !selected.enabled)
+                                .id(question_opener_id(Question::EnableAutomation))
+                                .on_press_maybe(if selected.enabled {
+                                    (!busy).then_some(Action::Pause)
+                                } else {
+                                    (!busy && selected.blocked.is_none()).then_some(Action::Enable)
+                                })
+                                .into(),
+                        ];
+                        // A permission prompt starts it; nothing runs it by
+                        // hand.
+                        if !answers {
+                            actions.push(
                                 crate::ui_controls::button::secondary("Run now…")
                                     .id(question_opener_id(Question::RunAutomationNow))
                                     .instead(
@@ -2822,32 +4008,49 @@ impl State {
                                         .then_some(Action::RunNow),
                                     )
                                     .into(),
-                                crate::ui_controls::button::secondary("Remove…")
-                                    .id(question_opener_id(Question::RemoveAutomation))
-                                    .on_press_maybe(
-                                        (!busy
-                                            && selected.active_firing.is_none()
-                                            && selected.blocked.is_none())
-                                        .then_some(Action::Remove),
-                                    )
-                                    .into(),
-                            ])
-                            .spacing(space::S)
-                            .wrap(),
+                            );
+                        }
+                        actions.push(
+                            crate::ui_controls::button::secondary("Remove…")
+                                .id(question_opener_id(Question::RemoveAutomation))
+                                .on_press_maybe(
+                                    (!busy
+                                        && selected.active_firing.is_none()
+                                        && selected.blocked.is_none())
+                                    .then_some(Action::Remove),
+                                )
+                                .into(),
                         );
+                        if selected.definition.builtin.is_some()
+                            && !builtin::unedited(&selected.definition)
+                        {
+                            actions.push(button("Restore default…", Action::RestoreDefault, !busy));
+                        }
+                        content = content
+                            .push(widget::row::with_children(actions).spacing(space::S).wrap());
                         let open = self.launch_settings_open == Some(selected.id);
                         content = content
-                            .push(crate::design::caption(format!(
-                                "{} · {}",
-                                schedule_description(
-                                    &selected.definition.schedule,
-                                    selected_zone.as_ref(),
-                                    calendar
-                                ),
-                                crate::ui_controls::display_path(
-                                    &selected.definition.agent.target.directory
-                                )
-                            )))
+                            .push(crate::design::caption({
+                                let directory = crate::ui_controls::display_path(
+                                    &selected.definition.agent.target.directory,
+                                );
+                                match &selected.definition.when {
+                                    When::Schedule(schedule) => format!(
+                                        "{} · {directory}",
+                                        schedule_description(
+                                            schedule,
+                                            selected_zone.as_ref(),
+                                            calendar
+                                        )
+                                    ),
+                                    // Where it answers and where its agent
+                                    // runs are different places.
+                                    When::PermissionPrompt { scope } => format!(
+                                        "Answers prompts {} · Runs in {directory}",
+                                        scope.label().to_lowercase()
+                                    ),
+                                }
+                            }))
                             .push(
                                 crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",
@@ -2864,15 +4067,16 @@ impl State {
                         }
                     }
                 }
-                if self.selected.is_some() || self.all_history {
+                if let Some(decisions) = self.decisions.as_ref().filter(|decisions| {
+                    self.selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.id == decisions.automation)
+                }) {
+                    content = content.push(self.decisions_view(decisions, calendar, busy));
+                }
+                if self.selected.is_some() || self.is_all_history() {
                     if self.selected.is_some() {
                         content = content.push(crate::design::title("Run history"));
-                    }
-                    if self.history_newer {
-                        content = content.push(crate::design::body(
-                            "Run history changed. Displayed rows may be out of date.",
-                        ));
-                        content = content.push(button("Refresh history", Action::History, !busy));
                     }
                     let empty = match &self.history_status {
                         HistoryStatus::Loading if self.history.is_empty() => {
@@ -2889,19 +4093,25 @@ impl State {
                         ),
                         HistoryStatus::Failed(_) => {
                             content = content.push(crate::design::caption(
-                                "Couldn't refresh run history. These runs may be out of date.",
+                                "Couldn't read run history just now; trying again. These runs may be out of date.",
                             ));
                             None
                         }
                         HistoryStatus::Loaded if self.history.is_empty() => Some(
-                            crate::ui_controls::placeholder(if self.all_history {
+                            crate::ui_controls::placeholder(if self.is_all_history() {
                                 "No run history available"
                             } else {
                                 "No runs yet"
                             })
                             .icon(crate::ui_controls::Icon::History.handle())
-                            .detail(if self.all_history {
+                            .detail(if self.is_all_history() {
                                 "Runs of every automation appear here, newest first."
+                            } else if self
+                                .selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.definition.when.is_event())
+                            {
+                                "Runs appear here when an agent asks for permission while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),
@@ -2913,7 +4123,7 @@ impl State {
                     if let Some(empty) = empty {
                         // History alone centers its state; under a selected
                         // automation it follows the details.
-                        if self.all_history {
+                        if self.is_all_history() {
                             scrolls = false;
                             content = content.push(empty);
                         } else {
@@ -2943,6 +4153,13 @@ impl State {
                             crate::automations::Trigger::Scheduled { occurrence } => {
                                 format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
                             }
+                            crate::automations::Trigger::PermissionPrompts { prompts, .. } => {
+                                format!(
+                                    "{} · {prompts} permission prompt{}",
+                                    ago(calendar, firing.created_ms),
+                                    if *prompts == 1 { "" } else { "s" }
+                                )
+                            }
                         };
                         content = content.push(crate::ui_controls::owned(
                             firing.id,
@@ -2951,7 +4168,7 @@ impl State {
                                     "{}{} · {}{}",
                                     // Under one automation, its name would
                                     // repeat on every row.
-                                    if self.all_history {
+                                    if self.is_all_history() {
                                         format!("{} · ", firing.name)
                                     } else {
                                         String::new()
@@ -2973,13 +4190,18 @@ impl State {
                         content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
                 }
-                if self.selected.is_some() {
-                    content = content.push(crate::design::title("Lifecycle")).push(button(
-                        "Refresh lifecycle",
-                        Action::Lifecycle,
-                        !busy,
-                    ));
-                    if let Some(page) = &self.lifecycle {
+                if let Some(selected) = &self.selected {
+                    let open = self.lifecycle_open == Some(selected.id);
+                    content = content.push(crate::design::title("Lifecycle")).push(
+                        crate::ui_controls::button::disclosure(
+                            "Show lifecycle receipts",
+                            "Hide lifecycle receipts",
+                            open,
+                        )
+                        .on_press_maybe((!busy || open).then_some(Action::Lifecycle)),
+                    );
+                    if !open {
+                    } else if let Some(page) = &self.lifecycle {
                         if page.events.is_empty() {
                             content =
                                 content.push(crate::design::body("No recorded lifecycle events."));
@@ -3016,9 +4238,8 @@ impl State {
                             ));
                         }
                     } else {
-                        content = content.push(crate::design::body(
-                            "Load lifecycle receipts to inspect changes to this automation.",
-                        ));
+                        content =
+                            content.push(crate::design::caption("Reading lifecycle receipts…"));
                     }
                 }
             }
@@ -3194,677 +4415,61 @@ impl State {
     }
 }
 
-impl Draft {
-    fn view<'a>(
+impl State {
+    /// What an automation that answers permission prompts decided: its
+    /// latest decisions, or every one it kept, each opening its session.
+    fn decisions_view<'a>(
         &'a self,
+        decisions: &'a Decisions,
+        calendar: &Calendar,
         busy: bool,
-        models: &'a Models,
-        turned_off: &BTreeSet<Provider>,
-        error: Option<&'a str>,
-        width: f32,
     ) -> Element<'a, Action> {
-        let offered = self.offered_providers(turned_off);
-        let provider_accounts = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .collect::<Vec<_>>();
-        let work = widget::column::with_children(vec![
-            input("Name", &self.name, Field::Name),
-            crate::design::caption("Project / working directory").into(),
-            crate::ui_controls::field::select(
-                self.targets
-                    .iter()
-                    .map(|target| target.label.clone())
-                    .collect::<Vec<_>>(),
-                self.target,
-                Action::Target,
-            )
-            .into(),
-            crate::design::caption("Provider").into(),
-            crate::ui_controls::field::select(
-                offered
-                    .iter()
-                    .map(|index| AUTOMATION_PROVIDERS[*index].label())
-                    .collect::<Vec<_>>(),
-                offered.iter().position(|index| *index == self.provider),
-                move |choice| Action::Provider(offered[choice]),
-            )
-            .into(),
-            crate::design::caption("Account").into(),
-            crate::ui_controls::field::select(
-                provider_accounts
-                    .iter()
-                    .map(|(_, account)| account.label.clone())
-                    .collect::<Vec<_>>(),
-                provider_accounts
-                    .iter()
-                    .position(|(index, _)| Some(*index) == self.account),
-                Action::Account,
-            )
-            .into(),
-            self.model_picker(models),
-            self.effort_picker(models),
-            crate::design::caption("Instructions").into(),
-            crate::ui_controls::field::editor("Automation instructions", &self.prompt)
-                .on_action(Action::Prompt)
-                .on_cursor(Action::PromptCursor)
-                .height(220)
-                .into(),
-        ])
-        .spacing(space::S)
-        .width(Length::Fill);
-        let mut schedule = widget::column::with_children(vec![
-            crate::design::caption("Repeat").into(),
-            crate::ui_controls::field::select(
-                SCHEDULES.to_vec(),
-                Some(self.schedule),
-                Action::Schedule,
-            )
-            .into(),
-        ])
-        .spacing(space::S)
-        .width(Length::Fill);
-        if self.schedule == 4 {
-            schedule = schedule.push(input("Five-field cron", &self.cron, Field::Cron));
-        } else {
-            let mut time = Vec::new();
-            if self.schedule != 0 {
-                time.push(input("Hour (0–23)", &self.hour, Field::Hour));
-            }
-            time.push(input("Minute (0–59)", &self.minute, Field::Minute));
-            schedule = schedule.push(widget::row::with_children(time).spacing(space::S));
-            if self.schedule == 3 {
-                schedule = schedule.push(crate::ui_controls::field::select(
-                    WEEKDAYS.to_vec(),
-                    Some(self.weekday),
-                    Action::Weekday,
-                ));
-            }
-        }
-        schedule = schedule
-            .push(self.timezone_picker())
-            .push(self.next_run())
-            .push(crate::design::horizontal_rule())
-            .push(
-                crate::ui_controls::field::checkbox(self.reuse)
-                    .label("Continue in the same agent")
-                    .on_toggle(Action::Reuse),
-            )
-            .push(crate::design::caption(match self.surface {
-                Surface::Chat => {
-                    "Otherwise, each run starts a fresh chat. If you take over a chat, the next run starts a new one."
-                }
-                Surface::Terminal => {
-                    "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
-                }
-            }))
-            .push(
-                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
-                    .label("Show the agent in the workspace")
-                    .on_toggle(Action::ShowAgent),
-            )
-            .push(crate::design::caption(
-                "When off, open saved conversations from run history.",
-            ));
-        let work = form_section("Work", "What the agent should do", work.into());
-        let schedule = form_section("Schedule", "When it should run", schedule.into());
-        let layout: Element<'a, Action> = if width >= 820.0 {
-            widget::row::with_children(vec![
-                widget::container(work).width(Length::FillPortion(2)).into(),
-                widget::container(schedule)
-                    .width(Length::FillPortion(1))
-                    .into(),
-            ])
-            .spacing(space::L)
-            .into()
-        } else {
-            widget::column::with_children(vec![work, schedule])
-                .spacing(space::L)
-                .into()
-        };
-        let mut fields = widget::column::with_children(vec![
-            crate::design::heading(if self.base.is_some() {
-                "Edit automation"
-            } else {
-                "New automation"
-            })
-            .into(),
-            layout,
-            crate::ui_controls::button::disclosure(
-                "Show advanced settings",
-                "Hide advanced settings",
-                self.advanced,
-            )
-            .on_press(Action::ToggleAdvanced)
-            .into(),
-        ])
-        .spacing(space::L)
-        .width(Length::Fill);
-        if self.advanced {
-            let mut advanced = widget::column::with_children(vec![
-                input("Permission mode", &self.permission, Field::Permission),
-                crate::design::caption("Leave blank to use the provider default.").into(),
-                crate::ui_controls::field::checkbox(self.precheck)
-                    .label("Run a shell precheck")
-                    .on_toggle(Action::Precheck)
-                    .into(),
-            ])
-            .spacing(space::S);
-            if self.precheck {
-                advanced = advanced
-                    .push(crate::design::caption(
-                        "Runs in the selected directory. A non-zero exit skips the agent.",
-                    ))
-                    .push(
-                        crate::ui_controls::field::editor("Precheck shell command", &self.shell)
-                            .on_action(Action::Shell)
-                            .on_cursor(Action::ShellCursor)
-                            .height(120),
-                    )
-                    .push(input(
-                        "Timeout in seconds (1–300)",
-                        &self.timeout,
-                        Field::Timeout,
-                    ));
-            }
-            fields = fields.push(form_section(
-                "Execution",
-                "Optional permissions and precheck",
-                advanced.into(),
-            ));
-        }
-        fields = fields.push(crate::design::caption("New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."));
-        if let Some(error) = error {
-            fields = fields.push(
-                crate::design::body(error).class(cosmic::theme::Text::Custom(|theme| {
-                    cosmic::iced::widget::text::Style {
-                        color: Some(crate::design::destructive_color(theme)),
-                        ..Default::default()
-                    }
-                })),
+        let mut section =
+            widget::column::with_children(vec![crate::design::title("Decisions").into()])
+                .spacing(space::XS);
+        if let Some(error) = &decisions.error {
+            section = section.push(
+                crate::design::caption(error.as_str())
+                    .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
             );
         }
-        let fields = fields.push(
-            widget::row::with_children(vec![
-                button("Cancel", Action::CancelEdit, !busy),
-                crate::ui_controls::button::primary("Save automation")
-                    .on_press_maybe((!busy).then_some(Action::Save))
-                    .into(),
-            ])
-            .spacing(space::S)
-            .wrap(),
-        );
-        widget::container(fields)
-            .max_width(1040)
-            .width(Length::Fill)
-            .into()
-    }
-}
-
-use crate::launch_form::section as form_section;
-
-impl Draft {
-    /// The timezone is typed to search the system's zones; a match fills it.
-    fn timezone_picker(&self) -> Element<'_, Action> {
-        let mut column = widget::column::with_children(vec![
-            crate::design::body("Timezone").into(),
-            crate::ui_controls::field::search("Search timezones, e.g. Vancouver", &self.timezone)
-                .on_input(|value| Action::Field(Field::Timezone, value))
-                .into(),
-        ])
-        .spacing(space::XS);
-        if let Some(matches) = &self.timezone_matches {
-            if matches.is_empty() {
-                column = column.push(crate::design::caption(if self.timezone.trim().is_empty() {
-                    "Type a city or region to find its timezone."
-                } else {
-                    "No timezone matches this search."
-                }));
-            }
-            for name in matches.iter().copied() {
-                column = column.push(
-                    widget::button::custom(crate::design::body(name))
-                        .class(crate::ui_controls::control_style(false, None))
-                        .width(Length::Fill)
-                        .on_press(Action::Field(Field::Timezone, name.to_owned())),
-                );
-            }
-        }
-        column.into()
-    }
-
-    /// When the schedule as entered runs next, or why it cannot run.
-    fn next_run(&self) -> Element<'_, Action> {
-        let calendar = Calendar::now();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let text = self
-            .schedule()
-            .and_then(|schedule| {
-                let compiled = crate::automations::schedule::Compiled::new(&schedule)?;
-                let next = compiled.next_after(now)?;
-                Ok(next_moment(&calendar, &next, Some(compiled.timezone())))
-            })
-            .map_or_else(|error| error, |next| format!("Next run: {next}"));
-        crate::design::caption(text).into()
-    }
-
-    fn model_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
-        self.launch
-            .model_picker(provider(self.provider), models, Action::Model, |value| {
-                Action::Field(Field::Model, value)
-            })
-    }
-
-    fn effort_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
-        self.launch
-            .effort_picker(provider(self.provider), models, Action::Effort)
-    }
-}
-
-/// A schedule as a person reads it, in its own timezone.
-fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        SchedulePattern::Cron { .. } => pattern
-            .expression()
-            .map_or_else(|_| "Invalid schedule".into(), |cron| format!("Cron {cron}")),
-    }
-}
-
-fn launch_description<'a>(
-    automation: &'a Automation,
-    mut accounts: impl Iterator<Item = &'a AccountChoice>,
-) -> Element<'a, Action> {
-    let definition = &automation.definition;
-    let account = accounts
-        .find(|account| Some(&account.id) == definition.agent.account.as_ref())
-        .map(|account| account.label.as_str())
-        .unwrap_or("Saved account is unavailable");
-    let description = format!(
-        "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\nSchedule: {} ({})\nRevision: {}",
-        provider_index(definition.agent.provider)
-            .map_or(definition.agent.provider.label(), |index| {
-                AUTOMATION_PROVIDERS[index].label()
-            }),
-        account,
-        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
-            &definition.agent.target.repository,
-        )),
-        crate::ui_controls::display_path(&definition.agent.target.directory),
-        definition
-            .agent
-            .model
-            .as_deref()
-            .unwrap_or("Provider default"),
-        definition
-            .agent
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or("Provider default"),
-        definition
-            .agent
-            .permission_mode
-            .as_deref()
-            .unwrap_or("Provider default"),
-        if definition.session_mode == SessionMode::Fresh {
-            "Fresh"
-        } else {
-            "Reuse this automation's agent"
-        },
-        definition
-            .schedule
-            .pattern
-            .expression()
-            .unwrap_or_else(|_| "Invalid schedule".into()),
-        definition.schedule.timezone,
-        automation.revision
-    );
-    let mut column = widget::column::with_children(vec![
-        crate::design::body(description).into(),
-        crate::design::body(definition.prompt.as_str()).into(),
-    ])
-    .spacing(space::S);
-    if let Some(precheck) = &definition.precheck {
-        column = column.push(crate::design::body(format!(
-            "Shell precheck ({} seconds):\n{}",
-            precheck.timeout_seconds, precheck.command
-        )));
-    }
-    column.into()
-}
-/// What the header's progress says a command in flight is doing.
-fn progress_label(pending: Pending) -> &'static str {
-    match pending {
-        Pending::List { .. } => "Loading automations…",
-        Pending::Show => "Loading automation…",
-        Pending::Reload => "Refreshing automation…",
-        Pending::Save => "Saving automation…",
-        Pending::Mutate => "Updating automation…",
-        Pending::History { .. } => "Loading run history…",
-        Pending::Lifecycle { .. } => "Loading lifecycle…",
-        Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
-        Pending::OpenRun => "Opening agent…",
-        // Background reads draw no progress, but name themselves should one
-        // ever be shown.
-        Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
-        Pending::RefreshAutomation => "Refreshing automation…",
-        Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
-            "Refreshing run history…"
-        }
-        Pending::RefreshRun { background: true } => "Refreshing run…",
-    }
-}
-
-/// The levels above the current page on one line, then the page itself.
-///
-/// A level with a press message is a way back to it, drawn unavailable while
-/// `busy`; one without cannot be returned to and is plain text. The level at
-/// `name` names an automation. It alone gives up width, ending in an
-/// ellipsis with its full text in a tooltip, so the views and the current
-/// page around it always keep their whole labels.
-fn breadcrumb<'a>(
-    parents: impl IntoIterator<Item = (&'a str, Option<Action>)>,
-    current: &'a str,
-    name: Option<usize>,
-    busy: bool,
-) -> Element<'a, Action> {
-    let label = |text: &'a str| crate::ui_controls::fade_text(text);
-    let mut trail = widget::row::with_capacity(5)
-        .spacing(space::XXS)
-        .align_y(Alignment::Center);
-    for (index, (text, action)) in parents.into_iter().enumerate() {
-        let named = name == Some(index);
-        let crumb: Element<'a, Action> = match action {
-            Some(action) => {
-                let back = format!("Back to {text}");
-                crate::interaction::tooltip(
-                    widget::button::custom(label(text))
-                        .name(back.clone())
-                        .class(crumb_style())
-                        .padding([space::XXS, space::XS])
-                        .on_press_maybe((!busy).then_some(action)),
-                    back,
-                )
-            }
-            None => {
-                let crumb = widget::container(
-                    label(text).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
-                )
-                .padding([space::XXS, space::XS]);
-                if named {
-                    crate::interaction::tooltip(crumb, text)
-                } else {
-                    crumb.into()
-                }
-            }
+        let Some(list) = &decisions.list else {
+            return section.into();
         };
-        trail = trail
-            .push(if named {
-                crate::ui_controls::shrinkable(crumb)
-            } else {
-                crumb
-            })
-            .push(crate::ui_controls::passive_icon(
-                crate::ui_controls::Icon::ChevronRight.handle(),
-                crate::design::COMPACT_ICON_SIZE,
-            ));
-    }
-    trail.push(label(current)).into()
-}
-
-/// A trail level that leads back: quiet until hovered, as a peer view tab
-/// is, and visibly unavailable while a command is in flight.
-fn crumb_style() -> cosmic::theme::Button {
-    use cosmic::iced::Background;
-    // Focus rings the crumb rather than filling it: a filled crumb reads as
-    // the level the trail is on.
-    let appearance = |focused: bool, theme: &cosmic::Theme| {
-        crate::ui_controls::focus_ring(
-            widget::button::Style {
-                text_color: Some(crate::design::muted_color(theme)),
-                ..crate::design::button_style()
-            },
-            focused,
-            theme,
-        )
-    };
-    cosmic::theme::Button::Custom {
-        active: Box::new(appearance),
-        disabled: Box::new(move |theme| widget::button::Style {
-            text_color: Some(crate::design::disabled_color(theme)),
-            ..appearance(false, theme)
-        }),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(Background::Color(crate::ui_controls::hover_fill(theme))),
-            text_color: Some(theme.current_container().component.on.into()),
-            ..appearance(focused, theme)
-        }),
-        pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(Background::Color(crate::ui_controls::pressed_fill(theme))),
-            text_color: Some(theme.current_container().component.on.into()),
-            ..appearance(focused, theme)
-        }),
-    }
-}
-
-fn button(label: &'static str, action: Action, enabled: bool) -> Element<'static, Action> {
-    let mut button = crate::ui_controls::button::secondary(label);
-    if enabled {
-        button = button.on_press(action);
-    }
-    button.into()
-}
-fn button_owned(label: String, action: Action, enabled: bool) -> Element<'static, Action> {
-    // List and history entries can span several lines. Standard buttons reserve
-    // a single-line height, hiding target and scheduling details.
-    let mut button = widget::button::custom(crate::design::body(label.clone()))
-        .name(label)
-        .padding(space::M)
-        .class(crate::sidebar::sidebar_button_style(false))
-        .height(Length::Shrink);
-    if enabled {
-        button = button.on_press(action);
-    }
-    button.width(Length::Fill).into()
-}
-fn refresh_id() -> widget::Id {
-    widget::Id::new("automation.refresh")
-}
-pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
-    widget::Id::new(format!("automation.open-run-agent-{firing}"))
-}
-/// Where the discard question opens: on keeping the draft, since
-/// discarding it loses the changes for good.
-pub fn draft_dialog_focus_id() -> widget::Id {
-    crate::question::Question::DiscardAutomationDraft
-        .initial_focus(draft_dialog_keep_id(), draft_dialog_discard_id())
-}
-/// The control that asks `question`, where the keyboard returns when it is
-/// dismissed.
-pub fn question_opener_id(question: Question) -> widget::Id {
-    widget::Id::new(match question {
-        Question::EnableAutomation => "automation.enable",
-        Question::RunAutomationNow => "automation.run-now",
-        _ => "automation.remove",
-    })
-}
-pub fn confirmation_cancel_id() -> widget::Id {
-    widget::Id::new("automation.confirmation.cancel")
-}
-pub fn confirmation_confirm_id() -> widget::Id {
-    widget::Id::new("automation.confirmation.confirm")
-}
-pub fn draft_dialog_keep_id() -> widget::Id {
-    widget::Id::new("dialog.automation-draft.keep")
-}
-pub fn draft_dialog_discard_id() -> widget::Id {
-    widget::Id::new("dialog.automation-draft.discard")
-}
-pub fn draft_editor_focus_id() -> widget::Id {
-    widget::Id::new("automation-draft.name")
-}
-fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, Action> {
-    let input = crate::ui_controls::field::text(label, value)
-        .on_input(move |value| Action::Field(field, value));
-    let input = if matches!(field, Field::Name) {
-        input.id(draft_editor_focus_id())
-    } else {
-        input
-    };
-    widget::column::with_children(vec![crate::design::caption(label).into(), input.into()])
-        .spacing(space::XS)
-        .into()
-}
-/// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
-fn moment(calendar: &Calendar, milliseconds: u64) -> String {
-    crate::ui_controls::timestamp_ms(milliseconds)
-        .map_or_else(|| "Unavailable time".into(), |at| calendar.moment(at))
-}
-
-/// When a past `milliseconds` was, as `5 min ago` or `Yesterday at 08:30`.
-fn ago(calendar: &Calendar, milliseconds: u64) -> String {
-    crate::ui_controls::recorded_ms(milliseconds)
-        .map_or_else(|| "Unavailable time".into(), |at| calendar.recent(at).text)
-}
-
-/// When a schedule next runs, in the reader's time and, when the schedule's
-/// zone keeps another clock then, in its own. A zone this computer doesn't
-/// know leaves only the reader's time, which the daemon computed.
-fn next_moment(
-    calendar: &Calendar,
-    next: &crate::automations::Occurrence,
-    zone: Option<&jiff::tz::TimeZone>,
-) -> String {
-    match (crate::ui_controls::timestamp_ms(next.due_ms), zone) {
-        (Some(at), Some(zone)) => calendar.moment_beside(at, zone),
-        (Some(at), None) => calendar.moment(at),
-        (None, _) => "Unavailable time".into(),
-    }
-}
-
-/// The moments from `first` to `last` on the reader's calendar.
-fn span(calendar: &Calendar, first: u64, last: u64) -> String {
-    match (
-        crate::ui_controls::timestamp_ms(first),
-        crate::ui_controls::timestamp_ms(last),
-    ) {
-        (Some(first), Some(last)) => calendar.span(first, last),
-        _ => "Unavailable time".into(),
-    }
-}
-
-/// A schedule in words, as `Weekdays at 08:30`, naming its zone when that
-/// zone's clock differs from the reader's, or when the zone is unknown here:
-/// `Weekdays at 08:30 America/New_York`. `zone` is the schedule's, already
-/// looked up.
-pub fn schedule_description(
-    schedule: &crate::automations::Schedule,
-    zone: Option<&jiff::tz::TimeZone>,
-    calendar: &Calendar,
-) -> String {
-    let phrase = schedule_phrase(&schedule.pattern);
-    if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
-        phrase
-    } else {
-        format!("{phrase} {}", schedule.timezone)
-    }
-}
-
-fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
-    let state = firing.state_label();
-    match &firing.skipped_occurrences {
-        Some(skipped) if skipped.count == 1 => format!(
-            "{state} · 1 occurrence · {}",
-            moment(calendar, skipped.last_occurrence_ms),
-        ),
-        Some(skipped) => format!(
-            "{state} · {} occurrences · {}",
-            skipped.count,
-            span(
+        if list.is_empty() {
+            return section
+                .push(
+                    crate::design::caption(
+                        "No decisions yet. Each prompt it approves, denies, answers or leaves for you appears here.",
+                    )
+                    .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                )
+                .into();
+        }
+        let shown = if decisions.all {
+            list.len()
+        } else {
+            list.len().min(RECENT_DECISIONS)
+        };
+        section = section.extend(list[..shown].iter().map(|decision| {
+            decision_row(
+                decision,
+                self.session_titles.get(&decision.session).cloned(),
                 calendar,
-                skipped.first_occurrence_ms,
-                skipped.last_occurrence_ms
-            ),
-        ),
-        None => state.to_owned(),
+            )
+        }));
+        if decisions.all || list.len() > RECENT_DECISIONS {
+            section = section.push(
+                crate::ui_controls::button::disclosure(
+                    "Show all decisions",
+                    "Show only the latest",
+                    decisions.all,
+                )
+                .on_press_maybe((!busy).then_some(Action::AllDecisions(!decisions.all))),
+            );
+        }
+        section.into()
     }
-}
-
-fn provider(index: usize) -> Provider {
-    AUTOMATION_PROVIDERS
-        .get(index)
-        .copied()
-        .unwrap_or(Provider::Claude)
-}
-/// Where `provider` sits among the automation providers. A definition naming
-/// another provider fails validation, so it never reaches the editor.
-fn provider_index(provider: Provider) -> Option<usize> {
-    AUTOMATION_PROVIDERS
-        .iter()
-        .position(|candidate| *candidate == provider)
-}
-/// Every timezone the schedule can name, read once from the system database.
-fn timezone_names() -> &'static [String] {
-    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut names = crate::automations::schedule::timezones();
-        names.sort_unstable();
-        names
-    })
-}
-
-/// At most `limit` timezones for `query`, which matches any part of a name
-/// with spaces for underscores: a city (`vancouver`, `new york`) before a
-/// region or a fragment elsewhere in the name.
-fn timezone_matches(query: &str, limit: usize) -> Vec<&'static str> {
-    let query = query.trim().to_lowercase().replace(' ', "_");
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut matches = timezone_names()
-        .iter()
-        .filter_map(|name| {
-            let lower = name.to_lowercase();
-            let city = lower.rsplit('/').next().unwrap_or(&lower);
-            let rank = if city.starts_with(&query) {
-                0
-            } else if lower.starts_with(&query) {
-                1
-            } else if lower.contains(&query) {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, name.as_str()))
-        })
-        .collect::<Vec<_>>();
-    matches.sort_unstable();
-    matches
-        .into_iter()
-        .take(limit)
-        .map(|(_, name)| name)
-        .collect()
-}
-
-fn optional(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3888,6 +4493,23 @@ impl State {
 pub mod test_support {
     use super::*;
 
+    /// Answers the read of why the open paused automation is paused, which
+    /// follows its own reads, with receipts that don't say.
+    pub fn settle_pause_cause(state: &mut State) {
+        if let Some((sequence, Pending::PauseCause { .. })) = state.pending {
+            state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(Ok(Response::Audit(
+                    crate::automations::LifecyclePage {
+                        events: vec![],
+                        next: None,
+                        earlier_events_unavailable: false,
+                    },
+                ))),
+            });
+        }
+    }
+
     pub fn automation() -> Automation {
         Automation {
             id: Uuid::new_v4(),
@@ -3909,12 +4531,14 @@ pub mod test_support {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             },
             target_identity: crate::automations::DirectoryIdentity {
@@ -3935,5407 +4559,4 @@ pub mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::test_support::*;
-    use super::*;
-    use crate::chat::Model;
-
-    #[test]
-    fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
-        for existing in [None, Some(automation())] {
-            let mut draft = Draft::new(&[], &[], existing.as_ref());
-            assert!(!draft.dirty());
-            draft.advanced = !draft.advanced;
-            draft.launch.custom = !draft.launch.custom;
-            draft
-                .prompt
-                .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-            assert!(
-                !draft.dirty(),
-                "disclosure, chooser and caret do not change saved values"
-            );
-            let original = draft.name.clone();
-            draft.name.push_str(" revised");
-            assert!(draft.dirty());
-            draft.name = original;
-            assert!(!draft.dirty(), "editing back to the baseline is clean");
-            draft.timeout = "invalid timeout".into();
-            assert!(draft.dirty(), "invalid input is still unsaved work");
-        }
-    }
-    #[test]
-    fn automation_draft_navigation_requires_generation_fenced_discard() {
-        let mut state = State::default();
-        state.update(Action::New);
-        state.update(Action::Field(Field::Name, "Keep this draft".into()));
-        let selected = Uuid::new_v4();
-        assert!(state.update(Action::Select(selected)).is_none());
-        assert!(state.draft_dialog_open());
-        let old = state.discard_generation;
-        state.update(Action::Field(Field::Name, "ignored under modal".into()));
-        assert_eq!(state.draft.as_ref().unwrap().name, "Keep this draft");
-        state.update(Action::KeepDraft(old));
-        assert!(!state.draft_dialog_open());
-        assert!(state.draft_dirty());
-        state.update(Action::CancelEdit);
-        let current = state.discard_generation;
-        state.update(Action::DiscardDraft(old));
-        assert!(state.draft_dialog_open());
-        assert!(state.has_draft());
-        state.update(Action::DiscardDraft(current));
-        assert!(!state.has_draft());
-        state.update(Action::New);
-        assert!(
-            state.update(Action::Select(selected)).is_some(),
-            "untouched New may be replaced"
-        );
-        assert!(!state.has_draft());
-    }
-    #[test]
-    fn an_automation_opened_before_the_list_reads_the_list_on_the_next_poll() {
-        let mut state = State::default();
-        let opened = automation();
-        let id = opened.id;
-        state.read_list_later();
-        assert!(matches!(
-            state.update(Action::Select(id)),
-            Some(Effect::Request { request: Request::Show { id: shown }, .. }) if shown == id
-        ));
-        state.pending = None;
-        state.selected = Some(opened.clone());
-        assert!(matches!(
-            state.update(Action::Tick),
-            Some(Effect::Request {
-                request: Request::List { after: None, .. },
-                ..
-            })
-        ));
-        let Some((sequence, Pending::RefreshList)) = state.pending else {
-            panic!("the list is read in the background")
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![opened.summary(None)]))),
-        });
-        assert_eq!(state.selected.as_ref().map(|shown| shown.id), Some(id));
-        assert!(matches!(
-            state.update(Action::Tick),
-            Some(Effect::Request {
-                request: Request::Show { .. },
-                ..
-            })
-        ));
-    }
-    #[test]
-    fn automation_draft_edit_and_new_replacement_preserve_work_until_confirmed() {
-        let mut state = State {
-            selected: Some(automation()),
-            ..Default::default()
-        };
-        state.update(Action::Edit);
-        assert!(!state.draft_dirty());
-        state.update(Action::Field(Field::Name, "Edited definition".into()));
-        for next in [Action::New, Action::Edit] {
-            state.update(next);
-            assert_eq!(state.draft.as_ref().unwrap().name, "Edited definition");
-            assert!(state.draft_dialog().is_some());
-            state.update(state.keep_draft_action().unwrap());
-        }
-        state.update(Action::New);
-        let generation = state.discard_generation;
-        state.update(Action::DiscardDraft(generation));
-        assert_eq!(state.draft.as_ref().unwrap().name, "");
-        assert!(!state.draft_dirty());
-    }
-    #[test]
-    fn automation_draft_close_cannot_discard_an_inflight_save() {
-        let mut state = State::default();
-        state.update(Action::New);
-        state.update(Action::Field(Field::Name, "Unsaved".into()));
-        state.pending = Some((7, Pending::Save));
-        assert!(state.draft_close_blocker().unwrap().contains("save"));
-        assert!(!state.can_discard_draft());
-        assert!(!state.discard_draft_before_close());
-        state.update(Action::Received {
-            sequence: 7,
-            result: std::sync::Arc::new(Err("Save failed".into())),
-        });
-        assert!(state.draft_dirty());
-        assert!(state.can_discard_draft());
-        assert!(state.discard_draft_before_close());
-        assert!(state.draft_close_blocker().is_none());
-    }
-
-    #[test]
-    fn run_activation_supersedes_startup_reads_and_ignores_their_late_replies() {
-        let mut state = State::default();
-        let Some(Effect::Request { sequence: old, .. }) = state.update(Action::Refresh) else {
-            panic!("startup list request expected");
-        };
-        assert!(state.can_open_run());
-        let run = crate::model::RunId::new();
-        let Some(Effect::Request { sequence, request }) = state.update(Action::InspectRun(run))
-        else {
-            panic!("exact notification run request expected");
-        };
-        assert!(matches!(request, Request::ShowRun { run: requested } if requested == run));
-        assert_ne!(sequence, old);
-        state.update(Action::Received {
-            sequence: old,
-            result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
-        });
-        assert!(matches!(state.pending, Some((current, Pending::ViewRun)) if current == sequence));
-    }
-
-    #[test]
-    fn run_activation_does_not_discard_edits_consent_or_mutations() {
-        let run = crate::model::RunId::new();
-        for pending in [Pending::Save, Pending::Mutate, Pending::OpenRun] {
-            let mut state = State {
-                pending: Some((1, pending)),
-                ..State::default()
-            };
-            assert!(!state.can_open_run());
-            assert!(state.update(Action::InspectRun(run)).is_none());
-            assert!(state.pending.is_some());
-        }
-        let mut state = State {
-            selected: Some(automation()),
-            ..State::default()
-        };
-        state.update(Action::Enable);
-        assert!(!state.can_open_run());
-        assert!(state.update(Action::InspectRun(run)).is_none());
-        assert!(state.confirmation.is_some());
-        state.update(Action::Edit);
-        assert!(!state.can_open_run());
-        assert!(state.update(Action::InspectRun(run)).is_none());
-        assert!(state.draft.is_some());
-    }
-
-    #[test]
-    fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
-        for surface in [Surface::Chat, Surface::Terminal] {
-            let mut existing = automation();
-            existing.definition.agent.surface = surface;
-            let account = AccountChoice {
-                label: "Original account".into(),
-                id: existing.definition.agent.account.clone().unwrap(),
-                provider: Provider::Claude,
-            };
-            let target = TargetChoice {
-                label: "Original target".into(),
-                target: existing.definition.agent.target.clone(),
-                defaults: BTreeMap::new(),
-            };
-            let mut state = State {
-                selected: Some(existing.clone()),
-                ..State::default()
-            };
-            state.set_choices(vec![target], vec![account], Models::new());
-            state.update(Action::Edit);
-            // A refresh may remove or reorder the live catalog while the editor
-            // is open; its numeric selections must retain their original meaning.
-            state.set_choices(Vec::new(), Vec::new(), Models::new());
-            let draft = state.draft.as_ref().unwrap();
-            assert_eq!(
-                draft.definition(&Models::new()).unwrap(),
-                existing.definition
-            );
-            assert_eq!(draft.accounts[0].label, "Original account");
-            assert_eq!(draft.targets[0].label, "Original target");
-            assert!(state.accounts.is_empty());
-            assert!(state.targets.is_empty());
-            // Renaming changes only the name; the surface is not an edit.
-            state.update(Action::Field(Field::Name, "Renamed review".into()));
-            let renamed = state
-                .draft
-                .as_ref()
-                .unwrap()
-                .definition(&Models::new())
-                .unwrap();
-            assert_eq!(renamed.name, "Renamed review");
-            assert_eq!(renamed.agent, existing.definition.agent);
-        }
-    }
-
-    #[test]
-    fn editing_invalidates_a_queued_automation_confirmation() {
-        let mut state = State {
-            selected: Some(automation()),
-            ..State::default()
-        };
-        state.update(Action::Enable);
-        let old = state.confirmation.as_ref().unwrap().generation;
-        state.update(Action::Edit);
-        state.update(Action::Field(Field::Name, "New launch".into()));
-        assert!(state.update(Action::Confirm(old)).is_none());
-        assert!(state.pending.is_none());
-        assert_eq!(state.draft.as_ref().unwrap().name, "New launch");
-    }
-
-    fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Firing {
-        Firing {
-            id: Uuid::new_v4(),
-            automation: Uuid::new_v4(),
-            name: "Example".into(),
-            revision: 1,
-            trigger: crate::automations::Trigger::Manual {
-                request: Uuid::new_v4(),
-            },
-            state,
-            release_pending: false,
-            cancel_requested: false,
-            created_ms,
-            started_ms: None,
-            finished_ms: None,
-            agent: None,
-            run: None,
-            skip: None,
-            diagnostic: None,
-            skipped_occurrences: None,
-        }
-    }
-
-    /// A run waiting for an agent slot reads as waiting, not queued to
-    /// start, in its history row and its title, and its request says what
-    /// holds it.
-    #[test]
-    fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
-        use crate::automations::FiringState;
-        let diagnostic = "Waiting for an agent slot: 3 of the 3 agent runs allowed at once are active or unconfirmed.";
-        let mut waiting = history_firing(100, FiringState::Accepted);
-        waiting.diagnostic = Some(diagnostic.into());
-        assert_eq!(
-            firing_state_label(&waiting, &Calendar::now()),
-            "Waiting for an agent slot"
-        );
-        let mut queued = waiting.clone();
-        queued.run = Some(crate::model::RunId::new());
-        assert_eq!(firing_state_label(&queued, &Calendar::now()), "Queued");
-
-        let automation = test_support::automation();
-        waiting.automation = automation.id;
-        let mut state = State {
-            rows: vec![automation.summary(None)],
-            selected: Some(automation),
-            ..Default::default()
-        };
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("run request expected")
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone()))),
-        });
-        assert_eq!(
-            state.notice.as_deref(),
-            Some(format!("Run requested. {diagnostic}").as_str())
-        );
-        // The list row beside it says the same, not "Queued".
-        state.rows[0].active_firing = Some(waiting.id);
-        assert_eq!(
-            state.last_label(&state.rows[0]),
-            "Waiting for an agent slot"
-        );
-        // Once the list says the run moved on, a later accepted run reads as
-        // queued until it is read again.
-        let mut finished = state.rows[0].clone();
-        finished.last_state = Some(FiringState::Succeeded);
-        finished.active_firing = None;
-        state.forget_slot_wait(&finished);
-        state.rows[0] = finished;
-        state.rows[0].last_state = Some(FiringState::Accepted);
-        state.rows[0].active_firing = Some(Uuid::new_v4());
-        assert_eq!(state.last_label(&state.rows[0]), "Queued");
-    }
-
-    #[test]
-    fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
-        use crate::automations::{
-            FiringState, HistoryPage, Occurrence, SkipReason, SkippedOccurrences,
-        };
-
-        for (count, last) in [(None, 60_000), (Some(1), 60_000), (Some(3), 180_000)] {
-            let owner = automation();
-            let mut firing = history_firing(60_000, FiringState::Skipped);
-            firing.automation = owner.id;
-            firing.name = owner.definition.name.clone();
-            // Created a minute after it was due, so the row's time is the
-            // due time rather than the creation time.
-            firing.trigger = crate::automations::Trigger::Scheduled {
-                occurrence: Occurrence {
-                    due_ms: 120_000,
-                    local: "fixture-first".into(),
-                },
-            };
-            firing.created_ms = 180_000;
-            firing.skip = Some(SkipReason::Capacity);
-            firing.diagnostic = Some("At capacity; try later".into());
-            firing.skipped_occurrences = count.map(|count| SkippedOccurrences {
-                count,
-                first_occurrence_ms: 60_000,
-                last_occurrence_ms: last,
-            });
-            let cursor = HistoryCursor {
-                created_ms: firing.created_ms,
-                id: firing.id,
-            };
-            let mut state = State {
-                calendar: Some(Calendar::new(
-                    "1970-01-02T00:00:00Z".parse().unwrap(),
-                    jiff::tz::TimeZone::UTC,
-                )),
-                ..State::default()
-            };
-            let Some(Effect::Request {
-                sequence,
-                request: Request::History { id: None, .. },
-            }) = state.update(Action::AllHistory)
-            else {
-                panic!("read the real history page");
-            };
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                    firings: vec![firing.clone()],
-                    next: Some(cursor.clone()),
-                }))),
-            });
-            assert_eq!(state.history.len(), 1);
-            assert_eq!(state.history[0].id, firing.id);
-            assert_eq!(state.history_next, Some(cursor.clone()));
-            let expected_state = match count {
-                Some(1) => "Skipped · 1 occurrence · Yesterday at 00:01",
-                Some(_) => "Skipped · 3 occurrences · Yesterday, 00:01 – 00:03",
-                None => "Skipped",
-            };
-            let row = match count {
-                Some(_) => format!("Daily review · Scheduled · {expected_state}"),
-                None => format!("Daily review · Yesterday at 00:02 · Scheduled · {expected_state}"),
-            };
-            for width in [300.0, 900.0] {
-                let history = Outline::of(&state, width, 700.0);
-                history.text(&row);
-                history.text(&format!(
-                    "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
-                    crate::automations::HISTORY_RETAINED_ROWS,
-                    crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
-                ));
-                assert!(buttons(&state, width).contains(&(row.clone(), true)));
-                assert!(buttons(&state, width).contains(&("Older runs".to_owned(), true)));
-            }
-            let Some(Effect::Request {
-                sequence,
-                request: Request::ShowFiring { id },
-            }) = state.update(Action::Run(firing.id))
-            else {
-                panic!("the existing history identity opens its exact detail");
-            };
-            assert_eq!(id, firing.id);
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
-                    chat_detached: false,
-                    definition: owner.definition,
-                    firing,
-                    agent: None,
-                    run: None,
-                })))),
-            });
-            let detail = Outline::of(&state, 900.0, 700.0);
-            detail.text(&format!("Daily review · {expected_state}"));
-            detail.text("At capacity; try later");
-            assert_eq!(state.history_next, Some(cursor));
-            assert!(state.pending.is_none());
-        }
-        let empty = State {
-            all_history: true,
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        let history = Outline::of(&empty, 900.0, 700.0);
-        history.text("No run history available");
-        assert!(!history.texts.iter().any(|(text, _)| text == "No runs yet"));
-        let selected = State {
-            selected: Some(automation()),
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        Outline::of(&selected, 900.0, 700.0).text("No runs yet");
-    }
-
-    #[test]
-    fn latest_outcome_follows_history_without_older_details_overwriting_it() {
-        use crate::automations::{FiringState, HistoryPage};
-        let selected = automation();
-        let mut state = State {
-            rows: vec![selected.summary(None)],
-            selected: Some(selected.clone()),
-            ..Default::default()
-        };
-        let mut latest = history_firing(100, FiringState::Accepted);
-        latest.automation = selected.id;
-        for outcome in [
-            FiringState::Accepted,
-            FiringState::Running,
-            FiringState::Succeeded,
-        ] {
-            latest.state = outcome;
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-                panic!("history request expected");
-            };
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                    firings: vec![latest.clone()],
-                    next: None,
-                }))),
-            });
-            assert_eq!(state.rows[0].last_state, Some(outcome));
-        }
-        let mut older = history_firing(1, FiringState::Failed);
-        older.automation = selected.id;
-        state.refresh_last_outcome(&older, false);
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Succeeded));
-        // Even an authoritative newest page can include older firings too.
-        state.refresh_last_outcome(&older, true);
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Succeeded));
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("history request expected");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline".into())),
-        });
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Succeeded));
-    }
-
-    fn history_page(firings: Vec<Firing>, more: bool) -> crate::automations::HistoryPage {
-        let next = more
-            .then(|| history_cursor(history_key(firings.last().expect("nonempty cursor page"))));
-        crate::automations::HistoryPage { firings, next }
-    }
-
-    #[test]
-    fn newer_runs_update_last_outcome_without_replacing_paginated_history() {
-        use crate::automations::{FiringState, HistoryPage};
-        let selected = automation();
-        let mut loaded = history_firing(1, FiringState::Succeeded);
-        loaded.automation = selected.id;
-        let mut newer = history_firing(100, FiringState::Running);
-        newer.automation = selected.id;
-        let mut state = State {
-            all_history: true,
-            rows: vec![selected.summary(Some(loaded.state))],
-            history: vec![loaded.clone()],
-            history_status: HistoryStatus::Loaded,
-            pending: Some((1, Pending::RefreshHistory { scope: None })),
-            ..Default::default()
-        };
-        state.update(Action::Received {
-            sequence: 1,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newer.clone()],
-                next: None,
-            }))),
-        });
-        assert_eq!(state.history[0].id, loaded.id);
-        assert!(state.history_newer);
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Running));
-        newer.state = FiringState::Failed;
-        state.pending = Some((2, Pending::RefreshHistory { scope: None }));
-        state.update(Action::Received {
-            sequence: 2,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newer],
-                next: None,
-            }))),
-        });
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
-    }
-
-    #[test]
-    fn authoritative_list_outcomes_retire_earlier_detail_fences() {
-        use crate::automations::FiringState;
-        let automation = automation();
-        let mut old = history_firing(100, FiringState::Succeeded);
-        old.automation = automation.id;
-        let mut state = State {
-            rows: vec![automation.summary(Some(old.state))],
-            last_firings: BTreeMap::from([(automation.id, (old.created_ms, old.id))]),
-            pending: Some((1, Pending::List { append: false })),
-            ..Default::default()
-        };
-        // Another firing finishes after our cached history. The list reports
-        // its state but has no firing identity that could authorize old detail.
-        state.update(Action::Received {
-            sequence: 1,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![
-                automation.summary(Some(FiringState::Failed)),
-            ]))),
-        });
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Run(old.id)) else {
-            panic!("old run detail expected");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
-                chat_detached: false,
-                definition: automation.definition,
-                firing: old,
-                agent: None,
-                run: None,
-            })))),
-        });
-        assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
-    }
-
-    #[test]
-    fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replies() {
-        let automation = automation();
-        let row = automation.summary(None);
-        let mut state = State {
-            rows: vec![row.clone()],
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence: poll, .. }) = state.update(Action::Tick) else {
-            panic!("list poll expected");
-        };
-        assert!(state.pending.unwrap().1.background_read());
-        assert!(state.update(Action::Tick).is_none());
-        state.update(Action::Search("daily".into()));
-        assert_eq!(state.search, "daily");
-        state.update(Action::Received {
-            sequence: poll,
-            result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
-        });
-        assert_eq!(state.rows.len(), 1, "superseded list is ignored");
-        let Some(Effect::Request { sequence: poll, .. }) = state.update(Action::Tick) else {
-            panic!("next list poll expected");
-        };
-        state.update(Action::New);
-        assert!(state.draft.is_some());
-        state.update(Action::Received {
-            sequence: poll,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![row]))),
-        });
-        assert!(state.pending.is_none());
-        assert!(state.draft.is_some());
-        // An explicit initial load still retains its foreground guard.
-        state.draft = None;
-        state.update(Action::Refresh);
-        state.update(Action::New);
-        assert!(state.draft.is_none());
-    }
-
-    #[test]
-    fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
-        let detail = RunDetail {
-            chat_detached: false,
-            definition: automation().definition,
-            firing: history_firing(100, crate::automations::FiringState::Running),
-            agent: None,
-            run: None,
-        };
-        let mut state = State {
-            run: Some(detail.clone()),
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence: poll, .. }) = state.update(Action::Tick) else {
-            panic!("run poll expected");
-        };
-        assert!(state.pending.unwrap().1.background_read());
-        assert!(state.update(Action::Tick).is_none());
-        let Some(Effect::Request {
-            sequence: browse,
-            request,
-        }) = state.update(Action::Browse)
-        else {
-            panic!("navigation supersedes the run poll");
-        };
-        assert!(matches!(request, Request::List { .. }));
-        state.update(Action::Received {
-            sequence: poll,
-            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
-        });
-        assert!(state.run.is_none());
-        assert_eq!(state.pending.unwrap().0, browse);
-    }
-
-    /// Where the pane's text, its one text field and its scrolling regions
-    /// land, in the order the view builds them.
-    #[derive(Default)]
-    struct Outline {
-        texts: Vec<(String, cosmic::iced::Rectangle)>,
-        field: Option<cosmic::iced::Rectangle>,
-        /// Each scrolling region's viewport and the content it scrolls.
-        scrollables: Vec<(cosmic::iced::Rectangle, cosmic::iced::Rectangle)>,
-    }
-
-    impl cosmic::iced::advanced::widget::Operation for Outline {
-        fn traverse(
-            &mut self,
-            visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
-        ) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: cosmic::iced::Rectangle, text: &str) {
-            self.texts.push((text.to_owned(), bounds));
-        }
-        fn text_input(
-            &mut self,
-            _: Option<&widget::Id>,
-            bounds: cosmic::iced::Rectangle,
-            _: &mut dyn cosmic::iced::advanced::widget::operation::TextInput,
-        ) {
-            self.field.get_or_insert(bounds);
-        }
-        fn scrollable(
-            &mut self,
-            _: Option<&widget::Id>,
-            bounds: cosmic::iced::Rectangle,
-            content: cosmic::iced::Rectangle,
-            _: cosmic::iced::Vector,
-            _: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
-        ) {
-            self.scrollables.push((bounds, content));
-        }
-    }
-
-    impl Outline {
-        fn of(state: &State, width: f32, height: f32) -> Self {
-            use cosmic::iced::Size;
-            use cosmic::iced::advanced::{Layout, layout, widget::Tree};
-            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut element = state.view();
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width, height)),
-            );
-            let mut outline = Self::default();
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut outline);
-            outline
-        }
-
-        /// The first text that reads `label`.
-        fn text(&self, label: &str) -> cosmic::iced::Rectangle {
-            self.texts
-                .iter()
-                .find(|(text, _)| text == label)
-                .unwrap_or_else(|| panic!("{label:?} is drawn"))
-                .1
-        }
-
-        /// The last text that reads `label`: below the header, when both
-        /// draw it.
-        fn last(&self, label: &str) -> cosmic::iced::Rectangle {
-            self.texts
-                .iter()
-                .rfind(|(text, _)| text == label)
-                .unwrap_or_else(|| panic!("{label:?} is drawn"))
-                .1
-        }
-    }
-
-    /// Completes a real Save action/reply rather than seeding a notice string.
-    fn saved_notice_state() -> State {
-        let (mut state, mut saved) = editing(None, None);
-        state.update(Action::Field(Field::Name, "Saved automation A".into()));
-        let Some(Effect::Request {
-            sequence,
-            request:
-                Request::Edit {
-                    id,
-                    revision,
-                    definition,
-                },
-        }) = state.update(Action::Save)
-        else {
-            panic!("the valid draft sends its explicit Save");
-        };
-        assert_eq!(id, saved.id);
-        assert_eq!(revision, saved.revision);
-        assert_eq!(definition.name, "Saved automation A");
-        // Navigation cannot replace a draft while that Save is in flight.
-        for action in [Action::New, Action::Edit] {
-            assert!(state.update(action).is_none());
-            assert!(matches!(state.pending, Some((pending, Pending::Save)) if pending == sequence));
-            assert_eq!(state.draft.as_ref().unwrap().name, "Saved automation A");
-        }
-        saved.revision += 1;
-        saved.definition = definition;
-        let id = saved.id;
-        let Some(Effect::Request {
-            sequence: history_sequence,
-            request: Request::History {
-                id: Some(observed), ..
-            },
-        }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(saved)))),
-        })
-        else {
-            panic!("the saved detail requests its own history");
-        };
-        assert_eq!(observed, id);
-        state.update(Action::Received {
-            sequence: history_sequence,
-            result: std::sync::Arc::new(Ok(Response::History(crate::automations::HistoryPage {
-                firings: vec![],
-                next: None,
-            }))),
-        });
-        assert!(state.pending.is_none());
-        assert!(!state.has_draft());
-        assert!(
-            state
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.starts_with("Saved."))
-        );
-        let outline = Outline::of(&state, 900.0, 700.0);
-        assert!(outline.texts.iter().any(
-            |(text, _)| text == "Saved. Review the launch settings before enabling or running."
-        ));
-        state
-    }
-
-    fn assert_unsaved_form(state: &State) {
-        let outline = Outline::of(state, 900.0, 700.0);
-        assert!(
-            !outline
-                .texts
-                .iter()
-                .any(|(text, _)| text
-                    == "Saved. Review the launch settings before enabling or running."),
-            "the previous success must not label this draft saved"
-        );
-        outline.text("Save automation");
-    }
-
-    #[test]
-    fn saved_confirmation_retires_when_new_opens_an_unsaved_blank_draft() {
-        let mut state = saved_notice_state();
-        assert!(
-            state.update(Action::New).is_none(),
-            "opening a form sends no mutation"
-        );
-        let draft = state.draft.as_ref().unwrap();
-        assert!(draft.base.is_none());
-        assert_eq!(draft.name, "");
-        assert!(draft.prompt.text().is_empty());
-        assert!(!state.draft_dirty());
-        assert!(state.notice.is_none());
-        assert_unsaved_form(&state);
-        state.update(Action::Field(Field::Name, "Unsaved automation B".into()));
-        assert!(state.draft_dirty());
-        assert_unsaved_form(&state);
-        state.update(Action::CancelEdit);
-        assert!(
-            state.draft_dialog_open(),
-            "closing still protects the new unsaved work"
-        );
-        state.update(state.keep_draft_action().unwrap());
-        assert_eq!(state.draft.as_ref().unwrap().name, "Unsaved automation B");
-        assert_unsaved_form(&state);
-    }
-
-    #[test]
-    fn saved_confirmation_retires_only_after_edit_enters_a_draft() {
-        let mut state = saved_notice_state();
-        // An Edit action without a selection cannot enter an editor and must
-        // not retire the completed operation's notice.
-        let selected = state.selected.take();
-        let notice = state.notice.clone();
-        assert!(state.update(Action::Edit).is_none());
-        assert!(!state.has_draft());
-        assert_eq!(state.notice, notice);
-        state.selected = selected;
-        assert!(state.update(Action::Edit).is_none());
-        assert!(state.draft.as_ref().unwrap().base.is_some());
-        assert!(!state.draft_dirty());
-        assert!(state.notice.is_none());
-        assert_unsaved_form(&state);
-        state.update(Action::Field(Field::Name, "Unsaved revision of A".into()));
-        assert!(state.draft_dirty());
-        assert_unsaved_form(&state);
-        // Rejected and canceled discard answers cannot replace the edit or
-        // revive a save confirmation from the previous revision.
-        state.update(Action::New);
-        let generation = state.discard_generation;
-        assert!(state.draft_dialog_open());
-        state.update(Action::DiscardDraft(generation.wrapping_add(1)));
-        assert!(state.draft_dialog_open());
-        assert_eq!(state.draft.as_ref().unwrap().name, "Unsaved revision of A");
-        state.update(Action::KeepDraft(generation));
-        assert!(!state.draft_dialog_open());
-        assert!(state.draft_dirty());
-        assert_eq!(state.draft.as_ref().unwrap().name, "Unsaved revision of A");
-        assert_unsaved_form(&state);
-    }
-
-    #[test]
-    fn automation_list_reads_views_then_search_then_rows_at_every_width() {
-        let state = State {
-            rows: vec![automation().summary(None)],
-            ..Default::default()
-        };
-        // Either side of the split between stacked and side-by-side lists.
-        for width in [480.0, 900.0] {
-            let outline = Outline::of(&state, width, 700.0);
-            let tab = outline.text("Automations");
-            let search = outline.field.expect("the list offers its search field");
-            let row = outline.text("Daily review");
-            assert!(
-                tab.y + tab.height <= search.y,
-                "at {width} px the view switcher precedes the search field: {tab:?} {search:?}"
-            );
-            assert!(
-                search.y + search.height <= row.y,
-                "at {width} px the search field sits above the rows it filters"
-            );
-            let views = outline.text("Run history");
-            assert!(
-                views.y + views.height <= search.y,
-                "at {width} px the view switcher belongs to the header, above the list"
-            );
-            if width < 700.0 {
-                // The stacked list takes the height of its rows, not a fixed
-                // band that leaves empty space between search and header.
-                let (list, rows) = outline.scrollables[0];
-                assert!(
-                    list.height <= rows.height + 0.5,
-                    "the stacked list is no taller than its rows: {list:?} {rows:?}"
-                );
-            }
-        }
-        // With nothing to filter, the pane offers no field and says so.
-        let empty = Outline::of(
-            &State {
-                list_status: ListStatus::Loaded,
-                ..Default::default()
-            },
-            480.0,
-            700.0,
-        );
-        assert!(empty.field.is_none());
-        assert!(empty.text("Automations").y < empty.text("No automations yet").y);
-    }
-
-    #[test]
-    fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
-        let mut owner = automation();
-        owner.definition.prompt = "Read the open pull requests and summarize them.\n".repeat(40);
-        let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
-        firing.automation = owner.id;
-        firing.name = owner.definition.name.clone();
-        let mut state = State {
-            // Read in the schedule's own zone, which the line then leaves out.
-            calendar: Some(Calendar::new(
-                jiff::Timestamp::now(),
-                jiff::tz::TimeZone::UTC,
-            )),
-            rows: vec![owner.summary(None)],
-            selected: Some(owner.clone()),
-            history: vec![firing],
-            list_status: ListStatus::Loaded,
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        let prompt = owner.definition.prompt.as_str();
-        for width in [480.0, 900.0] {
-            let outline = Outline::of(&state, width, 4000.0);
-            assert!(
-                !outline.texts.iter().any(|(text, _)| text == prompt),
-                "at {width} px the instructions start folded"
-            );
-            let actions = outline.last("Run now…");
-            let summary = outline.last("Every day at 09:00 · /fixture");
-            let disclosure = outline.last("Show instructions and launch settings");
-            let runs = outline.last("Run history");
-            let lifecycle = outline.last("Lifecycle");
-            assert!(outline.last("Daily review").y < actions.y);
-            assert!(actions.y < summary.y && summary.y < disclosure.y);
-            assert!(disclosure.y < runs.y && runs.y < lifecycle.y);
-            assert!(
-                outline.texts.iter().any(
-                    |(text, _)| text.contains(" · Manual · ") && !text.contains("Daily review")
-                ),
-                "a run under its own automation does not repeat its name"
-            );
-        }
-        assert!(state.update(Action::ToggleLaunchSettings).is_none());
-        let outline = Outline::of(&state, 900.0, 4000.0);
-        let instructions = outline.text(prompt);
-        assert!(outline.last("Hide instructions and launch settings").y < instructions.y);
-        assert!(instructions.y < outline.last("Run history").y);
-        // Another automation opens folded.
-        let mut other = automation();
-        other.definition.prompt = "Another prompt".into();
-        state.selected = Some(other);
-        assert!(
-            !Outline::of(&state, 900.0, 4000.0)
-                .texts
-                .iter()
-                .any(|(text, _)| text == "Another prompt")
-        );
-    }
-
-    #[test]
-    fn removal_names_what_goes_without_reviewing_the_launch_again() {
-        let mut state = State {
-            selected: Some(automation()),
-            list_status: ListStatus::Loaded,
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        state.update(Action::Remove);
-        let outline = Outline::of(&state, 900.0, 900.0);
-        outline.text("Daily review · /fixture");
-        assert!(
-            !outline
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains("Provider:") || text == "Review changes"),
-            "removal does not repeat the launch review"
-        );
-        state.update(Action::CancelConfirmation);
-        state.update(Action::RunNow);
-        let outline = Outline::of(&state, 900.0, 900.0);
-        assert!(
-            outline
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains("Provider:")),
-            "running still shows the launch it confirms"
-        );
-        outline.text("Review changes");
-    }
-
-    #[test]
-    fn a_short_stacked_pane_keeps_the_selected_automation_scrollable() {
-        let owner = automation();
-        let mut rows = vec![owner.summary(None)];
-        for index in 0..4 {
-            let mut other = automation();
-            other.definition.name = format!("Other automation {index}");
-            rows.push(other.summary(None));
-        }
-        let state = State {
-            rows,
-            selected: Some(owner),
-            list_status: ListStatus::Loaded,
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        for width in [300.0, 480.0] {
-            for height in [160.0, 240.0, 360.0] {
-                let outline = Outline::of(&state, width, height);
-                assert_eq!(
-                    outline.scrollables.len(),
-                    2,
-                    "list and selection scroll independently"
-                );
-                let list = outline.scrollables[0].0;
-                let details = outline.scrollables[1].0;
-                assert!(
-                    list.height <= height * STACKED_LIST_SHARE + 0.5,
-                    "at {width}x{height} the list must leave room below its header: {list:?}"
-                );
-                assert!(
-                    details.height > 0.0,
-                    "at {width}x{height} the selected automation must have a usable viewport: {details:?}"
-                );
-                assert!(
-                    details.y + details.height <= height + 0.5,
-                    "the selected viewport stays inside the pane: {details:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
-        use crate::automations::FiringState;
-        fn selected(state: &State, busy: bool) -> Section {
-            let tabs = state.view_tabs(busy);
-            let chosen = tabs.iter().filter(|tab| tab.selected).collect::<Vec<_>>();
-            assert_eq!(chosen.len(), 1, "exactly one view is current");
-            assert_eq!(
-                chosen[0].on_press.is_some(),
-                !busy && state.section_root().is_some(),
-                "the current view publishes only a return from what is open beneath it"
-            );
-            for tab in tabs.iter().filter(|tab| !tab.selected) {
-                assert_eq!(tab.on_press.is_some(), !busy, "{} is a way out", tab.label);
-            }
-            *Section::ALL
-                .iter()
-                .find(|section| section.label() == chosen[0].label)
-                .unwrap()
-        }
-        let mut state = State::default();
-        assert_eq!(selected(&state, false), Section::Automations);
-        assert_eq!(selected(&state, true), Section::Automations);
-        assert!(matches!(
-            state.update(Section::RunHistory.enter()),
-            Some(Effect::Request {
-                request: Request::History { id: None, .. },
-                ..
-            })
-        ));
-        state.pending = None;
-        assert_eq!(selected(&state, false), Section::RunHistory);
-
-        // A run opened from history stays inside it; its trail leads back to
-        // the loaded page rather than reading it again.
-        let firing = history_firing(100, FiringState::Succeeded);
-        state.history = vec![firing.clone()];
-        state.history_status = HistoryStatus::Loaded;
-        let detail = RunDetail {
-            chat_detached: false,
-            definition: automation().definition,
-            firing: firing.clone(),
-            agent: None,
-            run: None,
-        };
-        state.run = Some(detail.clone());
-        assert_eq!(selected(&state, false), Section::RunHistory);
-        let [(root, back), (name, automation_link)] = state.run_trail(&detail);
-        assert_eq!((root, name), ("Run history", "Daily review"));
-        assert!(
-            automation_link.is_none(),
-            "the trail stays inside Run history"
-        );
-        assert!(matches!(back, Some(Action::CloseRun)));
-        assert!(
-            matches!(state.view_tabs(false)[1].on_press, Some(Action::CloseRun)),
-            "the current tab also returns to the page"
-        );
-        assert!(
-            state.update(Action::CloseRun).is_none(),
-            "closing a run reads nothing"
-        );
-        assert!(state.run.is_none());
-        assert_eq!(selected(&state, false), Section::RunHistory);
-        assert_eq!(state.history.len(), 1, "the history page is kept");
-
-        // From an automation's own history, its name leads back to it and
-        // the root leaves for the list.
-        let mut owner = automation();
-        owner.id = firing.automation;
-        state.all_history = false;
-        state.selected = Some(owner);
-        state.run = Some(detail.clone());
-        assert_eq!(selected(&state, false), Section::Automations);
-        let [(root, list), (_, back)] = state.run_trail(&detail);
-        assert_eq!(root, "Automations");
-        assert!(matches!(list, Some(Action::Browse)));
-        assert!(matches!(back, Some(Action::CloseRun)));
-        state.update(Action::CloseRun);
-        assert!(state.run.is_none() && state.selected.is_some());
-        assert!(matches!(
-            state.update(Section::RunHistory.enter()),
-            Some(Effect::Request { .. })
-        ));
-        assert!(state.selected.is_none() && state.all_history);
-    }
-
-    #[test]
-    fn refreshing_with_an_automation_open_reads_the_list_it_and_its_newest_runs() {
-        use crate::automations::FiringState;
-        let owner = automation();
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            selected: Some(owner.clone()),
-            history: vec![history_firing(100, FiringState::Succeeded)],
-            history_status: HistoryStatus::Loaded,
-            history_newer: true,
-            ..Default::default()
-        };
-        let Some(Effect::Request {
-            sequence,
-            request: Request::List { .. },
-        }) = state.update(Action::Refresh)
-        else {
-            panic!("the list is read first");
-        };
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![owner.summary(None)]))),
-        })
-        else {
-            panic!("then the open automation");
-        };
-        assert_eq!(id, owner.id);
-        assert!(matches!(
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-            }),
-            Some(Effect::Request {
-                request: Request::History { before: None, .. },
-                ..
-            })
-        ));
-        assert!(
-            matches!(state.pending, Some((_, Pending::History { append: false }))),
-            "the newest page replaces the kept one"
-        );
-    }
-
-    #[test]
-    fn a_failed_refresh_keeps_the_loaded_history_for_the_poll_to_refresh() {
-        use crate::automations::FiringState;
-        let owner = automation();
-        let kept = history_firing(100, FiringState::Succeeded);
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            selected: Some(owner.clone()),
-            history: vec![kept.clone()],
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!("the list is read first");
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![owner.summary(None)]))),
-        }) else {
-            panic!("then the open automation");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline".into())),
-        });
-        assert_eq!(state.history_status, HistoryStatus::Loaded);
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!("the poll resumes");
-        };
-        assert!(matches!(
-            state.pending,
-            Some((_, Pending::RefreshAutomation))
-        ));
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-        });
-        assert!(
-            matches!(state.pending, Some((_, Pending::RefreshHistory { .. }))),
-            "the poll refreshes the loaded page in the background"
-        );
-        assert_eq!(state.history.len(), 1, "the loaded page stays on screen");
-    }
-
-    /// The buttons the pane announces, by accessible name, and whether each
-    /// can be pressed.
-    fn buttons(state: &State, width: f32) -> Vec<(String, bool)> {
-        use cosmic::iced::Size;
-        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut element = state.view();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
-        );
-        let nodes =
-            element
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
-            .map(|node| {
-                (
-                    node.node().label().unwrap_or_default().to_owned(),
-                    !node.node().is_disabled(),
-                )
-            })
-            .collect()
-    }
-
-    fn run_of(owner: &Automation) -> RunDetail {
-        let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
-        firing.automation = owner.id;
-        RunDetail {
-            chat_detached: false,
-            definition: owner.definition.clone(),
-            firing,
-            agent: None,
-            run: None,
-        }
-    }
-
-    fn diagnostic_run(
-        firing_diagnostic: Option<&str>,
-        result_diagnostic: Option<&str>,
-    ) -> RunDetail {
-        let mut detail = run_of(&automation());
-        let agent = crate::model::AgentId::new();
-        let run = crate::agent_execution::Run {
-            id: crate::model::RunId::new(),
-            agent,
-            state: crate::agent_execution::State::Failed,
-            revision: 1,
-            accepted_ms: 100,
-            started_ms: None,
-            finished_ms: Some(200),
-            provider_key: None,
-            result: crate::agent_execution::ResultSummary {
-                diagnostic: result_diagnostic.map(str::to_owned),
-                ..Default::default()
-            },
-        };
-        detail.firing.state = crate::automations::FiringState::Failed;
-        detail.firing.finished_ms = run.finished_ms;
-        detail.firing.agent = Some(agent);
-        detail.firing.run = Some(run.id);
-        detail.firing.diagnostic = firing_diagnostic.map(str::to_owned);
-        detail.run = Some(run);
-        detail
-    }
-
-    #[test]
-    fn run_history_opens_a_live_fresh_terminal_until_it_finishes() {
-        use crate::{
-            agent_execution::{HostedSession, Placement, State as RunState},
-            automations::FiringState,
-            model::{
-                BootId, ChannelId, HostIncarnation, HostSessionId, LaunchRecipe,
-                TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
-            },
-        };
-
-        let mut detail = diagnostic_run(None, None);
-        detail.definition.session_mode = SessionMode::Fresh;
-        detail.definition.agent.surface = Surface::Terminal;
-        let console = TerminalSession {
-            id: TerminalId::new(),
-            launch: LaunchRecipe {
-                program: "claude".into(),
-                arguments: Vec::new(),
-                working_directory: "/work".into(),
-                environment: Default::default(),
-                unset_environment: Default::default(),
-            },
-            transcript_path: None,
-            resume_hint: None,
-            predecessor: None,
-            recovery_origin: None,
-            owned_codex_listener: None,
-            continuity: TerminalContinuity::Live {
-                host_session_id: HostSessionId::new("host"),
-                boot_id: BootId::new("boot"),
-                host_incarnation: HostIncarnation::new("instance"),
-            },
-        };
-        detail.agent = Some(Agent {
-            name: None,
-            id: detail.firing.agent.unwrap(),
-            origin: Origin::Automation {
-                id: detail.firing.automation,
-            },
-            spec: detail.definition.agent.clone(),
-            placement: Placement::Channel(ChannelId::new()),
-            session: Some(HostedSession::Terminal(console.clone())),
-            console: Some(console),
-            created_ms: 100,
-            closed: false,
-        });
-        detail.firing.state = FiringState::Running;
-        detail.run.as_mut().unwrap().state = RunState::Running;
-        let mut state = State {
-            run: Some(detail.clone()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            state.update(Action::OpenSession),
-            Some(Effect::Request {
-                request: Request::ShowFiring { .. },
-                ..
-            })
-        ));
-
-        // The execution result can settle ahead of its firing's history row.
-        detail.run.as_mut().unwrap().state = RunState::Succeeded;
-        assert!(openable_run_agent(&detail).is_none());
-        detail.firing.state = FiringState::Succeeded;
-        detail
-            .agent
-            .as_mut()
-            .unwrap()
-            .console
-            .as_mut()
-            .unwrap()
-            .continuity = TerminalContinuity::Exited {
-            last_exit: TerminalExit {
-                code: Some(0),
-                signal: None,
-                occurred_at_unix_ms: 200,
-            },
-        };
-        let mut state = State {
-            run: Some(detail),
-            ..Default::default()
-        };
-        assert!(state.update(Action::OpenSession).is_none());
-        assert!(state.pending.is_none());
-        Outline::of(&state, 900.0, 700.0).text("This run's terminal has ended.");
-    }
-
-    #[test]
-    fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
-        use crate::agent_execution::{HostedSession, Placement, State as RunState};
-        use crate::automations::FiringState;
-        use crate::model::{
-            BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
-            TerminalId,
-        };
-
-        let mut detail = diagnostic_run(None, None);
-        detail.definition.session_mode = SessionMode::Fresh;
-        detail.definition.visibility = Some(Visibility::Headless);
-        detail.firing.state = FiringState::Succeeded;
-        detail.run.as_mut().unwrap().state = RunState::Succeeded;
-        detail.agent = Some(Agent {
-            name: None,
-            id: detail.firing.agent.unwrap(),
-            origin: Origin::Automation {
-                id: detail.firing.automation,
-            },
-            spec: detail.definition.agent.clone(),
-            placement: Placement::Channel(ChannelId::new()),
-            session: Some(HostedSession::Chat(crate::chat::Session {
-                id: TerminalId::new(),
-                proof: Some(HostSessionProof {
-                    host_session_id: HostSessionId::new("host"),
-                    boot_id: BootId::new("boot"),
-                    host_incarnation: HostIncarnation::new("instance"),
-                }),
-                native_continuity: Default::default(),
-                terminal: None,
-                owned_codex_listener: None,
-                launch: crate::chat::Launch {
-                    provider: Provider::Claude,
-                    session_id: Some(Uuid::new_v4().to_string()),
-                    recipe: LaunchRecipe {
-                        program: "claude".into(),
-                        arguments: Vec::new(),
-                        working_directory: "/work".into(),
-                        environment: Default::default(),
-                        unset_environment: Default::default(),
-                    },
-                    draft_model: None,
-                },
-            })),
-            console: None,
-            created_ms: 100,
-            closed: false,
-        });
-        let firing = detail.firing.id;
-        let mut state = State {
-            run: Some(detail),
-            ..Default::default()
-        };
-        assert!(matches!(
-            state.update(Action::OpenSession),
-            Some(Effect::Request {
-                request: Request::ShowFiring { id },
-                ..
-            }) if id == firing
-        ));
-    }
-
-    #[test]
-    fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices() {
-        let diagnostic = "Cannot start claude: No such file or directory (os error 2)";
-        let mut detail = diagnostic_run(Some(diagnostic), Some(diagnostic));
-        detail.firing.release_pending = true;
-        let result = &mut detail.run.as_mut().unwrap().result;
-        result.text = "Retained partial result".into();
-        result.truncated = true;
-        let state = State {
-            run: Some(detail),
-            ..Default::default()
-        };
-        for width in [360.0, 900.0] {
-            let outline = Outline::of(&state, width, 700.0);
-            assert_eq!(
-                outline
-                    .texts
-                    .iter()
-                    .filter(|(text, _)| text == diagnostic)
-                    .count(),
-                1,
-                "one initiating diagnostic at width {width}"
-            );
-            for text in [
-                "Retained partial result",
-                "This result was shortened to keep history bounded.",
-                "Session release pending. New runs cannot start until cleanup finishes.",
-                "Cancel run",
-                "Open agent",
-                "Run history",
-            ] {
-                outline.text(text);
-            }
-        }
-    }
-
-    #[test]
-    fn run_details_without_result_text_render_no_blank_body() {
-        let diagnostic = "Cannot start claude: No such file or directory (os error 2)";
-        let state = State {
-            run: Some(diagnostic_run(Some(diagnostic), Some(diagnostic))),
-            ..Default::default()
-        };
-        for width in [360.0, 900.0] {
-            let outline = Outline::of(&state, width, 700.0);
-            assert!(
-                outline.texts.iter().all(|(text, _)| !text.is_empty()),
-                "no empty result body at width {width}"
-            );
-            outline.text(diagnostic);
-        }
-    }
-
-    #[test]
-    fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matches() {
-        let summary = "Provider launch failed";
-        let extra = "Provider launch failed: executable is unavailable";
-        let mut detail = diagnostic_run(Some(summary), Some(extra));
-        detail.run.as_mut().unwrap().result.text = summary.into();
-        let state = State {
-            run: Some(detail),
-            ..Default::default()
-        };
-        for width in [360.0, 900.0] {
-            let outline = Outline::of(&state, width, 700.0);
-            let messages: Vec<_> = outline
-                .texts
-                .iter()
-                .map(|(text, _)| text.as_str())
-                .filter(|text| *text == summary || *text == extra)
-                .collect();
-            assert_eq!(messages, [summary, summary, extra]);
-        }
-    }
-
-    #[test]
-    fn run_details_preserve_one_sided_diagnostics_and_unbound_firing_history() {
-        let diagnostic = "The provider could not start";
-        for (firing, result, bound_run) in [
-            (Some(diagnostic), None, true),
-            (None, Some(diagnostic), true),
-            (Some(diagnostic), None, false),
-        ] {
-            let mut detail = diagnostic_run(firing, result);
-            if !bound_run {
-                detail.firing.run = None;
-                detail.run = None;
-            }
-            let state = State {
-                run: Some(detail),
-                ..Default::default()
-            };
-            let outline = Outline::of(&state, 360.0, 700.0);
-            assert_eq!(
-                outline
-                    .texts
-                    .iter()
-                    .filter(|(text, _)| text == diagnostic)
-                    .count(),
-                1,
-                "retained diagnostic with firing={firing:?}, result={result:?}, bound_run={bound_run}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() {
-        let owner = automation();
-        let detail = run_of(&owner);
-        let links_name = |state: &State| {
-            buttons(state, 900.0)
-                .into_iter()
-                .any(|(name, enabled)| enabled && name.contains("Daily review"))
-        };
-        // Opened from Run history: the automation may have been removed, and
-        // the loaded page must survive, so the name is not a way out.
-        let mut state = State {
-            all_history: true,
-            history: vec![detail.firing.clone()],
-            history_status: HistoryStatus::Loaded,
-            run: Some(detail.clone()),
-            ..Default::default()
-        };
-        assert!(!links_name(&state), "{:?}", buttons(&state, 900.0));
-        assert!(
-            buttons(&state, 900.0).contains(&("Back to Run history".to_owned(), true)),
-            "the trail leads back to the loaded page: {:?}",
-            buttons(&state, 900.0)
-        );
-        // Opened from an alert with no list behind it: unknown, so unlinked.
-        state.all_history = false;
-        state.history.clear();
-        assert!(!links_name(&state), "{:?}", buttons(&state, 900.0));
-        // A listed automation can be shown.
-        state.rows = vec![owner.summary(None)];
-        assert!(links_name(&state), "{:?}", buttons(&state, 900.0));
-    }
-
-    #[test]
-    fn the_current_tab_returns_to_its_view_from_anything_open_beneath_it() {
-        let owner = automation();
-        let tab = |state: &State, name: &str| {
-            buttons(state, 900.0)
-                .into_iter()
-                .find(|(announced, _)| announced == name)
-                .unwrap_or_else(|| panic!("{name:?} in {:?}", buttons(state, 900.0)))
-                .1
-        };
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            ..Default::default()
-        };
-        assert!(
-            !tab(&state, "Automations and their schedules"),
-            "the list on screen is not chosen again"
-        );
-        // Where it leads back to is what the tab is named for.
-        state.selected = Some(owner.clone());
-        assert!(
-            tab(&state, "Back to the automation list"),
-            "a selection is left through its tab"
-        );
-        state.run = Some(run_of(&owner));
-        assert!(
-            tab(&state, "Back to the automation list"),
-            "a run is left through its tab"
-        );
-        state.all_history = true;
-        assert!(tab(&state, "Back to Run history"));
-    }
-
-    #[test]
-    fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
-        let texts = |state: &State| {
-            Outline::of(state, 900.0, 700.0)
-                .texts
-                .into_iter()
-                .map(|(text, _)| text)
-                .collect::<Vec<_>>()
-        };
-        let says = |state: &State, text: &str| texts(state).iter().any(|drawn| drawn == text);
-        let fail = |state: &mut State, pending: Pending, error: &str| {
-            state.pending = Some((7, pending));
-            state.update(Action::Received {
-                sequence: 7,
-                result: std::sync::Arc::new(Err(error.into())),
-            });
-        };
-        let loaded = State {
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        };
-        assert!(says(&loaded, "No automations yet"));
-        // An alert opening its run before any list has been read.
-        let mut state = State {
-            pending: Some((1, Pending::ViewRun)),
-            ..Default::default()
-        };
-        assert!(
-            !says(&state, "No automations yet"),
-            "a read in flight is not an empty list"
-        );
-
-        // The run's failure is its own: the list was never read, not empty
-        // and not failed.
-        fail(&mut state, Pending::ViewRun, "Run unavailable");
-        assert!(says(&state, "Run unavailable"), "{:?}", texts(&state));
-        assert!(!says(&state, "No automations yet"));
-        assert!(!says(&state, "Couldn't load automations"));
-        assert!(
-            buttons(&state, 900.0).contains(&("Load automations".to_owned(), true)),
-            "{:?}",
-            buttons(&state, 900.0)
-        );
-
-        // The list's own failure is stated once, in place, with a retry.
-        fail(
-            &mut state,
-            Pending::List { append: false },
-            "Daemon unavailable",
-        );
-        assert!(says(&state, "Couldn't load automations"));
-        assert!(!says(&state, "No automations yet"));
-        assert_eq!(
-            texts(&state)
-                .iter()
-                .filter(|text| *text == "Daemon unavailable")
-                .count(),
-            1,
-            "{:?}",
-            texts(&state)
-        );
-        assert!(
-            buttons(&state, 900.0).contains(&("Retry".to_owned(), true)),
-            "{:?}",
-            buttons(&state, 900.0)
-        );
-
-        // A later failure elsewhere is not the list's.
-        let mut state = loaded;
-        fail(&mut state, Pending::ViewRun, "Run unavailable");
-        assert!(says(&state, "Run unavailable"));
-        assert!(!says(&state, "Couldn't load automations"));
-    }
-
-    #[test]
-    fn a_long_name_gives_up_width_before_the_trail_around_it() {
-        let mut owner = automation();
-        owner.definition.name =
-            "Summarize every pull request opened against the release branch overnight".to_owned();
-        let state = State {
-            all_history: true,
-            run: Some(run_of(&owner)),
-            ..Default::default()
-        };
-        let wide = Outline::of(&state, 2000.0, 700.0);
-        let name = owner.definition.name.as_str();
-        for width in [300.0, 360.0, 480.0] {
-            let outline = Outline::of(&state, width, 700.0);
-            for level in ["Run history", "Run"] {
-                assert!(
-                    outline.last(level).width >= wide.last(level).width - 0.5,
-                    "at {width} px {level:?} keeps its whole label: {:?} of {:?}",
-                    outline.last(level),
-                    wide.last(level)
-                );
-            }
-            let run = outline.last("Run");
-            assert!(
-                run.x + run.width <= width,
-                "at {width} px the trail ends inside the pane: {run:?}"
-            );
-            assert!(
-                outline.text(name).width < wide.text(name).width,
-                "at {width} px the name is shortened instead"
-            );
-        }
-    }
-
-    #[test]
-    fn a_draft_trail_returns_to_the_view_it_was_started_from() {
-        let mut state = State::default();
-        state.update(Action::AllHistory);
-        state.pending = None;
-        state.update(Action::New);
-        let trail = buttons(&state, 900.0);
-        assert!(
-            trail.contains(&("Back to Run history".to_owned(), true)),
-            "{trail:?}"
-        );
-        assert!(!trail.iter().any(|(name, _)| name == "Back to Automations"));
-        state.update(Action::CancelEdit);
-        assert!(state.draft.is_none());
-        assert_eq!(state.section(), Section::RunHistory);
-
-        // An edit leads back to the automation it changes.
-        let owner = automation();
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            selected: Some(owner),
-            ..Default::default()
-        };
-        state.update(Action::Edit);
-        assert!(
-            buttons(&state, 900.0).contains(&("Back to Daily review".to_owned(), true)),
-            "{:?}",
-            buttons(&state, 900.0)
-        );
-    }
-
-    #[test]
-    fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
-        let state = State {
-            rows: vec![automation().summary(None)],
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        };
-        let wide = Outline::of(&state, 900.0, 700.0).text("Run history");
-        for width in [300.0, 360.0] {
-            let tab = Outline::of(&state, width, 700.0).text("Run history");
-            assert!(
-                tab.height < wide.height,
-                "at {width} px the tabs use caption text: {tab:?} {wide:?}"
-            );
-            // Refresh and New automation, each an icon, follow the tabs.
-            let commands = 2.0 * (crate::design::PRIMARY_CONTROL_SIZE + space::S);
-            assert!(
-                tab.x + tab.width <= width - space::L - commands,
-                "at {width} px the last tab ends before the header's commands: {tab:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn refresh_stays_in_place_while_its_work_is_in_flight() {
-        let state = |pending| State {
-            rows: vec![automation().summary(None)],
-            list_status: ListStatus::Loaded,
-            pending,
-            ..Default::default()
-        };
-        let idle = buttons(&state(None), 900.0);
-        let busy = buttons(&state(Some((1, Pending::List { append: false }))), 900.0);
-        let at = |buttons: &[(String, bool)], name: &str| {
-            buttons
-                .iter()
-                .position(|(label, _)| label == name)
-                .unwrap_or_else(|| panic!("{name:?} in {buttons:?}"))
-        };
-        let refresh = at(&idle, "Refresh automations");
-        assert!(idle[refresh].1);
-        assert_eq!(
-            at(&busy, "Loading automations…"),
-            refresh,
-            "the same control names the work: {busy:?}"
-        );
-        assert!(!busy[refresh].1, "and cannot start it again");
-    }
-
-    #[test]
-    fn refresh_keeps_keyboard_focus_through_a_failed_request_and_retry() {
-        use cosmic::iced::advanced::{
-            Layout, Shell, clipboard, layout, mouse,
-            widget::{Operation, Tree, operation},
-        };
-        use cosmic::iced::{Event, Rectangle, Size, keyboard};
-        #[derive(Default)]
-        struct Focused(Option<bool>);
-        impl Operation for Focused {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                _: Rectangle,
-                state: &mut dyn operation::Focusable,
-            ) {
-                if id == Some(&refresh_id()) {
-                    self.0 = Some(state.is_focused());
-                }
-            }
-        }
-        fn enter(
-            state: &State,
-            tree: &mut Tree,
-            renderer: &cosmic::Renderer,
-            focus_once: bool,
-        ) -> Vec<Action> {
-            let mut element = state.view();
-            tree.diff(element.as_widget_mut());
-            let viewport = Rectangle::with_size(Size::new(900.0, 700.0));
-            let node = element.as_widget_mut().layout(
-                tree,
-                renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            if focus_once {
-                let mut focus = operation::focusable::focus::<()>(refresh_id());
-                element
-                    .as_widget_mut()
-                    .operate(tree, Layout::new(&node), renderer, &mut focus);
-            }
-            let mut focused = Focused::default();
-            element
-                .as_widget_mut()
-                .operate(tree, Layout::new(&node), renderer, &mut focused);
-            assert_eq!(
-                focused.0,
-                Some(true),
-                "the retained Refresh control keeps keyboard focus"
-            );
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            let mut actions = Vec::new();
-            element.as_widget_mut().update(
-                tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut actions),
-                &viewport,
-            );
-            actions
-        }
-        let owner = automation();
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        };
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(state.view().as_widget());
-        let actions = enter(&state, &mut tree, &renderer, true);
-        assert!(matches!(actions.as_slice(), [Action::Refresh]));
-        let Some(Effect::Request { sequence, .. }) =
-            state.update(actions.into_iter().next().unwrap())
-        else {
-            panic!("the focused control starts its real list read");
-        };
-        assert!(
-            enter(&state, &mut tree, &renderer, false).is_empty(),
-            "Enter cannot duplicate an in-flight read"
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline list fixture".into())),
-        });
-        assert!(matches!(state.list_status, ListStatus::Failed(_)));
-        let actions = enter(&state, &mut tree, &renderer, false);
-        assert!(
-            matches!(actions.as_slice(), [Action::Refresh]),
-            "the same keyboard focus retries after failure"
-        );
-        assert!(matches!(
-            state.update(actions.into_iter().next().unwrap()),
-            Some(Effect::Request {
-                request: Request::List { after: None, .. },
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn user_navigation_supersedes_background_history_without_accepting_its_late_reply() {
-        use crate::automations::FiringState;
-        let selected = automation();
-        let mut old_run = history_firing(100, FiringState::Running);
-        old_run.automation = selected.id;
-        let mut state = State {
-            selected: Some(selected.clone()),
-            history: vec![old_run.clone()],
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence: show, .. }) = state.update(Action::Tick) else {
-            panic!("background definition poll");
-        };
-        assert!(state.pending.unwrap().1.background_read());
-        assert!(
-            state.update(Action::Tick).is_none(),
-            "ticks coalesce while a read is pending"
-        );
-        let Some(Effect::Request {
-            sequence: history, ..
-        }) = state.update(Action::Received {
-            sequence: show,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(selected)))),
-        })
-        else {
-            panic!("background history poll");
-        };
-        assert_eq!(
-            state.history_status,
-            HistoryStatus::Loaded,
-            "cached history remains usable while polling"
-        );
-        let fresh = (151..201)
-            .rev()
-            .map(|created| {
-                let mut firing = history_firing(created, FiringState::Running);
-                firing.automation = old_run.automation;
-                firing
-            })
-            .collect();
-        let Some(Effect::Request {
-            sequence: detail, ..
-        }) = state.update(Action::Received {
-            sequence: history,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(fresh, true)))),
-        })
-        else {
-            panic!("active row poll");
-        };
-        let next = Uuid::new_v4();
-        let Some(Effect::Request {
-            sequence: selection,
-            request,
-        }) = state.update(Action::Select(next))
-        else {
-            panic!("user selection interrupts polling");
-        };
-        assert!(matches!(request, Request::Show { id } if id == next));
-        assert!(selection > detail);
-        assert!(
-            !state.pending.unwrap().1.background_read(),
-            "foreground loads retain their guard"
-        );
-        assert!(
-            state
-                .update(Action::Received {
-                    sequence: detail,
-                    result: std::sync::Arc::new(Ok(Response::History(history_page(
-                        vec![old_run],
-                        false
-                    ))))
-                })
-                .is_none()
-        );
-        assert!(state.selected.is_none());
-        assert!(state.history.is_empty());
-        assert_eq!(state.pending.unwrap().0, selection);
-    }
-
-    #[test]
-    fn editing_supersedes_a_background_poll_but_not_an_in_flight_save() {
-        let mut state = State {
-            selected: Some(automation()),
-            ..Default::default()
-        };
-        state.update(Action::Tick);
-        state.update(Action::Edit);
-        assert!(state.draft.is_some());
-        assert!(state.pending.is_none());
-        let draft = state.draft.as_ref().unwrap().name.clone();
-        state.pending = Some((99, Pending::Save));
-        assert!(state.update(Action::Select(Uuid::new_v4())).is_none());
-        assert_eq!(state.draft.as_ref().unwrap().name, draft);
-        assert!(matches!(state.pending, Some((99, Pending::Save))));
-    }
-
-    #[test]
-    fn background_history_refresh_preserves_older_pages_and_updates_active_rows() {
-        use crate::automations::FiringState;
-        for terminal_pending in [false, true] {
-            let newest = history_firing(100, FiringState::Running);
-            let mut older = history_firing(
-                1,
-                if terminal_pending {
-                    FiringState::Failed
-                } else {
-                    FiringState::Running
-                },
-            );
-            older.release_pending = terminal_pending;
-            let cursor = HistoryCursor {
-                created_ms: 1,
-                id: older.id,
-            };
-            let mut state = State {
-                all_history: true,
-                history: vec![newest.clone(), older.clone()],
-                history_next: Some(cursor.clone()),
-                history_status: HistoryStatus::Loaded,
-                ..Default::default()
-            };
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!("history poll expected");
-            };
-            let mut completed = newest.clone();
-            completed.state = FiringState::Succeeded;
-            let mut newest_page = vec![completed];
-            newest_page
-                .extend((1..PAGE).map(|i| history_firing(100 - i as u64, FiringState::Succeeded)));
-            let expected_before =
-                history_cursor(including_history_key(history_key(&older)).unwrap().unwrap());
-            let Some(Effect::Request { sequence, request }) = state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(history_page(newest_page, true)))),
-            }) else {
-                panic!("active older firing poll expected");
-            };
-            assert!(
-                matches!(request, Request::History { id: None, before: Some(before), limit: PAGE } if before == expected_before)
-            );
-            assert_eq!(state.history.len(), 2);
-            assert_eq!(state.history_next, Some(cursor));
-            let mut completed = older;
-            completed.state = if terminal_pending {
-                FiringState::Failed
-            } else {
-                FiringState::Succeeded
-            };
-            completed.release_pending = false;
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(history_page(
-                    vec![completed],
-                    false,
-                )))),
-            });
-            assert_eq!(state.history[0].state, FiringState::Succeeded);
-            assert_eq!(
-                state.history[1].state,
-                if terminal_pending {
-                    FiringState::Failed
-                } else {
-                    FiringState::Succeeded
-                }
-            );
-            assert!(
-                !state.history[1].release_pending,
-                "older terminal rows must lose stale pending badges"
-            );
-            assert!(
-                state.run.is_none(),
-                "background polling must not open run detail"
-            );
-            assert!(state.pending.is_none());
-        }
-    }
-
-    #[test]
-    fn background_new_runs_preserve_snapshot_and_cursor_without_growing_the_list() {
-        use crate::automations::{FiringState, HistoryPage};
-        let original = (0..PAGE)
-            .rev()
-            .map(|i| history_firing((i + 100) as u64, FiringState::Succeeded))
-            .collect::<Vec<_>>();
-        let cursor = HistoryCursor {
-            created_ms: 100,
-            id: original.last().unwrap().id,
-        };
-        let mut state = State {
-            all_history: true,
-            history: original.clone(),
-            history_next: Some(cursor.clone()),
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        for poll in 1..=20 {
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!("history poll expected");
-            };
-            let firings = (0..PAGE)
-                .rev()
-                .map(|i| history_firing((1000 + poll * PAGE + i) as u64, FiringState::Succeeded))
-                .collect();
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                    firings,
-                    next: None,
-                }))),
-            });
-            assert_eq!(
-                state.history.len(),
-                PAGE,
-                "automatic polls never add unrequested pages"
-            );
-            assert_eq!(state.history_next, Some(cursor.clone()));
-            assert!(state.history_newer);
-        }
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("explicit refresh expected");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline".into())),
-        });
-        assert_eq!(
-            state.history.len(),
-            PAGE,
-            "failed refresh retains the reader's snapshot"
-        );
-        assert_eq!(state.history_next, Some(cursor.clone()));
-        assert!(
-            state.history_newer,
-            "failed refresh retains the newer-runs notice"
-        );
-        let Some(Effect::Request { sequence, request }) = state.update(Action::MoreHistory) else {
-            panic!("older snapshot page expected");
-        };
-        assert!(
-            matches!(request, Request::History { before: Some(before), .. } if before == cursor)
-        );
-        let older = history_firing(0, FiringState::Succeeded);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![older],
-                next: None,
-            }))),
-        });
-        assert_eq!(
-            state.history.len(),
-            PAGE + 1,
-            "only explicit pagination adds older rows"
-        );
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("explicit newest-page refresh expected");
-        };
-        let newest = history_firing(5000, FiringState::Succeeded);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newest.clone()],
-                next: None,
-            }))),
-        });
-        assert_eq!(state.history.len(), 1);
-        assert_eq!(state.history[0].id, newest.id);
-        assert!(!state.history_newer);
-    }
-
-    #[test]
-    fn an_initially_empty_history_can_populate_one_bounded_page_automatically() {
-        use crate::automations::{FiringState, HistoryPage};
-        let mut state = State {
-            all_history: true,
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!("empty history poll expected");
-        };
-        let newest = history_firing(100, FiringState::Succeeded);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newest.clone()],
-                next: None,
-            }))),
-        });
-        assert_eq!(state.history.len(), 1);
-        assert_eq!(state.history[0].id, newest.id);
-        assert!(!state.history_newer);
-    }
-
-    #[test]
-    fn selecting_an_automation_loads_history_and_distinguishes_failure_from_empty() {
-        let mut state = State::default();
-        let automation = automation();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Select(automation.id))
-        else {
-            panic!("definition request expected");
-        };
-        assert!(state.selected.is_none());
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation.clone())))),
-        }) else {
-            panic!("history request expected after selection");
-        };
-        assert!(
-            matches!(request, Request::History { id: Some(id), before: None, .. } if id == automation.id)
-        );
-        assert_eq!(state.history_status, HistoryStatus::Loading);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline".into())),
-        });
-        assert_eq!(
-            state.history_status,
-            HistoryStatus::Failed("offline".into())
-        );
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("history retry expected");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(crate::automations::HistoryPage {
-                firings: Vec::new(),
-                next: None,
-            }))),
-        });
-        assert_eq!(state.history_status, HistoryStatus::Loaded);
-        assert!(state.history.is_empty());
-    }
-
-    #[test]
-    fn all_automation_history_is_independent_of_current_definition_selection() {
-        let mut state = State {
-            selected: Some(automation()),
-            ..Default::default()
-        };
-        let Some(Effect::Request {
-            request:
-                Request::History {
-                    id: None,
-                    before: None,
-                    ..
-                },
-            ..
-        }) = state.update(Action::AllHistory)
-        else {
-            panic!("global history request expected")
-        };
-        assert!(state.selected.is_none());
-        assert!(state.all_history);
-        state.pending = None;
-        assert!(matches!(
-            state.update(Action::Tick),
-            Some(Effect::Request {
-                request: Request::History {
-                    id: None,
-                    before: None,
-                    ..
-                },
-                ..
-            })
-        ));
-        state.pending = None;
-        assert!(matches!(
-            state.update(Action::Refresh),
-            Some(Effect::Request {
-                request: Request::History {
-                    id: None,
-                    before: None,
-                    ..
-                },
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn confirmation_uses_the_immutable_displayed_launch_revision() {
-        let selected = automation();
-        let mut state = State {
-            selected: Some(selected.clone()),
-            ..State::default()
-        };
-        state.update(Action::Enable);
-        let confirmation = state.confirmation.as_ref().unwrap();
-        let generation = confirmation.generation;
-        assert_eq!(confirmation.automation, selected);
-        // An external update cannot change the already displayed consent.
-        state.selected.as_mut().unwrap().revision += 1;
-        let Some(Effect::Request {
-            request:
-                Request::SetEnabled {
-                    revision,
-                    confirmed,
-                    ..
-                },
-            ..
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("expected exact confirmation");
-        };
-        assert_eq!(revision, selected.revision);
-        assert!(confirmed);
-    }
-
-    #[test]
-    fn uncertain_manual_reply_reuses_its_idempotency_key() {
-        let mut state = State {
-            selected: Some(automation()),
-            ..State::default()
-        };
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: original,
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("expected run request");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("Connection lost after send".into())),
-        });
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request { request: retry, .. }) =
-            state.update(Action::Confirm(generation))
-        else {
-            panic!("expected retry");
-        };
-        assert_eq!(
-            retry, original,
-            "transport ambiguity cannot mint a second run"
-        );
-    }
-
-    #[test]
-    fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
-        let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
-        let mut selected = automation();
-        let project = home.join("projects/acme-api");
-        selected.definition.agent.target.repository = project.clone();
-        selected.definition.agent.target.directory = project;
-        selected.definition.schedule = Schedule {
-            pattern: SchedulePattern::Weekdays {
-                hour: 8,
-                minute: 30,
-            },
-            timezone: "America/New_York".into(),
-        };
-        // Use a date before Vancouver's 2026 switch to year-round UTC-7.
-        let raw = "2025-12-02T08:30";
-        let due: jiff::Timestamp = "2025-12-02T13:30:00Z".parse().unwrap();
-        selected.next = Some(crate::automations::Occurrence {
-            due_ms: due.as_millisecond() as u64,
-            local: raw.into(),
-        });
-        selected.enabled = true;
-        // Late on Monday evening in Vancouver, already Tuesday in New York.
-        let now = "2025-12-02T07:40:00Z".parse().unwrap();
-        let read_in = |zone: &str| State {
-            calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
-            rows: vec![selected.summary(None)],
-            selected: Some(selected.clone()),
-            ..Default::default()
-        };
-        let vancouver = read_in("America/Vancouver");
-        let outline = Outline::of(&vancouver, 900.0, 700.0);
-        outline.text("~/projects/acme-api");
-        outline.text("Next: Tomorrow at 05:30");
-        outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
-        outline.text("Weekdays at 08:30 America/New_York · ~/projects/acme-api");
-        let home = home.to_string_lossy();
-        assert!(
-            !outline
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains(raw) || text.contains(home.as_ref())),
-            "{:?}",
-            outline.texts
-        );
-        // In the schedule's own zone, neither line names it.
-        let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
-        new_york.text("Next: Today at 08:30");
-        new_york.text("Enabled · Next: Today at 08:30");
-        new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
-    }
-
-    #[test]
-    fn stale_response_cannot_replace_the_current_automation_view() {
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!("expected query");
-        };
-        state.update(Action::Received {
-            sequence: sequence.wrapping_sub(1),
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation())))),
-        });
-        assert!(state.selected.is_none());
-        assert!(state.pending.is_some());
-    }
-
-    fn models() -> Models {
-        let model = |id: &str, reasoning: &[&str]| Model {
-            id: id.into(),
-            label: id.to_uppercase(),
-            reasoning: reasoning.iter().map(|&effort| effort.into()).collect(),
-        };
-        Models::from([(
-            Provider::Codex,
-            vec![
-                model("luna", &["low", "medium", "high"]),
-                model("sol", &["medium", "xhigh"]),
-                model("plain", &[]),
-            ],
-        )])
-    }
-
-    /// An editor open on a saved Codex definition with every choice present.
-    fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
-        let mut existing = automation();
-        let agent = &mut existing.definition.agent;
-        agent.provider = Provider::Codex;
-        agent.account = Some(crate::account::Account::system(Provider::Codex).id());
-        agent.model = model.map(Into::into);
-        agent.reasoning_effort = effort.map(Into::into);
-        let agent = existing.definition.agent.clone();
-        let mut state = State {
-            selected: Some(existing.clone()),
-            ..State::default()
-        };
-        state.set_choices(
-            vec![TargetChoice {
-                label: "Fixture".into(),
-                target: agent.target.clone(),
-                defaults: BTreeMap::new(),
-            }],
-            vec![AccountChoice {
-                label: "Codex".into(),
-                provider: Provider::Codex,
-                id: agent.account.clone().unwrap(),
-            }],
-            models(),
-        );
-        state.update(Action::Edit);
-        (state, existing)
-    }
-
-    fn saved_effort(state: &State) -> Result<Option<String>, String> {
-        let draft = state.draft.as_ref().unwrap();
-        draft
-            .definition(&state.models)
-            .map(|definition| definition.agent.reasoning_effort)
-    }
-
-    #[test]
-    fn a_new_automation_saves_with_its_agent_visible_by_default() {
-        let (mut state, _) = editing(None, None);
-        state.update(Action::CancelEdit);
-        state.update(Action::New);
-        state.update(Action::Provider(1));
-        state.update(Action::Field(Field::Name, "Daily review".into()));
-        state.update(Action::Field(Field::Timezone, "UTC".into()));
-        state.update(Action::Prompt(text_editor::Action::Edit(
-            text_editor::Edit::Insert('x'),
-        )));
-
-        let Some(Effect::Request {
-            request: Request::Create { definition },
-            ..
-        }) = state.update(Action::Save)
-        else {
-            panic!("a new automation should save: {:?}", state.error);
-        };
-        assert_eq!(definition.visibility, Some(Visibility::Headfull));
-    }
-
-    #[test]
-    fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
-        for (saved, show, expected) in [
-            (None, false, Visibility::Headless),
-            (Some(Visibility::Headless), true, Visibility::Headfull),
-            (Some(Visibility::Headfull), false, Visibility::Headless),
-        ] {
-            let (mut state, mut existing) = editing(None, None);
-            state.update(Action::CancelEdit);
-            existing.definition.visibility = saved;
-            state.selected = Some(existing.clone());
-            state.update(Action::Edit);
-            assert_eq!(
-                state.draft.as_ref().unwrap().visibility,
-                saved.unwrap_or_default()
-            );
-            assert!(!state.draft_dirty());
-
-            state.update(Action::ShowAgent(show));
-            assert!(state.draft_dirty());
-            state.update(Action::ShowAgent(!show));
-            assert!(!state.draft_dirty());
-            state.update(Action::ShowAgent(show));
-
-            let Some(Effect::Request {
-                request: Request::Edit { definition, .. },
-                ..
-            }) = state.update(Action::Save)
-            else {
-                panic!("visibility should save: {:?}", state.error);
-            };
-            assert_eq!(definition.visibility, Some(expected));
-            assert!(definition.same_execution_as(&existing.definition));
-        }
-    }
-
-    #[test]
-    fn a_saved_reasoning_effort_reopens_and_saves_unchanged() {
-        let (state, existing) = editing(Some("luna"), Some("low"));
-        let draft = state.draft.as_ref().unwrap();
-        assert_eq!(draft.efforts(&state.models), ["low", "medium", "high"]);
-        assert_eq!(
-            draft.definition(&state.models).unwrap(),
-            existing.definition
-        );
-    }
-
-    #[test]
-    fn efforts_follow_the_models_the_composer_lists() {
-        let (mut state, _) = editing(Some("luna"), None);
-        state.update(Action::Effort(Some("medium".into())));
-        assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
-        // An effort carries over to a model that offers it, and only to one.
-        state.update(Action::Model(ModelChoice::Listed("sol".into())));
-        assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
-        state.update(Action::Model(ModelChoice::Listed("plain".into())));
-        assert_eq!(saved_effort(&state), Ok(None));
-        assert!(
-            state
-                .draft
-                .as_ref()
-                .unwrap()
-                .efforts(&state.models)
-                .is_empty()
-        );
-        state.update(Action::Model(ModelChoice::Listed("sol".into())));
-        state.update(Action::Effort(Some("xhigh".into())));
-        state.update(Action::Model(ModelChoice::Default));
-        assert_eq!(saved_effort(&state), Ok(None));
-        // A typed model keeps the effort chosen for it; the provider decides.
-        state.update(Action::Model(ModelChoice::Listed("luna".into())));
-        state.update(Action::Effort(Some("high".into())));
-        state.update(Action::Model(ModelChoice::Custom));
-        state.update(Action::Field(Field::Model, "gpt-future".into()));
-        assert_eq!(saved_effort(&state), Ok(Some("high".into())));
-        // Model IDs and efforts belong to the provider they were chosen for.
-        state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
-        let draft = state.draft.as_ref().unwrap();
-        assert!(draft.launch.model.is_empty() && draft.launch.effort.is_none());
-    }
-
-    #[test]
-    fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
-        // A definition written through the CLI is shown as saved, not dropped.
-        let (state, _) = editing(Some("sol"), Some("low"));
-        let draft = state.draft.as_ref().unwrap();
-        assert_eq!(draft.efforts(&state.models), ["medium", "xhigh", "low"]);
-        let error = saved_effort(&state).unwrap_err();
-        assert!(error.contains("SOL does not offer the low"), "{error}");
-        // A model the provider has not listed cannot be checked here.
-        let (state, _) = editing(Some("unlisted"), Some("low"));
-        assert!(state.draft.as_ref().unwrap().custom(&state.models));
-        assert_eq!(saved_effort(&state), Ok(Some("low".into())));
-    }
-
-    fn account(label: &str, provider: Provider) -> AccountChoice {
-        AccountChoice {
-            label: label.into(),
-            provider,
-            id: format!("{}/{}", provider.executable(), Uuid::new_v4())
-                .parse()
-                .unwrap(),
-        }
-    }
-
-    fn selected_account(state: &State) -> Option<&str> {
-        let draft = state.draft.as_ref().unwrap();
-        draft
-            .account
-            .map(|index| draft.accounts[index].label.as_str())
-    }
-
-    #[test]
-    fn a_new_automation_starts_on_the_targets_default_account() {
-        let work = account("Work", Provider::Claude);
-        let personal = account("Personal", Provider::Claude);
-        let codex = account("Codex", Provider::Codex);
-        let target = |label: &str, claude: &AccountChoice| TargetChoice {
-            label: label.into(),
-            target: automation().definition.agent.target,
-            defaults: BTreeMap::from([(Provider::Claude, claude.id.clone())]),
-        };
-        let mut state = State::default();
-        state.set_choices(
-            vec![
-                target("Work project", &work),
-                target("Side project", &personal),
-            ],
-            vec![work.clone(), personal.clone(), codex],
-            Models::new(),
-        );
-        state.update(Action::New);
-        assert_eq!(selected_account(&state), Some("Work"));
-        // The preselection follows the target until the reader picks one.
-        state.update(Action::Target(1));
-        assert_eq!(selected_account(&state), Some("Personal"));
-        state.update(Action::Account(0));
-        state.update(Action::Target(0));
-        state.update(Action::Target(1));
-        assert_eq!(selected_account(&state), Some("Work"));
-        // With no default of its own, a provider's only account is chosen.
-        state.update(Action::Provider(provider_index(Provider::Codex).unwrap()));
-        assert_eq!(selected_account(&state), Some("Codex"));
-        // A provider with no account leaves the choice to the reader.
-        state.update(Action::Provider(provider_index(Provider::Omp).unwrap()));
-        assert_eq!(selected_account(&state), None);
-        // Changing provider replaced the picked account with a default.
-        state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
-        assert_eq!(selected_account(&state), Some("Personal"));
-    }
-
-    #[test]
-    fn a_new_automation_starts_in_the_system_timezone() {
-        let mut state = State::default();
-        state.update(Action::New);
-        let timezone = &state.draft.as_ref().unwrap().timezone;
-        assert_eq!(
-            Some(timezone),
-            crate::automations::schedule::system_timezone()
-                .or_else(|| Some("UTC".into()))
-                .as_ref()
-        );
-    }
-
-    #[test]
-    fn timezones_are_found_by_city_before_any_other_part() {
-        assert_eq!(timezone_matches("vancouver", 6), ["America/Vancouver"]);
-        assert_eq!(timezone_matches("New york", 1), ["America/New_York"]);
-        let europe = timezone_matches("europe/", 6);
-        assert_eq!(europe.len(), 6);
-        assert!(europe.iter().all(|name| name.starts_with("Europe/")));
-        // A city match ranks before a name that only contains the query.
-        let city = |name: &str| name.rsplit('/').next().unwrap().to_lowercase();
-        let ho = timezone_matches("ho", 200);
-        let first_other = ho.iter().position(|name| !city(name).starts_with("ho"));
-        assert!(first_other.is_some_and(|index| index > 0));
-        assert!(
-            ho[first_other.unwrap()..]
-                .iter()
-                .all(|name| !city(name).starts_with("ho"))
-        );
-        assert!(timezone_matches("", 6).is_empty());
-        assert!(timezone_matches("Mars", 6).is_empty());
-    }
-
-    #[test]
-    fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
-        let (mut state, existing) = editing(None, None);
-        state.update(Action::Field(Field::Timezone, "Vancouver".into()));
-        let draft = state.draft.as_ref().unwrap();
-        let error = draft.definition(&state.models).unwrap_err();
-        assert!(error.contains("\"Vancouver\""), "{error}");
-        state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
-        let saved = state
-            .draft
-            .as_ref()
-            .unwrap()
-            .definition(&state.models)
-            .unwrap();
-        assert_eq!(saved.schedule.timezone, "America/Vancouver");
-        assert_eq!(saved.agent, existing.definition.agent);
-    }
-
-    #[test]
-    fn a_saved_timezone_keeps_its_spelling_so_a_rename_stays_immaterial() {
-        let mut existing = automation();
-        existing.definition.schedule.timezone = "america/vancouver".into();
-        let mut draft = Draft::new(&[], &[], Some(&existing));
-        draft.name = "Renamed review".into();
-        assert_eq!(draft.schedule().unwrap(), existing.definition.schedule);
-        // The same zone typed in another case is still the saved one.
-        draft.timezone = "America/Vancouver".into();
-        assert_eq!(draft.schedule().unwrap().timezone, "america/vancouver");
-        // A different zone takes the database's spelling.
-        draft.timezone = "europe/london".into();
-        assert_eq!(draft.schedule().unwrap().timezone, "Europe/London");
-    }
-
-    #[test]
-    fn the_editor_offers_providers_in_use_and_the_one_an_automation_is_saved_on() {
-        let index = |provider| provider_index(provider).unwrap();
-        let mut state = State::default();
-        state.set_turned_off(BTreeSet::from([Provider::Claude, Provider::Muse]));
-        state.update(Action::New);
-        let draft = state.draft.as_ref().unwrap();
-        assert_eq!(draft.provider, index(Provider::Codex), "the first in use");
-        assert!(!draft.dirty());
-        let offered = draft.offered_providers(&state.turned_off);
-        assert!(!offered.contains(&index(Provider::Claude)));
-        assert!(!offered.contains(&index(Provider::Muse)));
-
-        let mut saved = automation();
-        saved.definition.agent.provider = Provider::Muse;
-        let mut draft = Draft::new(&[], &[], Some(&saved));
-        draft.provider = index(Provider::Codex);
-        let offered = draft.offered_providers(&state.turned_off);
-        assert!(offered.contains(&index(Provider::Muse)), "the way back");
-        assert!(!offered.contains(&index(Provider::Claude)));
-    }
-
-    #[test]
-    fn absent_saved_account_cannot_silently_switch_to_a_default() {
-        let selected = automation();
-        let claude = account("Only Claude account", Provider::Claude);
-        let draft = Draft::new(&[], &[claude], Some(&selected));
-        assert!(
-            draft
-                .definition(&Models::new())
-                .unwrap_err()
-                .contains("explicit provider account")
-        );
-    }
-
-    #[test]
-    fn archived_accounts_remain_editable_only_for_their_existing_automation() {
-        let archived = account("Archived login", Provider::Claude);
-        let mut existing = automation();
-        existing.definition.agent.provider = Provider::Claude;
-        existing.definition.agent.account = Some(archived.id.clone());
-        let mut state = State {
-            selected: Some(existing),
-            ..State::default()
-        };
-        state.set_archived_accounts(vec![archived.clone()]);
-        state.update(Action::Edit);
-        assert_eq!(selected_account(&state), Some("Archived login"));
-        assert_eq!(
-            state
-                .draft
-                .as_ref()
-                .unwrap()
-                .definition(&state.models)
-                .unwrap()
-                .agent
-                .account,
-            Some(archived.id.clone())
-        );
-        state.update(Action::New);
-        assert!(state.draft.as_ref().unwrap().accounts.is_empty());
-    }
-    #[test]
-    fn automation_lifecycle_pages_are_read_only_bounded_and_deduplicated() {
-        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
-        let automation = automation();
-        let id = automation.id;
-        let mut state = State {
-            selected: Some(automation),
-            ..Default::default()
-        };
-        let event = |sequence| LifecycleEvent {
-            sequence,
-            automation: id,
-            revision: sequence,
-            occurred_ms: 100,
-            cause: LifecycleCause::Disabled,
-            actor: LifecycleActor::UserManagement,
-            enabled: false,
-            blocked: false,
-            firing: None,
-        };
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Lifecycle) else {
-            panic!("audit request");
-        };
-        assert_eq!(
-            request,
-            Request::Audit {
-                id,
-                before: None,
-                limit: PAGE
-            }
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Audit(LifecyclePage {
-                events: vec![event(3), event(2)],
-                next: Some(2),
-                earlier_events_unavailable: false,
-            }))),
-        });
-        let Some(Effect::Request { sequence, request }) = state.update(Action::MoreLifecycle)
-        else {
-            panic!("older audit request");
-        };
-        assert_eq!(
-            request,
-            Request::Audit {
-                id,
-                before: Some(2),
-                limit: PAGE
-            }
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Audit(LifecyclePage {
-                events: vec![event(2), event(1)],
-                next: None,
-                earlier_events_unavailable: true,
-            }))),
-        });
-        let page = state.lifecycle.as_ref().unwrap();
-        assert_eq!(
-            page.events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![3, 2, 1]
-        );
-        assert!(page.earlier_events_unavailable);
-        assert!(state.update(Action::MoreLifecycle).is_none());
-        assert!(
-            state.history.is_empty(),
-            "lifecycle does not fabricate execution outcomes"
-        );
-    }
-
-    #[test]
-    fn automation_lifecycle_create_receipt_retires_the_previous_selection_audit() {
-        use crate::automations::LifecyclePage;
-        let mut first = automation();
-        first.id = Uuid::new_v4();
-        let mut created = first.clone();
-        created.id = Uuid::new_v4();
-        let mut state = State {
-            selected: Some(first),
-            lifecycle: Some(LifecyclePage {
-                events: vec![],
-                next: None,
-                earlier_events_unavailable: true,
-            }),
-            ..Default::default()
-        };
-        state.update(Action::New);
-        assert!(state.has_draft());
-        // Exercise the same saved-create callback as Action::Save. Definition
-        // editing/validation has its own tests; attribution belongs to this reducer.
-        let Some(Effect::Request { sequence, .. }) = state.request(
-            Pending::Save,
-            Request::Create {
-                definition: created.definition.clone(),
-            },
-        ) else {
-            panic!("create request");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(created.clone())))),
-        });
-        assert_eq!(state.selected.as_ref().unwrap().id, created.id);
-        assert!(
-            state.lifecycle.is_none(),
-            "the new definition must never inherit another audit"
-        );
-    }
-
-    #[test]
-    fn automation_lifecycle_old_context_and_wrong_automation_receipts_are_refused() {
-        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
-        let selected = automation();
-        let id = selected.id;
-        let mut state = State {
-            selected: Some(selected),
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Lifecycle) else {
-            panic!("audit request");
-        };
-        let bad = LifecyclePage {
-            events: vec![LifecycleEvent {
-                sequence: 1,
-                automation: Uuid::new_v4(),
-                revision: 1,
-                occurred_ms: 100,
-                cause: LifecycleCause::Created,
-                actor: LifecycleActor::UserManagement,
-                enabled: false,
-                blocked: false,
-                firing: None,
-            }],
-            next: None,
-            earlier_events_unavailable: false,
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Audit(bad))),
-        });
-        assert!(state.lifecycle.is_none());
-        assert_eq!(state.selected.as_ref().unwrap().id, id);
-        let other = Uuid::new_v4();
-        assert!(
-            matches!(state.update(Action::Select(other)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == other)
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Audit(LifecyclePage {
-                events: vec![],
-                next: None,
-                earlier_events_unavailable: false,
-            }))),
-        });
-        assert!(state.lifecycle.is_none());
-    }
-    fn list_refresh_rows(count: usize) -> Vec<Summary> {
-        (1..=count)
-            .map(|index| {
-                let mut value = automation();
-                value.id = Uuid::from_u128(index as u128 * 2);
-                value.definition.name = format!("Job {index:04}");
-                value.enabled = true;
-                value.summary(Some(crate::automations::FiringState::Running))
-            })
-            .collect()
-    }
-
-    fn receive_list(state: &mut State, sequence: u64, rows: Vec<Summary>) {
-        assert!(
-            state
-                .update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::Listed(rows))),
-                })
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagination() {
-        use cosmic::iced::advanced::widget::{Operation, operation};
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Rectangle, Size, keyboard, mouse};
-        type Ui<'a> = UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
-        fn frame<'a>(state: &'a State, cache: Cache, renderer: &mut cosmic::Renderer) -> Ui<'a> {
-            let mut ui =
-                UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
-            ui.draw(
-                renderer,
-                &cosmic::theme::active(),
-                &cosmic::iced::advanced::renderer::Style::default(),
-                mouse::Cursor::Unavailable,
-            );
-            ui
-        }
-        fn bounds(ui: &Ui<'_>, name: &str) -> Rectangle {
-            let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
-            let rect = nodes
-                .root()
-                .iter()
-                .chain(nodes.children())
-                .find(|node| node.node().label() == Some(name))
-                .unwrap_or_else(|| panic!("mounted {name}"))
-                .node()
-                .bounds()
-                .unwrap();
-            Rectangle::new(
-                Point::new(rect.x0 as f32, rect.y0 as f32),
-                Size::new((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32),
-            )
-        }
-        #[derive(Default)]
-        struct Search(Option<widget::Id>);
-        impl Operation for Search {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn text_input(
-                &mut self,
-                id: Option<&widget::Id>,
-                _: Rectangle,
-                _: &mut dyn operation::TextInput,
-            ) {
-                assert!(self.0.is_none(), "one mounted list search");
-                self.0 = id.cloned();
-            }
-        }
-
-        let rows = list_refresh_rows(PAGE + 1);
-        let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        state.update(Action::Search("Job 0001".into()));
-        // Filtering leaves the real More control in this viewport, without
-        // faking an offscreen click or changing the loaded-row budget.
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut ui = frame(&state, Cache::new(), &mut renderer);
-        let point = bounds(&ui, "Load more automations").center();
-        assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(point));
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(point),
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            matches!(messages.as_slice(), [Action::More]),
-            "{messages:?}"
-        );
-        let cache = ui.into_cache();
-        let Some(Effect::Request { sequence, request }) = state.update(messages.remove(0)) else {
-            panic!()
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: Some(rows[PAGE - 1].id),
-                limit: PAGE
-            }
-        );
-        receive_list(&mut state, sequence, vec![rows[PAGE].clone()]);
-        let manual_after = state.after;
-        assert!(!state.more);
-        let mut ui = frame(&state, cache, &mut renderer);
-        let refresh_bounds = bounds(&ui, "Refresh automations");
-        let search_bounds = bounds(&ui, "Filter automations");
-        let mut search = Search::default();
-        ui.operate(&renderer, &mut search);
-        let search_id = search.0.unwrap();
-        ui.operate(
-            &renderer,
-            &mut operation::focusable::focus::<()>(search_id.clone()),
-        );
-        ui.operate(
-            &renderer,
-            &mut operation::text_input::select_all::<()>(search_id),
-        );
-        let cache = ui.into_cache();
-
-        let old_firing = Uuid::from_u128(9000);
-        state.last_firings.insert(rows[0].id, (1, old_firing));
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-            panic!("a loaded second page must not stop status refresh");
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: None,
-                limit: PAGE
-            }
-        );
-        let mut first = rows[..PAGE].to_vec();
-        first[0].enabled = false;
-        first[0].blocked = Some("Fixture cleanup needs inspection".into());
-        first[0].last_state = Some(crate::automations::FiringState::Failed);
-        receive_list(&mut state, sequence, first.clone());
-        assert!(!state.rows[0].enabled);
-        assert_eq!(
-            state.rows[0].last_state,
-            Some(crate::automations::FiringState::Failed)
-        );
-        assert!(!state.last_firings.contains_key(&rows[0].id));
-        let mut old_detail = history_firing(1, crate::automations::FiringState::Running);
-        old_detail.id = old_firing;
-        old_detail.automation = rows[0].id;
-        state.refresh_last_outcome(&old_detail, false);
-        assert_eq!(
-            state.rows[0].last_state,
-            Some(crate::automations::FiringState::Failed)
-        );
-        let outline = Outline::of(&state, 900.0, 700.0);
-        outline.text("Last: Failed");
-        outline.text("Fixture cleanup needs inspection");
-        let ui = frame(&state, cache, &mut renderer);
-        assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
-        let cache = ui.into_cache();
-
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-            panic!()
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: Some(rows[PAGE - 1].id),
-                limit: PAGE
-            }
-        );
-        let mut last = rows[PAGE].clone();
-        last.last_state = Some(crate::automations::FiringState::Succeeded);
-        // A genuinely observed new tail row requests Refresh but cannot
-        // extend this pass or grow the reader's loaded snapshot.
-        let beyond = list_refresh_rows(PAGE + 2).pop().unwrap();
-        receive_list(&mut state, sequence, vec![last, beyond]);
-        assert!(state.loaded_list_refresh.is_none());
-        assert_eq!(
-            state.rows[PAGE].last_state,
-            Some(crate::automations::FiringState::Succeeded)
-        );
-        assert!(state.list_changed);
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-            panic!()
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: None,
-                limit: PAGE
-            },
-            "completed passes wrap"
-        );
-        let mut unknown = first[1].clone();
-        unknown.id = Uuid::from_u128(3);
-        first[1] = unknown;
-        receive_list(&mut state, sequence, first);
-        assert_eq!(state.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
-        assert_eq!(state.after, manual_after);
-        assert!(!state.more);
-        assert!(state.selected.is_none() && state.draft.is_none() && state.run.is_none());
-        let mut ui = frame(&state, cache, &mut renderer);
-        assert_eq!(
-            bounds(
-                &ui,
-                "Automation list changed; refresh to show additions or removals"
-            ),
-            refresh_bounds
-        );
-        assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character("z".into()),
-                modified_key: keyboard::Key::Character("z".into()),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyZ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: Some("z".into()),
-                repeat: false,
-            })],
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            matches!(messages.as_slice(), [Action::Search(value)] if value == "z"),
-            "search focus and selection survived every cached reply: {messages:?}"
-        );
-        let _ = ui.into_cache();
-        state.update(messages.remove(0));
-        state.update(Action::Search("Job 0051".into()));
-        Outline::of(&state, 900.0, 700.0).text("Last: Succeeded");
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        assert!(!state.list_changed);
-        assert_eq!(state.rows, rows[..PAGE]);
-        assert_eq!(state.after, Some(rows[PAGE - 1].id));
-        assert!(state.more);
-
-        // Adding an earlier row's warning must not move a later button's
-        // native focused state to its neighbour in the retained widget tree.
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
-        state.update(Action::Search("Job 000".into()));
-        let mut ui = frame(&state, Cache::new(), &mut renderer);
-        let third = bounds(&ui, "Select automation Job 0003");
-        assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(third.center()));
-        struct ButtonAt {
-            bounds: Rectangle,
-            id: Option<widget::Id>,
-        }
-        impl Operation for ButtonAt {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                bounds: Rectangle,
-                _: &mut dyn operation::Focusable,
-            ) {
-                if bounds == self.bounds {
-                    assert!(self.id.is_none(), "one native row target");
-                    self.id = id.cloned();
-                }
-            }
-        }
-        let mut target = ButtonAt {
-            bounds: third,
-            id: None,
-        };
-        ui.operate(&renderer, &mut target);
-        ui.operate(
-            &renderer,
-            &mut operation::focusable::focus::<()>(target.id.expect("actual third row button")),
-        );
-        let cache = ui.into_cache();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!()
-        };
-        let mut changed = rows[..PAGE].to_vec();
-        changed[0].blocked = Some("Earlier row now needs inspection".into());
-        receive_list(&mut state, sequence, changed);
-        let mut ui = frame(&state, cache, &mut renderer);
-        assert!(bounds(&ui, "Select automation Job 0003").y > third.y);
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })],
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            matches!(messages.as_slice(), [Action::Select(id)] if *id == rows[2].id),
-            "the original third row retains focus through an earlier warning: {messages:?}"
-        );
-        let _ = ui.into_cache();
-        assert!(
-            matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
-        );
-
-        // A rename may remove an earlier row from an unchanged search. The
-        // held native press must not transfer to another UUID in its slot.
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
-        state.update(Action::Search("Job 000".into()));
-        let mut ui = frame(&state, Cache::new(), &mut renderer);
-        let point = bounds(&ui, "Select automation Job 0003").center();
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(point),
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            messages.is_empty(),
-            "a held row press has not selected yet: {messages:?}"
-        );
-        let cache = ui.into_cache();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!()
-        };
-        let mut changed = rows[..PAGE].to_vec();
-        changed[0].name = "Renamed outside current search".into();
-        receive_list(&mut state, sequence, changed);
-        let mut ui = frame(&state, cache, &mut renderer);
-        let replacement = bounds(&ui, "Select automation Job 0004").center();
-        assert_eq!(
-            replacement, point,
-            "the old held slot now belongs to another UUID"
-        );
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved {
-                    position: replacement,
-                }),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(replacement),
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            messages.is_empty(),
-            "a filtered replacement cannot inherit the old row press: {messages:?}"
-        );
-        let point = bounds(&ui, "Select automation Job 0003").center();
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(point),
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            matches!(messages.as_slice(), [Action::Select(id)] if *id == rows[2].id),
-            "a fresh press still selects the actual current UUID: {messages:?}"
-        );
-        let _ = ui.into_cache();
-        assert!(
-            matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
-        );
-    }
-
-    #[test]
-    fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
-        use crate::automations::HistoryPage;
-
-        fn loaded() -> (State, Vec<Summary>) {
-            let rows = list_refresh_rows(PAGE * 2);
-            let mut state = State::default();
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-                panic!()
-            };
-            receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
-                panic!()
-            };
-            receive_list(&mut state, sequence, rows[PAGE..].to_vec());
-            (state, rows)
-        }
-        for bad in [
-            "duplicate",
-            "reversed",
-            "oversized",
-            "before",
-            "wrong response",
-            "error",
-        ] {
-            let (mut state, rows) = loaded();
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!()
-            };
-            receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-            let cursor = state
-                .loaded_list_refresh
-                .map(|value| (value.after, value.through));
-            let manual = (state.after, state.more);
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!()
-            };
-            let mut changed = rows[PAGE].clone();
-            changed.enabled = false;
-            let result = match bad {
-                "duplicate" => Ok(Response::Listed(vec![changed.clone(), changed])),
-                "reversed" => Ok(Response::Listed(vec![rows[PAGE + 1].clone(), changed])),
-                "oversized" => Ok(Response::Listed(
-                    list_refresh_rows(PAGE * 2 + 1)[PAGE..].to_vec(),
-                )),
-                "before" => Ok(Response::Listed(vec![rows[0].clone()])),
-                "wrong response" => Ok(Response::Automation(Box::new(automation()))),
-                _ => Err("Fixture list read failed".into()),
-            };
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(result),
-            });
-            assert_eq!(
-                state.rows, rows,
-                "{bad} may not partly update a valid prefix"
-            );
-            assert_eq!((state.after, state.more), manual);
-            assert_eq!(
-                state
-                    .loaded_list_refresh
-                    .map(|value| (value.after, value.through)),
-                cursor
-            );
-            assert!(!state.list_changed);
-            assert!(state.selected.is_none() && state.history.is_empty());
-            assert!(matches!(state.list_status, ListStatus::Failed(_)));
-            assert!(
-                matches!(state.update(Action::Tick), Some(Effect::Request { request: Request::List { after: Some(after), limit: PAGE }, .. }) if after == rows[PAGE-1].id)
-            );
-        }
-        for intent in ["search", "more", "refresh", "new", "select"] {
-            let (mut state, rows) = loaded();
-            let manual = (state.after, state.more);
-            let Some(Effect::Request { sequence: old, .. }) = state.update(Action::Tick) else {
-                panic!()
-            };
-            let action = match intent {
-                "search" => Action::Search("Job 0099".into()),
-                "more" => Action::More,
-                "refresh" => Action::Refresh,
-                "new" => Action::New,
-                _ => Action::Select(rows[0].id),
-            };
-            let effect = state.update(action);
-            let accepted = state.pending.map(|(sequence, _)| sequence);
-            let mut stale = rows[..PAGE].to_vec();
-            stale[0].enabled = false;
-            receive_list(&mut state, old, stale);
-            assert_eq!(state.rows, rows, "{intent} retires the old read");
-            assert_eq!((state.after, state.more), manual);
-            assert_eq!(state.pending.map(|(sequence, _)| sequence), accepted);
-            assert!(!state.list_changed);
-            match intent {
-                "search" => {
-                    assert_eq!(state.search, "Job 0099");
-                    assert!(state.pending.is_none());
-                }
-                "new" => assert!(state.draft.is_some()),
-                "more" => assert!(
-                    matches!(effect, Some(Effect::Request { request: Request::List { after: Some(after), .. }, .. }) if after == rows.last().unwrap().id)
-                ),
-                "refresh" => assert!(matches!(
-                    effect,
-                    Some(Effect::Request {
-                        request: Request::List { after: None, .. },
-                        ..
-                    })
-                )),
-                _ => {
-                    let Some(Effect::Request {
-                        sequence,
-                        request: Request::Show { id },
-                    }) = effect
-                    else {
-                        panic!()
-                    };
-                    assert_eq!(id, rows[0].id);
-                    let mut selected = automation();
-                    selected.id = id;
-                    assert!(
-                        matches!(state.update(Action::Received { sequence, result: std::sync::Arc::new(Ok(Response::Automation(Box::new(selected)))) }), Some(Effect::Request { request: Request::History { id: Some(actual), .. }, .. }) if actual == id)
-                    );
-                    assert_eq!(state.selected.as_ref().unwrap().id, id);
-                }
-            }
-        }
-
-        // Save can insert a row outside the foreground UUID prefix. A failed
-        // Browse retains it; More appends its real next page after that row.
-        // Refresh must use UUID membership, without sorting the reader's slots.
-        let (mut state, mut saved) = editing(None, None);
-        state.update(Action::CancelEdit);
-        let rows = list_refresh_rows(PAGE * 3);
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
-            panic!()
-        };
-        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        state.update(Action::New);
-        state.update(Action::Provider(1));
-        state.update(Action::Field(Field::Name, "Saved outlier".into()));
-        state.update(Action::Field(Field::Timezone, "UTC".into()));
-        state.update(Action::Prompt(text_editor::Action::Edit(
-            text_editor::Edit::Insert('x'),
-        )));
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Create { definition },
-        }) = state.update(Action::Save)
-        else {
-            panic!("the ordinary new draft issues Create: {:?}", state.error);
-        };
-        saved.id = Uuid::from_u128(1000);
-        saved.definition = definition;
-        let Some(Effect::Request {
-            sequence: history,
-            request: Request::History { id: Some(id), .. },
-        }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(saved.clone())))),
-        })
-        else {
-            panic!()
-        };
-        assert_eq!(id, saved.id);
-        state.update(Action::Received {
-            sequence: history,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![],
-                next: None,
-            }))),
-        });
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
-            panic!()
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("Fixture transient list failure".into())),
-        });
-        assert!(state.selected.is_none());
-        let Some(Effect::Request { sequence, request }) = state.update(Action::More) else {
-            panic!()
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: Some(rows[PAGE - 1].id),
-                limit: PAGE
-            }
-        );
-        receive_list(&mut state, sequence, rows[PAGE..PAGE * 2].to_vec());
-        assert_eq!(state.rows[PAGE].id, saved.id);
-        assert!(
-            state.rows[PAGE].id > state.rows[PAGE + 1].id,
-            "ordinary More leaves a non-sorted display snapshot"
-        );
-        let ids = state.rows.iter().map(|row| row.id).collect::<Vec<_>>();
-        let manual = (state.after, state.more);
-        for page in 0..3 {
-            let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-                panic!()
-            };
-            assert_eq!(
-                request,
-                Request::List {
-                    after: (page > 0).then(|| rows[page * PAGE - 1].id),
-                    limit: PAGE
-                }
-            );
-            receive_list(
-                &mut state,
-                sequence,
-                rows[page * PAGE..(page + 1) * PAGE].to_vec(),
-            );
-            assert!(
-                !state.list_changed,
-                "unloaded rows beyond the manual cursor are not claimed new"
-            );
-        }
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-            panic!("the saved maximum UUID remains in this finite pass")
-        };
-        assert_eq!(
-            request,
-            Request::List {
-                after: Some(rows.last().unwrap().id),
-                limit: PAGE
-            }
-        );
-        let mut outlier = saved.summary(Some(crate::automations::FiringState::Failed));
-        outlier.enabled = false;
-        receive_list(&mut state, sequence, vec![outlier.clone()]);
-        assert_eq!(state.rows[PAGE], outlier);
-        assert_eq!(state.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
-        assert_eq!((state.after, state.more), manual);
-        assert!(state.loaded_list_refresh.is_none());
-        assert!(!state.list_changed);
-        assert!(state.selected.is_none() && state.draft.is_none() && state.history.is_empty());
-    }
-
-    fn budget_history_rows(count: usize) -> Vec<Firing> {
-        (1..=count)
-            .rev()
-            .map(|i| {
-                let mut firing = history_firing(i as u64, crate::automations::FiringState::Running);
-                firing.id = Uuid::from_u128(i as u128);
-                firing.automation = Uuid::from_u128(10_000 + i as u128);
-                firing
-            })
-            .collect()
-    }
-
-    fn load_budget_history(state: &mut State, backend: &[Firing], pages: usize) {
-        for page in 0..pages {
-            let Some(Effect::Request {
-                sequence,
-                request:
-                    Request::History {
-                        id: None,
-                        before,
-                        limit: PAGE,
-                    },
-            }) = state.update(if page == 0 {
-                Action::AllHistory
-            } else {
-                Action::MoreHistory
-            })
-            else {
-                panic!("ordinary manual history page")
-            };
-            assert_eq!(
-                before,
-                (page > 0).then(|| history_cursor(history_key(&backend[page * PAGE - 1])))
-            );
-            let end = (page + 1) * PAGE;
-            assert!(
-                state
-                    .update(Action::Received {
-                        sequence,
-                        result: std::sync::Arc::new(Ok(Response::History(history_page(
-                            backend[page * PAGE..end].to_vec(),
-                            end < backend.len()
-                        ))))
-                    })
-                    .is_none()
-            );
-        }
-    }
-
-    fn budget_poll(state: &mut State, backend: &[Firing]) -> Option<(u64, HistoryCursor)> {
-        let Some(Effect::Request {
-            sequence,
-            request:
-                Request::History {
-                    id: None,
-                    before: None,
-                    limit: PAGE,
-                },
-        }) = state.update(Action::Tick)
-        else {
-            panic!("one newest metadata page per Tick")
-        };
-        match state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                backend[..backend.len().min(PAGE)].to_vec(),
-                backend.len() > PAGE,
-            )))),
-        }) {
-            Some(Effect::Request {
-                sequence,
-                request:
-                    Request::History {
-                        id: None,
-                        before: Some(before),
-                        limit: PAGE,
-                    },
-            }) => Some((sequence, before)),
-            None => None,
-            _ => panic!("never fan out full RunDetail reads"),
-        }
-    }
-
-    fn receive_budget_page(
-        state: &mut State,
-        sequence: u64,
-        before: &HistoryCursor,
-        backend: &[Firing],
-    ) {
-        let older = backend
-            .iter()
-            .filter(|firing| history_key(firing) < (before.created_ms, before.id))
-            .collect::<Vec<_>>();
-        let page = older
-            .iter()
-            .take(PAGE)
-            .map(|firing| (**firing).clone())
-            .collect();
-        assert!(
-            state
-                .update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::History(history_page(
-                        page,
-                        older.len() > PAGE
-                    ))))
-                })
-                .is_none(),
-            "no immediate third read or detail chain"
-        );
-        assert!(state.pending.is_none());
-    }
-
-    #[test]
-    fn older_coalesced_skip_groups_refresh_without_growing_the_loaded_history() {
-        use crate::automations::{
-            FiringState, Occurrence, SkipReason, SkippedOccurrences, Trigger,
-        };
-        let mut backend = budget_history_rows(PAGE * 3);
-        for row in &mut backend {
-            row.state = FiringState::Succeeded;
-        }
-        let index = PAGE + 3;
-        let group = &mut backend[index];
-        group.state = FiringState::Skipped;
-        group.skip = Some(SkipReason::Overlap);
-        group.trigger = Trigger::Scheduled {
-            occurrence: Occurrence {
-                due_ms: group.created_ms,
-                local: "first exact occurrence".into(),
-            },
-        };
-        group.skipped_occurrences = Some(SkippedOccurrences {
-            count: 1,
-            first_occurrence_ms: group.created_ms,
-            last_occurrence_ms: group.created_ms,
-        });
-        let mut state = State::default();
-        load_budget_history(&mut state, &backend, 2);
-        let ids: Vec<_> = state.history.iter().map(|row| row.id).collect();
-        let cursor = state.history_next.clone();
-        for count in [2, 3] {
-            let group = &mut backend[index];
-            let last = group.created_ms + count * 60_000;
-            group.skipped_occurrences.as_mut().unwrap().count = count;
-            group
-                .skipped_occurrences
-                .as_mut()
-                .unwrap()
-                .last_occurrence_ms = last;
-            group.trigger = Trigger::Scheduled {
-                occurrence: Occurrence {
-                    due_ms: last,
-                    local: format!("exact occurrence {count}"),
-                },
-            };
-            let (sequence, before) = budget_poll(&mut state, &backend)
-                .expect("an old terminal skip group still has mutable metadata");
-            receive_budget_page(&mut state, sequence, &before, &backend);
-            assert_eq!(state.history[index], backend[index]);
-            assert_eq!(
-                state.history.iter().map(|row| row.id).collect::<Vec<_>>(),
-                ids
-            );
-            assert_eq!(state.history_next, cursor);
-            assert!(!state.history_newer);
-        }
-    }
-
-    #[test]
-    fn cleanup_compaction_of_old_ungrouped_skips_is_discovered_by_bounded_refresh() {
-        use crate::automations::{
-            FiringState, Occurrence, SkipReason, SkippedOccurrences, Trigger,
-        };
-        let mut backend = budget_history_rows(PAGE * 3);
-        for row in &mut backend {
-            row.state = FiringState::Succeeded;
-        }
-        let first_index = PAGE + 4;
-        let second_index = PAGE + 3;
-        let automation = backend[first_index].automation;
-        for (index, due) in [(first_index, 100), (second_index, 200)] {
-            let row = &mut backend[index];
-            row.automation = automation;
-            row.state = FiringState::Skipped;
-            row.skip = Some(SkipReason::PrecheckExit);
-            row.trigger = Trigger::Scheduled {
-                occurrence: Occurrence {
-                    due_ms: due,
-                    local: format!("exact occurrence {due}"),
-                },
-            };
-            assert!(row.skipped_occurrences.is_none());
-        }
-        let first_id = backend[first_index].id;
-        let second = backend[second_index].clone();
-        let mut state = State::default();
-        load_budget_history(&mut state, &backend, 2);
-        let ids: Vec<_> = state.history.iter().map(|row| row.id).collect();
-        let cursor = state.history_next.clone();
-        backend[first_index].skipped_occurrences = Some(SkippedOccurrences {
-            count: 2,
-            first_occurrence_ms: 100,
-            last_occurrence_ms: 200,
-        });
-        backend[first_index].trigger = second.trigger;
-        backend.remove(second_index);
-        let (sequence, before) = budget_poll(&mut state, &backend)
-            .expect("cleanup can still compact old scheduled skips without a summary");
-        receive_budget_page(&mut state, sequence, &before, &backend);
-        assert_eq!(
-            state
-                .history
-                .iter()
-                .find(|row| row.id == first_id)
-                .unwrap()
-                .skipped_occurrences
-                .as_ref()
-                .unwrap()
-                .count,
-            2
-        );
-        assert_eq!(
-            state.history.iter().map(|row| row.id).collect::<Vec<_>>(),
-            ids
-        );
-        assert_eq!(state.history_next, cursor);
-        assert!(
-            state.history_newer,
-            "the missing compacted row exposes explicit refresh"
-        );
-    }
-
-    #[test]
-    fn compacted_history_offers_refresh_without_discarding_the_loaded_snapshot() {
-        use crate::automations::{
-            FiringState, Occurrence, SkipReason, SkippedOccurrences, Trigger,
-        };
-        let mut first = history_firing(100, FiringState::Skipped);
-        first.skip = Some(SkipReason::Overlap);
-        first.finished_ms = Some(100);
-        first.trigger = Trigger::Scheduled {
-            occurrence: Occurrence {
-                due_ms: 100,
-                local: "first exact occurrence".into(),
-            },
-        };
-        first.skipped_occurrences = Some(SkippedOccurrences {
-            count: 1,
-            first_occurrence_ms: 100,
-            last_occurrence_ms: 100,
-        });
-        let mut second = first.clone();
-        second.id = Uuid::new_v4();
-        second.created_ms = 200;
-        second.finished_ms = Some(200);
-        second.trigger = Trigger::Scheduled {
-            occurrence: Occurrence {
-                due_ms: 200,
-                local: "second exact occurrence".into(),
-            },
-        };
-        second
-            .skipped_occurrences
-            .as_mut()
-            .unwrap()
-            .first_occurrence_ms = 200;
-        second
-            .skipped_occurrences
-            .as_mut()
-            .unwrap()
-            .last_occurrence_ms = 200;
-        let active = history_firing(90, FiringState::Waiting);
-        let mut held = history_firing(80, FiringState::Failed);
-        held.release_pending = true;
-        let old = vec![second.clone(), first.clone(), active.clone(), held.clone()];
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::AllHistory) else {
-            panic!()
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(old, false)))),
-        });
-        let cursor = state.history_next.clone();
-        first.skipped_occurrences.as_mut().unwrap().count = 2;
-        first.finished_ms = Some(200);
-        first.trigger = second.trigger.clone();
-        first
-            .skipped_occurrences
-            .as_mut()
-            .unwrap()
-            .last_occurrence_ms = 200;
-        assert!(budget_poll(&mut state, &[first.clone()]).is_none());
-        assert_eq!(
-            state.history,
-            vec![second.clone(), first.clone(), active.clone(), held.clone()],
-            "background metadata retains the reader's original rows, including unresolved work"
-        );
-        assert_eq!(state.history_next, cursor);
-        assert!(
-            state.history_newer,
-            "compaction must expose explicit recovery"
-        );
-        assert!(
-            buttons(&state, 900.0)
-                .iter()
-                .any(|(label, enabled)| label == "Refresh history" && *enabled)
-        );
-        let Some(Effect::Request { sequence, request }) = state.update(Action::History) else {
-            panic!("visible refresh requests canonical history")
-        };
-        assert_eq!(
-            request,
-            Request::History {
-                id: None,
-                before: None,
-                limit: PAGE
-            }
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                vec![first.clone(), active, held],
-                false,
-            )))),
-        });
-        assert_eq!(state.history[0], first);
-        assert!(!state.history.iter().any(|row| row.id == second.id));
-        assert!(!state.history_newer);
-
-        // A bounded page says nothing about settled rows beyond its tail.
-        let mut backend = budget_history_rows(PAGE * 3);
-        for row in &mut backend {
-            row.state = FiringState::Succeeded;
-        }
-        let mut state = State::default();
-        load_budget_history(&mut state, &backend, 2);
-        let original = state.history.clone();
-        assert!(budget_poll(&mut state, &backend).is_none());
-        assert_eq!(
-            state.history, original,
-            "older settled pages remain outside the covered range"
-        );
-    }
-
-    #[test]
-    fn history_poll_batches_loaded_metadata_once_and_fairly_reaches_older_release() {
-        use crate::automations::FiringState;
-        let mut backend = budget_history_rows(PAGE * 4);
-        backend[PAGE * 3 - 1].state = FiringState::Failed;
-        backend[PAGE * 3 - 1].release_pending = true;
-        let mut state = State::default();
-        load_budget_history(&mut state, &backend, 3);
-        let ids = state
-            .history
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>();
-        let manual = state.history_next.clone();
-        backend[PAGE * 3 - 1].release_pending = false;
-        for tick in 0..4 {
-            let (sequence, before) = budget_poll(&mut state, &backend).expect("one older batch");
-            let expected = if tick % 2 == 0 { PAGE } else { PAGE * 2 };
-            assert_eq!(
-                before,
-                history_cursor(
-                    including_history_key(history_key(&backend[expected]))
-                        .unwrap()
-                        .unwrap()
-                )
-            );
-            assert!(
-                backend[..PAGE]
-                    .iter()
-                    .all(|fresh| history_key(fresh) >= (before.created_ms, before.id)),
-                "fresh newest rows are not requested twice"
-            );
-            receive_budget_page(&mut state, sequence, &before, &backend);
-            assert_eq!(
-                state
-                    .history
-                    .iter()
-                    .map(|firing| firing.id)
-                    .collect::<Vec<_>>(),
-                ids
-            );
-            assert_eq!(state.history_next, manual);
-            assert!(!state.history_newer);
-            assert!(state.run.is_none() && state.selected.is_none() && state.draft.is_none());
-            if tick >= 1 {
-                assert_eq!(state.history[PAGE * 3 - 1].state, FiringState::Failed);
-                assert!(
-                    !state.history[PAGE * 3 - 1].release_pending,
-                    "tail cleanup metadata refreshed without full details"
-                );
-            }
-        }
-        assert_eq!(
-            including_history_key((7, Uuid::from_u128(u128::MAX))).unwrap(),
-            Some((8, Uuid::nil()))
-        );
-        assert_eq!(
-            including_history_key((i64::MAX as u64, Uuid::from_u128(u128::MAX))).unwrap(),
-            None
-        );
-        assert!(including_history_key((u64::MAX, Uuid::nil())).is_err());
-        assert!(including_history_key((u64::MAX, Uuid::from_u128(u128::MAX))).is_err());
-    }
-
-    #[test]
-    fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_supersession() {
-        use crate::automations::{FiringState, HistoryPage};
-        let original = budget_history_rows(PAGE * 4);
-        let mut state = State::default();
-        load_budget_history(&mut state, &original, 3);
-        let ids = state
-            .history
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>();
-        let manual = state.history_next.clone();
-        let mut burst = (0..PAGE)
-            .map(|i| {
-                let mut firing = history_firing(1_000_000 - i as u64, FiringState::Running);
-                firing.id = Uuid::from_u128(1_000_000 - i as u128);
-                firing
-            })
-            .collect::<Vec<_>>();
-        burst.extend(original.clone());
-        let (sequence, before) = budget_poll(&mut state, &burst).unwrap();
-        assert_eq!(
-            before,
-            history_cursor(
-                including_history_key(history_key(&original[0]))
-                    .unwrap()
-                    .unwrap()
-            ),
-            "skip the entire unrequested million-key gap in one bounded query"
-        );
-        receive_budget_page(&mut state, sequence, &before, &burst);
-        assert_eq!(state.history_next, manual);
-        // Start the independent compaction/new-arrival pass from the same
-        // ordinarily loaded snapshot.
-        let mut state = State::default();
-        load_budget_history(&mut state, &original, 3);
-        // New rows lie before a finite scan; a deleted loaded row must not
-        // become terminal or be dropped merely because no page returns it.
-        let missing = original[PAGE + 5].id;
-        for tick in 0..5 {
-            let mut backend = budget_history_rows(PAGE * (6 + tick));
-            backend.retain(|firing| firing.id != missing);
-            for firing in &mut backend {
-                if ids.contains(&firing.id) {
-                    firing.state = FiringState::Succeeded;
-                }
-            }
-            if let Some((sequence, before)) = budget_poll(&mut state, &backend) {
-                receive_budget_page(&mut state, sequence, &before, &backend);
-            }
-            assert_eq!(
-                state
-                    .history
-                    .iter()
-                    .map(|firing| firing.id)
-                    .collect::<Vec<_>>(),
-                ids
-            );
-            assert_eq!(state.history_next, manual);
-        }
-        assert!(state.history_newer);
-        assert_eq!(
-            state.history.last().unwrap().state,
-            FiringState::Succeeded,
-            "new arrivals cannot restart a finite old range forever"
-        );
-        assert_eq!(
-            state
-                .history
-                .iter()
-                .find(|firing| firing.id == missing)
-                .unwrap()
-                .state,
-            FiringState::Running
-        );
-
-        // A failed first batch advances only past an actually issued loaded
-        // candidate. Later rows get a turn before the failed row is retried.
-        let mut state = State::default();
-        load_budget_history(&mut state, &original, 3);
-        let (sequence, first) = budget_poll(&mut state, &original).unwrap();
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("bounded page failure".into())),
-        });
-        assert!(matches!(state.history_status, HistoryStatus::Failed(_)));
-        let (sequence, second) = budget_poll(&mut state, &original).unwrap();
-        assert!((second.created_ms, second.id) < (first.created_ms, first.id));
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("another bounded page failure".into())),
-        });
-        let (sequence, third) = budget_poll(&mut state, &original).unwrap();
-        assert!((third.created_ms, third.id) < (second.created_ms, second.id));
-        let mut completed = original.clone();
-        for firing in &mut completed {
-            firing.state = FiringState::Succeeded;
-        }
-        receive_budget_page(&mut state, sequence, &third, &completed);
-        assert_eq!(
-            state.history[PAGE].state,
-            FiringState::Running,
-            "failed candidate is not falsely settled"
-        );
-        assert_eq!(state.history[PAGE + 1].state, FiringState::Running);
-        assert_eq!(state.history[PAGE + 2].state, FiringState::Succeeded);
-        for _ in 0..3 {
-            if let Some((sequence, before)) = budget_poll(&mut state, &completed) {
-                receive_budget_page(&mut state, sequence, &before, &completed);
-            }
-        }
-        assert_eq!(
-            state.history[PAGE].state,
-            FiringState::Succeeded,
-            "wrap revisits the original failed candidate"
-        );
-
-        for next in [
-            Action::Search("new filter".into()),
-            Action::New,
-            Action::Select(original[0].automation),
-            Action::Refresh,
-        ] {
-            let mut state = State::default();
-            load_budget_history(&mut state, &original, 3);
-            let (sequence, before) = budget_poll(&mut state, &original).unwrap();
-            state.update(next);
-            let pending = state.pending.map(|(sequence, _)| sequence);
-            let snapshot = state.history.clone();
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(history_page(
-                    original[PAGE..PAGE * 2].to_vec(),
-                    true,
-                )))),
-            });
-            assert_eq!(
-                state.history, snapshot,
-                "late valid page cannot cross foreground context"
-            );
-            assert_eq!(state.pending.map(|(sequence, _)| sequence), pending);
-            assert!(before.created_ms > original.last().unwrap().created_ms);
-        }
-
-        for bad in ["foreign", "order", "cursor", "duplicate", "detail"] {
-            let mut state = State::default();
-            load_budget_history(&mut state, &original, 3);
-            let snapshot = state.history.clone();
-            let outcomes = state.last_firings.clone();
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!("newest poll")
-            };
-            let mut page = history_page(original[..PAGE].to_vec(), true);
-            match bad {
-                "foreign" => page.firings[0].automation = Uuid::new_v4(),
-                "order" => page.firings.swap(0, 1),
-                "duplicate" => page.firings[1] = page.firings[0].clone(),
-                "cursor" => page.next = Some(history_cursor(history_key(&original[0]))),
-                _ => {}
-            }
-            let response = if bad == "detail" {
-                Response::Detail(Box::new(RunDetail {
-                    chat_detached: false,
-                    definition: automation().definition,
-                    firing: original[0].clone(),
-                    agent: None,
-                    run: None,
-                }))
-            } else {
-                Response::History(page)
-            };
-            assert!(
-                state
-                    .update(Action::Received {
-                        sequence,
-                        result: std::sync::Arc::new(Ok(response))
-                    })
-                    .is_none()
-            );
-            assert_eq!(
-                state.history, snapshot,
-                "newest malformed page cannot enter known rows: {bad}"
-            );
-            assert_eq!(
-                state.last_firings, outcomes,
-                "no outcome mutation before validation"
-            );
-            assert!(matches!(state.history_status, HistoryStatus::Failed(_)));
-            assert!(state.run.is_none() && state.history_refresh.is_none());
-        }
-
-        let owner = automation();
-        let mut scoped = original.clone();
-        for firing in &mut scoped {
-            firing.automation = owner.id;
-        }
-        let mut state = State::default();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Select(owner.id)) else {
-            panic!("select exact owner")
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner.clone())))),
-        }) else {
-            panic!("initial scoped history")
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                scoped[..PAGE].to_vec(),
-                true,
-            )))),
-        });
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::MoreHistory) else {
-            panic!("older scoped page")
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                scoped[PAGE..PAGE * 2].to_vec(),
-                true,
-            )))),
-        });
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Tick)
-        else {
-            panic!("selected definition still uses its existing Show read")
-        };
-        assert_eq!(id, owner.id);
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-        }) else {
-            panic!("scoped newest read")
-        };
-        let snapshot = state.history.clone();
-        let mut foreign = history_firing(999, FiringState::Succeeded);
-        foreign.automation = Uuid::new_v4();
-        assert!(
-            state
-                .update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::History(history_page(
-                        vec![foreign],
-                        false
-                    ))))
-                })
-                .is_none()
-        );
-        assert_eq!(
-            state.history, snapshot,
-            "unseen foreign firing cannot change a selected scope"
-        );
-        assert!(matches!(state.history_status, HistoryStatus::Failed(_)));
-
-        // Typed pending rejects full-detail and malformed page shapes before
-        // any update, while an empty valid response keeps absent rows intact.
-        for bad in [
-            "foreign",
-            "order",
-            "cursor",
-            "oversized",
-            "identity",
-            "duplicate",
-            "detail",
-            "empty",
-        ] {
-            let mut state = State::default();
-            load_budget_history(&mut state, &original, 3);
-            let (sequence, _) = budget_poll(&mut state, &original).unwrap();
-            let snapshot = state.history.clone();
-            let mut page = history_page(original[PAGE..PAGE * 2].to_vec(), true);
-            match bad {
-                "foreign" => page.firings[0].automation = Uuid::new_v4(),
-                "order" => page.firings.swap(0, 1),
-                "duplicate" => page.firings[1] = page.firings[0].clone(),
-                "cursor" => page.next = Some(history_cursor(history_key(&original[0]))),
-                "oversized" => page = history_page(original[PAGE..PAGE * 2 + 1].to_vec(), false),
-                "identity" => page.firings[0].created_ms -= 1,
-                "empty" => {
-                    page = HistoryPage {
-                        firings: vec![],
-                        next: None,
-                    }
-                }
-                _ => {}
-            }
-            let response = if bad == "detail" {
-                Response::Detail(Box::new(RunDetail {
-                    chat_detached: false,
-                    definition: automation().definition,
-                    firing: original[PAGE].clone(),
-                    agent: None,
-                    run: None,
-                }))
-            } else {
-                Response::History(page)
-            };
-            assert!(
-                state
-                    .update(Action::Received {
-                        sequence,
-                        result: std::sync::Arc::new(Ok(response))
-                    })
-                    .is_none()
-            );
-            assert_eq!(
-                state.history, snapshot,
-                "atomic rejection/absence preserves loaded rows: {bad}"
-            );
-            assert_eq!(state.history_next, manual);
-            assert!(state.run.is_none());
-            if bad == "empty" {
-                assert!(state.history_refresh.is_none());
-            } else {
-                assert!(
-                    matches!(state.history_status, HistoryStatus::Failed(_)),
-                    "{bad}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn refused_removal_survives_periodic_refresh_until_the_user_changes_subject() {
-        use crate::automations::FiringState;
-
-        let owner = automation();
-        let mut other = automation();
-        other.definition.name = "Another automation".into();
-        let mut firing = history_firing(100, FiringState::Succeeded);
-        firing.automation = owner.id;
-        let mut state = State {
-            rows: vec![owner.summary(Some(firing.state)), other.summary(None)],
-            selected: Some(owner.clone()),
-            list_status: ListStatus::Loaded,
-            history: vec![firing.clone()],
-            history_status: HistoryStatus::Loaded,
-            ..Default::default()
-        };
-        state.update(Action::Remove);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Remove { id, revision },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("confirm removal of the displayed revision");
-        };
-        assert_eq!((id, revision), (owner.id, owner.revision));
-        let refusal = "The exact provider ownership is unavailable for reconciliation";
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err(refusal.into())),
-        });
-        for reply in [
-            Ok(Response::History(history_page(vec![firing.clone()], false))),
-            Err("Temporary history read failure".into()),
-            Ok(Response::Detail(Box::new(run_of(&owner)))),
-            Ok(Response::History(history_page(vec![firing.clone()], false))),
-        ] {
-            let Some(Effect::Request {
-                sequence,
-                request: Request::Show { id },
-            }) = state.update(Action::Tick)
-            else {
-                panic!("periodic refresh reads the selected automation");
-            };
-            assert_eq!(id, owner.id);
-            assert_eq!(state.error.as_deref(), Some(refusal));
-            let Some(Effect::Request {
-                sequence,
-                request: Request::History { id, .. },
-            }) = state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner.clone())))),
-            })
-            else {
-                panic!("the refresh continues to the selected history");
-            };
-            assert_eq!(id, Some(owner.id));
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(reply),
-            });
-            assert_eq!(state.error.as_deref(), Some(refusal));
-        }
-        assert_eq!(state.history_status, HistoryStatus::Loaded);
-        // Context reads and callbacks with no live target cannot acknowledge
-        // the failed operation.
-        for action in [
-            Action::Search("automation".into()),
-            Action::ToggleAdvanced,
-            Action::Field(Field::Name, "Retained editor callback".into()),
-            Action::CancelEdit,
-            Action::CloseRun,
-            Action::CancelRun,
-            Action::OpenSession,
-            Action::Confirm(generation),
-        ] {
-            assert!(state.update(action).is_none());
-            assert_eq!(state.error.as_deref(), Some(refusal));
-        }
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Audit { id, .. },
-        }) = state.update(Action::Lifecycle)
-        else {
-            panic!("investigating recorded changes reads the same subject");
-        };
-        assert_eq!(id, owner.id);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Audit(crate::automations::LifecyclePage {
-                events: vec![],
-                next: None,
-                earlier_events_unavailable: false,
-            }))),
-        });
-        assert_eq!(state.error.as_deref(), Some(refusal));
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Select(other.id))
-        else {
-            panic!("the user selects another automation");
-        };
-        assert_eq!(id, other.id);
-        assert!(state.error.is_none());
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(other.clone())))),
-        }) else {
-            panic!("read the new subject's history");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(vec![], false)))),
-        });
-        assert_eq!(state.selected.as_ref().unwrap().id, other.id);
-        assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn transient_list_history_and_run_read_errors_recover_through_polling() {
-        for surface in ["list", "history", "run"] {
-            let owner = automation();
-            let detail = run_of(&owner);
-            let mut state = State {
-                rows: vec![owner.summary(None)],
-                selected: (surface != "list").then_some(owner.clone()),
-                run: (surface == "run").then_some(detail.clone()),
-                ..Default::default()
-            };
-            let action = match surface {
-                "list" => Action::Browse,
-                "history" => Action::History,
-                _ => Action::Refresh,
-            };
-            let Some(Effect::Request { sequence, .. }) = state.update(action) else {
-                panic!("the user requests a {surface} read");
-            };
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Err("Temporary read failure".into())),
-            });
-            assert_eq!(state.error.as_deref(), Some("Temporary read failure"));
-            let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
-                panic!("polling retries {surface}");
-            };
-            let response = match request {
-                Request::List { .. } if surface == "list" => {
-                    Response::Listed(vec![owner.summary(None)])
-                }
-                Request::Show { id } if surface == "history" && id == owner.id => {
-                    Response::Automation(Box::new(owner))
-                }
-                Request::ShowFiring { id } if surface == "run" && id == detail.firing.id => {
-                    Response::Detail(Box::new(detail))
-                }
-                _ => panic!("poll the same {surface} subject"),
-            };
-            let followup = state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(response)),
-            });
-            if surface == "history" {
-                let Some(Effect::Request {
-                    sequence,
-                    request: Request::History { .. },
-                }) = followup
-                else {
-                    panic!("finish the history retry");
-                };
-                state.update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::History(history_page(vec![], false)))),
-                });
-            }
-            assert!(state.error.is_none(), "{surface} read recovered");
-        }
-    }
-
-    #[test]
-    fn a_run_that_could_not_open_says_why_until_the_next_choice() {
-        let refusal = "This run's details are no longer available.";
-        let owner = automation();
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            selected: Some(owner),
-            ..Default::default()
-        };
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Run(Uuid::new_v4()))
-        else {
-            panic!("choosing a row reads its run");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err(refusal.into())),
-        });
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!("polling continues beside the failed read");
-        };
-        assert_eq!(state.error.as_deref(), Some(refusal));
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("A poll that also failed".into())),
-        });
-        assert_eq!(state.error.as_deref(), Some(refusal));
-        state.update(Action::Browse);
-        assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn active_detached_chat_disables_cancellation_in_run_history() {
-        let mut detail = run_of(&automation());
-        detail.firing.state = crate::automations::FiringState::Running;
-        detail.chat_detached = true;
-        let mut state = State {
-            run: Some(detail),
-            ..Default::default()
-        };
-        assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
-        Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
-        assert!(state.update(Action::CancelRun).is_none());
-        assert!(state.pending.is_none());
-    }
-
-    #[test]
-    fn refused_cancellation_survives_run_polling_until_an_explicit_retry() {
-        let owner = automation();
-        let mut detail = run_of(&owner);
-        detail.firing.state = crate::automations::FiringState::Running;
-        let mut state = State {
-            selected: Some(owner),
-            run: Some(detail.clone()),
-            ..Default::default()
-        };
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Cancel { firing, .. },
-        }) = state.update(Action::CancelRun)
-        else {
-            panic!("the user cancels the displayed run");
-        };
-        assert_eq!(firing, detail.firing.id);
-        let refusal = "The provider could not confirm cancellation";
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err(refusal.into())),
-        });
-        let Some(Effect::Request {
-            sequence,
-            request: Request::ShowFiring { id },
-        }) = state.update(Action::Tick)
-        else {
-            panic!("periodic refresh reads the run");
-        };
-        assert_eq!(id, detail.firing.id);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
-        });
-        assert_eq!(state.error.as_deref(), Some(refusal));
-        assert!(matches!(
-            state.update(Action::CancelRun),
-            Some(Effect::Request {
-                request: Request::Cancel { .. },
-                ..
-            })
-        ));
-        assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn uncertain_manual_retry_does_not_duplicate_polled_history() {
-        let owner = automation();
-        let mut state = State {
-            selected: Some(owner.clone()),
-            rows: vec![owner.summary(None)],
-            history_status: HistoryStatus::Loaded,
-            ..State::default()
-        };
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: Request::RunNow { request, .. },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("manual request");
-        };
-        let error = "Connection lost after send";
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err(error.into())),
-        });
-        assert_eq!(state.error.as_deref(), Some(error));
-
-        let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
-        firing.automation = owner.id;
-        firing.revision = owner.execution_revision;
-        firing.trigger = crate::automations::Trigger::Manual { request };
-        firing.finished_ms = Some(200);
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Tick)
-        else {
-            panic!("poll automation");
-        };
-        assert_eq!(id, owner.id);
-        let Some(Effect::Request {
-            sequence,
-            request: Request::History { id, .. },
-        }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner.clone())))),
-        })
-        else {
-            panic!("poll history");
-        };
-        assert_eq!(id, Some(owner.id));
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                vec![firing.clone()],
-                false,
-            )))),
-        });
-        assert_eq!(state.history, vec![firing.clone()]);
-        assert_eq!(
-            state.manual_requests.get(&owner.id),
-            Some(&(owner.execution_revision, request))
-        );
-
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request:
-                Request::RunNow {
-                    id,
-                    execution_revision,
-                    request: retried,
-                    ..
-                },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("retry original receipt");
-        };
-        assert_eq!(id, owner.id);
-        assert_eq!(execution_revision, owner.execution_revision);
-        assert_eq!(retried, request);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Firing(firing.clone()))),
-        });
-        assert_eq!(
-            state
-                .history
-                .iter()
-                .filter(|row| row.id == firing.id)
-                .count(),
-            1,
-            "one idempotent run must appear only once in history"
-        );
-        assert_eq!(state.history, vec![firing]);
-        assert!(!state.manual_requests.contains_key(&owner.id));
-    }
-
-    #[test]
-    fn manual_firing_receipts_update_in_place_and_prepend_only_new_runs() {
-        use crate::automations::{FiringState, Trigger};
-
-        let owner = automation();
-        let mut firing = history_firing(100, FiringState::Running);
-        firing.automation = owner.id;
-        firing.revision = owner.execution_revision;
-        let Trigger::Manual { request } = firing.trigger else {
-            panic!("manual firing");
-        };
-        let mut newer = history_firing(200, FiringState::Succeeded);
-        newer.automation = owner.id;
-        let mut older = history_firing(50, FiringState::Succeeded);
-        older.automation = owner.id;
-        let next = history_cursor(history_key(&older));
-        let mut state = State {
-            selected: Some(owner.clone()),
-            history: vec![newer.clone(), firing.clone(), older.clone()],
-            history_status: HistoryStatus::Loaded,
-            history_next: Some(next.clone()),
-            history_newer: true,
-            manual_requests: std::collections::BTreeMap::from([(
-                owner.id,
-                (owner.execution_revision, request),
-            )]),
-            ..State::default()
-        };
-        firing.state = FiringState::Succeeded;
-        firing.finished_ms = Some(150);
-        firing.diagnostic = Some("Completed after the last poll".into());
-        for (receipt_index, mut expected) in [
-            (1, vec![newer.clone(), firing.clone(), older.clone()]),
-            (
-                0,
-                vec![
-                    history_firing(300, FiringState::Accepted),
-                    newer,
-                    firing,
-                    older,
-                ],
-            ),
-        ] {
-            state.update(Action::RunNow);
-            let generation = state.confirmation.as_ref().unwrap().generation;
-            let Some(Effect::Request {
-                sequence,
-                request: Request::RunNow { request, .. },
-            }) = state.update(Action::Confirm(generation))
-            else {
-                panic!("confirmed manual run");
-            };
-            let mut receipt = expected[receipt_index].clone();
-            receipt.automation = owner.id;
-            receipt.revision = owner.execution_revision;
-            receipt.trigger = Trigger::Manual { request };
-            expected[receipt_index] = receipt.clone();
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Firing(receipt))),
-            });
-            assert_eq!(state.history, expected);
-            assert_eq!(state.history_next, Some(next.clone()));
-            assert!(state.history_newer);
-            assert!(!state.manual_requests.contains_key(&owner.id));
-        }
-    }
-
-    #[test]
-    fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
-        use crate::automations::{FiringState, HistoryPage, Trigger};
-
-        fn receive_automation(state: &mut State, sequence: u64, value: Automation) {
-            let Some(Effect::Request {
-                sequence,
-                request: Request::History { id, .. },
-            }) = state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Automation(Box::new(value.clone())))),
-            })
-            else {
-                panic!("the selected definition reads its history")
-            };
-            assert_eq!(id, Some(value.id));
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                    firings: Vec::new(),
-                    next: None,
-                }))),
-            });
-        }
-        let a = automation();
-        let mut b = a.clone();
-        b.id = Uuid::new_v4();
-        b.definition.name = "Unrequested automation B".into();
-        let mut state = State {
-            rows: vec![a.summary(None), b.summary(None)],
-            selected: Some(a.clone()),
-            ..Default::default()
-        };
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: Request::RunNow { id, request, .. },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("explicit run A")
-        };
-        assert_eq!(id, a.id);
-        let mut firing = history_firing(100, FiringState::Accepted);
-        firing.automation = a.id;
-        firing.trigger = Trigger::Manual { request };
-        firing.run = Some(crate::model::RunId::new());
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Firing(firing))),
-        });
-        let message = "Run requested: Queued";
-        assert_eq!(state.notice.as_deref(), Some(message));
-        Outline::of(&state, 900.0, 700.0).text(message);
-
-        // Ordinary reads of A preserve its own confirmation, including an
-        // explicit same-subject selection and a list-based Refresh.
-        for action in [Action::Tick, Action::Select(a.id)] {
-            let Some(Effect::Request {
-                sequence,
-                request: Request::Show { id },
-            }) = state.update(action)
-            else {
-                panic!("same A read")
-            };
-            assert_eq!(id, a.id);
-            receive_automation(&mut state, sequence, a.clone());
-            assert_eq!(state.notice.as_deref(), Some(message));
-        }
-        let Some(Effect::Request {
-            sequence,
-            request: Request::List { .. },
-        }) = state.update(Action::Refresh)
-        else {
-            panic!("explicit Refresh")
-        };
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![
-                a.summary(None),
-                b.summary(None),
-            ]))),
-        })
-        else {
-            panic!("Refresh reloads A")
-        };
-        assert_eq!(id, a.id);
-        receive_automation(&mut state, sequence, a.clone());
-        assert_eq!(state.notice.as_deref(), Some(message));
-
-        // Refused navigation cannot consume the prior confirmation or an
-        // accepted/uncertain request's original UUID.
-        state.update(Action::RunNow);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: Request::RunNow { request, .. },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("second explicit run A")
-        };
-        assert!(state.update(Action::Select(b.id)).is_none());
-        assert_eq!(state.selected.as_ref().unwrap().id, a.id);
-        assert_eq!(state.notice.as_deref(), Some(message));
-        assert_eq!(
-            state.manual_requests.get(&a.id),
-            Some(&(a.execution_revision, request))
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("Unobserved fixture reply".into())),
-        });
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Show { id },
-        }) = state.update(Action::Select(b.id))
-        else {
-            panic!("accepted selection B")
-        };
-        assert_eq!(id, b.id);
-        receive_automation(&mut state, sequence, b.clone());
-        assert_eq!(state.selected.as_ref().unwrap().id, b.id);
-        assert!(state.notice.is_none());
-        assert_eq!(
-            state.manual_requests.get(&a.id),
-            Some(&(a.execution_revision, request))
-        );
-        for width in [900.0, 360.0] {
-            assert!(
-                !Outline::of(&state, width, 700.0)
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text == message)
-            );
-        }
-
-        // A removal already returned to the list has no selected subject to
-        // leave: refreshing that list should retain its useful confirmation.
-        state.update(Action::Remove);
-        let generation = state.confirmation.as_ref().unwrap().generation;
-        let Some(Effect::Request {
-            sequence,
-            request: Request::Remove { id, .. },
-        }) = state.update(Action::Confirm(generation))
-        else {
-            panic!("explicit remove B")
-        };
-        assert_eq!(id, b.id);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Removed)),
-        });
-        let removed = "Automation removed. Past runs remain in history.";
-        assert_eq!(state.notice.as_deref(), Some(removed));
-        Outline::of(&state, 900.0, 700.0).text(removed);
-        assert!(state.selected.is_none());
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
-            panic!("already-list Browse")
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Listed(vec![a.summary(None)]))),
-        });
-        assert_eq!(state.notice.as_deref(), Some(removed));
-        Outline::of(&state, 900.0, 700.0).text(removed);
-    }
-
-    #[test]
-    fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
-        fn detail(owner: &Automation) -> RunDetail {
-            let mut value = run_of(owner);
-            let run = crate::model::RunId::new();
-            value.firing.state = crate::automations::FiringState::Running;
-            value.firing.run = Some(run);
-            value.run = Some(crate::agent_execution::Run {
-                id: run,
-                agent: crate::model::AgentId::new(),
-                state: crate::agent_execution::State::Running,
-                revision: 1,
-                accepted_ms: 100,
-                started_ms: Some(100),
-                finished_ms: None,
-                provider_key: None,
-                result: Default::default(),
-            });
-            value
-        }
-        fn canceled(owner: &Automation, firing: &RunDetail) -> State {
-            let mut state = State {
-                selected: Some(owner.clone()),
-                ..Default::default()
-            };
-            let Some(Effect::Request {
-                sequence,
-                request: Request::ShowFiring { id },
-            }) = state.update(Action::Run(firing.firing.id))
-            else {
-                panic!("open actual firing")
-            };
-            assert_eq!(id, firing.firing.id);
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Detail(Box::new(firing.clone())))),
-            });
-            let Some(Effect::Request {
-                sequence,
-                request:
-                    Request::Cancel {
-                        id,
-                        firing: requested,
-                    },
-            }) = state.update(Action::CancelRun)
-            else {
-                panic!("explicit cancel")
-            };
-            assert_eq!((id, requested), (owner.id, firing.firing.id));
-            assert!(
-                state
-                    .update(Action::InspectRun(crate::model::RunId::new()))
-                    .is_none()
-            );
-            assert_eq!(state.run.as_ref().unwrap().firing.id, firing.firing.id);
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::CancellationRequested)),
-            });
-            state
-        }
-        let owner = automation();
-        let first = detail(&owner);
-        let other = detail(&owner);
-        let message = "Cancellation requested. Refresh the run for its confirmed outcome.";
-        let mut state = canceled(&owner, &first);
-        assert_eq!(state.notice.as_deref(), Some(message));
-        Outline::of(&state, 900.0, 700.0).text(message);
-        // Same firing read through normal tick, Refresh, row selection and
-        // notification activation is not a new subject or completion.
-        for action in [
-            Action::Tick,
-            Action::Refresh,
-            Action::Run(first.firing.id),
-            Action::InspectRun(first.run.as_ref().unwrap().id),
-        ] {
-            let Some(Effect::Request { sequence, .. }) = state.update(action) else {
-                panic!("read the same run")
-            };
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Detail(Box::new(first.clone())))),
-            });
-            assert_eq!(state.notice.as_deref(), Some(message));
-            assert_eq!(
-                state.run.as_ref().unwrap().firing.state,
-                crate::automations::FiringState::Running
-            );
-        }
-        for action in [
-            Action::Run(other.firing.id),
-            Action::InspectRun(other.run.as_ref().unwrap().id),
-        ] {
-            let mut state = canceled(&owner, &first);
-            let Some(Effect::Request { sequence, request }) = state.update(action) else {
-                panic!("accepted other run read")
-            };
-            assert!(
-                matches!(request, Request::ShowFiring { id } if id == other.firing.id)
-                    || matches!(request, Request::ShowRun { run } if run == other.run.as_ref().unwrap().id)
-            );
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::Detail(Box::new(other.clone())))),
-            });
-            assert_eq!(state.run.as_ref().unwrap().firing.id, other.firing.id);
-            assert!(state.notice.is_none());
-            assert!(
-                !Outline::of(&state, 360.0, 700.0)
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text == message)
-            );
-        }
-        for action in [Action::CloseRun, Action::Browse, Action::AllHistory] {
-            let mut state = canceled(&owner, &first);
-            state.update(action);
-            assert!(state.run.is_none());
-            assert!(state.notice.is_none());
-        }
-    }
-    fn notice_page(id: Uuid, sequence: u64) -> crate::automations::LifecyclePage {
-        crate::automations::LifecyclePage {
-            events: vec![crate::automations::LifecycleEvent {
-                automation: id,
-                sequence,
-                revision: 4,
-                occurred_ms: 600,
-                cause: crate::automations::LifecycleCause::PrecheckInterrupted,
-                actor: crate::automations::LifecycleActor::System,
-                enabled: false,
-                blocked: true,
-                firing: None,
-            }],
-            next: None,
-            earlier_events_unavailable: false,
-        }
-    }
-
-    #[test]
-    fn exact_no_run_receipt_is_read_only_even_without_a_current_definition_and_at_narrow_width() {
-        let id = Uuid::new_v4();
-        let mut state = State {
-            pending: Some((7, Pending::RefreshList)),
-            ..State::default()
-        };
-        assert!(state.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-        assert_eq!(
-            state
-                .lifecycle_notice
-                .as_ref()
-                .unwrap()
-                .event
-                .as_ref()
-                .unwrap()
-                .sequence,
-            42
-        );
-        assert!(state.selected.is_none() && state.run.is_none() && state.rows.is_empty());
-        for action in [
-            Action::Tick,
-            Action::Refresh,
-            Action::Enable,
-            Action::RunNow,
-            Action::Remove,
-            Action::OpenSession,
-            Action::Run(Uuid::new_v4()),
-            Action::New,
-        ] {
-            assert!(state.update(action).is_none());
-        }
-        assert!(
-            state
-                .update(Action::Received {
-                    sequence: 7,
-                    result: std::sync::Arc::new(Ok(Response::Listed(vec![
-                        automation().summary(None)
-                    ])))
-                })
-                .is_none()
-        );
-        assert!(state.rows.is_empty() && state.manual_requests.is_empty());
-        for width in [280.0, 900.0] {
-            let outline = Outline::of(&state, width, 600.0);
-            assert!(
-                outline
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text == "Precheck interrupted")
-            );
-            assert!(
-                outline
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text.contains("past system event"))
-            );
-            assert!(
-                !outline
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text.contains("Run now")
-                        || text == "Enable"
-                        || text.contains("Inspect run"))
-            );
-            assert!(outline.field.is_none());
-        }
-        assert!(matches!(
-            state.update(Action::Browse),
-            Some(Effect::Request {
-                request: Request::List { after: None, .. },
-                ..
-            })
-        ));
-        assert!(state.lifecycle_notice.is_none());
-    }
-
-    #[test]
-    fn expired_foreign_or_malformed_lifecycle_reply_never_substitutes_a_latest_row() {
-        let id = Uuid::new_v4();
-        let mut wrong_actor = notice_page(id, 42);
-        wrong_actor.events[0].actor = crate::automations::LifecycleActor::UserManagement;
-        let mut wrong_cause = notice_page(id, 42);
-        wrong_cause.events[0].cause = crate::automations::LifecycleCause::Enabled;
-        let mut long = notice_page(id, 42);
-        long.events.push(long.events[0].clone());
-        let mut cursor = notice_page(id, 42);
-        cursor.next = Some(41);
-        let mut invalid = notice_page(id, 42);
-        invalid.events[0].revision = 0;
-        for reply in [
-            Err(()),
-            Ok(crate::automations::LifecyclePage {
-                events: vec![],
-                next: None,
-                earlier_events_unavailable: true,
-            }),
-            Ok(notice_page(Uuid::new_v4(), 42)),
-            Ok(notice_page(id, 43)),
-            Ok(wrong_actor),
-            Ok(wrong_cause),
-            Ok(long),
-            Ok(cursor),
-            Ok(invalid),
-        ] {
-            let mut state = State {
-                selected: Some(automation()),
-                ..Default::default()
-            };
-            assert!(state.show_lifecycle_receipt(id, 42, reply));
-            let selected = state.lifecycle_notice.as_ref().unwrap();
-            assert_eq!((selected.id, selected.sequence), (id, 42));
-            assert!(selected.event.is_none());
-            assert!(state.selected.is_none() && state.run.is_none());
-            assert!(
-                Outline::of(&state, 280.0, 600.0)
-                    .texts
-                    .iter()
-                    .any(|(text, _)| text == "This exact receipt is unavailable")
-            );
-        }
-    }
-
-    #[test]
-    fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership() {
-        let id = Uuid::new_v4();
-        let owner = automation();
-        let mut draft = State {
-            selected: Some(owner.clone()),
-            ..Default::default()
-        };
-        draft.update(Action::Edit);
-        draft.update(Action::Field(Field::Name, "Keep this draft".into()));
-        assert!(!draft.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-        assert_eq!(draft.draft.as_ref().unwrap().name, "Keep this draft");
-        assert!(draft.lifecycle_notice.is_none());
-        let mut selecting = State::default();
-        let Some(Effect::Request { sequence, .. }) = selecting.update(Action::Select(owner.id))
-        else {
-            panic!("foreground selection")
-        };
-        assert!(!selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-        assert_eq!(selecting.pending.unwrap().0, sequence);
-        let owner_id = owner.id;
-        let Some(Effect::Request { sequence, request }) = selecting.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-        }) else {
-            panic!("selection must finish its foreground history request");
-        };
-        assert!(matches!(request, Request::History {
-            id: Some(actual), before: None, limit: PAGE,
-        } if actual == owner_id));
-        assert!(!selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-        assert!(
-            matches!(selecting.pending, Some((actual, Pending::History { append: false })) if actual == sequence)
-        );
-        assert!(
-            selecting
-                .update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::History(
-                        crate::automations::HistoryPage {
-                            firings: Vec::new(),
-                            next: None,
-                        }
-                    ))),
-                })
-                .is_none()
-        );
-        assert!(selecting.pending.is_none());
-        assert!(selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-        // Existing AgentRun navigation still leaves the historical-only panel.
-        let run = crate::model::RunId::new();
-        assert!(
-            matches!(selecting.update(Action::InspectRun(run)),Some(Effect::Request{request:Request::ShowRun{run:actual},..}) if actual==run)
-        );
-        assert!(selecting.lifecycle_notice.is_none());
-    }
-
-    #[test]
-    fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
-        type Ui<'a> = UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
-        fn frame<'a>(state: &'a State, cache: Cache, renderer: &mut cosmic::Renderer) -> Ui<'a> {
-            let mut ui =
-                UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
-            ui.draw(
-                renderer,
-                &cosmic::theme::active(),
-                &cosmic::iced::advanced::renderer::Style::default(),
-                mouse::Cursor::Unavailable,
-            );
-            ui
-        }
-        fn row_label(firing: &Firing) -> String {
-            format!(
-                "{} · {} · Manual · {}",
-                firing.name,
-                ago(&Calendar::now(), firing.created_ms),
-                firing_state_label(firing, &Calendar::now()),
-            )
-        }
-        fn bounds(ui: &Ui<'_>, label: &str) -> Rectangle {
-            let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
-            let rect = nodes
-                .root()
-                .iter()
-                .chain(nodes.children())
-                .find(|node| node.node().label() == Some(label))
-                .unwrap_or_else(|| panic!("mounted history row {label}"))
-                .node()
-                .bounds()
-                .unwrap();
-            assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0);
-            Rectangle::new(
-                Point::new(rect.x0 as f32, rect.y0 as f32),
-                Size::new((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32),
-            )
-        }
-
-        for replace in [false, true] {
-            let a = history_firing(60_000, crate::automations::FiringState::Succeeded);
-            let mut b = a.clone();
-            b.id = Uuid::new_v4();
-            b.name = "Other review".into();
-            assert_ne!(a.id, b.id);
-            let refreshed = if replace { b } else { a.clone() };
-            let mut state = State::default();
-            let Some(Effect::Request {
-                sequence,
-                request: Request::History { id: None, .. },
-            }) = state.update(Action::AllHistory)
-            else {
-                panic!("open the actual Run history view")
-            };
-            assert!(
-                state
-                    .update(Action::Received {
-                        sequence,
-                        result: std::sync::Arc::new(Ok(Response::History(history_page(
-                            vec![a.clone()],
-                            false,
-                        )))),
-                    })
-                    .is_none()
-            );
-            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut ui = frame(&state, Cache::new(), &mut renderer);
-            let point = bounds(&ui, &row_label(&a)).center();
-            assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(point));
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                ],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut cosmic::iced::advanced::clipboard::Null,
-                &mut messages,
-            );
-            assert!(messages.is_empty(), "press is not an activation");
-            let cache = ui.into_cache();
-
-            // A real foreground Refresh retains the loaded page while its
-            // request is pending, but disables its actual row controls.
-            let Some(Effect::Request {
-                sequence,
-                request:
-                    Request::History {
-                        id: None,
-                        before: None,
-                        ..
-                    },
-            }) = state.update(Action::Refresh)
-            else {
-                panic!("explicit history refresh")
-            };
-            assert!(buttons(&state, 900.0).contains(&(row_label(&a), false)));
-            let ui = frame(&state, cache, &mut renderer);
-            let cache = ui.into_cache();
-            assert!(
-                state
-                    .update(Action::Received {
-                        sequence,
-                        result: std::sync::Arc::new(Ok(Response::History(history_page(
-                            vec![refreshed.clone()],
-                            false,
-                        )))),
-                    })
-                    .is_none()
-            );
-            assert_eq!(state.history.len(), 1);
-            assert_eq!(state.history[0].id, refreshed.id);
-            assert!(state.pending.is_none());
-            assert!(state.run.is_none());
-            let mut ui = frame(&state, cache, &mut renderer);
-            let current_bounds = bounds(&ui, &row_label(&refreshed));
-            assert!(
-                current_bounds.contains(point),
-                "release is over the new row"
-            );
-            let _ = ui.update(
-                &[Event::Mouse(mouse::Event::ButtonReleased(
-                    mouse::Button::Left,
-                ))],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut cosmic::iced::advanced::clipboard::Null,
-                &mut messages,
-            );
-            if replace {
-                assert!(
-                    messages.is_empty(),
-                    "a press on A cannot become the replacement B's read: {messages:?}",
-                );
-                let point = current_bounds.center();
-                let _ = ui.update(
-                    &[
-                        Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                    ],
-                    mouse::Cursor::Available(point),
-                    &mut renderer,
-                    &mut cosmic::iced::advanced::clipboard::Null,
-                    &mut messages,
-                );
-            }
-            assert!(
-                matches!(messages.as_slice(), [Action::Run(id)] if *id == refreshed.id),
-                "unchanged A's held press and replacement B's fresh press remain usable: {messages:?}",
-            );
-            let _ = ui.into_cache();
-            let Some(Effect::Request {
-                request: Request::ShowFiring { id },
-                ..
-            }) = state.update(messages.remove(0))
-            else {
-                panic!("only the exact row's read-only Details request")
-            };
-            assert_eq!(id, refreshed.id);
-        }
-    }
-}
+mod tests;

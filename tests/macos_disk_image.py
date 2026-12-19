@@ -78,6 +78,16 @@ import sys
 assert os.environ["MACOSX_DEPLOYMENT_TARGET"] == "13.0"
 root = Path(os.environ["TMPDIR"])
 name = sys.argv[sys.argv.index("--bin") + 1]
+if "--timings" in sys.argv:
+    if "--" in sys.argv:
+        assert sys.argv.index("--timings") < sys.argv.index("--"), sys.argv
+    if "--target-dir" in sys.argv:
+        target_dir = Path(sys.argv[sys.argv.index("--target-dir") + 1])
+    else:
+        target_dir = Path(os.environ.get("CARGO_TARGET_DIR", Path.cwd() / "target"))
+    timings = target_dir / "cargo-timings"
+    timings.mkdir(parents=True, exist_ok=True)
+    (timings / "cargo-timing.html").write_text(f"<html>{name}</html>\\n")
 if name == "cagentsd":
     print(json.dumps({"reason": "build-script-executed", "linked_libs": ["static=ghostty-vt"],
                       "linked_paths": [f"native={root / 'native'}"]}))
@@ -500,6 +510,172 @@ exit 1''')
         result = self.package(dist, FIXTURE_GHOSTTY_MINIMUM="13.0.0")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((dist / ARCHIVE).is_file())
+
+    def test_sharded_stage_only_builds_subsets_and_assembles_via_prebuilt(self):
+        staged = self.home / "staged"
+        ui_stage = staged / "ui"
+        core_stage = staged / "core"
+        # Leave SHERPA_ONNX_LIB_DIR unset to verify ui skips sherpa-onnx-libs
+        # and core forwards CAGENTS_SHERPA_ONNX_CACHE_DIR to sherpa-onnx-libs.
+        base_env = {k: v for k, v in self.package_env.items() if k != "SHERPA_ONNX_LIB_DIR"}
+        sherpa_cache = self.home / "sherpa-cache"
+        sherpa_script = (ROOT / "scripts/sherpa-onnx-libs").read_text()
+        release_ver = re.search(r"(?m)^RELEASE=(\S+)$", sherpa_script).group(1)
+        arm64_sha = re.search(r"Darwin/arm64\).*?SHA256=([0-9a-f]{64})", sherpa_script, re.S).group(1)
+        cached_lib = sherpa_cache / arm64_sha / f"sherpa-onnx-{release_ver}-osx-arm64-static-lib" / "lib"
+        cached_lib.mkdir(parents=True)
+        env = dict(base_env, FIXTURE_GHOSTTY_MINIMUM="13.0.0",
+                   FIXTURE_IMAGE=str(self.home / "sharded-image"),
+                   CAGENTS_SHERPA_ONNX_CACHE_DIR=str(sherpa_cache))
+
+        # ui shard must succeed without touching sherpa-onnx-libs (even with empty cache).
+        ui = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_stage), "--subset", "ui"],
+            env=dict(env, CAGENTS_SHERPA_ONNX_CACHE_DIR=str(self.home / "missing-sherpa")),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(ui.returncode, 0, ui.stdout + ui.stderr)
+        self.assertEqual(sorted(p.name for p in ui_stage.iterdir()), ["cagents-ui"])
+        self.assertFalse((self.home / "missing-sherpa").exists())
+
+        core = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(core_stage), "--subset", "core"],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(core.returncode, 0, core.stdout + core.stderr)
+        self.assertEqual(sorted(p.name for p in core_stage.iterdir()),
+                         ["cagents", "cagents-dictate", "cagentsd"])
+
+        # Combine staged shards and assemble the full archive + DMG via --prebuilt.
+        merged = self.home / "merged-prebuilt"
+        merged.mkdir()
+        for src in (*ui_stage.iterdir(), *core_stage.iterdir()):
+            shutil.copy2(src, merged / src.name)
+        dist = self.home / "sharded-dist"
+        assemble = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--prebuilt", str(merged),
+             "--dmg", "--no-smoke", "--output", str(dist)],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(assemble.returncode, 0, assemble.stdout + assemble.stderr)
+        self.assertTrue((dist / ARCHIVE).is_file())
+        self.assertTrue((dist / IMAGE).is_file())
+
+        # Ghostty floor failure still fails the core shard cleanly.
+        bad_core = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(self.home / "bad-core"),
+             "--subset", "core"],
+            env=dict(env, FIXTURE_GHOSTTY_MINIMUM="14.1"),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertNotEqual(bad_core.returncode, 0)
+        self.assertIn("libghostty-vt.a: requires macOS 14.1", bad_core.stderr)
+
+        # Reject invalid option combinations, symlinks, and existing regular files.
+        symlink = self.home / "stage-link"
+        symlink.symlink_to(merged)
+        regular_file = self.home / "stage-file"
+        regular_file.write_text("not a dir\n")
+        for bad_args in (
+            ["--stage-only", str(self.home / "x")],
+            ["--subset", "ui"],
+            ["--stage-only", str(self.home / "x"), "--subset", "bogus"],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--dmg"],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--prebuilt", str(merged)],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--output", str(dist)],
+            ["--stage-only", f"{symlink}/", "--subset", "ui"],
+            ["--stage-only", str(regular_file), "--subset", "ui"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                bad = subprocess.run(
+                    [str(ROOT / "scripts/package-macos"), *bad_args],
+                    env=env, text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+
+        # CAGENTS_RELEASE_CARGO_TIMINGS_DIR captures per-executable Cargo timing HTML
+        # strictly outside the staged shard directory, and rejects symlinks / regular files.
+        timings_dir = self.home / "macos-timings"
+        cargo_target = self.home / "cargo-target"
+        ui_timed = self.home / "timed-ui"
+        core_timed = self.home / "timed-core"
+        timed_env = dict(
+            env,
+            CARGO_TARGET_DIR=str(cargo_target),
+            CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(timings_dir),
+        )
+        for subset, stage in (("ui", ui_timed), ("core", core_timed)):
+            res = subprocess.run(
+                [str(ROOT / "scripts/package-macos"), "--stage-only", str(stage), "--subset", subset],
+                env=timed_env, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            {p.name: p.read_text().strip() for p in timings_dir.iterdir()},
+            {
+                "macos-cagents-ui.html": "<html>cagents-ui</html>",
+                "macos-cagents.html": "<html>cagents</html>",
+                "macos-cagentsd.html": "<html>cagentsd</html>",
+                "macos-cagents-dictate.html": "<html>cagents-dictate</html>",
+            },
+        )
+        self.assertEqual(sorted(p.name for p in ui_timed.iterdir()), ["cagents-ui"])
+        self.assertEqual(sorted(p.name for p in core_timed.iterdir()), ["cagents", "cagents-dictate", "cagentsd"])
+        for bad_timings in (
+            f"{symlink}/",
+            str(regular_file),
+            "/",
+            "///",
+            str(self.home / "bad-timings"),
+            str(self.home / "bad-timings" / "nested"),
+            str(self.home),
+        ):
+            with self.subTest(bad_timings=bad_timings):
+                bad_stage = self.home / "bad-timings"
+                bad = subprocess.run(
+                    [str(ROOT / "scripts/package-macos"), "--stage-only", str(bad_stage),
+                     "--subset", "ui"],
+                    env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=bad_timings),
+                    text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR", bad.stderr)
+                self.assertFalse(bad_stage.exists())
+
+        # Monolithic packaging with timings writes all 4 reports outside --output,
+        # rejects overlapping --output, and --prebuilt ignores CAGENTS_RELEASE_CARGO_TIMINGS_DIR.
+        mono_timings = self.home / "mono-timings"
+        mono_dist = self.home / "mono-dist"
+        mono_bad = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--dmg", "--no-smoke", "--output", str(mono_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(mono_dist / "timings")),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertNotEqual(mono_bad.returncode, 0)
+        self.assertFalse(mono_dist.exists())
+
+        mono_ok = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--dmg", "--no-smoke", "--output", str(mono_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(mono_timings)),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(mono_ok.returncode, 0, mono_ok.stdout + mono_ok.stderr)
+        self.assertEqual(
+            sorted(p.name for p in mono_timings.iterdir()),
+            ["macos-cagents-dictate.html", "macos-cagents-ui.html", "macos-cagents.html", "macos-cagentsd.html"],
+        )
+        self.assertFalse(any(p.suffix == ".html" for p in mono_dist.iterdir()))
+
+        prebuilt_timings = self.home / "prebuilt-timings"
+        prebuilt_dist = self.home / "prebuilt-timed-dist"
+        prebuilt_ok = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--prebuilt", str(merged),
+             "--dmg", "--no-smoke", "--output", str(prebuilt_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(prebuilt_timings)),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(prebuilt_ok.returncode, 0, prebuilt_ok.stdout + prebuilt_ok.stderr)
+        self.assertFalse(prebuilt_timings.exists())
 
     def test_first_launch_runs_the_local_installer_before_executing_the_ui(self):
         self.simulate_install()

@@ -165,7 +165,7 @@ mod tests {
             session,
             Connection::Live(handle.clone()),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         (runtime, handle)
     }
@@ -365,12 +365,31 @@ mod tests {
         assert!(runtime.warm_stamp().is_some());
         let card = runtime.target.card;
         app.chat_ui.parked.insert(card, Box::new(runtime));
-        let previous = app.settings.clone();
-        let next = crate::settings::EditorSyntaxTheme::Ocean;
-        assert_ne!(previous.editor_syntax_theme, next);
-        app.settings.editor_syntax_theme = next;
-        drop(app.synchronize_settings(&previous));
-        assert_eq!(app.chat_ui.parked[&card].syntax_theme, next);
+        use crate::settings::{AppTheme, EditorSyntaxTheme, SyntaxTheme};
+        let mut change = |set: &dyn Fn(&mut crate::settings::AppSettings)| {
+            let previous = app.settings.clone();
+            set(&mut app.settings);
+            assert_ne!(previous.syntax_theme(), app.settings.syntax_theme());
+            drop(app.synchronize_settings(&previous));
+            app.chat_ui.parked[&card].syntax_theme
+        };
+        assert_eq!(
+            change(&|settings| settings.editor_syntax_theme = EditorSyntaxTheme::Ocean),
+            SyntaxTheme::Ocean
+        );
+        // Under Match app, the palette is a named app theme's own, so
+        // switching between two of them recolours code too.
+        assert_eq!(
+            change(&|settings| {
+                settings.editor_syntax_theme = EditorSyntaxTheme::Auto;
+                settings.app_theme = AppTheme::Dracula;
+            }),
+            SyntaxTheme::App(AppTheme::Dracula)
+        );
+        assert_eq!(
+            change(&|settings| settings.app_theme = AppTheme::Nord),
+            SyntaxTheme::App(AppTheme::Nord)
+        );
     }
 
     #[test]
@@ -704,9 +723,11 @@ mod tests {
             let (reading, card) = channels[0];
             let mut renderer = crate::app::tests::headless_renderer();
             let mut cache = Cache::default();
+            let mut clock = cosmic::iced::time::Instant::now();
             // One frame of the whole window, as the shell runs it after an
             // update, with the pointer over the transcript.
             let mut frame = |app: &mut Cagents, cache: &mut Cache, events: &[Event]| {
+                clock += std::time::Duration::from_millis(16);
                 let pointer = Point::new(700.0, 500.0);
                 let mut ui = UserInterface::build(
                     app.view(),
@@ -716,7 +737,7 @@ mod tests {
                 );
                 let mut messages = Vec::new();
                 let mut redraw = vec![Event::Window(cosmic::iced::window::Event::RedrawRequested(
-                    cosmic::iced::time::Instant::now(),
+                    clock,
                 ))];
                 redraw.extend_from_slice(events);
                 ui.update(
@@ -760,6 +781,9 @@ mod tests {
             for _ in 0..240 {
                 frame(&mut app, &mut cache, std::slice::from_ref(&wheel));
             }
+            for _ in 0..12 {
+                frame(&mut app, &mut cache, &[]);
+            }
             // Read on up to a place well into an answer, not at its start.
             let mut left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
             for _ in 0..40 {
@@ -767,7 +791,9 @@ mod tests {
                     break;
                 }
                 frame(&mut app, &mut cache, std::slice::from_ref(&wheel));
-                left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
+                for _ in 0..10 {
+                    left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
+                }
             }
             assert!(
                 left.0.ends_with("-answer") && left.1 > 200.0,

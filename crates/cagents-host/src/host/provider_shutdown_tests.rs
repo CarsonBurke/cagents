@@ -284,17 +284,24 @@ fn fixture_chat(
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
-    super::chat::Record {
-        execution_instance: Uuid::new_v4(),
-        console_recipe: None,
-        paired_terminal: None,
-        session,
-        handle,
-        source_process: None,
-        subscribers: Default::default(),
-        observations: Default::default(),
-        completion_observed: false,
-        returning_terminal: false,
+    {
+        let __exec_instance = Uuid::new_v4();
+        let __session = session;
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
+        super::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream: __stream,
+        }
     }
 }
 
@@ -437,7 +444,7 @@ fn listener_failure_precedes_real_holder_adoption_and_preserves_the_checkpoint()
     host.lock()
         .unwrap()
         .install_model(model::Registry::at(&root.join("registry.sqlite3")).unwrap());
-    assert!(host.lock().unwrap().execution_registry.is_some());
+    assert!(host.services().execution_registry().is_some());
     host.lock().unwrap().enable_holder_recovery();
     // Inject a real bind failure after acquiring the actual lease. This socket
     // is only this fixture's blocker; it never accepts or serves a client.
@@ -805,7 +812,8 @@ for line in sys.stdin:
     let host = Arc::new(state::HostLock::new(state));
     let notifications =
         notifications::Broker::start(&host, crate::notifications::Application::Cagents).unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::from_uuid(Uuid::from_u128(1)),
@@ -839,7 +847,7 @@ for line in sys.stdin:
             }
         }
     }
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().expect("real retained actor");
     let helper_pin = ProcessPin::capture(identity.record.holder.clone());
     let provider_pin = ProcessPin::capture(identity.record.root.clone());
@@ -875,7 +883,7 @@ for line in sys.stdin:
         "SDK did not consume the prompt",
     );
     let healthy = quiet_chat(&root);
-    let mut healthy_source = host.lock().unwrap().chats[&id].session.clone();
+    let mut healthy_source = host.lock().unwrap().chats[&id].session();
     healthy_source.id = TerminalId::from_uuid(Uuid::from_u128(2));
     assert!(
         id < healthy_source.id,
@@ -953,7 +961,7 @@ for line in sys.stdin:
     }
     if final_commit == FinalCommit::LeftToNextDaemon {
         // The pane keeps the descriptor it last saw.
-        let saved = host.lock().unwrap().chats[&id].session.clone();
+        let saved = host.lock().unwrap().chats[&id].session();
         // That daemon exits now, with its provider closed and helper unretired.
         let old_host = Arc::downgrade(&host);
         let old_proxy_alive = handle.resource_lifetime();
@@ -980,7 +988,9 @@ for line in sys.stdin:
         let notifications =
             notifications::Broker::start(&successor, crate::notifications::Application::Cagents)
                 .unwrap();
-        successor.lock().unwrap().notifications = Some(notifications.handle());
+        successor
+            .services()
+            .set_notifications(Some(notifications.handle()));
         cleanup.host = Some(successor.clone());
         // The reconciliation a daemon runs before its listener admits a client.
         super::chat::retained_actor::reconcile_previous_boot_history(&successor).unwrap();
@@ -1163,6 +1173,7 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         id: CardId::from_uuid(accepted.agent.id.as_uuid()),
         title: "Codex".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         kind: CardKind::Chat(session.clone()),
@@ -1251,7 +1262,7 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
     // A successor given no work is only a reopening its card may give up:
     // ending it leaves the agent stopped, for the next resume to take over.
     let actor = host.lock().unwrap().remove_chat(successor.id).unwrap();
-    actor.handle.close().unwrap();
+    actor.handle().close().unwrap();
     agent_execution::retired(&host, &successor).unwrap();
     let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
     assert!(!agent.closed, "giving up a reopening keeps the agent");
@@ -1270,10 +1281,10 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
     assert!(agent_execution::follow_restart(&host, &again));
 
     // Once given work, ending it ends the agent's process and the agent.
-    let handle = host.lock().unwrap().chats[&again.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&again.id].handle();
     agent_execution::begin_work(&host, again.id, &handle).finish(true);
     let actor = host.lock().unwrap().remove_chat(again.id).unwrap();
-    actor.handle.close().unwrap();
+    actor.handle().close().unwrap();
     agent_execution::retired(&host, &again).unwrap();
     assert!(
         registry
@@ -1393,6 +1404,7 @@ fn reopenable_agent(
         id: CardId::from_uuid(accepted.agent.id.as_uuid()),
         title: "Codex".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         kind: CardKind::Chat(session.clone()),
@@ -1817,9 +1829,9 @@ fn restarted_beside_its_agent(
         TransportSpec::JsonLines,
         reopened.launch.session_id.clone(),
     );
-    let mut running = record(reopened.clone(), handle.clone());
+    let running = record(reopened.clone(), handle.clone());
     if attached {
-        running.subscribers.insert(17, false);
+        running.stream().subscribers.insert(17, false);
     }
     state.chats.insert(reopened.id, running);
     (
@@ -1965,8 +1977,8 @@ fn a_read_only_history_reader_does_not_take_over_the_agent() {
     assert!(!handle.is_completed());
     let mut state = HostState::new(restarted);
     state.install_model(registry);
-    let mut read_only = record(reader.clone(), handle.clone());
-    read_only.subscribers.insert(17, false);
+    let read_only = record(reader.clone(), handle.clone());
+    read_only.stream().subscribers.insert(17, false);
     state.chats.insert(reader.id, read_only);
     let host = Arc::new(state::HostLock::new(state));
 
@@ -2004,8 +2016,8 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     let mut state = HostState::new(proof);
     state.install_model(registry);
     let reader = quiet_chat_transport(directory.path(), TransportSpec::History, None);
-    let mut read_only = record(source.clone(), reader.clone());
-    read_only.subscribers.insert(17, false);
+    let read_only = record(source.clone(), reader.clone());
+    read_only.stream().subscribers.insert(17, false);
     state.chats.insert(source.id, read_only);
     let host = Arc::new(state::HostLock::new(state));
     publish_restart_fixture(&host, &successor);
@@ -2021,7 +2033,7 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     );
     assert!(!reader.is_completed());
     let running = host.lock().unwrap().remove_chat(successor.id).unwrap();
-    running.handle.close().unwrap();
+    running.handle().close().unwrap();
     reader.close().unwrap();
 }
 
@@ -2081,12 +2093,14 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
         PromptFixture(accepted),
         None,
     );
-    let mut running = record(successor.clone(), handle);
+    let running = record(successor.clone(), handle);
     let client = 17;
-    running.subscribers.insert(client, false);
+    running.stream().subscribers.insert(client, false);
     let mut state = HostState::new(proof);
     state.install_model(registry);
-    state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+    state.services.set_chat_deliveries(Some(Arc::new(
+        chat::runtime::Deliveries::in_memory().unwrap(),
+    )));
     state.chats.insert(successor.id, running);
     let host = Arc::new(state::HostLock::new(state));
     let request = |request| super::chat::process(&host, client, request);

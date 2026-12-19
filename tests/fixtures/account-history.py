@@ -264,14 +264,89 @@ def seed_locked(cache_dir, days, seed):
             for key, account in history.items()}
 
 
+def prepare_codex_homes(home_dir, count=10, run_out=True, seed=7, now=None):
+    """Create `count` isolated Codex fixture homes under `home_dir` with `.test`
+    identities and staggered rate limits. With `run_out=True` (default), weekly
+    usage and reset offsets are chosen so the pooled weekly forecast runs out
+    within ~1-2 days, inside both the 3-day and 7-day chart spans.
+
+    Returns the list of HOME-relative linked home directory names (excluding
+    `.codex`, which is the system home).
+    """
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    home_dir = require_fixture_home("HOME", home_dir)
+    now = int(time.time()) if now is None else int(now)
+    rng = random.Random(f"codex-homes:{seed}:{count}:{run_out}")
+    linked = []
+    for index in range(count):
+        rel = ".codex" if index == 0 else f"scale-codex-{index + 1:02d}"
+        if index > 0:
+            linked.append(rel)
+        target = home_dir / rel
+        target.mkdir(parents=True, exist_ok=True)
+        target.chmod(0o700)
+        email = f"account-{index + 1:02d}@scale.test"
+        with atomic_fixture_write("CODEX_HOME", target / "fixture-account-email") as stream:
+            stream.write(f"{email}\n")
+        session_used = int(round(rng.uniform(15, 92)))
+        session_reset = now + int(round(rng.uniform(1.5, 4.5) * 3600))
+        if run_out:
+            # 68-86% spent with 4.2-5.4 days still left in the 7-day window ->
+            # recent burn rate drains every account ~0.5-1.5 days ahead of now.
+            weekly_used = int(round(rng.uniform(68, 86)))
+            weekly_reset = now + int(round(rng.uniform(4.2, 5.4) * 86400))
+        else:
+            weekly_used = int(round(rng.uniform(15, 55)))
+            weekly_reset = now + int(round(rng.uniform(3.0, 6.0) * 86400))
+        payload = {
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": {
+                    "usedPercent": session_used,
+                    "windowDurationMins": 300,
+                    "resetsAt": session_reset,
+                },
+                "secondary": {
+                    "usedPercent": weekly_used,
+                    "windowDurationMins": 10080,
+                    "resetsAt": weekly_reset,
+                },
+            },
+        }
+        with atomic_fixture_write("CODEX_HOME", target / "fixture-rate-limits.json") as stream:
+            json.dump(payload, stream)
+            stream.write("\n")
+    return linked
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("cache_dir", type=Path)
+    parser.add_argument("cache_dir", type=Path, nargs="?")
     parser.add_argument("--days", type=int, default=10)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--prepare-codex-homes", type=int, default=None, metavar="COUNT",
+                        help="Prepare COUNT isolated Codex fixture homes under --home")
+    parser.add_argument("--home", type=Path, default=None,
+                        help="Fixture HOME directory for --prepare-codex-homes")
+    parser.add_argument("--no-run-out", action="store_true",
+                        help="Seed moderate usage instead of a pool that runs out before reset")
     arguments = parser.parse_args()
-    for key, windows in seed(arguments.cache_dir, arguments.days, arguments.seed).items():
-        print(key, " ".join(f"{window}={count}" for window, count in sorted(windows.items())))
+    if arguments.prepare_codex_homes is None and arguments.cache_dir is None:
+        parser.error("provide CACHE_DIR, --prepare-codex-homes, or both")
+    if arguments.prepare_codex_homes is not None:
+        for rel in prepare_codex_homes(
+            arguments.home,
+            count=arguments.prepare_codex_homes,
+            run_out=not arguments.no_run_out,
+            seed=arguments.seed,
+        ):
+            print(rel)
+    if arguments.cache_dir is not None:
+        for key, windows in seed(arguments.cache_dir, arguments.days, arguments.seed).items():
+            print(key, " ".join(f"{window}={count}" for window, count in sorted(windows.items())))
 
 
 if __name__ == "__main__":

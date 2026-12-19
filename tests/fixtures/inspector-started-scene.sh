@@ -84,12 +84,12 @@ printf '%s\n' "On it." >"$config/fixture-reply.md"
 printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 rm -f "$config/fixture-run-once"
 
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
-channel=$("$ne" cli --json channel spawn --repository "$fixture/project" \
+channel=$("$ne" cli --json channel spawn --repository "$fixture/home/project" \
     --title 'Release prep' | jq -er '.data.channel.id') || { log "channel spawn failed"; exit 1; }
 lead=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --channel "$channel" --name lead \
+    --repository "$fixture/home/project" --channel "$channel" --name lead \
     --prompt 'Prepare the 2.4 release.' | jq -er '.data.agent.id') ||
     { log "lead spawn failed"; exit 1; }
 sleep 5
@@ -110,7 +110,7 @@ printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 # Two automations start in the conversation's channel: one runs nightly, the
 # other was saved paused.
 automation() {
-    jq -n --arg project "$fixture/project" --arg channel "$channel" --arg name "$1" \
+    jq -n --arg project "$fixture/home/project" --arg channel "$channel" --arg name "$1" \
         --argjson schedule "$2" '{
         name: $name,
         prompt: "Triage what changed since the last run.",

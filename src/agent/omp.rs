@@ -2,6 +2,11 @@ use super::{ActivityState, Provider, ProviderAdapter};
 use crate::model::LaunchRecipe;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "host")]
+mod settings;
+#[cfg(feature = "host")]
+pub use settings::{SettingsScope, configured_approval_mode, read_approval_mode};
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Omp,
     executable: "omp",
@@ -66,6 +71,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--no-skills",
         "--no-rules",
         "--auto-approve",
+        "--yolo",
         "--no-pty",
         "--no-title",
         "--hide-thinking",
@@ -76,6 +82,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     resume_picker: true,
     latest_selectors: &["--continue", "-c"],
     native_chat: true,
+    keeps_history_by_session_id: false,
     permission_modes: &["always-ask", "write", "yolo"],
     permission_mode_aliases: &[],
     permission_sandboxes: &[],

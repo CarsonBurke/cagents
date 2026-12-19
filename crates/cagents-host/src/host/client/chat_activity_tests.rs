@@ -66,6 +66,8 @@ fn host(directory: &std::path::Path) -> (SharedHost, TerminalId, crate::model::A
     state.install_model(registry);
     // As Authenticate leaves an agent session's connection.
     state
+        .client_standing
+        .lock()
         .agent_clients
         .insert(AGENT, Lineage(TerminalId::new()));
     (Arc::new(HostLock::new(state)), chat, child)
@@ -194,11 +196,13 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                 name: name.into(),
                 prompt: "Summarize the project".into(),
                 agent,
-                schedule: crate::automations::Schedule {
+                when: crate::automations::When::Schedule(crate::automations::Schedule {
                     pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 session_mode: Default::default(),
+                reuse_minutes: None,
                 precheck: None,
                 visibility: None,
             };
@@ -230,7 +234,9 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                     11,
                 )
                 .unwrap();
-            let crate::automations::ProposalState::Approved { automation, .. } = approved.state
+            let crate::automations::ProposalState::Approved {
+                target: automation, ..
+            } = approved.state
             else {
                 panic!("{approved:?}")
             };

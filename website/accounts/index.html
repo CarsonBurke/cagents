@@ -15,19 +15,20 @@
           <h1 id="page-title">All your Claude Code and Codex accounts in one app</h1>
           <p class="lede">
             Keep work and personal plans signed in side by side. cagents shows
-            how much of each one's session and weekly allowance is left, and
-            moves your next conversation to another account when one runs out.
+            how much of each one's session and week is left, warns when one
+            will run out before it resets, and moves your next conversation to
+            another account when one does.
           </p>
           <!--feature-actions-->
         </div>
-        <div class="hero-stage">
+        <div class="stage">
           <figure class="shot shot-hero pane">
             <!--screenshot:accounts:eager-->
           </figure>
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="automatic-title">
+      <section class="section" aria-labelledby="automatic-title">
         <header class="section-head">
           <h2 id="automatic-title">Automatic picks the account with room</h2>
           <p class="section-lede">
@@ -36,11 +37,11 @@
             signed-in account with the most allowance left.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Everything follows it.</strong> New chats, terminals and agents started from the command line all use the same choice.</span></li>
-          <li><span><strong>Chats move between turns.</strong> When an account runs out, your next message can go to another one, carrying the conversation with it.</span></li>
-          <li><span><strong>Never mid-task.</strong> A busy turn, queued messages, a pending approval or a running subagent keeps the conversation where it is.</span></li>
-          <li><span><strong>Only fresh numbers count.</strong> Accounts with stale, unknown or conflicting usage are left out.</span></li>
+        <ul class="points">
+          <li><h3>Chats, terminals and the CLI</h3><p>New chats, new terminals and agents started from the command line all start on the account Automatic picks.</p></li>
+          <li><h3>Switches between turns</h3><p>When an account runs out, your next message can go to another one, and the conversation goes with it.</p></li>
+          <li><h3>Never in the middle of work</h3><p>A running turn, queued messages, a pending approval or a working subagent keeps the conversation on its account.</p></li>
+          <li><h3>Only current usage counts</h3><p>Accounts whose usage is stale, unknown or conflicting are left out.</p></li>
         </ul>
       </section>
 
@@ -52,11 +53,13 @@
             conversation, as the default for a provider, or for everything in
             a project.
           </p>
-          <ul class="checklist">
-            <li><span><strong>For one conversation.</strong> Pick an account from the chat's account picker before you send the first message.</span></li>
-            <li><span><strong>For a project.</strong> Choose “Use for this project” from an account's menu, and new chats and terminals in every worktree of that project use that login.</span></li>
-            <li><span><strong>From the command line.</strong> <code>cagents account default claude automatic</code> sets or restores a provider's default.</span></li>
-            <li><span><strong>Use a reset when you have one.</strong> When an account nears its limit and its plan has a usage reset available, use it from the account's menu, after a confirmation.</span></li>
+          <ul class="points">
+            <li><h3>For one conversation</h3><p>Pick an account from the chat's account picker before you send the first message.</p></li>
+            <li><h3>For new chats</h3><p>Select an account in Accounts, or choose “Use for new chats” from its menu.</p></li>
+            <li><h3>Back to Automatic</h3><p>Choose Automatic in Accounts to hand the choice back to cagents. A dashed ring marks the account it picked.</p></li>
+            <li><h3>For a project</h3><p>Choose “Use for <em>project</em> only” from an account's menu, and new chats and terminals in every worktree of that project use that login.</p></li>
+            <li><h3>From the command line</h3><p><code>cagents account default claude automatic</code> sets or restores a provider's default.</p></li>
+            <li><h3>Use a reset</h3><p>When an account nears its limit and its plan offers a reset, a button to use it appears beneath the account's row and in the chat that hit the limit. cagents asks you to confirm first.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -66,7 +69,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="homes-title">
+      <section class="section" aria-labelledby="homes-title">
         <header class="section-head">
           <h2 id="homes-title">Each login keeps its own home</h2>
           <p class="section-lede">
@@ -75,10 +78,10 @@
             credentials.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Your setup comes along.</strong> A new Claude Code home gets a copy of your <code>settings.json</code> and MCP servers; Codex homes share your <code>config.toml</code>, or get their own copy.</span></li>
-          <li><span><strong>No stray keys.</strong> Managed accounts don't inherit <code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code> from your shell.</span></li>
-          <li><span><strong>Duplicates are flagged.</strong> Two homes on the same login are marked so you can archive the extra one, and a home whose login changed is flagged so you can sign it in again.</span></li>
+        <ul class="points">
+          <li><h3>Your settings copied over</h3><p>A new Claude Code home gets a copy of your <code>settings.json</code> and MCP servers; Codex homes share your <code>config.toml</code>, or get their own copy.</p></li>
+          <li><h3>Shell API keys aren't used</h3><p>Managed accounts don't inherit <code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code>, so each one runs on its own login.</p></li>
+          <li><h3>Duplicate logins flagged</h3><p>Two homes on the same login are marked so you can archive the extra one, and a home whose login changed is flagged so you can sign it in again.</p></li>
         </ul>
       </section>
 
@@ -87,9 +90,9 @@
           <h2 id="specs-title">The details</h2>
         </header>
         <dl class="specs">
-          <div><dt>Several accounts</dt><dd>Claude Code and Codex, as many as you have</dd></div>
-          <div><dt>One sign-in</dt><dd>Antigravity, with a Google account; Oh My Pi manages its own accounts</dd></div>
-          <div><dt>Usage shown</dt><dd>Each reported window, such as session and weekly, with time to reset and plan badges like Max 5x</dd></div>
+          <div><dt>Accounts</dt><dd>As many Claude Code and Codex logins as you have; Antigravity with one Google account; Oh My Pi manages its own</dd></div>
+          <div><dt>Usage shown</dt><dd>What's left of each reported window, such as session and week, when it resets, and when it will run out if that comes sooner; each login's plan, such as Max 5x</dd></div>
+          <div><dt>Problems</dt><dd>Shown on the account's row with the fix: “Couldn't check usage” offers Try again, “Signed out” offers Sign in again, and “Used up” says when it's back</dd></div>
           <div><dt>Command line</dt><dd><code>cagents account info</code> shows what's left on each account; <code>cagents ls</code> names each session's account and flags any running low</dd></div>
         </dl>
       </section>

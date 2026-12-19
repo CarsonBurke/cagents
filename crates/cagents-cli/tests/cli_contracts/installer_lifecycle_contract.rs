@@ -943,6 +943,7 @@ esac
             "chmod",
             "cp",
             "curl",
+            "df",
             "find",
             "getconf",
             "gh",

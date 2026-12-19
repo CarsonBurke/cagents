@@ -6,12 +6,15 @@
 //! have is getting old:
 //!
 //! - never while the window is unfocused, since nobody is reading it;
-//! - on regaining focus, once the figures are more than [`STALE_AFTER`] old;
+//! - on regaining focus, or on an account surface coming into view, once the
+//!   figures are more than [`STALE_AFTER`] old;
 //! - on the periodic tick, once they are more than [`REFRESH_INTERVAL`] old;
 //! - once after a new classified usage rejection, coalescing bursts with
 //!   [`LIMIT_DEBOUNCE`] while retaining automatic focus and backoff policy;
-//! - on a manual refresh at most once per [`MANUAL_DEBOUNCE`], whatever the
-//!   figures' age, because the reader asked;
+//! - on an explicit check - a failed check's Try again, or a read that a
+//!   sign-in or a spent reset makes due - at most once per
+//!   [`MANUAL_DEBOUNCE`], whatever the figures' age. There is no manual
+//!   refresh: keeping the figures current is this schedule's job;
 //! - after a failure, not before an exponential backoff from
 //!   [`BACKOFF_BASE`] to [`BACKOFF_MAX`] has passed;
 //! - and never twice at once for the same account.
@@ -83,7 +86,8 @@ pub enum Trigger {
     Tick,
     /// The window just gained focus, including the first focus at startup.
     Focus,
-    /// The reader asked.
+    /// An explicit check: a failed check's Try again, or a read a sign-in
+    /// or a spent reset made due.
     Manual,
     /// A new provider rejection contradicts the cached quota/reset inventory.
     Limit,
@@ -141,7 +145,7 @@ impl Schedule {
             .filter(|observed| *observed <= now.saturating_add(CLOCK_SLACK))
             .map_or(Millis::MAX, |observed| now.saturating_sub(observed));
         match trigger {
-            // A manual refresh overrides staleness and backoff - the reader
+            // An explicit check overrides staleness and backoff - the reader
             // is looking at a failure and asking for another attempt - but
             // not the debounce that stops a held key from becoming a storm.
             Trigger::Manual => self
@@ -183,14 +187,14 @@ impl Schedule {
             .max()
     }
 
-    /// Whether a manual refresh at `now` would be accepted, for a control
-    /// that should look disabled while it would not.
+    /// Whether an explicit check at `now` would be accepted, for a Try
+    /// again that should look disabled while it would not.
     pub fn manual_ready(&self, now: Millis) -> bool {
         self.should_probe(Trigger::Manual, now, true)
     }
 
-    /// When the debounce on the last manual refresh lifts, so a control shown
-    /// disabled can be re-enabled at that moment rather than on a later tick.
+    /// When the debounce on the last explicit check lifts, so a Try again
+    /// shown disabled can be re-enabled then rather than on a later tick.
     pub fn manual_ready_at(&self) -> Option<Millis> {
         self.last_manual
             .map(|last| last.saturating_add(MANUAL_DEBOUNCE))
@@ -241,8 +245,8 @@ impl Schedule {
     }
 
     /// A probe ended without producing anything to count either way, such
-    /// as another window holding the provider's probe lock. A manual refresh
-    /// that checked nothing does not spend the reader's attempt.
+    /// as another window holding the provider's probe lock. An explicit
+    /// check that checked nothing does not spend the reader's attempt.
     pub fn abandon(&mut self) {
         if self.in_flight.is_some() && self.last_manual == self.in_flight {
             self.last_manual = None;

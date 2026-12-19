@@ -60,14 +60,14 @@ impl Default for PhysicalViewport {
 }
 
 /// Native placement of a browser child surface: where its presented region sits
-/// inside the parent surface, and which part of Servo's buffer is presented
-/// there.
+/// inside the parent surface, and which part of the browser's buffer is
+/// presented there.
 ///
 /// The widget derives this from the intersection of its layout rectangle with
 /// iced's clip rectangle. Clipping is expressed as a `wp_viewport` source
 /// rectangle rather than as visibility so that a partially scrolled-out card is
-/// cropped instead of unmapped, and so Servo keeps laying the page out at the
-/// full widget size while the card is panned.
+/// cropped instead of unmapped, and so the browser keeps laying the page out at
+/// the full widget size while the card is panned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfacePlacement {
     /// Logical position of the presented region inside the parent surface.
@@ -76,10 +76,10 @@ pub struct SurfacePlacement {
     /// Logical size of the presented region: the `wp_viewport` destination.
     pub logical_width: i32,
     pub logical_height: i32,
-    /// Physical origin of the presented region inside Servo's buffer.
+    /// Physical origin of the presented region inside the browser's buffer.
     pub source_x: u32,
     pub source_y: u32,
-    /// Physical size of the presented region inside Servo's buffer.
+    /// Physical size of the presented region inside the browser's buffer.
     pub source_width: u32,
     pub source_height: u32,
     /// How far the strip's scroll moved the presented region left, in
@@ -92,8 +92,8 @@ impl SurfacePlacement {
     /// Presents the whole buffer at the parent surface origin.
     ///
     /// A unit buffer scale plus a viewport destination preserves the exact
-    /// physical Servo buffer while supporting fractional logical scaling, so the
-    /// destination is the buffer divided by the scale factor.
+    /// physical browser buffer while supporting fractional logical scaling, so
+    /// the destination is the buffer divided by the scale factor.
     pub fn unclipped(buffer: PhysicalViewport, scale_factor: f32) -> Self {
         let (logical_width, logical_height) =
             logical_extent(buffer.width, buffer.height, scale_factor);
@@ -129,16 +129,6 @@ fn logical_extent(width: u32, height: u32, scale_factor: f32) -> (i32, i32) {
     (logical(width), logical(height))
 }
 
-/// Where a navigation was initiated when there is no live source document.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InitialCookieSite {
-    /// The person chose the address in the app's own UI.
-    Destination,
-    /// The address came from a page or from history without a cookie context.
-    #[default]
-    Opaque,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserRestoreState {
     pub url: Url,
@@ -148,8 +138,6 @@ pub struct BrowserRestoreState {
     pub scroll_y: f64,
     pub scale_factor: f32,
     pub viewport: PhysicalViewport,
-    #[serde(skip)]
-    pub(crate) initial_cookie_site: InitialCookieSite,
 }
 
 impl BrowserRestoreState {
@@ -159,9 +147,6 @@ impl BrowserRestoreState {
             self.history_index = 0;
         } else {
             self.history_index = self.history_index.min(self.history.len() - 1);
-            if self.url != self.history[self.history_index] {
-                self.initial_cookie_site = InitialCookieSite::Opaque;
-            }
             self.url = self.history[self.history_index].clone();
         }
         self.scale_factor = if self.scale_factor.is_finite() {
@@ -182,8 +167,7 @@ impl BrowserRestoreState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserBackend {
-    WaylandSubsurface,
-    /// The CEF browser host, presenting its frames as DMA-BUFs.
+    /// The CEF browser host, presenting its frames as DMA-BUFs or shared memory.
     CefHost,
 }
 
@@ -304,7 +288,7 @@ pub struct DelegateRequestId(pub u64);
 
 impl DelegateRequestId {
     /// Clipboard replies outlive individual webviews and CEF host processes.
-    pub(super) fn clipboard() -> Self {
+    pub(crate) fn clipboard() -> Self {
         static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(1);
         Self(NEXT_CLIPBOARD_REQUEST.fetch_add(1, Ordering::Relaxed))
     }
@@ -315,18 +299,23 @@ pub enum DelegateRequest {
     ClipboardRead {
         id: DelegateRequestId,
     },
+    /// The page's focused frame, just clicked or typed in, asks to read
+    /// the clipboard with `navigator.clipboard`. The window asks the person
+    /// whether `origin` may, and answers with `respond_clipboard`: the
+    /// clipboard's text if they allow it, an error if not. `embedder`
+    /// is the page's own origin when the frame is embedded from another.
+    /// Only CEF asks.
+    ClipboardPermission {
+        id: DelegateRequestId,
+        origin: String,
+        embedder: Option<String>,
+    },
     ClipboardWrite {
         text: String,
     },
     ClipboardClear,
     NewWindow {
         url: Option<Url>,
-    },
-    FilePicker {
-        id: DelegateRequestId,
-        multiple: bool,
-        current_paths: Vec<PathBuf>,
-        filters: Vec<String>,
     },
 }
 
@@ -388,6 +377,103 @@ pub enum DocumentArrival {
     Other,
 }
 
+/// A download of the pane's, unique within the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DownloadId(pub(super) u64);
+
+#[cfg(test)]
+impl DownloadId {
+    pub(crate) fn fixture(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+/// How a download of the person's pane is getting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadUpdate {
+    /// The page started one from `url`, named `name` as the browser
+    /// suggests. It waits for [`DownloadDecision`]. `unasked` is one the
+    /// page started by itself, after another, which the person is asked
+    /// about first.
+    Started {
+        name: String,
+        url: String,
+        total: Option<u64>,
+        unasked: bool,
+    },
+    Progress {
+        received: u64,
+        total: Option<u64>,
+    },
+    /// It stopped part way, for `reason`, and may go on, by itself or when
+    /// resumed.
+    Interrupted {
+        reason: String,
+    },
+    /// The whole file, `bytes` long, is at `path`.
+    Finished {
+        path: PathBuf,
+        bytes: u64,
+    },
+    /// It stopped and left no file. `reason` is for the person.
+    Failed {
+        reason: String,
+    },
+    /// The page started one named `name` with too many under way, which
+    /// never began.
+    Refused {
+        name: String,
+    },
+    /// A `"Try again"` retry for a failed download was accepted by a live
+    /// person browser pane and will start under a new [`DownloadId`].
+    RetryStarted,
+    /// A `"Try again"` retry for a failed download could not start because no
+    /// live person browser pane was open when the engine handled it.
+    RetryUnavailable,
+}
+
+impl DownloadUpdate {
+    /// Whether it begins or ends a download, which the UI must hear of
+    /// however many events wait: its row would otherwise stay forever.
+    pub(crate) fn is_edge(&self) -> bool {
+        matches!(
+            self,
+            Self::Started { .. }
+                | Self::Finished { .. }
+                | Self::Failed { .. }
+                | Self::RetryStarted
+                | Self::RetryUnavailable
+        )
+    }
+}
+
+/// Where a started download goes, or that it stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadDecision {
+    /// Into `path`, in a private directory made for it.
+    Accept(PathBuf),
+    /// Go on with one interrupted.
+    Resume,
+    Cancel,
+}
+
+/// How an agent pane's host-side PDF fetch is getting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfFetchUpdate {
+    Progress { received: u64, total: Option<u64> },
+    Finished { path: PathBuf, bytes: u64 },
+    TooLarge,
+    Failed { reason: String },
+}
+
+impl PdfFetchUpdate {
+    /// Whether this ends the fetch, which the UI must hear of so the viewer
+    /// doesn't stay loading forever.
+    pub(crate) fn is_edge(&self) -> bool {
+        !matches!(self, Self::Progress { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BrowserEvent {
     Ready {
@@ -399,6 +485,13 @@ pub enum BrowserEvent {
         current: usize,
     },
     TitleChanged(Option<String>),
+    /// The page's main frame was scrolled to `x`, `y` CSS pixels, said once
+    /// the scrolling pauses, or a new page started at its top. Only CEF
+    /// says so.
+    ScrollChanged {
+        x: f64,
+        y: f64,
+    },
     LoadStateChanged(String),
     /// The main frame began loading a new document, which ends the scripts
     /// of the one before it. Only CEF says so.
@@ -415,7 +508,8 @@ pub enum BrowserEvent {
     ClosedByContent,
     /// A different top-level document became active, even at the same URL.
     ActiveDocumentChanged,
-    /// The page loaded is one Servo cannot show, such as a PDF.
+    /// The page loaded is one the browser host cannot show inline (an agent's
+    /// PDF).
     Unrenderable(super::UnrenderableDocument),
     /// The person asked an agent's page to go to, or open a window at, an
     /// address of `scheme` it may not; empty when the address has none.
@@ -425,6 +519,24 @@ pub enum BrowserEvent {
     },
     /// Whether an agent's DevTools connection is on the page now.
     AgentConnected(bool),
+    /// The engine's profile asks for the person to be offered an import of
+    /// their sign-ins from another browser. Only CEF, whose profile keeps
+    /// them, asks; it does once per profile, and again when its keyring is
+    /// lost. Answer with [`super::BrowserHandle::import_offered`].
+    OfferImport(super::ImportOffer),
+    /// The browser runs its pages outside Chromium's sandbox, for this
+    /// reason, and the person hasn't been told. Only CEF says so.
+    Unsandboxed(cagents_browser::protocol::Unsandboxed),
+    /// The browser's profile stores cookies without the system keyring
+    /// (`basic`) and the person hasn't been told yet. Only CEF says so, and
+    /// never for agents' in-memory profiles.
+    CookiesWithoutKeyring,
+    /// Progress or outcome of an agent pane's host-side PDF fetch. Only CEF
+    /// has them.
+    PdfFetch {
+        job: u64,
+        update: PdfFetchUpdate,
+    },
     Error(BrowserError),
     Crashed {
         reason: String,
@@ -442,12 +554,8 @@ pub enum BrowserError {
     ThreadStopped,
     #[error("invalid URL: {0}")]
     InvalidUrl(SanitizedLocation),
-    #[error("GPU interop unavailable: {0}")]
-    Interop(String),
     #[error("Wayland subsurface fallback unavailable: {0}")]
     Wayland(String),
-    #[error("Servo failed: {0}")]
-    Servo(String),
     #[error("the browser host failed: {0}")]
     Host(String),
 }

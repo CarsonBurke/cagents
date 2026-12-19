@@ -39,12 +39,12 @@ struct WidgetState {
     preedit: Option<Preedit>,
 }
 
-/// Native geometry for one frame: the full buffer Servo renders, the clipped
-/// region actually presented, and whether anything is presented at all.
+/// Native geometry for one frame: the full buffer the browser renders, the
+/// clipped region actually presented, and whether anything is presented at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NativePlacement {
-    /// Full physical size of the widget rectangle. Servo lays the page out at
-    /// this size regardless of clipping.
+    /// Full physical size of the widget rectangle. The browser lays the page
+    /// out at this size regardless of clipping.
     buffer: PhysicalViewport,
     placement: SurfacePlacement,
     /// False only when the widget rectangle and the clip rectangle do not
@@ -57,8 +57,8 @@ struct NativePlacement {
 /// Partial clipping is expressed as a `wp_viewport` source rectangle, not as
 /// visibility: blanking the whole card the moment one pixel left the clip made
 /// a workspace pan flicker every card fully off and on, and each flip cost a
-/// Servo show/hide plus a forced repaint. Only a card with no overlap at all is
-/// unmapped.
+/// browser show/hide plus a forced repaint. Only a card with no overlap at all
+/// is unmapped.
 fn native_placement(
     bounds: Rectangle,
     clip: Rectangle,
@@ -91,8 +91,8 @@ fn native_placement(
         (0.0, 0.0)
     };
 
-    // The source rectangle lives in Servo's buffer, whose origin is the widget
-    // rectangle's origin, and may never leave it.
+    // The source rectangle lives in the browser's buffer, whose origin is the
+    // widget rectangle's origin, and may never leave it.
     let source_x = (((left - bounds.x).max(0.0) * scale).round() as u32).min(buffer.width - 1);
     let source_y = (((top - bounds.y).max(0.0) * scale).round() as u32).min(buffer.height - 1);
     let source = PhysicalViewport::from_logical(width, height, scale);
@@ -566,8 +566,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             {
                 let (x, y, unit) = match delta {
                     ScrollDelta::Lines { x, y } => (f64::from(*x), f64::from(*y), WheelUnit::Lines),
+                    // iced's pixel deltas are logical; the browser scrolls by device pixels.
                     ScrollDelta::Pixels { x, y } => {
-                        (f64::from(*x), f64::from(*y), WheelUnit::Pixels)
+                        let scale = f64::from(self.scale_factor);
+                        (
+                            f64::from(*x) * scale,
+                            f64::from(*y) * scale,
+                            WheelUnit::Pixels,
+                        )
                     }
                 };
                 let (x, y) = wheel_pixels(x, y, unit);
@@ -588,6 +594,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                     touch::Event::FingerPressed { id, position }
                         if bounds.contains(in_layout(*position)) =>
                     {
+                        // A tap focuses the page as a click does, so a
+                        // field it tapped takes typing.
+                        if !self.model_focused
+                            && !state.focus_requested
+                            && let Some(message) = self.on_focus.clone()
+                        {
+                            state.focus_requested = true;
+                            shell.publish(message);
+                        }
                         self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
@@ -759,7 +774,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
-        // Servo renders directly into the positioned Wayland child surface.
+        // The browser renders directly into the positioned Wayland child surface.
     }
 }
 
@@ -825,11 +840,13 @@ mod tests {
             &mut Shell::new(&mut messages),
             &clip,
         );
+        // iced's pixel deltas are logical; at a scale factor of 2 the browser
+        // receives twice as many device pixels.
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,
             Some(BrowserInput::Wheel {
-                x: 2.5,
-                y: -14.5,
+                x: 5.0,
+                y: -29.0,
                 unit: WheelUnit::Pixels,
                 point: super::super::DevicePoint { x: 120.0, y: 160.0 },
             })
@@ -1099,6 +1116,55 @@ mod tests {
         assert_eq!(update(&mut widget, &typed), ["direct"]);
         let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(update(&mut widget, &pressed).contains(&"direct"));
+    }
+
+    #[test]
+    fn a_tap_focuses_the_page_once_as_a_click_does() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .on_focus("focus")
+            .on_direct_input(Some("direct"));
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let mut update = |widget: &mut BrowserWidget<&'static str>, event: &Event| {
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let finger = |id| {
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(id),
+                position: Point::new(20.0, 20.0),
+            })
+        };
+        assert_eq!(update(&mut widget, &finger(1)), ["focus", "direct"]);
+        // The request is pending: a second finger asks no more.
+        assert_eq!(update(&mut widget, &finger(2)), ["direct"]);
+        let outside = Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(3),
+            position: Point::new(300.0, 20.0),
+        });
+        assert!(update(&mut widget, &outside).is_empty());
     }
 
     #[test]

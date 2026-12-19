@@ -18,14 +18,34 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{self, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, touch};
 use cosmic::{Element, Renderer, Theme};
+
+#[derive(Default)]
+struct RegionFlags {
+    hovered: Cell<bool>,
+    /// Whether hover-revealed actions have been painted for at least one frame
+    /// and may therefore accept a pointer press. Prevents a first touch tap on
+    /// an unhovered row from firing a hidden action in the same event batch.
+    actions_live: Cell<bool>,
+    pressable: Cell<bool>,
+}
 
 /// Whether the pointer is over a row, shared by the row's [`region`] and
 /// the [`row_end`](super::row_end) inside it. The region writes it before its content sees
 /// each event and each draw, so the reveal reads it in the same pass.
-#[derive(Clone, Default)]
-pub struct Region(Rc<Cell<bool>>);
+#[derive(Clone)]
+pub struct Region(Rc<RegionFlags>);
+
+impl Default for Region {
+    fn default() -> Self {
+        Self(Rc::new(RegionFlags {
+            hovered: Cell::new(false),
+            actions_live: Cell::new(false),
+            pressable: Cell::new(true),
+        }))
+    }
+}
 
 impl Region {
     pub fn new() -> Self {
@@ -34,7 +54,19 @@ impl Region {
 
     /// Whether the pointer was over the region at its last event or draw.
     pub(super) fn hovered(&self) -> bool {
-        self.0.get()
+        self.0.hovered.get()
+    }
+
+    /// Whether hover-revealed controls have been shown for at least a frame
+    /// and may therefore accept a pointer press.
+    pub(super) fn actions_live(&self) -> bool {
+        self.0.actions_live.get()
+    }
+
+    /// Whether the row itself presses like a button (`region`) rather than
+    /// keeping a flat hover fill (`filled_region`).
+    pub(super) fn pressable(&self) -> bool {
+        self.0.pressable.get()
     }
 }
 
@@ -44,27 +76,53 @@ pub fn region<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     region: &Region,
 ) -> Element<'a, Message> {
+    region.0.pressable.set(true);
     Element::new(HoverRegion {
         content: content.into(),
         hovered: region.clone(),
+        fill: None,
+    })
+}
+
+/// [`region`] for a row that is not itself a button, such as a waiting
+/// message whose actions are all it offers: while the pointer is over it, it
+/// is drawn in `fill`'s hovered colour with corners of `radius`, the colour
+/// the actions its [`row_end`](super::row_end) reveals are drawn on, so the
+/// row and its actions read as one.
+pub fn filled_region<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    region: &Region,
+    fill: super::RowFill,
+    radius: f32,
+) -> Element<'a, Message> {
+    region.0.pressable.set(false);
+    Element::new(HoverRegion {
+        content: content.into(),
+        hovered: region.clone(),
+        fill: Some((fill, radius)),
     })
 }
 
 struct HoverRegion<'a, Message> {
     content: Element<'a, Message>,
     hovered: Region,
+    fill: Option<(super::RowFill, f32)>,
 }
 
 #[derive(Default)]
 struct RegionState {
     hovered: bool,
+    /// Whether the hovered state has been painted for at least one frame.
+    /// Persists in widget tree state across `view()` rebuilds and resets as
+    /// soon as the pointer leaves the region.
+    shown_frame: Cell<bool>,
 }
 
 impl<Message> HoverRegion<'_, Message> {
-    fn track(&self, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) -> bool {
-        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
-        self.hovered.0.set(hovered);
-        hovered
+    fn sync(&self, hovered: bool, actions_live: bool) {
+        self.hovered.0.hovered.set(hovered);
+        self.hovered.0.actions_live.set(actions_live);
+        self.hovered.0.pressable.set(self.fill.is_none());
     }
 }
 
@@ -137,12 +195,22 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let hovered = self.track(layout, cursor, viewport);
+        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
         let state = tree.state.downcast_mut::<RegionState>();
+        if !hovered {
+            state.shown_frame.set(false);
+        } else if matches!(
+            event,
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+        ) && state.hovered
+        {
+            state.shown_frame.set(true);
+        }
         if state.hovered != hovered {
             state.hovered = hovered;
             shell.request_redraw();
         }
+        self.sync(hovered, hovered && state.shown_frame.get());
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -182,7 +250,24 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.track(layout, cursor, viewport);
+        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
+        let state = tree.state.downcast_ref::<RegionState>();
+        state.shown_frame.set(hovered);
+        self.sync(hovered, hovered);
+        if let Some((fill, radius)) = self.fill.filter(|_| hovered) {
+            use cosmic::iced::advanced::Renderer as _;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: cosmic::iced::Border {
+                        radius: radius.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                fill.color(theme, true, false),
+            );
+        }
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -235,6 +320,217 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
             renderer,
             destinations,
         );
+    }
+}
+
+/// `content`, drawn only while the pointer is over `region` or one of its
+/// controls has keyboard focus, such as a section header's grip and search.
+/// Hidden, it keeps its place, so nothing beside it moves as it comes and
+/// goes, and it stays in the focus order and the accessibility tree.
+pub fn reveal<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    region: &Region,
+) -> Element<'a, Message> {
+    Element::new(Reveal {
+        content: content.into(),
+        hovered: region.clone(),
+    })
+}
+
+struct Reveal<'a, Message> {
+    content: Element<'a, Message>,
+    hovered: Region,
+}
+
+#[derive(Default)]
+struct RevealState {
+    /// Whether one of its controls had keyboard focus at the last redraw.
+    focused: bool,
+}
+
+impl<Message> Reveal<'_, Message> {
+    fn shown(&self, tree: &Tree) -> bool {
+        self.hovered.hovered() || tree.state.downcast_ref::<RevealState>().focused
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<RevealState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(RevealState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let content = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(content.size(), vec![content])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            child(layout),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+        ) {
+            let mut count = operation::focusable::count();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child(layout),
+                renderer,
+                &mut operation::black_box(&mut count),
+            );
+            tree.state.downcast_mut::<RevealState>().focused = match count.finish() {
+                operation::Outcome::Some(count) => count.focused.is_some(),
+                _ => false,
+            };
+        }
+        // Hidden, it answers the keyboard, which reaches it only through
+        // focus, but not the pointer. Revealed by hover, it does not take a
+        // pointer press until it has been shown for at least a frame.
+        let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
+        let press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        );
+        let live = self.hovered.actions_live() || tree.state.downcast_ref::<RevealState>().focused;
+        let cursor = if !pointer || (self.shown(tree) && (!press || live)) {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child(layout),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if !self.shown(tree) {
+            return mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if !self.shown(tree) {
+            return;
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child(layout),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child(layout),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(child(layout), &tree.children[0], cursor)
     }
 }
 
@@ -435,7 +731,7 @@ mod tests {
                 &mut shell,
                 &viewport,
             );
-            assert_eq!(shared.0.get(), over, "{position:?}");
+            assert_eq!(shared.hovered(), over, "{position:?}");
         }
     }
 }

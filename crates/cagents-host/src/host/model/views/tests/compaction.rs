@@ -60,12 +60,14 @@ fn definition(agent: Spec) -> Definition {
         name: "Review daily".into(),
         prompt: "Review the fixture".into(),
         agent,
-        schedule: Schedule {
+        when: crate::automations::When::Schedule(Schedule {
             pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
             timezone: "America/Vancouver".into(),
-        },
+        }),
+        builtin: None,
         visibility: None,
         session_mode: SessionMode::Fresh,
+        reuse_minutes: None,
         precheck: None,
     }
 }

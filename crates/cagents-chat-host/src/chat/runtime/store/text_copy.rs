@@ -515,7 +515,7 @@ mod tests {
                 .iter()
                 .all(|item| item.id != "answer")
         );
-        assert!(store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), super::super::PageResult::Cached);
         store.window().unwrap();
         store.publish_copy_sources(&mut snapshot);
         assert_eq!(snapshot.text_copy_sources.conversation_revision, revision);

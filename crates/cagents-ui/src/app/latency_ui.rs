@@ -181,7 +181,7 @@ impl Cagents {
             None => {
                 if let Err(error) = fixture.finish(
                     &mut self.latency,
-                    f64::from(self.window_scale_factor * self.settings.ui_scale),
+                    f64::from(self.window_geometry.scale_factor * self.settings.ui_scale),
                 ) {
                     eprintln!("redraw scheduling fixture failed: {error}");
                 }

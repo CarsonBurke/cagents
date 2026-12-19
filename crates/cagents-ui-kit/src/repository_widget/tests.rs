@@ -1,4 +1,5 @@
 use super::retained_save_tests::Checkout;
+use crate::diff_view::DiffSyntax;
 /// Only Save-owning tests use this physical read fixture. The returned
 /// Checkout owns the original checkout and its recovery parent throughout every lazy Task lifetime.
 fn save_fixture(
@@ -43,7 +44,7 @@ fn save_fixture_with_source(
     .unwrap();
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: Ok(read),
+        result: Ok(Box::new(read)),
     }));
     assert_eq!(runtime.editor_text().as_deref(), Some(text));
     assert!(runtime.configure_save_recovery(Default::default(), vec![directory.path().to_owned()]));
@@ -348,7 +349,7 @@ fn a_comparison_landing_in_edit_keeps_the_editor_scroll() {
             identity,
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: staged_text_diff(crate::diff_view::build_diff("", &text)),
+            content: Box::new(staged_text_diff(crate::diff_view::build_diff("", &text))),
         });
         assert!(runtime.diff_model().is_some(), "{surface:?}");
         let DocumentState::Editable(document) = &runtime.document else {
@@ -684,7 +685,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
     assert!(!runtime.accepts_file_list(&old_listing));
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: old_identity,
-        result: Ok(old_read),
+        result: Ok(Box::new(old_read)),
     }));
     assert_eq!(runtime.inspector_context().document_error, Some(failure));
     assert!(matches!(runtime.document, DocumentState::Failed { .. }));
@@ -716,10 +717,9 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
     assert!(matches!(
         runtime.document,
         DocumentState::Image {
-            width: 3,
-            height: 1,
+            ref image,
             ..
-        }
+        } if image.width == 3 && image.height == 1
     ));
     assert_eq!(
         runtime.worktree_protection.as_ref().unwrap().directory(),
@@ -893,7 +893,9 @@ fn working_diff_worker_matches_the_native_source_and_leaves_the_editor_alone() {
             card,
             action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
         }));
+        runtime.source_surface = SourceSurface::Diff;
         runtime.working_diff.applied = None;
+        runtime.working_diff.gutter_applied = None;
         drop(runtime.working_diff_task(card));
         let ticket = runtime.working_diff.timer.unwrap();
         runtime.working_diff.deadline = Some(Instant::now());
@@ -943,14 +945,16 @@ fn working_diff_worker_matches_the_native_source_and_leaves_the_editor_alone() {
         if cancelled {
             assert!(matches!(result, Ok(None)));
         } else {
-            let model = result.as_ref().unwrap().as_ref().unwrap();
+            let Ok(Some(WorkingDiffOutcome::Full(model))) = result else {
+                panic!("expected full working diff outcome in Diff surface, got {result:?}");
+            };
             let expected = crate::diff_view::build_diff(baseline, after);
             for marker in ["[LF]", "[CRLF]", "[no newline]"] {
                 assert!(
                     expected
                         .inline_rows
                         .iter()
-                        .any(|row| row.text.ends_with(marker))
+                        .any(|row| expected.inline_text(row).ends_with(marker))
                 );
             }
             assert_eq!(model.line_counts, expected.line_counts);
@@ -1005,9 +1009,10 @@ fn working_diff_coalesces_edits_and_rejects_cancelled_revision_results() {
         revision,
         timer,
         before.clone(),
-        Ok(Some(crate::diff_view::build_diff(&before, "obsolete\n"))),
+        Ok(Some(WorkingDiffOutcome::Gutter(vec![0]))),
     ));
     assert!(runtime.working_diff.applied.is_none());
+    assert!(runtime.working_diff.gutter_applied.is_none());
     let next = runtime.working_diff.timer.unwrap();
     runtime.working_diff.deadline = Some(Instant::now());
     drop(runtime.start_working_diff(card, next));
@@ -1018,8 +1023,14 @@ fn working_diff_coalesces_edits_and_rejects_cancelled_revision_results() {
         panic!("native buffer")
     };
     let text = document.content.text();
-    let model = crate::diff_view::build_diff(&before, &text);
-    drop(runtime.finish_working_diff(identity, revision, next, before, Ok(Some(model))));
+    let additions = diff_added_source_lines(&before, &text, &CancellationToken::new()).unwrap();
+    drop(runtime.finish_working_diff(
+        identity,
+        revision,
+        next,
+        before,
+        Ok(Some(WorkingDiffOutcome::Gutter(additions))),
+    ));
     assert!(runtime.working_annotations_current());
     assert!(runtime.working_diff.timer.is_none());
     assert!(runtime.working_diff.active.is_none());
@@ -1050,17 +1061,14 @@ fn equal_baseline_bytes_from_a_new_basis_request_cannot_accept_an_old_worker() {
         0,
         ticket,
         before,
-        Ok(Some(crate::diff_view::build_diff("old\n", "obsolete\n"))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff("old\n", "obsolete\n"),
+        )))),
     ));
     assert!(runtime.working_diff.applied.is_none());
+    let current = runtime.diff_model().unwrap();
     assert_eq!(
-        runtime
-            .diff_model()
-            .unwrap()
-            .inline_rows
-            .last()
-            .unwrap()
-            .text,
+        current.inline_text(current.inline_rows.last().unwrap()),
         "new"
     );
 }
@@ -1364,10 +1372,7 @@ fn mode_switches_keep_the_dirty_editor_and_diff_follows_its_line() {
         card,
         preview: true,
     }));
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 700.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(700.0));
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,
         preview: false,
@@ -1457,10 +1462,7 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         card,
         preview: true,
     }));
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 800.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(800.0));
     let FileListState::Ready(files) = &runtime.files else {
         panic!("the fixture has a loaded file list");
     };
@@ -1534,7 +1536,10 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(crate::diff_view::build_diff("", &"line\n".repeat(100))),
+        content: Box::new(staged_text_diff(crate::diff_view::build_diff(
+            "",
+            &"line\n".repeat(100),
+        ))),
     }));
     assert_eq!(runtime.diff_viewport.offset, 1200.0);
     let visible = visible_rows(1000, runtime.diff_viewport, DIFF_ROW_HEIGHT);
@@ -1604,10 +1609,7 @@ fn text_preview_preserves_literal_extensionless_content_and_retains_its_viewport
     assert_eq!(document.preview_text, text);
     assert!(document.markdown_items.is_empty());
     assert!(!runtime.editable_surface_visible());
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 420.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(420.0));
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,
         preview: false,
@@ -1890,7 +1892,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 new_label: "new".into(),
             },
             Path::new("kernel.cu"),
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             Font::MONOSPACE,
             &CancellationToken::new(),
         ) else {
@@ -1901,7 +1903,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
         for row in &model.inline_rows {
             let mut text: Element<'_, RepositoryAction> =
                 iced::widget::rich_text(crate::diff_view::line_spans::<()>(
-                    &row.text,
+                    model.inline_text(row),
                     &row.changed,
                     model
                         .syntax
@@ -1949,15 +1951,15 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 }
                 let mut row = match mode {
                     DiffMode::Inline => inline_diff_row(
+                        &model,
                         model.inline_rows.last().unwrap(),
-                        &model.syntax,
                         44.0,
                         code_width,
                         offset,
                     ),
                     DiffMode::Split => split_diff_row(
+                        &model,
                         model.split_rows.last().unwrap(),
-                        &model.syntax,
                         44.0,
                         code_width,
                         offset,
@@ -2196,13 +2198,13 @@ fn diff_accessibility_retains_source_and_line_context_through_scrolling() {
                     model
                         .inline_rows
                         .iter()
-                        .map(|row| inline_diff_row(row, &model.syntax, 44.0, 1024.0, horizontal)),
+                        .map(|row| inline_diff_row(&model, row, 44.0, 1024.0, horizontal)),
                 ),
                 DiffMode::Split => rows.extend(
                     model
                         .split_rows
                         .iter()
-                        .map(|row| split_diff_row(row, &model.syntax, 44.0, 1024.0, horizontal)),
+                        .map(|row| split_diff_row(&model, row, 44.0, 1024.0, horizontal)),
                 ),
             }
             let mut element = Element::new(DiffHorizontalContent {
@@ -2580,7 +2582,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     )));
     assert!(document.dirty);
     assert!(document.markdown_items.is_empty());
-    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
+    document.sync_markdown(crate::settings::SyntaxTheme::Auto);
     assert!(!document.markdown_items.is_empty());
     assert_eq!(document.preview_text, document.content.text());
     assert!(!document.markdown_stale);
@@ -2589,7 +2591,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     assert!(document.active_save.is_none());
     assert_eq!(document.content.text(), "# Title\n");
     assert!(document.markdown_stale);
-    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
+    document.sync_markdown(crate::settings::SyntaxTheme::Auto);
     assert_eq!(document.preview_text, "# Title\n");
     assert_eq!(document.markdown_items.len(), 1);
 }
@@ -2804,7 +2806,10 @@ fn finish_reload_read(runtime: &mut RepositoryRuntime, identity: AsyncIdentity) 
         crate::editor::PdfTone::Original,
         runtime.original_editor_root.clone(),
     );
-    drop(runtime.update(RepositoryAction::FileLoadedAt { identity, result }));
+    drop(runtime.update(RepositoryAction::FileLoadedAt {
+        identity,
+        result: result.map(Box::new),
+    }));
 }
 
 #[test]
@@ -2894,7 +2899,7 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         // A late old-document callback cannot steal the retained buffer.
         drop(runtime.update(RepositoryAction::FileLoadedAt {
             identity: stale,
-            result: Ok(stale_read),
+            result: Ok(Box::new(stale_read)),
         }));
         assert!(!runtime.original_read_attested);
         assert!(runtime.is_dirty() && runtime.blocks_navigation());
@@ -3054,7 +3059,10 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
         "the foreground field must actually own native focus"
     );
 
-    let completion = runtime.update(RepositoryAction::FileLoadedAt { identity, result });
+    let completion = runtime.update(RepositoryAction::FileLoadedAt {
+        identity,
+        result: result.map(Box::new),
+    });
     let target = runtime.loaded_focus_target(card).unwrap();
     apply_widgets(
         Task::batch([
@@ -3108,6 +3116,98 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
     );
 }
 
+/// While a Reload reads the file, the buffer it keeps on screen takes the
+/// caret but no typing, which the text about to change would misplace: it
+/// reads as read-only until the read lands, and blocks nothing meanwhile.
+#[test]
+fn a_reload_takes_the_caret_but_no_typing_until_its_read_lands() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    std::fs::write(
+        directory.path().join("notes.txt"),
+        "original line\nsecond line, changed\n",
+    )
+    .unwrap();
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::End),
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    ] {
+        drop(runtime.update(RepositoryAction::EditorAction { card, action }));
+    }
+    assert!(runtime.retains_reload_buffer());
+    assert!(!runtime.blocks_navigation(), "a clean read holds nothing");
+    let current = runtime.current_identity(card, "notes.txt".into());
+    finish_reload_read(&mut runtime, current);
+    assert_eq!(
+        runtime.editor_text().as_deref(),
+        Some("original line\nsecond line, changed\n")
+    );
+    assert_eq!(
+        runtime.cursor_position(),
+        Some(LspPosition::new(0, 13)),
+        "the caret moved during the read"
+    );
+    assert!(!runtime.is_dirty());
+}
+
+/// During a Reload's read the kept buffer still copies, but Cut neither
+/// copies nor deletes, and the label saying why it takes no typing waits
+/// for this read's own delay rather than flashing for a fast one.
+#[test]
+fn a_reload_copies_but_does_not_cut_and_labels_only_a_slow_read() {
+    let card = CardId::new();
+    let (_directory, mut runtime, stale) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::SelectAll,
+    }));
+    let selection = runtime.selected_text();
+    assert!(selection.is_some(), "the kept selection is copyable");
+    assert!(runtime.clipboard(card, ClipboardOp::Copy).units() > 0);
+    assert_eq!(
+        runtime.clipboard(card, ClipboardOp::Cut).units(),
+        0,
+        "Cut would copy text the read leaves in place"
+    );
+    assert_eq!(runtime.selected_text(), selection);
+    assert!(!runtime.reading_shown);
+    drop(runtime.update(RepositoryAction::ReadingDue { identity: stale }));
+    assert!(
+        !runtime.reading_shown,
+        "an earlier read's delay labels nothing"
+    );
+    let current = runtime.current_identity(card, "notes.txt".into());
+    drop(runtime.update(RepositoryAction::ReadingDue {
+        identity: current.clone(),
+    }));
+    assert!(runtime.reading_shown);
+    finish_reload_read(&mut runtime, current.clone());
+    assert!(!runtime.retains_reload_buffer());
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    assert!(!runtime.reading_shown, "each read waits out its own delay");
+}
+
+/// A clean buffer being read again holds nothing the reader could lose, so
+/// opening another file meanwhile opens it.
+#[test]
+fn a_clean_reload_lets_another_file_open_during_the_read() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    std::fs::write(directory.path().join("other.txt"), "other file\n").unwrap();
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    assert!(runtime.retains_reload_buffer());
+    assert!(!runtime.blocks_navigation());
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    }));
+    let current = runtime.current_identity(card, "other.txt".into());
+    finish_reload_read(&mut runtime, current);
+    assert_eq!(runtime.editor_text().as_deref(), Some("other file\n"));
+}
+
 #[test]
 fn successful_reload_still_replaces_clean_and_explicitly_reloaded_dirty_documents() {
     for dirty in [false, true] {
@@ -3140,9 +3240,19 @@ fn successful_reload_still_replaces_clean_and_explicitly_reloaded_dirty_document
         let DocumentState::Editable(document) = &runtime.document else {
             panic!()
         };
-        assert!(!document.history.can_undo() && !document.history.can_redo());
+        // The reloaded buffer, clean or not, took the file as an edit of its
+        // own, which Undo takes back without writing over the file.
+        assert!(document.history.can_undo());
         drop(runtime.update(RepositoryAction::Undo { card }));
-        assert_eq!(runtime.editor_text().as_deref(), Some("replacement text\n"));
+        let restored = runtime.editor_text().unwrap();
+        assert_ne!(restored, "replacement text\n");
+        assert_eq!(restored.starts_with('x'), dirty, "{restored:?}");
+        // The file still holds what the Reload took, so the reader is asked
+        // which to keep, and autosave waits for the answer rather than
+        // writing the old text over it.
+        assert!(runtime.is_dirty() && runtime.has_save_conflict());
+        runtime.auto_save = true;
+        assert_eq!(runtime.auto_save_revision(), None);
         assert_eq!(
             std::fs::read_to_string(directory.path().join("notes.txt")).unwrap(),
             "replacement text\n"
@@ -3522,7 +3632,7 @@ fn mutation_refresh_reconciles_staging_without_obsoleting_document_loads() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request: old_request,
-        content: RenderedDiff::Error("obsolete diff".into()),
+        content: Box::new(RenderedDiff::Error("obsolete diff".into())),
     });
     let context = runtime.inspector_context();
     assert!(context.has_staged);
@@ -4373,7 +4483,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity: identity.clone(),
         basis: DiffBasis::HeadToIndex,
         request: 3,
-        content: staged_text_diff(model_with(3)),
+        content: Box::new(staged_text_diff(model_with(3))),
     });
     assert_eq!(runtime.diff_change, 2);
     assert_eq!(runtime.diff_viewport.offset, 600.0);
@@ -4382,7 +4492,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity: identity.clone(),
         basis: DiffBasis::IndexToWorktree,
         request: 2,
-        content: staged_text_diff(model_with(2)),
+        content: Box::new(staged_text_diff(model_with(2))),
     });
     assert_eq!(runtime.diff_change, 0);
     assert_eq!(runtime.diff_viewport.offset, 600.0);
@@ -4390,7 +4500,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request: 1,
-        content: staged_text_diff(model_with(1)),
+        content: Box::new(staged_text_diff(model_with(1))),
     });
     assert!(matches!(
         runtime.diff_state(&DiffBasis::IndexToWorktree),
@@ -4466,7 +4576,7 @@ fn visible_row_projection_bounds_widgets_for_large_virtualized_lists() {
         },
         DIFF_ROW_HEIGHT,
     );
-    assert!(top.end - top.start <= 34);
+    assert!(top.end - top.start <= (720.0 / ROW_HEIGHT).ceil() as usize + 1 + VISIBLE_ROW_OVERSCAN);
     // A partial row at each edge plus the overscan on both sides.
     assert!(
         middle.end - middle.start
@@ -4624,7 +4734,7 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
             identity: identity.clone(),
             basis: DiffBasis::IndexToWorktree,
             extend,
-            action: Action::Discussion(discussion_ui::Action::Fenced {
+            action: Box::new(Action::Discussion(discussion_ui::Action::Fenced {
                 generation: 11,
                 authority_revision: 7,
                 action: Box::new(discussion_ui::Action::Begin(Anchor {
@@ -4633,7 +4743,7 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
                     start_line: line,
                     line,
                 })),
-            }),
+            })),
         });
         let mut stream = iced::runtime::task::into_stream(task).unwrap();
         let output = tokio::runtime::Builder::new_current_thread()
@@ -5027,7 +5137,7 @@ fn annotated_file_reopen_restores_logical_anchor_after_async_load() {
             identity: runtime.current_identity(card, file.path),
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: content(),
+            content: Box::new(content()),
         }));
         assert_eq!(
             runtime.diff_viewport.offset,
@@ -5077,6 +5187,7 @@ fn diff_scroll_observer_distinguishes_redraw_from_wheel_without_duplicate_events
         });
     let mut element = Element::new(DiffScrollObserver {
         content: content.into(),
+        policy: None,
     });
     let mut tree = Tree::new(element.as_widget());
     let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
@@ -5085,34 +5196,733 @@ fn diff_scroll_observer_distinguishes_redraw_from_wheel_without_duplicate_events
         &renderer,
         &layout::Limits::new(iced::Size::ZERO, bounds.size()),
     );
-    for (event, expected_input) in [
+    let now = Instant::now();
+    for (events, expected_input) in [
         (
-            iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+            vec![iced::Event::Window(iced::window::Event::RedrawRequested(
+                now,
+            ))],
             false,
         ),
         (
-            iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
-            }),
+            vec![
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+                }),
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    now + Duration::from_millis(200),
+                )),
+            ],
             true,
         ),
     ] {
         let mut messages = Vec::new();
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &bounds,
-        );
+        for event in events {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
         assert_eq!(messages.len(), 1);
         assert!(
             matches!(messages[0], RepositoryAction::DiffViewport { user_initiated, .. } if user_initiated == expected_input)
         );
     }
+}
+
+#[test]
+fn diff_scroll_observer_ignores_nested_scrollable_wheel_animation() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let nested = widget::scrollable(iced::widget::Space::new().height(800.0))
+        .height(100.0)
+        .width(260.0);
+    let content = widget::scrollable(widget::column::with_children(vec![
+        nested.into(),
+        iced::widget::Space::new().height(2000.0).into(),
+    ]))
+    .height(200.0)
+    .width(300.0)
+    .on_scroll(move |viewport| RepositoryAction::DiffViewport {
+        card,
+        offset: viewport.absolute_offset().y,
+        height: viewport.bounds().height,
+        horizontal: viewport.absolute_offset().x,
+        user_initiated: false,
+    });
+    let mut element = Element::new(DiffScrollObserver {
+        content: content.into(),
+        policy: None,
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    // Start a wheel animation ONLY on the nested scrollable (y=20 is inside it).
+    let now = Instant::now();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
+        }),
+        Layout::new(&node),
+        iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &bounds,
+    );
+    // The outer scrollable has not yet emitted its initial RedrawRequested
+    // viewport report; when it does, the nested scrollable's wheel animation
+    // must NOT mis-tag the outer report as `user_initiated: true`.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        Layout::new(&node),
+        iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 0.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let make = |pending_anchor, current_change, change_offsets: Vec<f32>| {
+        let scrollable = widget::scrollable(
+            iced::widget::Space::new()
+                .width(600.0)
+                .height(rows.total_height()),
+        )
+        .direction(iced::widget::scrollable::Direction::Both {
+            vertical: crate::design::scrollbar(),
+            horizontal: crate::design::scrollbar(),
+        })
+        .height(200.0)
+        .width(300.0);
+        Element::new(DiffScrollObserver {
+            content: scrollable.into(),
+            policy: Some(DiffScrollPolicy::new(
+                &seen,
+                &rows,
+                &visible,
+                viewport,
+                20.0,
+                0.0,
+                300.0,
+                Some(DiffViewportReport {
+                    card,
+                    pending_anchor,
+                    current_change,
+                    change_offsets,
+                }),
+            )),
+        })
+    };
+
+    let mut element = make(false, 0, vec![0.0, 1200.0]);
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let now = Instant::now();
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Initial RedrawRequested at the initial offset leaves `seen` untouched
+    // (avoiding clobbering a pending scroll_to restore or another active copy)
+    // with zero DiffViewport messages and zero layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(messages.is_empty());
+    assert!(!layout_invalid);
+    assert!(seen.get().is_none());
+
+    // Scrolling within the mounted overscan band (without crossing change #1 at y=1200)
+    // updates `seen` with ZERO DiffViewport messages and ZERO layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "scrolling within overscan must emit 0 messages"
+    );
+    assert!(
+        !layout_invalid,
+        "scrolling within overscan must not invalidate layout"
+    );
+    assert!(seen.get().unwrap().offset >= 39.0);
+
+    // Scrolling horizontally triggers a local layout invalidation with ZERO messages.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: -50.0, y: 0.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "horizontal scrolling must emit 0 messages"
+    );
+    assert!(
+        layout_invalid,
+        "horizontal scrolling must invalidate layout locally"
+    );
+    assert!(seen.get().unwrap().horizontal >= 49.0);
+
+    // Crossing the hunk boundary at y=1200 emits exactly one user-initiated DiffViewport.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -1250.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: true,
+            ..
+        }
+    ));
+    assert!(
+        layout_invalid,
+        "crossing overscan must invalidate layout locally"
+    );
+}
+
+#[test]
+fn diff_scroll_observer_policy_preserves_existing_seen_before_scroll_or_from_undrawn_copy() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let initial_seen = DiffScrollSeen {
+        offset: 480.0,
+        horizontal: 120.0,
+        height: 200.0,
+    };
+    let seen = Cell::new(Some(initial_seen));
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 480.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let scrollable = widget::scrollable(
+        iced::widget::Space::new()
+            .width(600.0)
+            .height(rows.total_height()),
+    )
+    .direction(iced::widget::scrollable::Direction::Both {
+        vertical: crate::design::scrollbar(),
+        horizontal: crate::design::scrollbar(),
+    })
+    .height(200.0)
+    .width(300.0);
+    let mut element = Element::new(DiffScrollObserver {
+        content: scrollable.into(),
+        policy: Some(DiffScrollPolicy::new(
+            &seen,
+            &rows,
+            &visible,
+            viewport,
+            20.0,
+            120.0,
+            300.0,
+            Some(DiffViewportReport {
+                card,
+                pending_anchor: false,
+                current_change: 0,
+                change_offsets: vec![0.0, 1200.0],
+            }),
+        )),
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    for event in [
+        iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(24.0, 24.0),
+        }),
+    ] {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        let layout_invalid = shell.is_layout_invalid();
+        assert!(messages.is_empty());
+        assert!(
+            !layout_invalid,
+            "unchanged fresh mount must not invalidate layout or clobber pending restore"
+        );
+        assert_eq!(seen.get(), Some(initial_seen));
+    }
+}
+
+#[test]
+fn diff_scroll_observer_policy_does_not_clear_anchor_on_non_scroll_after_programmatic_jump() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let scroll_id = widget::Id::new("diff-scroll-programmatic-jump-test");
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 0.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let scrollable = widget::scrollable(
+        iced::widget::Space::new()
+            .width(600.0)
+            .height(rows.total_height()),
+    )
+    .id(scroll_id.clone())
+    .height(200.0)
+    .width(300.0);
+    let mut element = Element::new(DiffScrollObserver {
+        content: scrollable.into(),
+        policy: Some(DiffScrollPolicy::new(
+            &seen,
+            &rows,
+            &visible,
+            viewport,
+            20.0,
+            0.0,
+            300.0,
+            Some(DiffViewportReport {
+                card,
+                pending_anchor: true,
+                current_change: 0,
+                change_offsets: vec![0.0, 1200.0],
+            }),
+        )),
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Seed initial observed offset at 0.0.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert!(messages.is_empty());
+
+    // Simulate an async programmatic `scroll_to` jump to y=1400 (past change #1).
+    let mut scroll_op = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id,
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1400.0),
+        },
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut scroll_op);
+
+    // Non-scroll pointer events arriving before RedrawRequested must notice the
+    // programmatic jump (updating `seen` and invalidating layout) WITHOUT
+    // misreporting it as user-initiated input that clears `pending_anchor`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(24.0, 24.0),
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "CursorMoved after programmatic scroll_to must not emit user_initiated DiffViewport"
+    );
+    assert!(layout_invalid);
+    assert!(seen.get().unwrap().offset >= 1399.0);
+
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert!(
+        messages.is_empty(),
+        "ButtonReleased without scrollbar movement must not clear pending_anchor"
+    );
+
+    // An actual user wheel scroll DOES clear `pending_anchor`.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn diff_scroll_observer_policy_resets_relayout_dedup_when_mounted_window_shifts() {
+    let renderer = headless_renderer();
+    let scroll_id = widget::Id::new("diff-scroll-window-shift-test");
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let make = |offset: f32| {
+        let viewport = ListViewport {
+            offset,
+            height: 200.0,
+        };
+        let visible = visible_diff_rows(&rows, viewport);
+        let scrollable = widget::scrollable(
+            iced::widget::Space::new()
+                .width(600.0)
+                .height(rows.total_height()),
+        )
+        .id(scroll_id.clone())
+        .height(200.0)
+        .width(300.0);
+        Element::new(DiffScrollObserver {
+            content: scrollable.into(),
+            policy: Some(DiffScrollPolicy::new(
+                &seen, &rows, &visible, viewport, 20.0, 0.0, 300.0, None,
+            )),
+        })
+    };
+
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Start with the mounted window at y=1500 and the scrollable at y=1500.
+    let mut element = make(1500.0);
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let mut jump_1500 = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id.clone(),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1500.0),
+        },
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut jump_1500);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &bounds,
+    );
+
+    // Scroll all the way back to y=0.0; this triggers relayout and records
+    // `last_relayout_for = Some(0.0)`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 2000.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert!(shell.is_layout_invalid());
+
+    // Diff against the rebuilt window mounted at y=0.0, then jump to y=1500 and
+    // diff against a window mounted at y=1500 again.
+    let mut mounted_top = make(0.0);
+    tree.diff(mounted_top.as_widget_mut());
+    let node = mounted_top.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let mut jump_1500 = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id.clone(),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1500.0),
+        },
+    );
+    mounted_top
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut jump_1500);
+    let mut mounted_1500 = make(1500.0);
+    tree.diff(mounted_1500.as_widget_mut());
+    let node = mounted_1500.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+
+    // Returning to y=0.0 again MUST still invalidate layout even though
+    // `last_relayout_for` previously held `0.0`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    mounted_1500.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 2000.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert!(
+        shell.is_layout_invalid(),
+        "returning to y=0.0 after mounted window shifted must invalidate layout"
+    );
+}
+
+#[test]
+fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
+    let view = RepositoryView {
+        selected_file: None,
+        project: ProjectId::new(),
+        repository: PathBuf::from("/repo/.git"),
+        worktree: PathBuf::from("/repo"),
+    };
+    let mut runtime = RepositoryRuntime::new(view);
+    runtime.selected = Some(RepositoryFile {
+        path: PathBuf::from("file.rs"),
+        staged_old_path: None,
+        unstaged_old_path: None,
+        staged: false,
+        unstaged: true,
+        status: Some(" M".into()),
+        directory: false,
+        index_oid: None,
+    });
+    let row = InlineDiffRow {
+        old_line: Some(1),
+        new_line: Some(1),
+        text: "line".into(),
+        kind: DiffRowKind::Context,
+        changed: Vec::new(),
+    };
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(DiffModel {
+            line_counts: [0; 2],
+            before: Arc::from(""),
+            after: Arc::from(""),
+            hunks: Vec::new(),
+            absent: [false; 2],
+            inline_rows: vec![row; 200],
+            split_rows: Vec::new(),
+            inline_change_starts: vec![5, 100],
+            split_change_starts: Vec::new(),
+            unchanged: Default::default(),
+            additions: 1,
+            deletions: 1,
+            max_line_width: [34; 2],
+            syntax: DiffSyntax::default(),
+        })),
+    );
+    runtime.diff_viewport_height.set(540.0);
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 320.0,
+        horizontal: 85.0,
+        height: 540.0,
+    }));
+
+    runtime.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.live_diff_viewport().height, 540.0);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 320.0,
+        horizontal: 85.0,
+        height: 540.0,
+    }));
+    runtime.diff_change = 1;
+    runtime.realize_current_change();
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.diff_horizontal, 85.0);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+}
+
+#[test]
+fn set_surface_mode_preserves_live_diff_scroll_across_editor_and_preview_roundtrips() {
+    let view = RepositoryView {
+        selected_file: None,
+        project: ProjectId::new(),
+        repository: PathBuf::from("/repo/.git"),
+        worktree: PathBuf::from("/repo"),
+    };
+    let mut runtime = RepositoryRuntime::new(view);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.markdown_mode = MarkdownMode::Edit;
+    runtime.diff_viewport_height.set(540.0);
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 410.0,
+        horizontal: 92.0,
+        height: 540.0,
+    }));
+
+    // Diff -> Edit -> Diff preserves live offset, height, and horizontal.
+    runtime.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+    assert_eq!(runtime.diff_viewport.offset, 410.0);
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.diff_horizontal, 92.0);
+    runtime.set_surface_mode(SourceSurface::Diff, MarkdownMode::Edit);
+    assert_eq!(runtime.live_diff_viewport().offset, 410.0);
+    assert_eq!(runtime.live_diff_viewport().height, 540.0);
+    assert_eq!(runtime.live_diff_horizontal(), 92.0);
+
+    // Diff -> Preview -> Diff preserves updated live offset and horizontal.
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 735.0,
+        horizontal: 48.0,
+        height: 540.0,
+    }));
+    runtime.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+    assert_eq!(runtime.diff_viewport.offset, 735.0);
+    assert_eq!(runtime.diff_horizontal, 48.0);
+    runtime.set_surface_mode(SourceSurface::Diff, MarkdownMode::Edit);
+    assert_eq!(runtime.live_diff_viewport().offset, 735.0);
+    assert_eq!(runtime.live_diff_horizontal(), 48.0);
 }
 
 #[test]
@@ -5199,7 +6009,7 @@ fn load_fresh_diff(runtime: &mut RepositoryRuntime, card: CardId, model: DiffMod
         identity: runtime.current_identity(card, path),
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(model),
+        content: Box::new(staged_text_diff(model)),
     }));
 }
 
@@ -5516,7 +6326,7 @@ fn diff_rows_follow_the_editor_typography_and_keep_the_reading_row() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(reading(&runtime), read);
     assert!((runtime.diff_viewport.offset - 10.5 * 25.0).abs() < 0.01);
@@ -5540,7 +6350,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
     };
     let read = reading(&runtime);
 
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     // The old rows stay readable while their successor is requested.
     assert!(runtime.diff_model().is_some());
     drop(runtime.refresh_diff_presentation(card));
@@ -5553,7 +6363,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(reading(&runtime), read);
     assert!((runtime.diff_viewport.offset - 10.5 * DIFF_ROW_HEIGHT).abs() < 0.01);
@@ -5563,7 +6373,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
 #[test]
 fn a_presentation_change_keeps_what_was_unfolded_and_the_reading_row() {
     let theme = |runtime: &mut RepositoryRuntime| {
-        runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Ocean);
+        runtime.set_syntax_theme(crate::settings::SyntaxTheme::Ocean);
     };
     let family = |runtime: &mut RepositoryRuntime| {
         runtime.set_editor_font(
@@ -5629,7 +6439,7 @@ fn a_presentation_change_keeps_what_was_unfolded_and_the_reading_row() {
             identity,
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: staged_text_diff(two_change_model()),
+            content: Box::new(staged_text_diff(two_change_model())),
         }));
         assert!(runtime.stale_diff.is_none());
         assert_eq!(
@@ -5650,8 +6460,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
     let card = CardId::new();
     let text = "added\nkept\n";
     let (mut runtime, identity) = working_diff_runtime(card, "removed\nkept\n", text);
-    runtime.source_surface = SourceSurface::Editor;
+    runtime.source_surface = SourceSurface::Diff;
     runtime.working_diff.applied = None;
+    runtime.working_diff.gutter_applied = None;
     drop(runtime.working_diff_task(card));
     let ticket = runtime.working_diff.timer.unwrap();
     runtime.working_diff.deadline = Some(Instant::now());
@@ -5661,7 +6472,7 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
     let cancellation = active.cancellation.clone();
 
     // The palette changes while a job styled the old way is running.
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     drop(runtime.refresh_diff_presentation(card));
     assert!(cancellation.is_cancelled());
     drop(runtime.finish_working_diff(
@@ -5669,7 +6480,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         ticket,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(
         runtime.working_diff.applied.is_none(),
@@ -5689,7 +6502,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         next,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(runtime.working_annotations_current());
 
@@ -5712,7 +6527,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         rebuild,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(runtime.working_annotations_current());
     assert!(runtime.working_diff.timer.is_none());
@@ -5725,7 +6542,7 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
 fn a_restyle_rebuilds_from_the_buffer_without_asking_git() {
     let card = CardId::new();
     let (mut runtime, identity) = working_diff_runtime(card, "removed\nkept\n", "added\nkept\n");
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     drop(runtime.refresh_diff_presentation(card));
     assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
     assert!(runtime.diff_model().is_some(), "the retained rows stay");
@@ -5764,7 +6581,7 @@ fn a_git_refresh_replaces_a_retained_comparison_from_git() {
         let card = CardId::new();
         let (mut runtime, _) = working_diff_runtime(card, "removed\nkept\n", "added\nkept\n");
         if restyled {
-            runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+            runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
             drop(runtime.refresh_diff_presentation(card));
             assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
         }
@@ -5815,11 +6632,13 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
     assert_eq!(default.gutter_size(), 12.0);
     assert_eq!(default.gutter_width(50_000), 5.0 * 8.0 + 12.0);
     assert!(typography.gutter_width(50_000) > default.gutter_width(50_000));
+    let palette = DiffPalette::new(&cosmic::theme::active());
     for mode in [DiffMode::Inline, DiffMode::Split] {
         let mut row = match mode {
             DiffMode::Inline => inline_diff_row_with_review(
+                &model,
                 model.inline_rows.last().unwrap(),
-                &model.syntax,
+                &palette,
                 44.0,
                 code_width,
                 0.0,
@@ -5827,8 +6646,9 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 typography,
             ),
             DiffMode::Split => split_diff_row_with_review(
+                &model,
                 model.split_rows.last().unwrap(),
-                &model.syntax,
+                &palette,
                 44.0,
                 code_width,
                 0.0,
@@ -5914,7 +6734,7 @@ fn a_first_visit_opens_at_the_first_change_with_context() {
         identity: runtime.current_identity(card, file.path),
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(runtime.diff_viewport.offset, chosen);
 }
@@ -6747,7 +7567,15 @@ fn image_preview_never_enters_edit_save_or_language_server_pipelines() {
             content: FileContent::Image {
                 width: 1,
                 height: 1,
-                rgba: vec![255, 0, 0, 255].into(),
+                file_bytes: 0,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 0, 0, 255].into(),
+                }],
             },
         }),
     }));
@@ -8304,7 +9132,7 @@ fn a_diff_for_a_superseded_basis_cannot_answer_for_the_current_one() {
         identity: identity.clone(),
         basis: DiffBasis::IndexToWorktree,
         request: 1,
-        content: staged_text_diff(model_with(9)),
+        content: Box::new(staged_text_diff(model_with(9))),
     });
     assert!(
         matches!(
@@ -8323,7 +9151,7 @@ fn a_diff_for_a_superseded_basis_cannot_answer_for_the_current_one() {
         identity,
         basis: commit.clone(),
         request: 1,
-        content: staged_text_diff(model_with(7)),
+        content: Box::new(staged_text_diff(model_with(7))),
     });
     assert!(matches!(
         runtime.diff_state(&commit),
@@ -8673,7 +9501,7 @@ fn stepping_through_commits_does_not_retain_a_diff_per_commit() {
             identity: identity.clone(),
             basis: basis.clone(),
             request: runtime.next_diff_request,
-            content: staged_text_diff(model_with(1)),
+            content: Box::new(staged_text_diff(model_with(1))),
         }));
         assert_eq!(runtime.diff_basis, basis, "step {step} was not applied");
         assert!(
@@ -8707,7 +9535,7 @@ fn stepping_through_commits_does_not_retain_a_diff_per_commit() {
         identity,
         basis: commit(0),
         request: 1,
-        content: staged_text_diff(model_with(9)),
+        content: Box::new(staged_text_diff(model_with(9))),
     });
     assert!(runtime.diff_state(&commit(0)).is_none());
     assert_eq!(runtime.diff_basis, commit(STEPS - 1));
@@ -8988,7 +9816,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         Path::new("AGENTS.md"),
         &DiffBasis::IndexToWorktree,
         None,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         Font::MONOSPACE,
         &token,
     );
@@ -9001,7 +9829,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         Path::new("CLAUDE.md"),
         &DiffBasis::IndexToWorktree,
         None,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         Font::MONOSPACE,
         &token,
     );
@@ -9407,7 +10235,15 @@ fn opening_an_image_reconciles_the_mounted_file_list_and_renders_pixels() {
             content: FileContent::Image {
                 width: 1,
                 height: 1,
-                rgba: vec![200, 20, 40, 255].into(),
+                file_bytes: 0,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![200, 20, 40, 255].into(),
+                }],
             },
         }),
     });
@@ -9593,7 +10429,7 @@ fn the_grammar_follows_the_file_name_and_the_scheme_follows_the_palette() {
     ] {
         let settings = crate::diff_view::highlighter_settings(
             Path::new(path),
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             true,
         );
         assert!(
@@ -9611,24 +10447,24 @@ fn the_grammar_follows_the_file_name_and_the_scheme_follows_the_palette() {
     // A scheme picks its foregrounds for a background of its own kind, so
     // reading a dark one off a light surface is what makes highlighted
     // text illegible.
-    assert!(
-        crate::diff_view::highlighter_settings(
+    let dark = |app_is_dark: bool| {
+        let code = crate::diff_view::highlighter_settings(
             Path::new("main.rs"),
-            crate::settings::EditorSyntaxTheme::Auto,
-            true,
-        )
-        .theme
-        .is_dark(),
+            crate::settings::SyntaxTheme::Auto,
+            app_is_dark,
+        );
+        let ground = crate::syntax_theme::syntect_theme(code.theme, code.dark)
+            .settings
+            .background
+            .unwrap();
+        u16::from(ground.r) + u16::from(ground.g) + u16::from(ground.b) < 3 * 128
+    };
+    assert!(
+        dark(true),
         "a dark application must highlight with a dark scheme"
     );
     assert!(
-        !crate::diff_view::highlighter_settings(
-            Path::new("main.rs"),
-            crate::settings::EditorSyntaxTheme::Auto,
-            false,
-        )
-        .theme
-        .is_dark(),
+        !dark(false),
         "a light application must highlight with a light scheme"
     );
 }
@@ -9927,6 +10763,122 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
         search_directory_files(&root.path().join("gone"), "note", &CancellationToken::new())
             .is_err()
     );
+}
+
+#[test]
+fn plain_folder_walk_and_search_honor_gitignore_ignore_and_global_excludes() {
+    let root = tempfile::tempdir().unwrap();
+    // Plain folder (no .git directory): .gitignore, .ignore and global excludes
+    // still prune ignored trees and files, while hidden files stay visible like
+    // the folder tree.
+    std::fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
+    std::fs::create_dir_all(root.path().join(".agents")).unwrap();
+    std::fs::write(root.path().join(".gitignore"), "node_modules/\n*.log\n").unwrap();
+    std::fs::write(root.path().join(".ignore"), "!important.log\n*.tmp\n").unwrap();
+    std::fs::write(root.path().join("sub/.gitignore"), "local-skip.txt\n").unwrap();
+    std::fs::write(root.path().join("node_modules/pkg/note.js"), "ignored").unwrap();
+    std::fs::write(root.path().join("debug.log"), "ignored").unwrap();
+    std::fs::write(root.path().join("important.log"), "kept by .ignore").unwrap();
+    std::fs::write(root.path().join("scratch.tmp"), "ignored by .ignore").unwrap();
+    std::fs::write(root.path().join("global.swp"), "ignored by global").unwrap();
+    std::fs::write(root.path().join("src/note.md"), "kept").unwrap();
+    std::fs::write(root.path().join("sub/local-skip.txt"), "ignored").unwrap();
+    std::fs::write(root.path().join("sub/keep.txt"), "kept").unwrap();
+    std::fs::write(root.path().join(".agents/note.md"), "hidden kept").unwrap();
+
+    let mut global_builder = ignore::gitignore::GitignoreBuilder::new("");
+    global_builder.add_line(None, "*.swp").unwrap();
+    let global = global_builder.build().unwrap();
+
+    let walked = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &global,
+        MAX_FILE_SEARCH_VISITS,
+    )
+    .unwrap();
+    let mut paths: Vec<_> = walked
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            ".agents/note.md",
+            ".gitignore",
+            ".ignore",
+            "important.log",
+            "src/note.md",
+            "sub/.gitignore",
+            "sub/keep.txt",
+        ]
+    );
+    assert_eq!(walked.coverage, SearchCoverage::default());
+
+    let searched = search_directory_files_with_global(
+        root.path(),
+        "note",
+        &CancellationToken::new(),
+        &global,
+        MAX_FILE_SEARCH_VISITS,
+    )
+    .unwrap();
+    let searched_paths: Vec<_> = searched
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(searched_paths, vec![".agents/note.md", "src/note.md"]);
+}
+
+#[test]
+fn plain_folder_visit_limit_counts_only_kept_entries() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("node_modules/nested")).unwrap();
+    std::fs::write(root.path().join(".gitignore"), "node_modules/\n").unwrap();
+    for index in 0..25 {
+        std::fs::write(
+            root.path()
+                .join(format!("node_modules/nested/dep-{index}.js")),
+            "x",
+        )
+        .unwrap();
+    }
+    std::fs::write(root.path().join("a.md"), "a").unwrap();
+    std::fs::write(root.path().join("b.md"), "b").unwrap();
+
+    // Limit is 5 kept entries (here: .gitignore, a.md, b.md = 3 kept entries).
+    // The 25 files inside ignored node_modules must not spend the visit budget.
+    let walked = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &ignore::gitignore::Gitignore::empty(),
+        5,
+    )
+    .unwrap();
+    let mut paths: Vec<_> = walked
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec![".gitignore", "a.md", "b.md"]);
+    assert_eq!(walked.coverage.stopped, None);
+
+    // Tightening the limit below the kept count still reports the stop cleanly.
+    let capped = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &ignore::gitignore::Gitignore::empty(),
+        2,
+    )
+    .unwrap();
+    assert_eq!(capped.coverage.stopped, Some(SearchStop::Entries(2)));
+    assert_eq!(capped.files.len(), 2);
 }
 
 #[test]
@@ -11488,6 +12440,524 @@ fn compact_dense_find_preserves_all_occurrences_wraps_and_one_undo_replace_all()
     assert_eq!(buffer_text(&runtime), "b".repeat(text.len()));
 }
 
+fn place_caret(runtime: &mut RepositoryRuntime, cursor: text_editor::Cursor) {
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.content.set_cursor(cursor);
+}
+
+fn editor_cursor(runtime: &RepositoryRuntime) -> text_editor::Cursor {
+    let DocumentState::Editable(document) = &runtime.document else {
+        unreachable!()
+    };
+    document.content.cursor()
+}
+
+fn caret(line: usize, column: usize) -> text_editor::Position {
+    text_editor::Position { line, column }
+}
+
+fn selected(start: text_editor::Position, end: text_editor::Position) -> text_editor::Cursor {
+    text_editor::Cursor {
+        position: end,
+        selection: Some(start),
+    }
+}
+
+/// Replace all leaves the reader's caret and view on the same text for
+/// every replacement path: matches edited one by one, a dense replacement
+/// rebuilt on the update thread, and one prepared off it for a large file.
+/// Undo then returns the caret to where it was rather than leaving the
+/// whole document selected.
+#[test]
+fn replace_all_keeps_the_caret_and_view_and_undo_restores_the_caret() {
+    // 200 matches, 2,000 in 16 KB, and 10,000 in 80 KB.
+    for lines in [100, 1_000, 5_000] {
+        let card = CardId::new();
+        let original = "foo pad foo end\n".repeat(lines);
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "quux".into(),
+            },
+        );
+        assert_eq!(runtime.find_total, lines * 2);
+        let line = lines / 2;
+        // "foo pad [foo ]end": the second match and the space after it.
+        let before = selected(caret(line, 8), caret(line, 12));
+        place_caret(&mut runtime, before);
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            unreachable!()
+        };
+        let scroll = text_editor::ScrollPosition {
+            line: line - 5,
+            vertical: 3.0,
+            horizontal: 0.0,
+        };
+        document.content.restore_scroll_position(scroll);
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+
+        assert_eq!(
+            buffer_text(&runtime),
+            original.replace("foo", "quux"),
+            "{lines} lines"
+        );
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(line, 9), caret(line, 14)),
+            "the caret stays on the same text ({lines} lines)"
+        );
+        let DocumentState::Editable(document) = &runtime.document else {
+            unreachable!()
+        };
+        assert_eq!(
+            document.content.scroll_position(),
+            scroll,
+            "the view stays where it was ({lines} lines)"
+        );
+        assert!(runtime.is_dirty());
+
+        update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), original);
+        assert_eq!(
+            editor_cursor(&runtime),
+            before,
+            "Undo restores the caret Replace all started from ({lines} lines)"
+        );
+        update_find_settled(&mut runtime, RepositoryAction::Redo { card });
+        assert_eq!(buffer_text(&runtime), original.replace("foo", "quux"));
+    }
+}
+
+/// Lines the replacement adds above the caret move it, and the first line
+/// in view, down by as many.
+#[test]
+fn replace_all_carries_the_caret_past_inserted_lines() {
+    for lines in [10, 1_000] {
+        let card = CardId::new();
+        let original = "a-b\n".repeat(lines);
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "-".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "\n".into(),
+            },
+        );
+        let line = lines / 2;
+        place_caret(
+            &mut runtime,
+            text_editor::Cursor {
+                position: caret(line, 3),
+                selection: None,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+        assert_eq!(buffer_text(&runtime), original.replace('-', "\n"));
+        assert_eq!(
+            editor_cursor(&runtime).position,
+            caret(line * 2 + 1, 1),
+            "{lines} lines"
+        );
+    }
+}
+
+/// Replace edits the selected match and selects the next one after what
+/// it inserted, so pressing it again walks the file instead of replacing
+/// the replacement. A search that runs off the update thread selects it
+/// once it settles.
+#[test]
+fn replace_selects_the_next_match_after_the_inserted_text() {
+    for regex in [false, true] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo foo");
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindOptionsChanged {
+                card,
+                option: crate::ui_controls::FindOption::Regex,
+                enabled: regex,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "foobar".into(),
+            },
+        );
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 0), caret(0, 3)));
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), "foobar foo foo", "regex: {regex}");
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(0, 7), caret(0, 10)),
+            "regex: {regex}"
+        );
+        assert_eq!(runtime.find_match_position(), Some((1, 3)));
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), "foobar foobar foo", "regex: {regex}");
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(0, 14), caret(0, 17))
+        );
+
+        // One Undo takes back one Replace and reselects what it replaced.
+        update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), "foobar foo foo");
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 7), caret(0, 10)));
+    }
+}
+
+fn open_regex_replace(runtime: &mut RepositoryRuntime, card: CardId, query: &str, with: &str) {
+    update_find_settled(runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        runtime,
+        RepositoryAction::FindOptionsChanged {
+            card,
+            option: crate::ui_controls::FindOption::Regex,
+            enabled: true,
+        },
+    );
+    update_find_settled(
+        runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: query.into(),
+        },
+    );
+    update_find_settled(
+        runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: with.into(),
+        },
+    );
+}
+
+/// An expression that can match empty text matches again right where the
+/// replacement ended. Replace passes over that spot instead of replacing
+/// at it forever.
+#[test]
+fn replace_moves_past_an_empty_match_at_the_inserted_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo\nbar\nbaz");
+    open_regex_replace(&mut runtime, card, "$", ";");
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo;\nbar\nbaz");
+    assert_eq!(editor_cursor(&runtime).position, caret(1, 3));
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo;\nbar;\nbaz");
+
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "a  \nb \nc");
+    open_regex_replace(&mut runtime, card, r"\s*$", "");
+    for expected in ["a\nb \nc", "a\nb\nc"] {
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), expected);
+    }
+}
+
+/// A caret at an empty match ends up after what was inserted there, the
+/// same whether matches are replaced one by one or the text is rebuilt.
+#[test]
+fn replace_all_places_a_caret_at_an_empty_match_after_the_insertion() {
+    // 10 matches edited one by one, and 300 rebuilt.
+    for lines in [10, 300] {
+        let card = CardId::new();
+        let original = vec!["x"; lines].join("\n");
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        open_regex_replace(&mut runtime, card, "^", "// ");
+        let line = lines / 2;
+        place_caret(
+            &mut runtime,
+            text_editor::Cursor {
+                position: caret(line, 0),
+                selection: None,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+        assert_eq!(buffer_text(&runtime), vec!["// x"; lines].join("\n"));
+        assert_eq!(
+            editor_cursor(&runtime).position,
+            caret(line, 3),
+            "{lines} lines"
+        );
+    }
+}
+
+/// A caret the reader moves while a large replacement is prepared stays on
+/// their text rather than being reset.
+#[test]
+fn prepared_replace_all_keeps_a_caret_moved_while_it_was_prepared() {
+    let card = CardId::new();
+    let original = "foo pad foo end\n".repeat(5_000);
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "quux".into(),
+        },
+    );
+    let callback = find_output(runtime.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    let moved = text_editor::Cursor {
+        position: caret(2_500, 15),
+        selection: None,
+    };
+    place_caret(&mut runtime, moved);
+    let task = runtime.update(callback);
+    settle_find_tasks(&mut runtime, task);
+    assert_eq!(buffer_text(&runtime), original.replace("foo", "quux"));
+    assert_eq!(editor_cursor(&runtime), moved);
+    update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+    assert_eq!(editor_cursor(&runtime), moved);
+}
+
+/// A replacement equal to the match changes nothing but still moves on.
+#[test]
+fn replace_with_the_same_text_still_advances() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo foo");
+    assert!(!runtime.is_dirty());
+    assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
+}
+
+/// After the reader moves the caret, Replace first selects the next match
+/// from there rather than editing one that is no longer on screen; Next
+/// and Previous likewise step from the caret. A match the reader selected
+/// themselves is the one they step from.
+#[test]
+fn find_steps_and_replace_start_from_a_caret_the_reader_moved() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo foo foo\nfoo\n");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "bar".into(),
+        },
+    );
+    assert_eq!(runtime.find_match_position(), Some((0, 5)));
+    let moved = text_editor::Cursor {
+        position: caret(0, 9),
+        selection: None,
+    };
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+    assert_eq!(
+        editor_cursor(&runtime),
+        selected(caret(0, 12), caret(0, 15))
+    );
+    assert_eq!(runtime.find_match_position(), Some((3, 5)));
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+    assert_eq!(editor_cursor(&runtime), selected(caret(0, 8), caret(0, 11)));
+    assert_eq!(runtime.find_match_position(), Some((2, 5)));
+
+    // Before the first match, Previous wraps to the last one.
+    place_caret(
+        &mut runtime,
+        text_editor::Cursor {
+            position: caret(0, 0),
+            selection: None,
+        },
+    );
+    update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+    assert_eq!(runtime.find_match_position(), Some((4, 5)));
+
+    // A match selected by hand, backwards, is where stepping starts.
+    place_caret(&mut runtime, selected(caret(0, 7), caret(0, 4)));
+    update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+    assert_eq!(runtime.find_match_position(), Some((2, 5)));
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(
+        buffer_text(&runtime),
+        "foo foo foo foo\nfoo\n",
+        "the first press only shows the match it would replace"
+    );
+    assert_eq!(
+        editor_cursor(&runtime),
+        selected(caret(0, 12), caret(0, 15))
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo foo foo bar\nfoo\n");
+    assert_eq!(editor_cursor(&runtime), selected(caret(1, 0), caret(1, 3)));
+}
+
+#[test]
+fn replace_field_enter_replaces_and_ctrl_or_ctrl_alt_enter_replaces_all() {
+    let card = CardId::new();
+    let press = |modifiers: keyboard::Modifiers, key: keyboard::key::Named| {
+        super::replace_field_key(
+            card,
+            &keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            },
+        )
+    };
+    let enter = keyboard::key::Named::Enter;
+    assert!(matches!(
+        press(keyboard::Modifiers::empty(), enter),
+        Some(RepositoryAction::ReplaceMatch { all: false, .. })
+    ));
+    for modifiers in [
+        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+        keyboard::Modifiers::LOGO,
+    ] {
+        assert!(
+            matches!(
+                press(modifiers, enter),
+                Some(RepositoryAction::ReplaceMatch { all: true, .. })
+            ),
+            "{modifiers:?}"
+        );
+    }
+    assert!(matches!(
+        press(keyboard::Modifiers::SHIFT, enter),
+        Some(RepositoryAction::FindPrevious { .. })
+    ));
+    assert!(press(keyboard::Modifiers::ALT, enter).is_none());
+    assert!(matches!(
+        press(keyboard::Modifiers::empty(), keyboard::key::Named::Escape),
+        Some(RepositoryAction::CloseFind { .. })
+    ));
+    assert!(press(keyboard::Modifiers::empty(), keyboard::key::Named::Tab).is_none());
+}
+
+/// Ctrl+H opens Find with its Replace row. With the query seeded from the
+/// selection, the Replace field takes the keyboard; otherwise the query
+/// still has to be typed and Find keeps it.
+#[test]
+fn open_replace_shows_the_replace_row_and_focuses_what_is_next_to_type() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo bar foo");
+    drop(runtime.update(RepositoryAction::OpenReplace { card }));
+    assert!(runtime.find_is_open());
+    assert!(runtime.replace_open);
+    assert_eq!(runtime.last_editor_input, EditorInput::Find);
+    drop(runtime.update(RepositoryAction::CloseFind { card }));
+
+    place_caret(&mut runtime, selected(caret(0, 0), caret(0, 3)));
+    drop(runtime.update(RepositoryAction::OpenReplace { card }));
+    assert!(runtime.replace_open);
+    assert_eq!(runtime.find_query, "foo");
+    assert_eq!(runtime.last_editor_input, EditorInput::Replace);
+    assert_eq!(
+        runtime.loaded_focus_target(card),
+        Some(replace_focus_id(card))
+    );
+}
+
 fn large_unicode_replacement_fixture() -> (CardId, RepositoryRuntime, String) {
     let card = CardId::new();
     let original = "λa𝄞\r\n".repeat(10_000);
@@ -12221,7 +13691,7 @@ fn editable(runtime: &RepositoryRuntime) -> &EditorDocument {
 
 fn highlight_token(runtime: &RepositoryRuntime) -> String {
     editable(runtime)
-        .highlighter(crate::settings::EditorSyntaxTheme::Auto, true)
+        .highlighter(crate::settings::SyntaxTheme::Auto, true)
         .token
 }
 
@@ -13041,7 +14511,7 @@ fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
     }));
     assert_eq!(
         editable(&runtime).fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::default())
+        Some(crate::settings::SyntaxTheme::default())
     );
     assert_eq!(editable(&runtime).fences.len(), 1);
     drop(view(card, &runtime));
@@ -13049,14 +14519,14 @@ fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
     runtime.set_editor_hover(Some("```rust\nfn hovered() {}\n```\n"), None);
     assert_eq!(runtime.language.hover_fences.len(), 1);
 
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     assert_eq!(
         editable(&runtime).fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::Mocha)
+        Some(crate::settings::SyntaxTheme::Mocha)
     );
     assert_eq!(
         runtime.language.hover_fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::Mocha)
+        Some(crate::settings::SyntaxTheme::Mocha)
     );
 }
 
@@ -13089,4 +14559,1545 @@ fn rehover_reuses_one_compact_markdown_response_and_releases_a_larger_one() {
     assert!(large_items.upgrade().is_none());
     assert!(compact.upgrade().is_none());
     assert_eq!(runtime.language.hover_fences.len(), 0);
+}
+
+#[test]
+fn caret_status_counts_characters_and_selected_lines() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    let text = "first\nnaïve café\nthird\n";
+    runtime.document = DocumentState::Editable(EditorDocument::unlinked(
+        "notes.txt".into(),
+        text.into(),
+        blake3::hash(text.as_bytes()),
+        false,
+    ));
+    let mut place = |position: (usize, usize), anchor: Option<(usize, usize)>| {
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!()
+        };
+        let at = |(line, column)| text_editor::Position { line, column };
+        document.content.set_cursor(text_editor::Cursor {
+            position: at(position),
+            selection: anchor.map(at),
+        });
+        runtime.caret_status().map(|status| status.label())
+    };
+    // "naïve " is six characters but seven bytes.
+    assert_eq!(place((1, 7), None).as_deref(), Some("Ln 2, Col 7"));
+    assert_eq!(
+        place((1, 7), Some((1, 0))).as_deref(),
+        Some("Ln 2, Col 7 (6 selected)")
+    );
+    assert_eq!(
+        place((2, 1), Some((0, 3))).as_deref(),
+        Some("Ln 3, Col 2 (3 lines selected)")
+    );
+    // Ending at the start of a line doesn't take that line in.
+    assert_eq!(
+        place((2, 0), Some((0, 3))).as_deref(),
+        Some("Ln 3, Col 1 (2 lines selected)")
+    );
+    assert_eq!(
+        place((0, 3), Some((1, 0))).as_deref(),
+        Some("Ln 1, Col 4 (1 line selected)")
+    );
+    assert_eq!(runtime.line_count(), Some(4));
+}
+
+#[test]
+fn going_to_a_line_leaves_the_preview_and_clamps_to_the_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.md");
+    let text = "# Title\n\nnaïve café\nlast";
+    runtime.document = DocumentState::Editable(EditorDocument::unlinked(
+        "notes.md".into(),
+        text.into(),
+        blake3::hash(text.as_bytes()),
+        true,
+    ));
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(runtime.caret_status().is_none());
+    assert!(runtime.go_to_line(card, 3, Some(4)).is_some());
+    assert!(runtime.editable_surface_visible());
+    let status = runtime.caret_status().unwrap();
+    assert_eq!((status.line, status.column), (3, 4));
+    assert_eq!(
+        editable(&runtime).content.cursor().position,
+        // The fourth character starts after the two-byte "ï".
+        text_editor::Position { line: 2, column: 4 }
+    );
+    // Past the end goes to the last line, and past a line's end to its end.
+    drop(runtime.go_to_line(card, 99, Some(99)));
+    let status = runtime.caret_status().unwrap();
+    assert_eq!((status.line, status.column), (4, 5));
+}
+
+#[test]
+fn going_to_a_line_needs_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    assert!(runtime.go_to_line(card, 1, None).is_none());
+    assert!(runtime.caret_status().is_none());
+    assert_eq!(runtime.line_count(), None);
+}
+
+fn caret_position(runtime: &RepositoryRuntime) -> (usize, usize) {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("native buffer")
+    };
+    let cursor = document.content.cursor();
+    (cursor.position.line, cursor.position.column)
+}
+
+/// Find over a Markdown preview searches what the preview shows rather than
+/// the source, leaves the hidden buffer's caret where the reader left it,
+/// offers no replacement, and hands over to the buffer's own search on the
+/// way back to Edit.
+#[test]
+fn find_over_the_preview_searches_the_rendered_text() {
+    let card = CardId::new();
+    let text = "# Plan\n\nShip **the plan** today.\n\n```\nplan b\n```\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.editable_surface_visible());
+    assert!(runtime.find_available(), "the preview has text to find");
+    let before = caret_position(&runtime);
+
+    let focus = runtime.update(RepositoryAction::OpenFind { card });
+    assert!(focus.units() > 0, "the find field takes the keyboard");
+    assert!(runtime.find_is_open());
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "the plan".into(),
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        1,
+        "the emphasis markers are not on screen"
+    );
+
+    let reveal = runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    });
+    assert!(reveal.units() > 0, "a new query scrolls to its first match");
+    assert_eq!(
+        (runtime.preview_find.current(), runtime.preview_find.total()),
+        (0, 3)
+    );
+    for expected in [1, 2, 0] {
+        let reveal = runtime.update(RepositoryAction::FindNext { card });
+        assert!(reveal.units() > 0, "each step scrolls to its match");
+        assert_eq!(runtime.preview_find.current(), expected);
+    }
+    drop(runtime.update(RepositoryAction::FindPrevious { card }));
+    assert_eq!(
+        runtime.preview_find.current(),
+        2,
+        "Previous wraps to the last"
+    );
+    assert_eq!(
+        caret_position(&runtime),
+        before,
+        "the hidden buffer's caret stays put"
+    );
+
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::CaseSensitive,
+        enabled: true,
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        2,
+        "the heading's Plan is capitalised"
+    );
+
+    drop(runtime.update(RepositoryAction::ReplaceQueryChanged {
+        card,
+        query: "goal".into(),
+    }));
+    drop(runtime.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    assert_eq!(buffer_text(&runtime), text, "the preview replaces nothing");
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert!(runtime.find_is_open(), "Find stays open across the switch");
+    assert_eq!(
+        runtime.find_total, 2,
+        "the buffer is searched with the same query"
+    );
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.preview_find.total(), 2);
+    drop(runtime.update(RepositoryAction::CloseFind { card }));
+    assert!(!runtime.find_is_open());
+    assert_eq!(runtime.preview_find.total(), 0);
+}
+
+/// Go to line from the preview, with Find open, lands on that line even when
+/// the buffer search the switch to Edit starts finishes afterwards.
+#[test]
+fn going_to_a_line_from_the_preview_outlasts_a_running_find() {
+    use cosmic::iced::futures::StreamExt;
+    let card = CardId::new();
+    let text = "# Plan\n\nShip the plan.\n\nlast\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    // A regex search runs off the update thread, so it finishes after the jump.
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::Regex,
+        enabled: true,
+    }));
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    }));
+    let jump = runtime
+        .go_to_line(card, 5, None)
+        .expect("the buffer is shown");
+    assert!(
+        runtime.find_active.is_some(),
+        "the buffer search is running"
+    );
+    assert_eq!(caret_position(&runtime), (4, 0));
+    let loaded: Vec<_> = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(stream) = iced::runtime::task::into_stream(jump) else {
+                return Vec::new();
+            };
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced::runtime::Action::Output(
+                            action @ RepositoryAction::FindLoaded { .. },
+                        ) => Some(action),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await
+        });
+    assert!(!loaded.is_empty(), "the search reported back");
+    for action in loaded {
+        drop(runtime.update(action));
+    }
+    assert_eq!(runtime.find_total, 2);
+    assert_eq!(
+        caret_position(&runtime),
+        (4, 0),
+        "the caret stays on line 5"
+    );
+}
+
+/// A diagnostic clicked from the preview, with Find open, lands on its line
+/// even when the buffer search the switch to Edit starts finishes afterwards.
+#[test]
+fn revealing_a_position_from_the_preview_outlasts_a_running_find() {
+    use cosmic::iced::futures::StreamExt;
+    let card = CardId::new();
+    let text = "# Plan\n\nShip the plan.\n\nlast\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    // A regex search runs off the update thread, so it finishes after the jump.
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::Regex,
+        enabled: true,
+    }));
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    }));
+    let jump = runtime
+        .reveal_position(card, LspPosition::new(4, 0))
+        .expect("the buffer is shown");
+    assert!(runtime.editable_surface_visible());
+    assert!(
+        runtime.find_active.is_some(),
+        "the buffer search is running"
+    );
+    assert_eq!(caret_position(&runtime), (4, 0));
+    let loaded: Vec<_> = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(stream) = iced::runtime::task::into_stream(jump) else {
+                return Vec::new();
+            };
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced::runtime::Action::Output(
+                            action @ RepositoryAction::FindLoaded { .. },
+                        ) => Some(action),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await
+        });
+    assert!(!loaded.is_empty(), "the search reported back");
+    for action in loaded {
+        drop(runtime.update(action));
+    }
+    assert_eq!(runtime.find_total, 2);
+    assert_eq!(
+        caret_position(&runtime),
+        (4, 0),
+        "the caret stays on line 5"
+    );
+}
+
+/// Closing Find over the preview gives the keyboard back to the preview, so
+/// Page Down still scrolls it, as closing it over the buffer gives it back to
+/// the buffer.
+#[test]
+fn closing_find_over_the_preview_hands_it_the_keyboard() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(runtime.find_is_open());
+    let close = runtime.update(RepositoryAction::CloseFind { card });
+    assert!(!runtime.find_is_open());
+    assert!(focuses(close, &preview_focus_id(card)));
+}
+
+/// A diagram file previews as a picture, so Find has nothing to search there
+/// and the Find command says so instead of opening an empty strip.
+#[test]
+fn find_is_unavailable_over_a_diagram_preview() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "flow.mmd", "flowchart LR; A-->B\n");
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.find_available());
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(!runtime.find_is_open());
+}
+
+/// The accessible names of the toolbar's always-visible controls.
+fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
+    element_labels(selected_file_toolbar(card, runtime).expect("a selected file has a toolbar"))
+}
+
+/// The accessible names in `element`, laid out at a desktop pane's size.
+fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 800.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect()
+}
+
+/// #7795: a folder or scratch note without Git has no comparison to open
+/// and no index to stage into, so its toolbar offers neither.
+#[test]
+fn a_folder_without_git_offers_no_diff_or_staging() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    assert!(
+        toolbar_labels(card, &runtime)
+            .iter()
+            .any(|label| label == "View diff")
+    );
+    assert_eq!(staging_choices(&runtime).len(), 2);
+
+    runtime.directory_only = true;
+    let labels = toolbar_labels(card, &runtime);
+    assert!(
+        !labels.iter().any(|label| label == "View diff"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Edit file"),
+        "{labels:?}"
+    );
+    assert!(staging_choices(&runtime).is_empty());
+}
+
+fn markdown_fixture(card: CardId) -> RepositoryRuntime {
+    let text = "# Notes\n\nfirst\n\nsecond\n";
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "notes.md");
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "notes.md".into(),
+            content: FileContent::Editable {
+                text: text.into(),
+                content_hash: blake3::hash(text.as_bytes()),
+                markdown: true,
+            },
+        }),
+    }));
+    runtime
+}
+
+/// #7795: switching to Preview gives the rendered document the keyboard, so
+/// Page Down scrolls it rather than nothing; arriving at the pane or
+/// finishing a load lands there too, and Edit hands it back to the buffer.
+#[test]
+fn the_preview_takes_the_keyboard_where_the_buffer_would() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(editor_focus_id(card))
+    );
+    assert_eq!(runtime.preview_focus_target(card), None);
+
+    let task = runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    });
+    assert!(focuses(task, &preview_focus_id(card)));
+    assert_eq!(runtime.editor_focus_target(card), None);
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(preview_focus_id(card))
+    );
+    assert_eq!(
+        runtime.loaded_focus_target(card),
+        Some(preview_focus_id(card))
+    );
+    assert!(focuses(
+        runtime.focus_content::<()>(card),
+        &preview_focus_id(card)
+    ));
+
+    // A find strip over the preview keeps the keyboard, as over the buffer.
+    runtime.find_open = true;
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(find_focus_id(card))
+    );
+    assert_eq!(runtime.loaded_focus_target(card), Some(find_focus_id(card)));
+    runtime.find_open = false;
+
+    // The preview, as mounted, answers to that id.
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the fixture loads an editable Markdown buffer");
+    };
+    let mut ids = Vec::new();
+    collect_focusable_ids(editable_document_view(card, &runtime, document), &mut ids);
+    assert!(ids.contains(&preview_focus_id(card)), "{ids:?}");
+
+    // The comparison surface draws no preview to focus.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    assert_eq!(runtime.preview_focus_target(card), None);
+}
+
+fn collect_focusable_ids(mut element: Element<'_, RepositoryAction>, ids: &mut Vec<widget::Id>) {
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use cosmic::iced::advanced::{Layout, layout};
+    use cosmic::iced::{Rectangle, Size};
+    struct Ids<'a>(&'a mut Vec<widget::Id>);
+    impl Operation for Ids<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&widget::Id>, _: Rectangle, _: &mut dyn Focusable) {
+            self.0.extend(id.cloned());
+        }
+    }
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut Ids(ids));
+}
+
+/// #7795: a diagnostic clicked while Preview shows brings the buffer on
+/// screen with its caret on the line, rather than moving a caret nobody can
+/// see; a line the buffer no longer has changes nothing.
+#[test]
+fn revealing_a_position_from_the_preview_shows_the_buffer_there() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+
+    assert_eq!(
+        runtime.reveal_position(card, LspPosition::new(40, 0)).err(),
+        Some(RevealRefusal::NotInBuffer)
+    );
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    let at = LspPosition::new(4, 2);
+    let task = runtime
+        .reveal_position(card, at)
+        .expect("line 5 is in the buffer");
+    assert!(runtime.editable_surface_visible());
+    assert_eq!(runtime.cursor_position(), Some(at));
+    assert!(focuses(task, &editor_focus_id(card)));
+
+    // From Diff too.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let at = LspPosition::new(2, 0);
+    assert!(runtime.reveal_position(card, at).is_ok());
+    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+    assert_eq!(runtime.cursor_position(), Some(at));
+}
+
+/// #7795: the symbol information beside the caret dismisses from its close
+/// control's action, as from Escape.
+#[test]
+fn symbol_information_dismisses_from_its_close_action() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "main.rs", "fn main() {}\n");
+    runtime.set_editor_hover(
+        Some("`fn main()`\n\nThe entry point."),
+        Some(LspPosition::new(0, 3)),
+    );
+    assert!(!runtime.language.hover_items().is_empty());
+    assert!(runtime.language.hover_at.is_some());
+    drop(runtime.update(RepositoryAction::Language {
+        card,
+        action: EditorLspAction::Dismiss,
+    }));
+    assert!(runtime.language.hover_items().is_empty());
+    assert!(runtime.language.hover_at.is_none());
+}
+
+/// The first and last pixel rows of `element`, drawn `width` x `height` on
+/// the dark palette, that carry ink in `columns`: pixels that differ from the
+/// element's own background at its far right edge on the same row.
+fn ink_rows(
+    mut element: Element<'_, RepositoryAction>,
+    (width, height): (u32, u32),
+    columns: Range<u32>,
+) -> (usize, usize) {
+    use cosmic::iced::advanced::renderer::{Headless, Style};
+    use cosmic::iced::{Color, Rectangle, Size};
+
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let viewport = Rectangle::with_size(Size::new(width as f32, height as f32));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &cosmic::Theme::dark(),
+        &Style::default(),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let pixels = renderer.screenshot(Size::new(width, height), 1.0, Color::BLACK);
+    let pixel = |x: u32, y: u32| {
+        let at = ((y * width + x) * 4) as usize;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    };
+    let inked: Vec<usize> = (0..height)
+        .filter(|&y| {
+            let background = pixel(width - 1, y);
+            columns.clone().any(|x| {
+                pixel(x, y)
+                    .iter()
+                    .zip(background)
+                    .any(|(ink, ground)| ink.abs_diff(ground) > 48)
+            })
+        })
+        .map(|y| y as usize)
+        .collect();
+    (
+        *inked.first().expect("something drew in those columns"),
+        *inked.last().unwrap(),
+    )
+}
+
+/// The row height, and the pixel rows a fold row's label inks, at
+/// `font_size` and `line_height`.
+fn fold_label_ink(font_size: f32, line_height: f32) -> (f32, (usize, usize)) {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.editor_font_size = font_size;
+    runtime.line_height = line_height;
+    load_fresh_diff(&mut runtime, card, two_change_model());
+    let model = runtime.diff_model().expect("the fixture computed a diff");
+    let DisplayRow::Fold { fold, rows } = runtime
+        .diff_layout()
+        .unwrap()
+        .folded(DiffMode::Inline)
+        .row(0)
+    else {
+        panic!("the fixture opens on a fold");
+    };
+    let row_height = runtime.diff_typography().line_height;
+    let width = 600;
+    let gutter = 44.0;
+    let element = diff_fold_row(
+        card,
+        &runtime,
+        model,
+        DiffFold {
+            fold,
+            hidden: rows,
+            discussions: 1,
+        },
+        gutter,
+        width as f32,
+    );
+    // The label's columns, right of the gutter that holds the reveals.
+    let label = (gutter + DIFF_MARKER_WIDTH + 2.0 * DIFF_ROW_PADDING).ceil() as u32;
+    let ink = ink_rows(element, (width, row_height.ceil() as u32), label..width / 2);
+    (row_height, ink)
+}
+
+/// A folded run's label sits on the middle of its row at every editor size
+/// and line height, and none of it is cut off.
+///
+/// The label used to keep the body preset's 21px line box at 12px and add
+/// 2px of padding above it, so in a row no taller than that it was squeezed
+/// and drawn from the top: low, with its descenders clipped. Ink is not
+/// symmetric about a font's em box, so the check is that its offset from the
+/// row's middle is the same in short rows as in tall ones.
+#[test]
+fn a_folded_runs_label_is_centred_in_its_row() {
+    let measured: Vec<_> = [
+        (14.0, 1.5),
+        (14.0, 1.2),
+        (13.0, 1.4),
+        (14.0, 2.0),
+        (18.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(size, line_height)| {
+        let (row, ink) = fold_label_ink(size, line_height);
+        (size, line_height, row, ink)
+    })
+    .collect();
+    for &(size, line_height, row, (first, last)) in &measured {
+        assert!(
+            first > 0 && (last as f32) < row.ceil() - 1.0,
+            "at {size}px x {line_height} the label is cut off: ink {first}..={last} in a {row}px row; all: {measured:?}"
+        );
+    }
+    let offsets: Vec<f32> = measured
+        .iter()
+        .map(|&(_, _, row, (first, last))| (first + last) as f32 / 2.0 - (row - 1.0) / 2.0)
+        .collect();
+    let (low, high) = offsets
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), &offset| {
+            (low.min(offset), high.max(offset))
+        });
+    assert!(
+        high - low <= 1.5,
+        "the label moves within its row as the row's height changes: {offsets:?} for {measured:?}"
+    );
+}
+
+/// A diff row's line number sits on the middle of its row, as its code does,
+/// at any editor size and line height, and where a plain row's does when
+/// it can be pressed to comment.
+///
+/// It used to keep the caption's 17px line box at the top of the row, above
+/// the code's centred line, and a comment target, being a button, lays its
+/// content out from its top too.
+#[test]
+fn a_diff_rows_line_number_is_centred_in_its_row() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let model = two_change_model();
+    let row = model
+        .inline_rows
+        .iter()
+        .find(|row| row.old_line == Some(128))
+        .expect("the fixture has line 128");
+    let gutter = 44.0;
+    let mut offsets = Vec::new();
+    for (size, line_height) in [(14.0, 1.5), (14.0, 1.2), (14.0, 2.0), (18.0, 2.0)] {
+        runtime.editor_font_size = size;
+        runtime.line_height = line_height;
+        let typography = runtime.diff_typography();
+        let height = typography.line_height.ceil() as u32;
+        let palette = DiffPalette::new(&cosmic::theme::active());
+        let ink = |action: Option<RepositoryAction>| {
+            ink_rows(
+                inline_diff_row_with_review(
+                    &model, row, &palette, gutter, 200.0, 0.0, action, typography,
+                ),
+                (2 * gutter as u32 + 260, height),
+                // The new side's number: a context row takes comments there.
+                gutter as u32..2 * gutter as u32,
+            )
+        };
+        let plain = ink(None);
+        assert_eq!(
+            ink(Some(RepositoryAction::NextChange { card })),
+            plain,
+            "at {size}px x {line_height} a commentable number moved"
+        );
+        assert!(
+            plain.0 > 0 && plain.1 + 1 < height as usize,
+            "at {size}px x {line_height} the number {plain:?} is cut off in {height}px"
+        );
+        offsets.push((plain.0 + plain.1) as f32 / 2.0 - (typography.line_height - 1.0) / 2.0);
+    }
+    let (low, high) = offsets
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), &offset| {
+            (low.min(offset), high.max(offset))
+        });
+    assert!(
+        high - low <= 1.5,
+        "the number moves within its row as the row's height changes: {offsets:?}"
+    );
+}
+
+#[tokio::test]
+async fn edit_surface_working_diff_runs_gutter_only_off_ui_thread_and_lazily_builds_full_diff() {
+    use cosmic::iced::futures::StreamExt;
+
+    let card = CardId::new();
+    let baseline = "pub fn edit_fast_path_a() {}\npub fn edit_fast_path_b() {}\n";
+    let (mut runtime, _) = working_diff_runtime(card, baseline, baseline);
+    runtime.source_surface = SourceSurface::Editor;
+
+    // Insert a line in Edit mode.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Move(text_editor::Motion::DocumentStart),
+    }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "pub fn edit_fast_path_inserted() {}\n".into(),
+        ))),
+    }));
+
+    // Verify `start_working_diff` does NOT materialize the text snapshot on the UI thread.
+    drop(runtime.working_diff_task(card));
+    let ticket = runtime.working_diff.timer.expect("gutter timer scheduled");
+    runtime.working_diff.deadline = Some(Instant::now());
+    let snapshot_before = match &runtime.document {
+        DocumentState::Editable(document) => document.content.text_snapshot(),
+        _ => panic!("editable document"),
+    };
+    assert!(!snapshot_before.is_materialized());
+    let serializations_before = snapshot_before.serialization_count();
+
+    let builds_before = crate::diff_view::baseline_highlight_build_count();
+    let task = runtime.start_working_diff(card, ticket);
+    assert!(
+        !snapshot_before.is_materialized(),
+        "start_working_diff must not serialize the buffer on the UI thread"
+    );
+    assert_eq!(
+        snapshot_before.serialization_count(),
+        serializations_before,
+        "UI thread must not serialize TextSnapshot before spawn_blocking runs"
+    );
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::GutterOnly
+    );
+
+    // Run the background worker to completion.
+    let mut stream = iced::runtime::task::into_stream(task).unwrap();
+    let completion = loop {
+        match stream.next().await {
+            Some(iced::runtime::Action::Output(action)) => break action,
+            Some(_) => continue,
+            None => panic!("working diff worker must return completion"),
+        }
+    };
+    assert_eq!(
+        crate::diff_view::baseline_highlight_build_count(),
+        builds_before,
+        "Edit-only gutter diff must not run syntax highlighting"
+    );
+    assert!(
+        matches!(
+            &completion,
+            RepositoryAction::WorkingDiffLoaded {
+                result: Ok(Some(WorkingDiffOutcome::Gutter(lines))),
+                ..
+            } if lines == &vec![0]
+        ),
+        "Edit surface worker must return Gutter outcome with added line 0, got {completion:?}"
+    );
+
+    drop(runtime.update(completion));
+    assert!(runtime.working_annotations_current());
+    assert!(!runtime.working_model_current());
+    assert_eq!(runtime.working_diff.additions, vec![0]);
+    assert!(
+        runtime.working_diff.timer.is_none(),
+        "Edit surface stays settled after gutter update"
+    );
+
+    // Changing syntax theme in Edit must not schedule a diff rebuild while Edit is active.
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
+    drop(runtime.refresh_diff_presentation(card));
+    assert!(
+        runtime.working_diff.timer.is_none(),
+        "presentation change in Edit defers full diff rebuild until Diff is opened"
+    );
+
+    // Switching to Diff lazily schedules the full diff rebuild with zero debounce delay.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let full_ticket = runtime
+        .working_diff
+        .timer
+        .expect("entering Diff schedules full working diff");
+    let full_task = runtime.start_working_diff(card, full_ticket);
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::Full
+    );
+    let mut full_stream = iced::runtime::task::into_stream(full_task).unwrap();
+    let full_completion = loop {
+        match full_stream.next().await {
+            Some(iced::runtime::Action::Output(action)) => break action,
+            Some(_) => continue,
+            None => panic!("full working diff worker must return completion"),
+        }
+    };
+    assert!(matches!(
+        &full_completion,
+        RepositoryAction::WorkingDiffLoaded {
+            result: Ok(Some(WorkingDiffOutcome::Full(_))),
+            ..
+        }
+    ));
+    drop(runtime.update(full_completion));
+    assert!(runtime.working_model_current());
+    assert!(runtime.working_annotations_current());
+    assert_eq!(runtime.diff_model().unwrap().additions, 1);
+}
+
+#[test]
+fn switching_to_diff_mid_debounce_immediately_schedules_full_working_diff() {
+    let card = CardId::new();
+    let baseline = "pub fn debounce_switch_a() {}\npub fn debounce_switch_b() {}\n";
+    let (mut runtime, _) = working_diff_runtime(card, baseline, baseline);
+    runtime.source_surface = SourceSurface::Editor;
+
+    // Type an edit in Editor mode so a 180ms gutter debounce timer is pending.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Move(text_editor::Motion::DocumentStart),
+    }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "pub fn debounce_switch_new() {}\n".into(),
+        ))),
+    }));
+    drop(runtime.working_diff_task(card));
+    let edit_ticket = runtime
+        .working_diff
+        .timer
+        .expect("edit mode schedules debounced working diff");
+    assert!(
+        runtime
+            .working_diff
+            .deadline
+            .is_some_and(|d| d > Instant::now()),
+        "edit debounce deadline should still be in the future"
+    );
+
+    // Switch to Diff while the 180ms timer is still pending: must replace the
+    // pending timer with an immediate 0ms timer rather than waiting out the debounce.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let diff_ticket = runtime
+        .working_diff
+        .timer
+        .expect("entering Diff schedules an immediate full working diff");
+    assert_ne!(
+        diff_ticket, edit_ticket,
+        "entering Diff mid-debounce must supersede the pending edit debounce timer"
+    );
+    assert!(
+        runtime
+            .working_diff
+            .deadline
+            .is_some_and(|d| d <= Instant::now()),
+        "entering Diff must set an immediate deadline"
+    );
+
+    // The superseded edit timer firing later must be ignored.
+    drop(runtime.start_working_diff(card, edit_ticket));
+    assert!(runtime.working_diff.active.is_none());
+    assert_eq!(runtime.working_diff.timer, Some(diff_ticket));
+
+    // The immediate Diff ticket starts a Full diff job right away.
+    drop(runtime.start_working_diff(card, diff_ticket));
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::Full
+    );
+}
+
+#[test]
+fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Size,
+        advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+        keyboard::{Key, Modifiers, key::Named},
+        mouse,
+    };
+
+    let card = CardId::new();
+    let text = (0..120)
+        .map(|i| format!("## Section {i}\n\nParagraph content for section {i}.\n\n"))
+        .collect::<String>();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    let renderer = headless_renderer();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 260.0));
+    let mut shown = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut kept = Tree::new(editor_surface(card, &runtime).as_widget());
+    let frame = |runtime: &RepositoryRuntime, tree: &mut Tree, event: &Event| {
+        let mut element = editor_surface(card, runtime);
+        tree.diff(element.as_widget_mut());
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            tree,
+            event,
+            Layout::new(&node),
+            mouse::Cursor::Available(bounds.center()),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+        messages
+    };
+    let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(Instant::now()));
+    assert!(frame(&runtime, &mut shown, &redraw).is_empty());
+    assert!(frame(&runtime, &mut kept, &redraw).is_empty());
+
+    // Pointer wheel scroll updates preview_scroll_seen with 0 emitted messages.
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -30.0 },
+    });
+    for step in 1..=6 {
+        let messages = frame(&runtime, &mut shown, &wheel);
+        assert!(messages.is_empty(), "wheel scroll must emit 0 messages");
+        assert_eq!(runtime.preview_scroll_seen.get(), Some(step as f32 * 30.0));
+    }
+    let after_wheel = runtime.preview_scroll_seen.get().unwrap();
+    assert_eq!(after_wheel, 180.0);
+
+    // Focus the preview and page down via keyboard: still 0 emitted messages.
+    let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    assert!(frame(&runtime, &mut shown, &click).is_empty());
+    let page_down = Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+        key: Key::Named(Named::PageDown),
+        modified_key: Key::Named(Named::PageDown),
+        physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+            cosmic::iced::keyboard::key::NativeCode::Unidentified,
+        ),
+        location: cosmic::iced::keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(
+        frame(&runtime, &mut shown, &page_down).is_empty(),
+        "keyboard scroll must emit 0 messages"
+    );
+    let after_key = runtime
+        .preview_scroll_seen
+        .get()
+        .expect("keyboard scroll updates tracked preview offset");
+    assert!(
+        after_key > after_wheel,
+        "PageDown must advance preview offset past {after_wheel}, got {after_key}"
+    );
+
+    // An older kept copy redrawing must not clobber preview_scroll_seen (#8003).
+    assert!(frame(&runtime, &mut kept, &redraw).is_empty());
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(after_key));
+
+    // Switch Preview -> Edit -> Preview: offset is preserved in viewports.preview.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+
+    // Mounting and redrawing a fresh preview surface BEFORE the async
+    // `restore_visible_scroll()` task executes must NOT overwrite
+    // `preview_scroll_seen` with `0.0` or clobber `viewports.preview`.
+    let mut remounted = Tree::new(editor_surface(card, &runtime).as_widget());
+    assert!(frame(&runtime, &mut remounted, &redraw).is_empty());
+    assert_eq!(
+        runtime.preview_scroll_seen.get(),
+        None,
+        "initial 0.0 redraw before scroll_to must not clobber preview_scroll_seen"
+    );
+    assert_eq!(runtime.viewports.preview, after_key);
+    // Switching back to Edit even before scroll_to runs preserves after_key.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+
+    // Switch to another file and back to guide.md: retained viewport restores
+    // the exact preview offset.
+    runtime.preview_scroll_seen.set(Some(after_key));
+    let FileListState::Ready(files) = &runtime.files else {
+        panic!("fixture has files");
+    };
+    let files = files.clone();
+    drop(runtime.update(RepositoryAction::BackToFiles { card }));
+    let identity = AsyncIdentity {
+        card,
+        worktree: runtime.descriptor.worktree.clone(),
+        path: ".".into(),
+        generation: runtime.file_list_generation,
+    };
+    drop(runtime.update(RepositoryAction::FilesLoaded {
+        identity,
+        result: Ok(files),
+    }));
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    }));
+    assert_eq!(runtime.viewports.preview, 0.0);
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "guide.md".into(),
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+}
+
+#[test]
+fn markdown_preview_scroll_survives_diff_transitions_and_non_matching_fragment() {
+    let card = CardId::new();
+    let text = "# Intro\n\nBody\n\n## Details\n\nMore text.\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    if let Some(selected) = &mut runtime.selected {
+        selected.unstaged = true;
+        selected.staged = true;
+    }
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", text))),
+    );
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+
+    // 1. Non-matching fragment while already in Preview keeps live scroll offset.
+    runtime.preview_scroll_seen.set(Some(320.0));
+    drop(runtime.preview_fragment(card, "does-not-exist"));
+    assert_eq!(runtime.viewports.preview, 320.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(320.0));
+
+    // 2. ApplyDiffBasis captures Preview scroll before switching to Diff.
+    runtime.preview_scroll_seen.set(Some(410.0));
+    drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 410.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 3. RevealDiffTop captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(525.0));
+    drop(runtime.update(RepositoryAction::RevealDiffTop { card }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 525.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 4. SelectCommittedBasis captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(640.0));
+    drop(runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 640.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+}
+
+#[test]
+fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
+    use crate::editor::{
+        IMAGE_TILE_SIZE, ImageTile, ImageZoom, MAX_IMAGE_FILE_BYTES, OversizeKind,
+    };
+    use iced::advanced::renderer::Headless;
+    use iced::{Rectangle, Size, advanced::widget::tree as widget_tree, mouse};
+
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "index1440.png");
+
+    // 1440 × 6000 tiled full-page screenshot (3 GPU-safe tiles)
+    let tiles = vec![
+        ImageTile {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: IMAGE_TILE_SIZE,
+            rgba: vec![200u8; 1440 * IMAGE_TILE_SIZE as usize * 4].into(),
+        },
+        ImageTile {
+            x: 0,
+            y: IMAGE_TILE_SIZE,
+            width: 1440,
+            height: IMAGE_TILE_SIZE,
+            rgba: vec![180u8; 1440 * IMAGE_TILE_SIZE as usize * 4].into(),
+        },
+        ImageTile {
+            x: 0,
+            y: IMAGE_TILE_SIZE * 2,
+            width: 1440,
+            height: 6000 - IMAGE_TILE_SIZE * 2,
+            rgba: vec![160u8; 1440 * (6000 - IMAGE_TILE_SIZE * 2) as usize * 4].into(),
+        },
+    ];
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity: identity.clone(),
+        result: Ok(LoadedFile {
+            source: "index1440.png".into(),
+            content: FileContent::Image {
+                width: 1440,
+                height: 6000,
+                file_bytes: 1_500_000,
+                has_transparency: false,
+                tiles,
+            },
+        }),
+    }));
+
+    assert!(matches!(
+        runtime.document,
+        DocumentState::Image {
+            zoom: ImageZoom::FitWidth,
+            file_bytes: 1_500_000,
+            ref image,
+            ..
+        } if image.width == 1440 && image.height == 6000 && image.tiles.len() == 3
+    ));
+
+    // Switch through Fit, 100%, and stepped zoom levels and render each state
+    // through the headless renderer to verify layout/draw stability.
+    let mut renderer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(cosmic::Renderer::new(
+            iced::Font::default(),
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let viewport = Rectangle::new(iced::Point::ORIGIN, Size::new(1000.0, 720.0));
+    let theme = cosmic::theme::Theme::dark();
+    let style = renderer::Style::default();
+    let mut tree = {
+        let element = view(card, &runtime);
+        widget_tree::Tree::new(element.as_widget())
+    };
+
+    for target_zoom in [
+        ImageZoom::FitWidth,
+        ImageZoom::Fit,
+        ImageZoom::actual(),
+        ImageZoom::actual().larger().unwrap(),
+        ImageZoom::actual().smaller().unwrap(),
+    ] {
+        drop(runtime.update(RepositoryAction::ImageZoom {
+            card,
+            zoom: target_zoom,
+        }));
+        assert!(matches!(
+            runtime.document,
+            DocumentState::Image { zoom, .. } if zoom == target_zoom
+        ));
+        let mut element = view(card, &runtime);
+        tree.diff(element.as_widget_mut());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &style,
+            layout::Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+    }
+
+    // Oversize images report their dedicated image limit, not the text limit.
+    let detail = read_only_detail(
+        Path::new("huge.png"),
+        &ReadOnlyReason::Oversize {
+            bytes: MAX_IMAGE_FILE_BYTES + 1,
+            limit: MAX_IMAGE_FILE_BYTES,
+            kind: OversizeKind::Image,
+        },
+    );
+    assert!(
+        detail.contains("images are limited to"),
+        "unexpected oversize image detail: {detail}"
+    );
+}
+
+/// Reload reads the file again, and used to bring the buffer back with the
+/// caret on the first line, after showing a spinner in its place. The
+/// buffer, clean or edited, now stays on screen while the file is read,
+/// still taking the caret meanwhile, and takes the file as an edit that
+/// Undo reverses; the reader's mode stays as it was.
+#[test]
+fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
+    for (dirty, preview) in [(false, false), (true, false), (false, true)] {
+        let card = CardId::new();
+        let (directory, mut runtime, _) = reload_read_fixture(card);
+        let place = text_editor::Cursor {
+            position: caret(1, 6),
+            selection: Some(caret(1, 0)),
+        };
+        if dirty {
+            move_to_start(&mut runtime, card);
+            drop(runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            }));
+        }
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            unreachable!();
+        };
+        document.content.set_cursor(place);
+        std::fs::write(
+            directory.path().join("notes.txt"),
+            "original line\nsecond line, changed\n",
+        )
+        .unwrap();
+        let before = runtime.editor_text().unwrap();
+        if preview {
+            runtime.markdown_mode = MarkdownMode::Preview;
+        }
+        drop(runtime.update(RepositoryAction::Reload { card }));
+        assert!(
+            runtime.retains_reload_buffer(),
+            "a kept buffer is what the reader sees while the file is read"
+        );
+        // The caret moves meanwhile.
+        let place = if preview {
+            place
+        } else {
+            drop(runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Move(text_editor::Motion::Home),
+            }));
+            text_editor::Cursor {
+                position: caret(1, 0),
+                selection: None,
+            }
+        };
+        let current = runtime.current_identity(card, "notes.txt".into());
+        finish_reload_read(&mut runtime, current);
+        assert_eq!(
+            runtime.editor_text().as_deref(),
+            Some("original line\nsecond line, changed\n")
+        );
+        assert_eq!(
+            runtime.markdown_mode,
+            if preview {
+                MarkdownMode::Preview
+            } else {
+                MarkdownMode::Edit
+            }
+        );
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("the reload did not finish");
+        };
+        assert_eq!(document.content.cursor(), place, "dirty: {dirty}");
+        assert!(document.history.can_undo(), "dirty: {dirty}");
+        runtime.markdown_mode = MarkdownMode::Edit;
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(runtime.editor_text().unwrap(), before, "dirty: {dirty}");
+    }
+}
+
+/// A pane with no file points to where its files are listed: the
+/// application's inspector, or a standalone editor's sidebar, which has no
+/// inspector.
+#[test]
+fn the_empty_file_hint_names_where_this_window_lists_files() {
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "old.txt");
+    assert_eq!(
+        super::view::empty_file_hint(&runtime),
+        "Choose a file from Files in the inspector."
+    );
+    runtime.set_standalone(true);
+    assert_eq!(
+        super::view::empty_file_hint(&runtime),
+        "Choose a file from the sidebar."
+    );
+}
+
+/// An image in a folder without Git has no comparison, staging or editor to
+/// list behind More, which used to open onto an empty popover and offered no
+/// way to copy the picture, as from another device. Its own controls offer
+/// Copy image now, and a file with nothing behind More has no More.
+#[test]
+fn an_image_offers_copy_image_and_no_empty_more() {
+    use crate::editor::{ImageTile, ReadOnlyReason};
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+    runtime.directory_only = true;
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "chart.png".into(),
+            content: FileContent::Image {
+                width: 2,
+                height: 1,
+                file_bytes: 70,
+                has_transparency: false,
+                tiles: vec![ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255u8; 8].into(),
+                }],
+            },
+        }),
+    }));
+    assert!(runtime.shown_image().is_some());
+    let labels = element_labels(view(card, &runtime));
+    assert!(
+        labels.iter().any(|label| label == "Copy image"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+    // The application copies it; the pane has nothing of its own to do.
+    drop(runtime.update(RepositoryAction::CopyImage { card }));
+
+    // Over the image's diff, the picture shown is not this one.
+    runtime.source_surface = SourceSurface::Diff;
+    assert!(runtime.shown_image().is_none());
+
+    let (mut binary, identity) = RepositoryRuntime::selection_fixture(card, "blob.bin");
+    binary.directory_only = true;
+    drop(binary.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "blob.bin".into(),
+            content: FileContent::ReadOnly(ReadOnlyReason::Binary),
+        }),
+    }));
+    assert!(binary.shown_image().is_none());
+    let labels = toolbar_labels(card, &binary);
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn markdown_edit_and_preview_align_by_source_line_and_keep_caret_on_screen() {
+    use super::diff_viewport::{
+        preview_block_at_offset, preview_block_for_source_line, source_line_for_preview_block,
+    };
+
+    // Pure mapping checks: headings, blank-line gaps, multi-line blocks, trailing lines.
+    let ranges = [1..=1, 3..=6, 8..=8, 10..=15];
+    assert_eq!(preview_block_for_source_line(&ranges, 1), Some((0, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 2), Some((1, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 3), Some((1, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 5), Some((1, 0.5)));
+    assert_eq!(preview_block_for_source_line(&ranges, 8), Some((2, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 99), Some((3, 0.0)));
+    assert_eq!(source_line_for_preview_block(&ranges, 1, 0.0), Some(3));
+    assert_eq!(source_line_for_preview_block(&ranges, 1, 1.0), Some(6));
+    assert_eq!(source_line_for_preview_block(&ranges, 2, 0.0), Some(8));
+    assert_eq!(
+        preview_block_at_offset(&[(24.0, 40.0), (80.0, 120.0), (220.0, 40.0)], 140.0),
+        Some((1, 0.5))
+    );
+
+    // End-to-end RepositoryRuntime Edit -> Preview -> scroll -> Edit sync (#7819).
+    let card = CardId::new();
+    let mut text = String::new();
+    for section in 1..=10 {
+        text.push_str(&format!(
+            "## Section {section}\n\nParagraph {section} line one.\nParagraph {section} line two.\n\n"
+        ));
+    }
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", &text);
+    // Scroll editor down to Section 4 (each section is 5 lines: starts at line 16, 0-based 15).
+    let section_4_line = 15usize;
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+        document
+            .content
+            .restore_scroll_position(text_editor::ScrollPosition {
+                line: section_4_line,
+                vertical: 0.0,
+                horizontal: 0.0,
+            });
+    }
+
+    // Switch Edit -> Preview: parses item lines and aligns preview to Section 4's heading block.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    let section_4_block = {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("editable document");
+        };
+        assert_eq!(
+            document.markdown_items.len(),
+            document.markdown_item_lines.len()
+        );
+        preview_block_for_source_line(&document.markdown_item_lines, (section_4_line + 1) as u32)
+            .expect("Section 4 block")
+            .0
+    };
+    assert_eq!(section_4_block, 6, "Section 4 heading is block index 6");
+
+    // Lay out Preview so `track_child_y_bounds` populates `preview_block_bounds`.
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(editor_surface(card, &runtime).as_widget());
+    {
+        let mut element = editor_surface(card, &runtime);
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 240.0)),
+        );
+    }
+    let section_7_top = {
+        let bounds = runtime.preview_block_bounds.borrow();
+        assert_eq!(bounds.len(), 20, "10 headings + 10 paragraphs");
+        bounds[12].0 // Section 7 heading is block index 12 (line 31, 0-based 30)
+    };
+    runtime.preview_scroll_seen.set(Some(section_7_top + 1.0));
+
+    // Switch Preview -> Edit: aligns editor viewport and caret to Section 7.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("editable document");
+    };
+    assert_eq!(
+        document.content.scroll_position().line,
+        30,
+        "editor should scroll to Section 7's source line"
+    );
+    assert_eq!(
+        runtime.cursor_position(),
+        Some(LspPosition::new(30, 0)),
+        "caret should land on screen at Section 7"
+    );
 }

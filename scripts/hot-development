@@ -107,7 +107,6 @@ def stage_product(product, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--browserless", action="store_true")
     parser.add_argument("--fresh-daemon", action="store_true")
     parser.add_argument("--log-file")
     parser.add_argument("args", nargs=argparse.REMAINDER)
@@ -124,7 +123,7 @@ def main():
     # a development build uses, both lanes share one CLI and one daemon build.
     cli = build_product("cagents", ["--features", "development"], native)
     daemon = build_product("cagentsd", ["-p", "cagents-host", "--features", "development"], native)
-    ui_features = "hot-reload" if args.browserless else "hot-reload,integrated-browser"
+    ui_features = "hot-reload"
     # Resolve and fetch the selected UI graph before cargo-hot builds offline.
     # cargo-hot builds its specialized executable instead of using an ordinary UI artifact.
     # Full metadata also supplies Cargo's configured target directory.

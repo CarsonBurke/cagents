@@ -333,9 +333,122 @@ fn routing_names_the_account_and_why_it_was_chosen() {
         routing_line(&decision, "Work"),
         "Codex · Work · gpt-5 — most usage to spare: 60% left with 25% of its window to go"
     );
+    let capacity = |safe, risk_basis_points| RoutingDecision {
+        reason: RoutingReason::Capacity {
+            remaining_basis_points: 3_500,
+            committed_basis_points: 1_200,
+            risk_basis_points,
+            risk_window: crate::account::routing::ScoredWindow::Session,
+            safe,
+            reset_ms: Some(0),
+        },
+        ..decision.clone()
+    };
+    // A safe account's own small chance of running out is not news.
+    assert_eq!(
+        routing_line(&capacity(true, 1_400), "Work"),
+        "Codex · Work · gpt-5 — most allowance likely to go unused: 35% left, about 12% expected for work in progress"
+    );
+    assert_eq!(
+        routing_line(&capacity(false, 4_000), "Work"),
+        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session allowance resets"
+    );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
     let label = account_label(&[], &other);
     assert!(!label.contains(&Uuid::from_u128(9).to_string()), "{label}");
     assert_eq!(account_label(&[], &account), "Codex signed-in account");
+}
+
+#[test]
+fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
+    let state = State::default();
+    let tabs = state.view_tabs();
+    let labels: Vec<_> = tabs.iter().map(|tab| tab.label.as_ref()).collect();
+    assert_eq!(labels, ["Automations", "Run history", "Commands"]);
+    assert_eq!(
+        tabs.iter().map(|tab| tab.selected).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(matches!(
+        tabs[0].on_press,
+        Some(Action::Show(Section::Automations))
+    ));
+    assert!(matches!(
+        tabs[1].on_press,
+        Some(Action::Show(Section::RunHistory))
+    ));
+    assert!(
+        tabs[2].on_press.is_none(),
+        "with nothing open, Commands has nothing to return from"
+    );
+    assert_eq!(tabs[2].description, "Saved commands");
+}
+
+/// #7962: in a pane beside a chat, the view tabs keep their room, and New
+/// command moves beneath them rather than run past the pane's edge.
+#[test]
+fn every_header_control_stays_whole_inside_a_narrow_pane() {
+    let state = State::default();
+    let names = crate::ui_controls::accessibility_probe::assert_controls_whole_at(
+        |width| state.header(width),
+        1200.0,
+        &[900.0, 360.0, 285.0, 220.0],
+    );
+    for expected in [
+        "Automations and their schedules",
+        "Runs of every automation",
+        "Saved commands",
+        "New command",
+    ] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn selecting_a_command_proposal_delegates_to_shared_review_and_preserves_drafts() {
+    let mut state = State::default();
+    let id = Uuid::from_u128(42);
+    let summary = crate::commands::ProposalSummary {
+        id,
+        revision: 3,
+        owner: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        change: crate::commands::Change::Create,
+        name: "Release check".into(),
+        state: crate::proposals::ProposalState::Pending,
+    };
+    state.set_proposals(std::slice::from_ref(&summary), 2);
+    let tabs = state.view_tabs();
+    assert_eq!(
+        tabs[0].count.as_ref().map(|(count, _)| count.as_ref()),
+        Some("2")
+    );
+    assert!(tabs[0].description.contains("2 waiting for approval"));
+    assert_eq!(
+        tabs[2].count.as_ref().map(|(count, _)| count.as_ref()),
+        Some("1")
+    );
+    assert!(tabs[2].description.contains("1 waiting for approval"));
+
+    // Reviewing a proposal via the shared modal does not clobber an active draft.
+    state.start_new();
+    type_name(&mut state, "Unsaved work");
+    assert!(state.has_draft());
+    assert!(matches!(
+        state.update(Action::SelectProposal(id)),
+        Some(Effect::ReviewProposal {
+            id: reviewed,
+            revision: 3,
+        }) if reviewed == id
+    ));
+    assert!(state.has_draft());
+    assert!(state.discarding.is_none());
+    assert!(
+        state
+            .update(Action::SelectProposal(Uuid::from_u128(99)))
+            .is_none()
+    );
 }

@@ -516,7 +516,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 // the real request_shutdown transition may commit.
                 state.request_shutdown();
             }
-            assert!(state.shutting_down);
+            assert!(state.shutting_down());
         }
         for request in [
             ClientRequest::ChatList,
@@ -549,7 +549,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 }
             );
             let state = host.lock().unwrap();
-            assert!(state.shutting_down);
+            assert!(state.shutting_down());
             assert_eq!(state.ordinary_exit_cleanup_pending(), ordinary_exit);
             assert_eq!(
                 state.startup_recovery(),
@@ -1093,7 +1093,7 @@ fn a_dropped_exclusive_client_releases_the_queue_even_with_buffered_input() {
         requests.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
     );
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
 }
 
 #[test]
@@ -1337,21 +1337,25 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             state.install_model(
                 super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
             );
-            state.chats.insert(
-                source.id,
+            state.chats.insert(source.id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = source.clone();
+                let __handle = actor.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    std::collections::BTreeMap::from([(1, false)]),
+                    Default::default(),
+                );
                 super::super::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
                     console_recipe: None,
                     paired_terminal: None,
-                    session: source.clone(),
-                    handle: actor.clone(),
                     source_process: None,
-                    subscribers: std::collections::BTreeMap::from([(1, false)]),
-                    observations: Default::default(),
                     completion_observed: false,
-                    returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
         let (mut stream, server_stream) = UnixStream::pair().unwrap();
         stream
@@ -1403,7 +1407,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         assert!(!actor.is_completed());
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_attachment(&actor)
         );
         assert!(host.lock().unwrap().chat_spawning.is_empty());
@@ -1735,12 +1739,13 @@ fn notification_presence_reservation_fences_durable_pins_and_shutdown() {
     host.lock()
         .unwrap()
         .terminal_retirements
-        .get_mut(&id)
-        .unwrap()
-        .failure = Some("retained exact owner".into());
+        .mutate(&id, |entry| {
+            entry.failure = Some("retained exact owner".into());
+        })
+        .unwrap();
     let error = process_request(&host, 1, ClientRequest::Shutdown).unwrap_err();
     assert!(error.retryable && error.message.contains("unconfirmed"));
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
     // Failed cleanup remains conservatively claimable for presentation;
     // only the in-flight cleanup reservation refuses a new saved claim.
     process_request(
@@ -1889,6 +1894,69 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     assert!(host.lock().unwrap().terminals.contains_key(&id));
 
     finish_test_terminal_close(&host, id, &handle, Ok(None)).unwrap();
+    assert!(!host.lock().unwrap().terminals.contains_key(&id));
+}
+
+#[test]
+fn terminal_close_ignores_observed_resume_hint_updates_but_rejects_owner_changes() {
+    let (host, _directory, session, handle) = retention_client_host("close-resume-hint");
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+
+    // Mutating an immutable owner field on the expected close source must
+    // still be rejected before reserving the close.
+    let mut wrong_owner = source.clone();
+    wrong_owner.launch.program = "/different-program".into();
+    let mismatch = reserve_terminal_close(&host, id, &handle, &wrong_owner, None, Ok(None), None)
+        .err()
+        .expect("immutable owner mismatch must be rejected");
+    assert_eq!(mismatch.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(mismatch.retryable);
+
+    // An asynchronous foreground `ResumeHintChanged` update before
+    // `validate_cleanup_source` / `reserve_terminal_close` must not reject
+    // closing the exact same worker.
+    let basis_source = host.lock().unwrap().descriptor(0, id).unwrap().session;
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&basis_source)
+        .unwrap();
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_resume_hint(Some("observed-before-reserve"))
+    );
+    {
+        let state = host.lock().unwrap();
+        validate_cleanup_source(&state, Some(&(basis_source.clone(), basis.clone()))).unwrap();
+        let mut wrong_basis_source = basis_source;
+        wrong_basis_source.launch.program = "/different-program".into();
+        let conflict =
+            validate_cleanup_source(&state, Some(&(wrong_basis_source, basis))).unwrap_err();
+        assert_eq!(
+            conflict.code,
+            ProtocolErrorCode::TerminalCloseSourceConflict
+        );
+    }
+    let close = reserve_terminal_close(&host, id, &handle, &source, None, Ok(None), None).unwrap();
+
+    // Another `ResumeHintChanged` update (e.g. foreground CLI exiting while
+    // shutdown settles) before `finish_terminal_close` must not abort
+    // retirement either.
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_resume_hint(None)
+    );
+    handle.shutdown().unwrap();
+    finish_terminal_close(&host, close).unwrap();
     assert!(!host.lock().unwrap().terminals.contains_key(&id));
 }
 
@@ -2152,33 +2220,37 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
     {
         let mut state = host.lock().unwrap();
         let proof = state.proof_handle().as_ref().clone();
-        state.chats.insert(
-            id,
-            super::super::chat::Record {
-                execution_instance: uuid::Uuid::new_v4(),
-                session: crate::chat::Session {
-                    id,
-                    proof: Some(proof),
-                    terminal: Some(Box::new(current.clone())),
-                    launch: crate::chat::Launch {
-                        provider: crate::agent::Provider::Codex,
-                        recipe: current.launch.clone(),
-                        session_id: Some("pair-one".into()),
-                        draft_model: None,
-                    },
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
+        state.chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = crate::chat::Session {
+                id,
+                proof: Some(proof),
+                terminal: Some(Box::new(current.clone())),
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Codex,
+                    recipe: current.launch.clone(),
+                    session_id: Some("pair-one".into()),
+                    draft_model: None,
                 },
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+            };
+            let __handle = actor.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
+            super::super::chat::Record {
                 console_recipe: None,
                 paired_terminal: Some(replacement.clone()),
-                handle: actor.clone(),
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let captured = terminal_close_pair(&host, id, &replacement)
         .unwrap()
@@ -2198,8 +2270,8 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.handle = next_actor.clone();
-        record.execution_instance = uuid::Uuid::new_v4();
+        record.set_handle_for_test(next_actor.clone());
+        record.set_execution_instance_for_test(uuid::Uuid::new_v4());
     }
     super::super::chat::close_terminal_actor(&host, id, &captured).unwrap();
     assert!(
@@ -2578,6 +2650,7 @@ fn lost_holder_retirement(with_job: bool) {
             id: CardId::new(),
             title: "terminal fixture".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             scope: None,
@@ -2979,6 +3052,10 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     assert!(!exact_receipt.is_empty());
     let saved_receipt = receipt.with_extension("closed.saved");
     std::fs::rename(&receipt, &saved_receipt).unwrap();
+    // An absent receipt for an already-exited pinned holder with absent
+    // discovery settles (#8135), whereas a present unauthenticated/corrupted
+    // receipt must still refuse and retain the retry surface.
+    std::fs::write(&receipt, b"unauthenticated-receipt").unwrap();
     let error = process_request(
         &host,
         1,
@@ -2997,7 +3074,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     assert_eq!(
         retention_pin_generation(&host, source.id),
         pin,
-        "kernel exit without the exact receipt must retain the retry surface"
+        "an unauthenticated receipt must retain the retry surface"
     );
     std::fs::rename(&saved_receipt, &receipt).unwrap();
     assert_eq!(std::fs::read(&receipt).unwrap(), exact_receipt);
@@ -3324,34 +3401,38 @@ fn assert_completed_native_confirmation_case(
         state
             .finish_spawn(1, session.clone(), terminal.clone(), false)
             .unwrap();
-        state.chats.insert(
-            session.id,
+        state.chats.insert(session.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = chat::Session {
+                id: session.id,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                proof: Some(proof),
+                terminal: Some(Box::new(session.clone())),
+                launch: chat::Launch {
+                    provider,
+                    recipe,
+                    session_id: Some("exact-thread".into()),
+                    draft_model: None,
+                },
+            };
+            let __handle = actor.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             super::super::chat::Record {
-                execution_instance: uuid::Uuid::new_v4(),
                 console_recipe: (provider != crate::agent::Provider::Codex)
                     .then(|| session.launch.clone()),
                 paired_terminal: Some(terminal),
-                session: chat::Session {
-                    id: session.id,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    proof: Some(proof),
-                    terminal: Some(Box::new(session.clone())),
-                    launch: chat::Launch {
-                        provider,
-                        recipe,
-                        session_id: Some("exact-thread".into()),
-                        draft_model: None,
-                    },
-                },
-                handle: actor.clone(),
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let basis = host
         .lock()
@@ -3376,25 +3457,20 @@ fn assert_completed_native_confirmation_case(
         !actor.is_completed(),
         "a completed PTY does not authorize stopping its native actor"
     );
-    assert!(
-        !host
-            .lock()
-            .unwrap()
-            .notification_closed
-            .contains(&session.id)
-    );
+    assert!(!host.presentation().is_notification_closed(session.id));
     host.lock()
         .unwrap()
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session
-        .terminal
-        .as_mut()
-        .unwrap()
-        .launch
-        .arguments
-        .push("changed".into());
+        .with_session_mut(|chat| {
+            chat.terminal
+                .as_mut()
+                .unwrap()
+                .launch
+                .arguments
+                .push("changed".into());
+        });
     assert!(process_request(&host, 1, request(true)).is_err());
     assert!(!actor.is_completed());
     host.lock()
@@ -3402,8 +3478,7 @@ fn assert_completed_native_confirmation_case(
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session
-        .terminal = Some(Box::new(session.clone()));
+        .set_terminal(Some(Box::new(session.clone())));
     assert!(matches!(
         retry_retirement_close(&host, || request(true)).0,
         ServerResponse::TerminalCloseChecked {
@@ -3415,7 +3490,7 @@ fn assert_completed_native_confirmation_case(
     assert!(!host.lock().unwrap().chats.contains_key(&session.id));
     let state = host.lock().unwrap();
     assert!(!state.terminals.contains_key(&session.id));
-    assert!(!state.notification_closed.contains(&session.id));
+    assert!(!state.presentation.is_notification_closed(session.id));
 }
 
 #[test]
@@ -3490,33 +3565,37 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         let mut state = host.lock().unwrap();
         state.register_client(1);
         state.register_client(2);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = chat::Session {
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                id: chat_id,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(proof),
+                terminal: None,
+            };
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             super::super::chat::Record {
-                execution_instance: uuid::Uuid::nil(),
                 console_recipe: None,
                 paired_terminal: None,
-                session: chat::Session {
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    id: chat_id,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                    proof: Some(proof),
-                    terminal: None,
-                },
-                handle: handle.clone(),
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         state.shutdown_preflight(Instant::now()).unwrap().capability
     };
     // These bounds report a missing handshake. They never let the worker
@@ -3582,7 +3661,7 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
     ));
     let error = upgrade.join().unwrap().unwrap_err();
     assert!(error.message.contains("inventory changed"));
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
     assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
 
     // A successful exclusive shutdown commits the same admission fence,
@@ -3830,7 +3909,7 @@ fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     );
     // ...but it holds the lease that account and worktree reservations
     // wait for.
-    let probes = host.lock().unwrap().agent_probes.clone();
+    let probes = Arc::clone(host.agent_probes());
     assert_eq!(
         probes
             .running()
@@ -4839,6 +4918,7 @@ fn transfer_requests_refuse_invalid_membership_without_acknowledging_or_mutating
         id: CardId::new(),
         title: "browser".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -4969,6 +5049,7 @@ fn stale_pane_source_updates_return_retryable_conflict_without_partial_success()
         id: CardId::new(),
         title: "browser".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -5225,6 +5306,7 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
         id: CardId::new(),
         title: "Fixture browser".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -5640,7 +5722,7 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
 
     let (proof, host) = panic_test_host("capability-hello");
     let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
-    host.lock().unwrap().device_id = Some(device_id);
+    host.set_device_id(Some(device_id));
     for offer in [
         None,
         Some(Capabilities::default()),
@@ -5697,7 +5779,7 @@ fn device_identity_hello_refuses_a_different_device_before_resuming() {
 
     let (_, host) = panic_test_host("device-identity-hello");
     let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
-    host.lock().unwrap().device_id = Some(device_id);
+    host.set_device_id(Some(device_id));
     // A nonempty resume needs the shared gate. The refusal must come first.
     let gate = control_gate(&host);
     let exclusive = gate.exclusive();
@@ -5980,6 +6062,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
                 id: pane,
                 title: "recovery fixture".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 scope: None,
@@ -6506,8 +6589,8 @@ fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
     daemon.join().unwrap();
 
     // An agent's connection may not answer for the person.
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
     let (mut client, daemon) = connect(2);
@@ -6517,7 +6600,7 @@ fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
 
     // Nor is an answer taken while the daemon shuts down.
     let (mut client, daemon) = connect(3);
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let refused = answer(&mut client);
     assert_ne!(refused, ProtocolErrorCode::TerminalNotFound);
     assert_eq!(
@@ -6638,7 +6721,8 @@ fn pending_requests_are_read_as_the_session_listing_is() {
     let registry =
         super::super::model::Registry::at(&directory.path().join("pending-requests.sqlite"))
             .unwrap();
-    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
     let connect = |client_id| {
         let (stream, peer) = UnixStream::pair().unwrap();
         let wire = stream.try_clone().unwrap();
@@ -6670,7 +6754,7 @@ fn pending_requests_are_read_as_the_session_listing_is() {
 
     // Refused while the daemon shuts down, as the listing is.
     let (mut client, wire, daemon) = connect(2);
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let code = |result: Result<_, ControlError>| match result {
         Err(ControlError::Remote { code, .. }) => code,
         other => panic!("expected a refusal, got {other:?}"),
@@ -6725,8 +6809,8 @@ fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
     daemon.join().unwrap();
 
     // An agent's connection may not keep the person's phone from waking.
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(3, crate::agent_execution::Lineage(TerminalId::new()));
     let (mut client, daemon) = connect(3);

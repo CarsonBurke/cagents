@@ -6,8 +6,8 @@
 
 use crate::{
     fs_safety,
+    git_lock::{self, GitFileLock},
     process::{CancellationToken, ProcessExecutor, SystemProcessExecutor},
-    repository::{GitFileLock, RepositoryService},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,8 +271,7 @@ impl SetupCheckout {
     #[allow(clippy::unnecessary_wraps)] // The Darwin backend prepares retained descriptors.
     fn git(&self, index: &SetupIndex) -> Result<crate::process::CommandSpec, SetupError> {
         let target = self.target.process_path();
-        Ok(RepositoryService::system("git")
-            .git_base(&target, true)
+        Ok(git_lock::git_base("git", &target, true)
             .arg(format!("--git-dir={}", self.admin.process_path().display()))
             .arg(format!("--work-tree={}", target.display()))
             .env("GIT_COMMON_DIR", self.common.process_path())
@@ -292,10 +291,8 @@ impl SetupCheckout {
         let directory = Arc::new(self.target.retained_directory().map_err(error)?);
         // Resolve lookup in the parent's cwd. A relative PATH entry after
         // fchdir would let a checkout supply the Git that inspects it.
-        let executable =
-            crate::repository::resolved_git_executable(Path::new("git")).map_err(error)?;
-        RepositoryService::system(executable)
-            .git_base(Path::new("."), true)
+        let executable = git_lock::resolved_git_executable(Path::new("git")).map_err(error)?;
+        git_lock::git_base(executable, Path::new("."), true)
             .cwd_held(directory)
             .map_err(error)?
             .arg(git_dir)
@@ -381,7 +378,26 @@ struct Config {
     setup: Option<Commands>,
 }
 
-pub use crate::repository::WorktreeSetupPlan as SetupPlan;
+/// Exact configuration reviewed for one creation. Execution still reloads and
+/// verifies this snapshot through `worktree_setup` before preparing commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPlan {
+    pub copy: Vec<String>,
+    pub commands: Vec<String>,
+    pub fingerprint: String,
+}
+
+impl SetupPlan {
+    pub fn requires_trust(&self) -> bool {
+        !self.commands.is_empty()
+    }
+}
+
+/// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
+pub fn primary_checkout(path: &Path, cancel: &CancellationToken) -> Result<PathBuf, SetupError> {
+    check_cancel(cancel)?;
+    git_lock::primary_checkout(path, cancel).map_err(error)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedCopy {
@@ -460,8 +476,7 @@ fn git(
     check_cancel(cancel)?;
     // Share the repository service's invocation boundary: inherited Git
     // redirection variables must never select another clone or index.
-    let spec = RepositoryService::system("git")
-        .git_base(primary, true)
+    let spec = git_lock::git_base("git", primary, true)
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args);
     SystemProcessExecutor.execute(&spec, cancel).map_err(error)
@@ -511,6 +526,21 @@ pub fn trust(
         return Err(error("could not save this project's setup trust"));
     }
     Ok(())
+}
+
+/// Revoke any recorded local Git setup trust for this repository.
+/// Returns `Ok(true)` if trust was removed, or `Ok(false)` if none was recorded.
+pub fn untrust(primary: &Path, cancel: &CancellationToken) -> Result<bool, SetupError> {
+    let output = git(
+        primary,
+        ["config", "--local", "--unset-all", TRUST_KEY].map(OsString::from),
+        cancel,
+    )?;
+    match output.exit_code {
+        Some(0) => Ok(true),
+        Some(5) => Ok(false),
+        _ => Err(error("could not revoke this project's setup trust")),
+    }
 }
 
 fn pattern_components(pattern: &str) -> Result<Vec<&str>, SetupError> {
@@ -676,8 +706,7 @@ fn prepare_with_checkpoints(
     if !is_trusted(primary, plan, cancel)? {
         return Err(SetupError::TrustRequired);
     }
-    let service = RepositoryService::system("git");
-    let common = service.common_dir(primary, cancel).map_err(error)?;
+    let common = git_lock::common_dir(primary, cancel).map_err(error)?;
     if fs::canonicalize(primary).map_err(error)? == fs::canonicalize(destination).map_err(error)? {
         return Err(error(
             "setup source and destination must be different checkouts of the same repository",
@@ -858,6 +887,176 @@ fn prepare_with_checkpoints(
     Ok(result)
 }
 
+/// Generated `.cagents/worktree.toml` starter configuration inferred from a
+/// repository's primary checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupTemplate {
+    pub toml: String,
+    pub copy: Vec<String>,
+    pub setup: Vec<String>,
+    pub detected: Vec<String>,
+}
+
+fn has_regular_file(root: &Path, name: &str) -> bool {
+    fs::symlink_metadata(root.join(name))
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn has_dotenv_file(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        (name == ".env" || name.starts_with(".env."))
+            && !name.ends_with(".example")
+            && !name.ends_with(".sample")
+            && !name.ends_with(".template")
+            && entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+    })
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap_or_else(|_| format!("\"{item}\"")))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// Inspect `primary` and generate a starter `.cagents/worktree.toml` tailored
+/// to the repository's detected toolchain and local env files.
+pub fn generate_template(primary: &Path) -> SetupTemplate {
+    let mut detected = Vec::new();
+    let mut copy = Vec::new();
+    let mut setup = Vec::new();
+
+    if has_dotenv_file(primary) {
+        detected.push("dotenv".to_owned());
+        copy.push(".env".to_owned());
+        copy.push(".env.*".to_owned());
+    }
+    if has_regular_file(primary, "mise.toml") || has_regular_file(primary, ".mise.toml") {
+        detected.push("mise".to_owned());
+        setup.push("mise trust".to_owned());
+    }
+    if has_regular_file(primary, "pnpm-lock.yaml") {
+        detected.push("pnpm".to_owned());
+        setup.push("pnpm install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "yarn.lock") {
+        detected.push("yarn".to_owned());
+        setup.push("yarn install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "bun.lock") || has_regular_file(primary, "bun.lockb") {
+        detected.push("bun".to_owned());
+        setup.push("bun install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "package-lock.json") {
+        detected.push("npm".to_owned());
+        setup.push("npm ci".to_owned());
+    } else if has_regular_file(primary, "package.json") {
+        detected.push("node".to_owned());
+        setup.push("npm install".to_owned());
+    }
+    if has_regular_file(primary, "uv.lock") {
+        detected.push("uv".to_owned());
+        setup.push("uv sync".to_owned());
+    }
+
+    let mut lines = vec![
+        "# Worktree setup for linked checkouts created by cagents.".to_owned(),
+        "# Review this file, then approve setup commands with `cagents work setup trust`."
+            .to_owned(),
+        String::new(),
+    ];
+    if copy.is_empty() {
+        lines.push(
+            "# Untracked files copied from the primary checkout into new worktrees:".to_owned(),
+        );
+        lines.push("# copy = [\".env\", \".env.*\"]".to_owned());
+        lines.push("copy = []".to_owned());
+    } else {
+        lines.push(
+            "# Untracked files copied from the primary checkout into new worktrees:".to_owned(),
+        );
+        lines.push(format!("copy = {}", format_toml_string_array(&copy)));
+    }
+    lines.push(String::new());
+    if setup.is_empty() {
+        lines.push(
+            "# Shell commands run in order after copying (requires explicit trust):".to_owned(),
+        );
+        lines.push("# setup = [\"pnpm install\", \"mise trust\"]".to_owned());
+        lines.push("setup = []".to_owned());
+    } else {
+        lines.push(
+            "# Shell commands run in order after copying (requires explicit trust):".to_owned(),
+        );
+        lines.push(format!("setup = {}", format_toml_string_array(&setup)));
+    }
+    lines.push(String::new());
+
+    SetupTemplate {
+        toml: lines.join("\n"),
+        copy,
+        setup,
+        detected,
+    }
+}
+
+/// Write a generated `.cagents/worktree.toml` into `primary`, refusing
+/// symlinks and refusing to overwrite an existing config unless `force` is set.
+pub fn write_template(
+    primary: &Path,
+    template: &SetupTemplate,
+    force: bool,
+) -> Result<PathBuf, SetupError> {
+    let dir = primary.join(".cagents");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                return Err(error(format!(
+                    "{} must be a real directory, not a symlink or file",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&dir).map_err(error)?;
+        }
+        Err(err) => return Err(error(err)),
+    }
+
+    let path = primary.join(CONFIG_PATH);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(error(format!(
+                    "{} must be a regular file, not a symlink",
+                    path.display()
+                )));
+            }
+            if !force {
+                return Err(error(format!(
+                    "{} already exists (pass --force to overwrite)",
+                    path.display()
+                )));
+            }
+            fs::write(&path, &template.toml).map_err(error)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(&path, &template.toml).map_err(error)?;
+        }
+        Err(err) => return Err(error(err)),
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,18 +1205,14 @@ mod tests {
         assert_eq!(result.skipped_paths[0].path, PathBuf::from("tracked"));
         assert_eq!(result.missing_patterns, ["missing/local.toml"]);
         assert!(result.command.is_none());
-        let admin = RepositoryService::system("git")
-            .git_dir(&fixture.destination, &CancellationToken::new())
-            .unwrap();
+        let admin = git_lock::git_dir(&fixture.destination, &CancellationToken::new()).unwrap();
         assert!(!admin.join("index.lock").exists());
     }
 
     #[test]
     fn retained_checkout_rejects_a_named_symlink_to_the_same_directory() {
         let fixture = Fixture::new();
-        let common = RepositoryService::system("git")
-            .common_dir(&fixture.primary, &CancellationToken::new())
-            .unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &CancellationToken::new()).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let moved = fixture.destination.with_file_name("moved");
         fs::rename(&fixture.destination, &moved).unwrap();
@@ -1047,9 +1242,8 @@ mod tests {
         // would prove B while its retained target still wrote into A.
         unrelated.git(&["rm", "tracked"]);
         let foreign = fs::read(unrelated.destination.join(".git")).unwrap();
-        let foreign_admin = RepositoryService::system("git")
-            .git_dir(&unrelated.destination, &CancellationToken::new())
-            .unwrap();
+        let foreign_admin =
+            git_lock::git_dir(&unrelated.destination, &CancellationToken::new()).unwrap();
         // Ensure the linked foreign index, too, lacks the candidate.
         let foreign_index = fs::read(unrelated.primary.join(".git/index")).unwrap();
         fs::write(foreign_admin.join("index"), foreign_index).unwrap();
@@ -1080,8 +1274,7 @@ mod tests {
     fn pinned_index_reads_original_tracked_set_and_refuses_replaced_index_or_backlink() {
         let fixture = Fixture::new();
         let cancel = CancellationToken::new();
-        let service = RepositoryService::system("git");
-        let common = service.common_dir(&fixture.primary, &cancel).unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &cancel).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let _lock =
             GitFileLock::acquire_at(&checkout.admin, std::ffi::OsStr::new("index")).unwrap();
@@ -1131,8 +1324,7 @@ mod tests {
     fn setup_git_starts_in_the_retained_worktree_and_reads_the_retained_index() {
         let fixture = Fixture::new();
         let cancel = CancellationToken::new();
-        let service = RepositoryService::system("git");
-        let common = service.common_dir(&fixture.primary, &cancel).unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &cancel).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let index = SetupIndex::capture(&checkout.admin).unwrap();
         let git = checkout.git(&index).unwrap().env("PATH", ".");
@@ -1928,5 +2120,54 @@ mod tests {
         fs::write(&external, "setup = 'false'").unwrap();
         symlink(&external, fixture.primary.join(CONFIG_PATH)).unwrap();
         assert!(load(&fixture.primary).is_err());
+    }
+
+    #[test]
+    fn generate_and_write_template_detects_stack_and_round_trips_through_load() {
+        let fixture = Fixture::new();
+        fs::write(fixture.primary.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(fixture.primary.join("mise.toml"), "[tools]\n").unwrap();
+        fs::write(
+            fixture.primary.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+
+        let template = generate_template(&fixture.primary);
+        assert_eq!(template.detected, vec!["dotenv", "mise", "pnpm"]);
+        assert_eq!(template.copy, vec![".env", ".env.*"]);
+        assert_eq!(
+            template.setup,
+            vec!["mise trust", "pnpm install --frozen-lockfile"]
+        );
+
+        let written = write_template(&fixture.primary, &template, false).unwrap();
+        assert_eq!(written, fixture.primary.join(CONFIG_PATH));
+
+        // Second write without --force must fail; with --force must succeed.
+        assert!(write_template(&fixture.primary, &template, false).is_err());
+        assert!(write_template(&fixture.primary, &template, true).is_ok());
+
+        let loaded = load(&fixture.primary)
+            .unwrap()
+            .expect("generated config must load");
+        assert_eq!(loaded.copy, template.copy);
+        assert_eq!(loaded.commands, template.setup);
+    }
+
+    #[test]
+    fn generate_template_for_plain_repo_round_trips_as_empty_valid_config() {
+        let fixture = Fixture::new();
+        let template = generate_template(&fixture.primary);
+        assert!(template.detected.is_empty());
+        assert!(template.copy.is_empty());
+        assert!(template.setup.is_empty());
+        write_template(&fixture.primary, &template, false).unwrap();
+        let loaded = load(&fixture.primary)
+            .unwrap()
+            .expect("empty template must still parse cleanly");
+        assert!(loaded.copy.is_empty());
+        assert!(loaded.commands.is_empty());
+        assert!(!loaded.requires_trust());
     }
 }

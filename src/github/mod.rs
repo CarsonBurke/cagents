@@ -6,9 +6,6 @@ use crate::repository::CancellationToken;
 
 pub use cagents_repository::github::*;
 
-#[cfg(feature = "ui")]
-pub mod avatar;
-
 pub mod review_requests {
     pub use cagents_repository::github::review_requests::*;
 

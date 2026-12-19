@@ -96,6 +96,10 @@ const TREE_INDENT: u16 = 12;
 /// The slot an icon sits in, matching the sidebar's rows.
 const ROW_ICON_WIDTH: f32 = 20.0;
 
+/// How often an open review, and the browser's lists, are read while on
+/// screen in the focused window, through the host's shared GitHub pacing.
+const REVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// How many lines a pull request title may wrap to before it is elided.
 const SUMMARY_TITLE_LINES: usize = 3;
 
@@ -243,7 +247,7 @@ impl ViewedShortfall {
         }
         if self.unconfirmed > 0 {
             sentences.push(format!(
-                "{} of {total} marks could not be confirmed; refresh to check. {}",
+                "{} of {total} marks could not be confirmed yet and are checked again shortly. {}",
                 self.unconfirmed,
                 self.unconfirmed_reason.as_deref().unwrap_or_default()
             ));
@@ -298,8 +302,11 @@ pub enum Action {
     /// because only the shell knows the repository and worktree.
     Select(u64),
     OpenNumber(u64),
+    /// Repeats the browser reads that failed, and only those.
+    RetryBrowser,
     TargetLoaded {
         generation: u64,
+        number: u64,
         result: Result<ReviewTarget, String>,
     },
     Open(ReviewTarget),
@@ -459,6 +466,9 @@ struct BrowserRequest {
     loading: bool,
     appending: bool,
     error: Option<String>,
+    /// Whether `error` says GitHub's pacing holds the read, which nothing
+    /// pressed here can hurry; the cadence reads it once that lifts.
+    paused: bool,
     last_refresh: Option<Instant>,
     /// The start time of the request that may confirm its returned rows.
     started_at: u64,
@@ -475,6 +485,7 @@ impl BrowserRequest {
         self.loading = true;
         self.appending = append;
         self.error = None;
+        self.paused = false;
         self.last_refresh = Some(Instant::now());
         self.started_at = browser_unix_ms();
         self.query = query;
@@ -496,7 +507,7 @@ impl BrowserRequest {
         !self.loading
             && self
                 .last_refresh
-                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(30))
+                .is_none_or(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
     }
 }
 
@@ -633,9 +644,12 @@ pub struct State {
     list_request: BrowserRequest,
     search: Option<RepositorySearch>,
     search_request: BrowserRequest,
+    /// The pull request opening by number couldn't be read, and why.
+    open_error: Option<(u64, String)>,
     browser_query: String,
     browser_keys: BTreeMap<u64, (String, String)>,
-    browser_viewport: (f32, f32),
+    /// Where the list of pull requests is scrolled, and how tall its view.
+    browser_viewport: crate::interaction::ListScroll,
     browser_filter: BrowserFilter,
     browser_held_at: u64,
     browser_lapse: Option<(u64, iced::task::Handle)>,
@@ -674,6 +688,9 @@ pub struct State {
     collapsed_directories: BTreeSet<RepoPath>,
     selected: Option<RepoPath>,
     notice: Option<String>,
+    /// Why the last read of a loaded review failed. It stays, beside the
+    /// review read earlier, until a read succeeds.
+    read_error: Option<String>,
     /// The load whose adoption keeps `notice`: the reload a review write
     /// starts must not erase the write's own outcome.
     notice_survives_load: Option<u64>,
@@ -681,7 +698,7 @@ pub struct State {
     /// it belonged to.
     effects: Vec<Effect>,
     /// What the discussion's code is highlighted in.
-    syntax_theme: crate::settings::EditorSyntaxTheme,
+    syntax_theme: crate::settings::SyntaxTheme,
 }
 
 impl std::fmt::Debug for State {
@@ -714,7 +731,7 @@ impl State {
 
     /// Highlights the code in comments and in the comment being written in
     /// `theme` from now on.
-    pub fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         self.syntax_theme = theme;
         self.discussion.restyle(theme);
     }
@@ -738,7 +755,7 @@ impl State {
         }
         self.cached_viewer = Some(snapshot.viewer.clone());
         self.notice = Some(format!(
-            "Cached review for {} · read only until GitHub refreshes",
+            "Cached review for {} · read only until GitHub answers",
             snapshot.viewer
         ));
         self.range = Some(snapshot.range);
@@ -880,9 +897,10 @@ impl State {
             list_request: BrowserRequest::default(),
             search: None,
             search_request: BrowserRequest::default(),
+            open_error: None,
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
-            browser_viewport: (0.0, 480.0),
+            browser_viewport: crate::interaction::ListScroll::default(),
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
             browser_lapse: None,
@@ -913,9 +931,10 @@ impl State {
             collapsed_directories: BTreeSet::new(),
             selected: None,
             notice: None,
+            read_error: None,
             notice_survives_load: None,
             effects: Vec::new(),
-            syntax_theme: crate::settings::EditorSyntaxTheme::default(),
+            syntax_theme: crate::settings::SyntaxTheme::default(),
         }
     }
 
@@ -938,9 +957,10 @@ impl State {
         self.search = None;
         self.browser_query.clear();
         self.browser_keys.clear();
-        self.browser_viewport.0 = 0.0;
+        self.browser_viewport.reset();
         self.browser_filter = BrowserFilter::default();
         self.browser_lapse = None;
+        self.open_error = None;
         let closed = self.close();
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
@@ -955,6 +975,11 @@ impl State {
     #[cfg(any(test, feature = "test-support"))]
     pub fn browser_is_refreshing(&self) -> bool {
         self.list_request.loading
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn review_is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
     pub fn list(&self) -> &ListState {
@@ -1067,6 +1092,111 @@ impl State {
             .as_ref()
             .filter(|search| !query.is_empty() && search.query == query)
     }
+}
+
+/// Shell-level follow-ups remaining after [`State::apply_repository_effects`]
+/// has routed every repository-runtime effect into a [`crate::repository_widget::RepositoryRuntime`].
+pub struct AppliedRepositoryEffects {
+    /// Tasks emitted by [`crate::repository_widget::RepositoryRuntime::update`].
+    pub repository_tasks: Vec<iced::Task<crate::repository_widget::RepositoryAction>>,
+    /// External URLs to open in the shell's browser or system opener.
+    pub open_urls: Vec<Url>,
+    /// Pull-request checkout requested by the review, if any (last wins).
+    pub checkout: Option<CheckoutTarget>,
+    /// Existing checkout directory the user asked to open, if any (last wins).
+    pub open_checkout: Option<PathBuf>,
+    /// Updated selected PR number for shells that persist selection (last wins).
+    pub selection_changed: Option<Option<u64>>,
+}
+
+impl State {
+    /// Drains all accumulated [`Effect`]s, applies the repository-runtime
+    /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
+    /// `RevealFileDiscussion`) directly to `runtime`, and returns the
+    /// remaining shell-level actions (URLs, checkout, selection persistence).
+    ///
+    /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
+    /// identical across shells.
+    pub fn apply_repository_effects(
+        &mut self,
+        card: crate::model::CardId,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> AppliedRepositoryEffects {
+        use crate::repository_widget::RepositoryAction;
+
+        let mut applied = AppliedRepositoryEffects {
+            repository_tasks: Vec::new(),
+            open_urls: Vec::new(),
+            checkout: None,
+            open_checkout: None,
+            selection_changed: None,
+        };
+        for effect in self.take_effects() {
+            match effect {
+                Effect::OpenFile {
+                    path,
+                    old_path,
+                    basis,
+                } => applied.repository_tasks.push(runtime.update(
+                    RepositoryAction::OpenCommittedFile {
+                        card,
+                        path,
+                        old_path,
+                        basis,
+                    },
+                )),
+                Effect::NextChange => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::NextChange { card })),
+                Effect::PreviousChange => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::PreviousChange { card })),
+                Effect::CloseFile => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::BackToFiles { card })),
+                Effect::RevealFileDiscussion => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::RevealDiffTop { card })),
+                Effect::OpenUrl(url) => applied.open_urls.push(url),
+                Effect::Checkout(target) => applied.checkout = Some(target),
+                Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
+                Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
+            }
+        }
+        applied
+    }
+
+    /// Resolves `Action::Select(number)` against the review's listed PRs (with
+    /// an optional host-provided fallback target) into `Action::Open(target)`,
+    /// returning `None` when the selected PR is unknown. All other actions pass
+    /// through unchanged.
+    pub fn resolve_action(
+        &self,
+        action: Action,
+        fallback: impl FnOnce(u64) -> Option<ReviewTarget>,
+    ) -> Option<Action> {
+        match action {
+            Action::Select(number) => self
+                .listed_target(number)
+                .or_else(|| fallback(number))
+                .map(Action::Open),
+            action => Some(action),
+        }
+    }
+
+    /// Updates review state for `action` and immediately drains accumulated
+    /// repository/shell effects against `runtime` so no host can leave pending
+    /// review effects undrained in the outbox.
+    pub fn apply_action(
+        &mut self,
+        card: crate::model::CardId,
+        action: Action,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> (ActionTask, AppliedRepositoryEffects) {
+        let task = self.update(action);
+        let applied = self.apply_repository_effects(card, runtime);
+        (task, applied)
+    }
 
     /// Takes the effects accumulated since the last drain, oldest first.
     pub fn take_effects(&mut self) -> Vec<Effect> {
@@ -1173,17 +1303,24 @@ impl State {
                             .polling_ready(&source.repository.authority(), false)
                     })
                 {
-                    let open = if self.list_request.loading {
-                        ActionTask::none()
-                    } else {
+                    // Only what the cadence would read by now, so leaving the
+                    // window briefly costs no reads.
+                    let now = Instant::now();
+                    let open = if self.list_request.due(now) {
                         self.load_open_list(false)
-                    };
-                    let search = if self.search_request.loading {
-                        ActionTask::none()
                     } else {
+                        ActionTask::none()
+                    };
+                    let search = if self.search_request.due(now) {
                         self.load_search(false)
+                    } else {
+                        ActionTask::none()
                     };
                     ActionTask::batch([open, search])
+                } else if self.review_refresh_due(Instant::now()) {
+                    // Back to an open review that went stale while the window
+                    // was elsewhere: read it now rather than at the next tick.
+                    self.refresh_mode(false)
                 } else {
                     ActionTask::none()
                 }
@@ -1202,7 +1339,9 @@ impl State {
                 if !changed {
                     return ActionTask::none();
                 }
-                self.browser_viewport.0 = 0.0;
+                // A failed open belongs to the number it was asked for.
+                self.open_error = None;
+                self.browser_viewport.reset();
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
                 self.search_request.cancel();
@@ -1234,13 +1373,13 @@ impl State {
                 }
             }
             Action::BrowserViewport { offset, height } => {
-                self.browser_viewport = (offset, height);
+                self.browser_viewport.reported(offset, height);
                 ActionTask::none()
             }
             Action::BrowserFilterIndex(index) => {
                 if let Some(filter) = BrowserFilter::ALL.get(index) {
                     self.browser_filter = *filter;
-                    self.browser_viewport.0 = 0.0;
+                    self.browser_viewport.reset();
                 }
                 iced::widget::operation::scroll_to(
                     widget::Id::new("pr.browser"),
@@ -1281,14 +1420,33 @@ impl State {
                 None => ActionTask::none(),
             },
             Action::OpenNumber(number) => self.open_number(number),
-            Action::TargetLoaded { generation, result } => {
+            Action::RetryBrowser => {
+                let list = if self.list_request.error.is_some()
+                    || matches!(self.list, ListState::Failed(_))
+                {
+                    self.load_open_list(false)
+                } else {
+                    ActionTask::none()
+                };
+                let search = if self.search_request.error.is_some() {
+                    self.load_search(false)
+                } else {
+                    ActionTask::none()
+                };
+                ActionTask::batch([list, search])
+            }
+            Action::TargetLoaded {
+                generation,
+                number,
+                result,
+            } => {
                 if generation != self.generation {
                     return ActionTask::none();
                 }
                 match result {
                     Ok(target) => self.open(target),
                     Err(message) => {
-                        self.list_request.error = Some(message);
+                        self.open_error = Some((number, message));
                         ActionTask::none()
                     }
                 }
@@ -1322,11 +1480,11 @@ impl State {
                         return self.load_discussion();
                     }
                     Err(message) => {
-                        self.pages.manual_refresh = false;
+                        self.pages.hidden_reread = false;
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
                         } else {
-                            self.notice = Some(message);
+                            self.read_error = Some(message);
                         }
                     }
                 }
@@ -1354,17 +1512,7 @@ impl State {
                     };
                     return ActionTask::batch([open, search]);
                 }
-                let finishing_manual_refresh =
-                    self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
-                if !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
-                    && self.target.as_ref().is_some_and(|target| {
-                        self.api
-                            .polling_ready(&target.repository.authority(), false)
-                    })
-                    && self.last_refresh.is_some_and(|last| {
-                        now.saturating_duration_since(last) >= Duration::from_secs(30)
-                    })
-                {
+                if self.review_refresh_due(now) {
                     self.refresh_mode(false)
                 } else {
                     ActionTask::none()
@@ -1379,6 +1527,7 @@ impl State {
                 if !self.collapsed_directories.remove(&path) {
                     self.collapsed_directories.insert(path);
                 }
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::NextFile => {
@@ -1406,10 +1555,12 @@ impl State {
             Action::SetFileListMode(mode) => {
                 self.file_list_mode = mode;
                 self.rebuild_rows();
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleHideViewed => {
                 self.hide_viewed = !self.hide_viewed;
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleViewed(path) => {
@@ -1486,7 +1637,7 @@ impl State {
                         ViewedOutcome::Unknown(message) => {
                             file.sync = ViewedSync::Unverified;
                             self.notice = Some(format!(
-                                "Could not confirm the viewed mark on {}; refresh to check. {message}",
+                                "The viewed mark on {} could not be confirmed yet and is checked again shortly. {message}",
                                 path.display()
                             ));
                         }
@@ -1568,6 +1719,7 @@ impl State {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
         let api = Arc::clone(&self.api);
@@ -1596,7 +1748,11 @@ impl State {
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")));
-                Action::TargetLoaded { generation, result }
+                Action::TargetLoaded {
+                    generation,
+                    number,
+                    result,
+                }
             },
             |action| action,
         );
@@ -1613,6 +1769,7 @@ impl State {
             return ActionTask::none();
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
+            self.list_request.paused = true;
             if matches!(self.list, ListState::Ready(_)) {
                 self.list_request.error = Some(message);
             } else {
@@ -1660,6 +1817,7 @@ impl State {
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.search_request.error = Some(message);
+            self.search_request.paused = true;
             return ActionTask::none();
         }
         let cursor = if append { next } else { None };
@@ -1685,6 +1843,7 @@ impl State {
         let page = match result {
             Ok(page) => page,
             Err(message) => {
+                self.list_request.paused = false;
                 if matches!(self.list, ListState::Ready(_)) {
                     self.list_request.error = Some(message);
                 } else {
@@ -1734,6 +1893,7 @@ impl State {
             Ok(page) => page,
             Err(message) => {
                 self.search_request.error = Some(message);
+                self.search_request.paused = false;
                 return;
             }
         };
@@ -1824,6 +1984,7 @@ impl State {
         }
         let number = target.pull_request.number;
         self.reset_target();
+        self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
             saved.repository == target.repository
                 && saved.worktree == target.worktree
@@ -1912,10 +2073,51 @@ impl State {
             self.effects.push(Effect::CloseFile);
         }
         self.notice = None;
+        self.read_error = None;
     }
 
     fn refresh(&mut self) -> ActionTask {
         self.refresh_mode(true)
+    }
+
+    /// Whether the open review is due its automatic read at `now`: idle,
+    /// allowed by the host's shared GitHub pacing, and last read at least
+    /// [`REVIEW_REFRESH_INTERVAL`] ago. The cadence and a return to the
+    /// review both ask, so neither reads it more often than the other would.
+    fn review_refresh_due(&self, now: Instant) -> bool {
+        // The previous read's reread of hidden marks goes first.
+        let rereading_hidden =
+            self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
+        !(self.refreshing || rereading_hidden || self.discussion_is_busy())
+            && self.target.as_ref().is_some_and(|target| {
+                self.api
+                    .polling_ready(&target.repository.authority(), false)
+            })
+            && self
+                .last_refresh
+                .is_some_and(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
+    }
+
+    /// Reads the review again behind a notice saying it changed, so the
+    /// change itself answers the notice, which stays through that read. A
+    /// read already under way does instead.
+    fn reload_keeping_notice(&mut self) -> ActionTask {
+        let task = if self.refreshing || self.load == LoadState::Loading {
+            ActionTask::none()
+        } else if self.load == LoadState::Ready
+            && !self.discussion_is_busy()
+            && self.target.as_ref().is_some_and(|target| {
+                self.api
+                    .polling_ready(&target.repository.authority(), false)
+            })
+        {
+            self.refreshing = true;
+            self.start_load()
+        } else {
+            return ActionTask::none();
+        };
+        self.notice_survives_load = Some(self.load_generation);
+        task
     }
 
     fn refresh_mode(&mut self, manual: bool) -> ActionTask {
@@ -1945,7 +2147,6 @@ impl State {
             LoadState::Idle => return ActionTask::none(),
         }
         self.notice = None;
-        self.pages.manual_refresh = manual;
         self.start_load()
     }
 
@@ -1955,6 +2156,7 @@ impl State {
         };
         self.last_refresh = Some(Instant::now());
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.pages.hidden_reread = true;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;
@@ -1999,6 +2201,7 @@ impl State {
         if self.notice_survives_load.take() != Some(self.load_generation) {
             self.notice = None;
         }
+        self.read_error = None;
         let entries_changed = self
             .files
             .iter()
@@ -2028,6 +2231,7 @@ impl State {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
                 height: self.pages.height,
+                scroll_seen: std::cell::Cell::new(self.pages.scroll_seen.get()),
                 // A new head invalidates all later marks. Hydrate them in the
                 // background rather than requiring the reader to scroll first.
                 hydrate_all: self.context.is_some(),
@@ -2107,6 +2311,7 @@ impl State {
         }
         self.context = Some(loaded.context.clone());
         self.range = Some(loaded.range.clone());
+        self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
         if self.selected.is_none()
             && let Some(path) = self.restore_selection.take()
@@ -2440,10 +2645,11 @@ impl State {
             ),
         );
         let busy = self.refreshing || self.load == LoadState::Loading;
-        // The spinner has a permanent slot and the refresh control stays
-        // mounted while busy: swapping one for the other would move the named
-        // controls after it by an index, and iced reconciles named children
-        // by the index their name held last frame.
+        // The review reads itself again on its own, so there is no control
+        // for it, only this spinner while a read runs. It has a permanent
+        // slot: mounting it only while busy would move the named controls
+        // after it by an index, and iced reconciles named children by the
+        // index their name held last frame.
         let activity: Element<'_, Action> = widget::container(if busy {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
@@ -2465,16 +2671,6 @@ impl State {
         };
         let mut controls: Vec<Element<'_, Action>> = vec![
             checkout.id(self.question_ids.checkout.clone()).into(),
-            icon_button(
-                Icon::Refresh,
-                if busy {
-                    "Refreshing pull request"
-                } else {
-                    "Refresh pull request"
-                },
-            )
-            .on_press_maybe((!modal_open && !busy).then_some(Action::Refresh))
-            .into(),
             icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe((!modal_open).then(|| Action::OpenUrl(pull_request.url.clone())))
                 .into(),
@@ -2601,31 +2797,70 @@ impl State {
     }
 
     fn pane_notice(&self, modal_open: bool) -> Element<'_, Action> {
-        let message = match (&self.load, &self.notice) {
+        let retry = (!modal_open && !self.refreshing).then_some(Action::Refresh);
+        let failure = match (&self.load, &self.read_error) {
             (LoadState::Failed(message), _) => {
-                Cow::Owned(format!("Couldn’t load this pull request. {message}"))
+                Some(format!("Couldn’t load this pull request. {message}"))
             }
-            (_, Some(notice)) => Cow::Borrowed(notice.as_str()),
-            _ => {
-                return widget::container(widget::Space::new())
-                    .width(Length::Fill)
-                    .into();
-            }
+            (LoadState::Ready, Some(message)) => Some(format!(
+                "Couldn’t read this pull request again; showing what was read before. {message}"
+            )),
+            _ => None,
         };
-        let dismiss = if matches!(self.load, LoadState::Failed(_)) {
-            icon_button(Icon::Refresh, "Try again")
-                .on_press_maybe((!modal_open).then_some(Action::Refresh))
-        } else {
-            icon_button(Icon::Close, "Dismiss")
-                .on_press_maybe((!modal_open).then_some(Action::DismissNotice))
-        };
+        let rows: Vec<Element<'_, Action>> = failure
+            .map(|message| {
+                // A rate limit holds every read until it lifts, which the
+                // reason says; the review is read again then on its own.
+                let limited = self.target.as_ref().is_some_and(|target| {
+                    self.api
+                        .polling_rate_limit(&target.repository.authority())
+                        .is_some()
+                });
+                let caption = Cow::Owned(message);
+                if limited {
+                    Self::notice_row(caption, widget::Space::new())
+                } else {
+                    Self::notice_row(
+                        caption,
+                        icon_button(Icon::Refresh, "Try again").on_press_maybe(retry),
+                    )
+                }
+            })
+            .into_iter()
+            .chain(
+                self.notice
+                    .as_deref()
+                    .filter(|_| !matches!(self.load, LoadState::Failed(_)))
+                    .map(|notice| {
+                        Self::notice_row(
+                            Cow::Borrowed(notice),
+                            icon_button(Icon::Close, "Dismiss")
+                                .on_press_maybe((!modal_open).then_some(Action::DismissNotice)),
+                        )
+                    }),
+            )
+            .collect();
+        if rows.is_empty() {
+            return widget::container(widget::Space::new())
+                .width(Length::Fill)
+                .into();
+        }
+        widget::column::with_children(rows)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn notice_row<'a>(
+        message: Cow<'a, str>,
+        action: impl Into<Element<'a, Action>>,
+    ) -> Element<'a, Action> {
         widget::container(
             widget::row::with_children(vec![
                 design::caption(message)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),
-                dismiss.into(),
+                action.into(),
             ])
             .align_y(Alignment::Center)
             .spacing(space::S)
@@ -2723,6 +2958,21 @@ impl State {
         .into()
     }
 
+    fn clamp_file_viewport(&mut self) {
+        let tallies = directory_tallies(&self.rows, &self.files);
+        let displayed = self.displayed_file_rows(&tallies);
+        let max_scroll =
+            (displayed.len() as f32 * design::DENSE_ROW_HEIGHT - self.pages.height).max(0.0);
+        if self.pages.offset > max_scroll {
+            self.pages.offset = max_scroll;
+        }
+        if let Some(seen) = self.pages.scroll_seen.get()
+            && seen > max_scroll
+        {
+            self.pages.scroll_seen.set(Some(max_scroll));
+        }
+    }
+
     fn displayed_file_rows(&self, tallies: &[(usize, usize, usize)]) -> Vec<usize> {
         visible_review_rows(&self.rows, &self.collapsed_directories)
             .filter(|(index, row)| {
@@ -2805,25 +3055,25 @@ impl State {
                 });
             }
         }
-        widget::scrollable(
-            widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::XS,
-                    space::S,
-                ])))
-                .width(Length::Fill),
+        let count = displayed.len();
+        crate::interaction::report_scroll_when(
+            widget::scrollable(
+                widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::XS,
+                        space::S,
+                    ])))
+                    .width(Length::Fill),
+            )
+            .id(self.file_scroll_id.clone())
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            (self.pages.offset, self.pages.height),
+            &self.pages.scroll_seen,
+            move |now, known| file_pages::rebuilds(now, known, count),
+            |offset, height| Action::FilePage(file_pages::PageAction::Viewport { offset, height }),
         )
-        .id(self.file_scroll_id.clone())
-        .on_scroll(|viewport| {
-            Action::FilePage(file_pages::PageAction::Viewport {
-                offset: viewport.absolute_offset().y,
-                height: viewport.bounds().height,
-            })
-        })
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 
     fn file_row<'a>(
@@ -3116,6 +3366,8 @@ impl State {
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();
         let mut browser_count = 0;
+        // How many of the rows are built only in and near view.
+        let mut windowed = 0;
         let mut has_matching_rows = false;
         let mut rows: Vec<Element<'a, Action>> = match &self.list {
             ListState::Idle | ListState::Loading if search.is_none() => {
@@ -3127,10 +3379,12 @@ impl State {
                         design::caption(format!("Couldn’t list pull requests. {message}"))
                             .wrapping(iced::widget::text::Wrapping::Word)
                             .into(),
-                        crate::ui_controls::button::secondary("Try again")
-                            .on_press_maybe((!modal_open).then_some(Action::LoadList))
-                            .into(),
                     ])
+                    // Paused, it lists them as soon as GitHub allows.
+                    .push_maybe((!self.list_request.paused).then(|| {
+                        crate::ui_controls::button::secondary("Try again")
+                            .on_press_maybe((!modal_open).then_some(Action::RetryBrowser))
+                    }))
                     .spacing(space::S),
                 )
                 .padding(Padding::from([space::S, space::M]))
@@ -3140,10 +3394,11 @@ impl State {
                 let matches = self.browser_matches();
                 browser_count = matches.len();
                 has_matching_rows = !matches.is_empty();
-                let window = browser_row_window(
+                windowed = matches.len();
+                let window = BROWSER_ROWS.built(
+                    self.browser_viewport.offset(),
+                    self.browser_view(),
                     matches.len(),
-                    self.browser_viewport.0,
-                    self.browser_viewport.1,
                 );
                 let mut rows: Vec<Element<'a, Action>> = vec![
                     widget::Space::new()
@@ -3162,6 +3417,7 @@ impl State {
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
+                    .align_y(Alignment::Center)
                     .into();
                     row.map(|action| Action::BrowserFenced {
                         generation: self.browser_generation,
@@ -3231,41 +3487,34 @@ impl State {
             );
         }
         let count = browser_count;
-        let list: Element<'a, Action> = widget::scrollable(
-            widget::container(widget::column::with_children(rows))
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::XS,
-                    space::S,
-                ])))
-                .width(Length::Fill),
-        )
-        .id(widget::Id::new("pr.browser"))
-        .on_scroll(|viewport| Action::BrowserViewport {
-            offset: viewport.absolute_offset().y,
-            height: viewport.bounds().height,
-        })
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves.
+        let list: Element<'a, Action> = BROWSER_ROWS.report_scroll(
+            widget::scrollable(
+                widget::container(widget::column::with_children(rows))
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::XS,
+                        space::S,
+                    ])))
+                    .width(Length::Fill),
+            )
+            .id(widget::Id::new("pr.browser"))
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            &self.browser_viewport,
+            windowed,
+            |offset, height| Action::BrowserViewport { offset, height },
+        );
         let controls = widget::column::with_children(vec![
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
                 .on_input(Action::BrowserQuery)
                 .into(),
-            widget::row::with_children(vec![
-                crate::ui_controls::field::select(
-                    &BrowserFilter::ALL,
-                    Some(self.browser_filter as usize),
-                    Action::BrowserFilterIndex,
-                )
-                .into(),
-                icon_button(Icon::Refresh, "Refresh pull requests")
-                    .on_press_maybe(
-                        (!modal_open && !self.list_request.loading).then_some(Action::LoadList),
-                    )
-                    .into(),
-            ])
-            .spacing(space::S)
+            crate::ui_controls::field::select(
+                &BrowserFilter::ALL,
+                Some(self.browser_filter as usize),
+                Action::BrowserFilterIndex,
+            )
             .into(),
             design::caption(if query.is_empty() {
                 format!(
@@ -3308,13 +3557,34 @@ impl State {
             self.search_request.error.as_ref().filter(|error| {
                 !query.is_empty() && self.list_request.error.as_ref() != Some(*error)
             });
-        for error in self.list_request.error.iter().chain(search_error) {
-            column = column.push(
-                widget::container(
-                    design::caption(error).wrapping(iced::widget::text::Wrapping::Word),
-                )
-                .padding(Padding::from([space::XS, space::M])),
-            );
+        // The rows stay while a later read fails. The lists read again on
+        // their own once GitHub allows it; Try again doesn't wait for the
+        // cadence, and isn't offered while GitHub's pacing holds the read.
+        let list_error = self
+            .list_request
+            .error
+            .as_ref()
+            .map(|error| (error, self.list_request.paused));
+        let search_error = search_error.map(|error| (error, self.search_request.paused));
+        let read_errors: Vec<_> = list_error.into_iter().chain(search_error).collect();
+        if !read_errors.is_empty() {
+            let retrying = self.list_request.loading || self.search_request.loading;
+            let retryable = read_errors.iter().any(|(_, paused)| !paused);
+            column = column.push(Self::browser_error(
+                read_errors
+                    .into_iter()
+                    .map(|(error, _)| Cow::Borrowed(error.as_str())),
+                retryable.then(|| (!modal_open && !retrying).then_some(Action::RetryBrowser)),
+            ));
+        }
+        if let Some((number, error)) = &self.open_error {
+            column = column.push(Self::browser_error(
+                [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
+                Some((!modal_open).then_some(Action::BrowserFenced {
+                    generation: self.browser_generation,
+                    action: Box::new(Action::OpenNumber(*number)),
+                })),
+            ));
         }
         let (more, loading) = if query.is_empty() {
             (self.list_cursor.is_some(), self.list_request.loading)
@@ -3334,12 +3604,38 @@ impl State {
     }
 }
 
+impl State {
+    /// Why a browser read failed, with Try again when `retry` offers one,
+    /// enabled when it holds an action.
+    fn browser_error<'a>(
+        reasons: impl IntoIterator<Item = Cow<'a, str>>,
+        retry: Option<Option<Action>>,
+    ) -> Element<'a, Action> {
+        let reasons = reasons.into_iter().map(|reason| {
+            design::caption(reason)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into()
+        });
+        widget::container(
+            widget::column::with_children(reasons.collect::<Vec<Element<'a, Action>>>())
+                .push_maybe(retry.map(|action| {
+                    crate::ui_controls::button::quiet("Try again").on_press_maybe(action)
+                }))
+                .spacing(space::XS),
+        )
+        .padding(Padding::from([space::XS, space::M]))
+        .into()
+    }
+}
+
 /// Why the browser may not ask GitHub now, if the host's budget forbids it.
 fn browser_paused(api: &dyn GitHubReviewApi, source: &ReviewSource) -> Option<String> {
     (!api.polling_ready(&source.repository.authority(), true)).then(|| {
         api.polling_rate_limit(&source.repository.authority())
             .map(|limit| limit.to_string())
-            .unwrap_or_else(|| "GitHub refresh is paused. Try again shortly.".into())
+            .unwrap_or_else(|| {
+                "Reading GitHub is paused for a moment and resumes on its own.".into()
+            })
     })
 }
 
@@ -3805,7 +4101,7 @@ fn load_review(
     {
         let page = initial.files;
         if !file_pages::matches_context(&page, initial_context) {
-            return Err("The viewer or pull request changed while refreshing viewed marks. Refresh to retry.".into());
+            return Err("The signed-in account or pull request changed while refreshing viewed marks. It’s read again shortly.".into());
         }
         let mut pull_request = previous.pull_request.clone();
         let discussion_stamp = initial
@@ -3863,7 +4159,10 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err("The pull request changed while loading its header. Refresh to load a consistent revision.".into());
+            return Err(
+                "The pull request changed while loading its header. It’s read again shortly."
+                    .into(),
+            );
         }
         let base_branch = ValidatedBranchName::parse(pull_request.base_ref_name.as_str())
             .map_err(|error| error.to_string())?;
@@ -3872,18 +4171,28 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err(
-                "The viewer or pull request changed while loading viewed marks. Refresh to retry."
-                    .into(),
-            );
+            return Err("The signed-in account or pull request changed while loading viewed marks. It’s read again shortly.".into());
         }
         let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
         match git.fetch_pull_request_range(
-            &target.worktree, &remote, target.pull_request.number, &base_branch, &head, cancellation,
+            &target.worktree,
+            &remote,
+            target.pull_request.number,
+            &base_branch,
+            &head,
+            cancellation,
         ) {
-            Ok(range) if range.base_tip.as_str() == context.base_oid => break (pull_request, context, files, range, discussion_stamp),
-            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => { attempts += 1; }
-            Ok(_) => return Err("The pull request base moved while loading. Refresh to fetch a consistent review range.".into()),
+            Ok(range) if range.base_tip.as_str() == context.base_oid => {
+                break (pull_request, context, files, range, discussion_stamp);
+            }
+            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
+                attempts += 1;
+            }
+            Ok(_) => {
+                return Err(
+                    "The pull request base moved while loading. It’s read again shortly.".into(),
+                );
+            }
             Err(error) => return Err(error.to_string()),
         }
     };
@@ -4307,6 +4616,16 @@ pub mod test_support {
         }
     }
 
+    /// Shows `target` as a loaded review, idle and last read a full interval
+    /// ago, so it is due its next read.
+    pub fn ready_due_review(state: &mut State, target: ReviewTarget) {
+        state.target = Some(target);
+        state.load = LoadState::Ready;
+        state.refreshing = false;
+        state.force_conversation = false;
+        state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
+    }
+
     pub fn ready_due_browser(state: &mut State) {
         drop(state.update(Action::ListLoaded {
             generation: state.list_request.generation,
@@ -4320,2507 +4639,30 @@ pub mod test_support {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::test_support::*;
-    use super::*;
-    use crate::github::RemoteValue;
+pub(crate) mod tests;
 
-    fn listed(number: u64) -> ListedPullRequest {
-        ListedPullRequest::new(pull_request(number), browser_unix_ms())
-    }
+/// The pull request list's rows, which it builds only in and near view. Its
+/// container holds the padding and the scrollbar's rail.
+const BROWSER_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
+    height: design::PULL_REQUEST_BROWSER_ROW_HEIGHT,
+    gap: 0.0,
+    padding: 0.0,
+    rail_in_padding: true,
+};
 
-    /// A long title takes the summary's three lines and no more, the last
-    /// fading where it runs out, while a short one keeps its own height.
-    #[test]
-    fn summary_title_is_held_to_its_lines() {
-        use cosmic::iced::Size;
-        use cosmic::iced::advanced::{layout, widget::Tree};
+/// How tall the pull request list's view is taken to be before it first
+/// says.
+const BROWSER_VIEW: f32 = 480.0;
 
-        let height = |title: &'static str| {
-            let mut title: Element<'_, ()> = crate::ui_controls::FadeText::heading(title)
-                .lines(SUMMARY_TITLE_LINES)
-                .width(Length::Fill)
-                .into();
-            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut tree = Tree::new(title.as_widget());
-            title
-                .as_widget_mut()
-                .layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(160.0, 1000.0)),
-                )
-                .size()
-                .height
-        };
-        let line = height("Fix it");
-        assert!(line > 0.0);
-        let long = height(
-            "Pack my box with five dozen liquor jugs. Sphinx of black quartz, \
-             judge my vow. The five boxing wizards jump quickly over the lazy dog.",
-        );
-        assert_eq!(long, SUMMARY_TITLE_LINES as f32 * line);
-    }
-
-    fn open_with(state: &mut State, loaded: Loaded) {
-        drop(state.update(Action::Open(target(1))));
-        finish_load(state, loaded);
-    }
-
-    #[test]
-    fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
-        use crate::github::{GitHubService, ListPullRequestsRequest, PullRequestStateFilter};
-        use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
-        use std::{collections::VecDeque, sync::Mutex};
-
-        struct Sequence(Mutex<VecDeque<(&'static str, &'static str, String)>>);
-        impl ProcessExecutor for Sequence {
-            fn execute(
-                &self,
-                command: &CommandSpec,
-                _: &CancellationToken,
-            ) -> Result<ProcessOutput, ProcessFailure> {
-                let (program, argument, stdout) = self.0.lock().unwrap().pop_front().unwrap();
-                assert_eq!(command.program, Path::new(program));
-                assert!(
-                    command.arguments.iter().any(|arg| arg == argument),
-                    "{command:?}"
-                );
-                if argument.starts_with("+refs/") {
-                    assert!(command.arguments.iter().any(|arg| arg == "origin"));
-                }
-                Ok(ProcessOutput {
-                    success: true,
-                    exit_code: Some(0),
-                    signal: None,
-                    stdout: stdout.into_bytes(),
-                    stderr: vec![],
-                })
-            }
-        }
-
-        let host = "review-remote-casing.invalid";
-        let mut pr = serde_json::to_value(pull_request(1)).unwrap();
-        pr["url"] = format!("https://{host}/carsonburke/cagents/pull/1").into();
-        pr["baseRefOid"] = "b".repeat(40).into();
-        let mut refresh_pr = pr.clone();
-        refresh_pr["viewerDidAuthor"] = false.into();
-        refresh_pr["reviews"] = serde_json::json!({
-            "nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}
-        });
-        refresh_pr["files"] = serde_json::json!({
-            "nodes": [{"path": "file.rs", "viewerViewedState": "VIEWED"}],
-            "pageInfo": {"hasNextPage": false, "endCursor": null}
-        });
-        let refresh = serde_json::json!({"data": {
-            "viewer": {"login": "reviewer"}, "repository": {"pullRequest": refresh_pr}
-        }});
-        let remote_config =
-            "remote.origin.url\ngit@github-work:carsonburke/cagents.git\0".to_owned();
-        let repo_view = serde_json::json!({
-            "nameWithOwner": "CarsonBurke/Cagents",
-            "url": format!("https://{host}/CarsonBurke/Cagents")
-        })
-        .to_string();
-        let ssh_config = format!("hostname {host}\n");
-        let executor = Arc::new(Sequence(Mutex::new(VecDeque::from([
-            ("git", "config", remote_config.clone()),
-            ("gh", "repo", repo_view.clone()),
-            ("gh", "list", serde_json::json!([pr.clone()]).to_string()),
-            ("gh", "graphql", format!("HTTP/2.0 200 OK\r\n\r\n{refresh}")),
-            ("git", "config", remote_config.clone()),
-            ("ssh", "github-work", ssh_config.clone()),
-            ("ssh", "git", ssh_config.clone()),
-            ("gh", "repo", repo_view),
-            ("gh", "view", pr.to_string()),
-            (
-                "git",
-                "--git-common-dir",
-                "/fixture/review-remote-casing/.git\n".into(),
-            ),
-            (
-                "git",
-                "+refs/pull/1/head:refs/cagents/pull/1/head",
-                String::new(),
-            ),
-            (
-                "git",
-                "refs/cagents/pull/1/head^{commit}",
-                format!("{}\n", "a".repeat(40)),
-            ),
-            (
-                "git",
-                "+refs/heads/main:refs/cagents/pull/1/base",
-                String::new(),
-            ),
-            (
-                "git",
-                "refs/cagents/pull/1/base^{commit}",
-                format!("{}\n", "b".repeat(40)),
-            ),
-            ("git", "merge-base", format!("{}\n", "c".repeat(40))),
-            ("git", "--name-status", "M\0file.rs\0".into()),
-            ("git", "--numstat", "1\t0\tfile.rs\0".into()),
-            ("git", "config", remote_config),
-            ("ssh", "github-work", ssh_config.clone()),
-            ("ssh", "git", ssh_config),
-            ("gh", "graphql", format!("HTTP/2.0 200 OK\r\n\r\n{refresh}")),
-        ]))));
-        let git = RepositoryService::new("git", executor.clone());
-        let api = GitHubService::new("gh", executor.clone());
-        let worktree = Path::new("/fixture/review-remote-casing");
-        let cancellation = CancellationToken::new();
-        let remotes = git.remotes(worktree, &cancellation).unwrap();
-        let repository = api
-            .resolve_repository(worktree, &remotes, &cancellation)
-            .unwrap();
-        assert_eq!(repository.owner, "CarsonBurke");
-        assert_eq!(repository.name, "Cagents");
-        let listed = api
-            .list(
-                &ListPullRequestsRequest {
-                    repository: repository.clone(),
-                    state: PullRequestStateFilter::Open,
-                    limit: 10,
-                },
-                &cancellation,
-            )
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        let target = ReviewTarget {
-            repository,
-            worktree: worktree.into(),
-            pull_request: Arc::new(listed.into_iter().next().unwrap()),
-        };
-        let loaded = load_review(&api, &git, &target, None, &cancellation)
-            .expect("a listed review must load from its SSH alias");
-        discussion::verify_authority(
-            &api,
-            &git,
-            &discussion::Authority {
-                target,
-                context: loaded.context.clone(),
-                merge_base: Some(loaded.range.merge_base.clone()),
-            },
-            &cancellation,
-        )
-        .expect("the same alias must verify before a change");
-        assert_eq!(loaded.context.viewer, "reviewer");
-        assert_eq!(loaded.range.head.as_str(), "a".repeat(40));
-        assert_eq!(loaded.entries.len(), 1);
-        assert_eq!(loaded.entries[0].path, path("file.rs"));
-        assert_eq!(loaded.entries[0].kind, ChangeKind::Modified);
-        assert_eq!(loaded.entries[0].added_lines, Some(1));
-        assert_eq!(loaded.entries[0].removed_lines, Some(0));
-        assert_eq!(
-            loaded.files.files[0].viewer_viewed_state,
-            FileViewedState::Viewed
-        );
-        assert!(executor.0.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn unchanged_refresh_never_calls_git_or_rewrites_unchanged_cache() {
-        struct NoGit;
-        impl crate::repository::ProcessExecutor for NoGit {
-            fn execute(
-                &self,
-                _: &crate::repository::CommandSpec,
-                _: &CancellationToken,
-            ) -> Result<crate::repository::ProcessOutput, crate::repository::ProcessFailure>
-            {
-                panic!("unchanged review must not run Git, including fetch or diff");
-            }
-        }
-        let api = ScriptedApi::new();
-        let previous = loaded(
-            vec![entry("file.rs", ChangeKind::Modified)],
-            vec![remote_file("file.rs", true)],
-        );
-        *api.context.lock().unwrap() = Some(previous.context.clone());
-        *api.page.lock().unwrap() = Some(crate::github::PullRequestFilePage {
-            files: previous.files.files.clone(),
-            next_cursor: None,
-            viewer: previous.context.viewer.clone(),
-            pull_request_id: previous.context.pull_request_id.clone(),
-            head_oid: previous.context.head_oid.clone(),
-            base_oid: previous.context.base_oid.clone(),
-        });
-        let refreshed = load_review(
-            &api,
-            &RepositoryService::new("git", Arc::new(NoGit)),
-            &target(1),
-            Some(&previous),
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            api.context_calls.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        let (mut state, _) = state();
-        state.target = Some(target(1));
-        state.adopt(&previous);
-        state.cache_dirty = false;
-        state.adopt(&refreshed);
-        assert!(!state.cache_dirty);
-    }
-
-    #[tokio::test]
-    async fn closing_a_pending_review_load_does_not_pause_host_polling() {
-        use cosmic::iced::futures::StreamExt;
-
-        struct NeverExecute;
-        impl crate::repository::ProcessExecutor for NeverExecute {
-            fn execute(
-                &self,
-                _: &crate::repository::CommandSpec,
-                _: &CancellationToken,
-            ) -> Result<crate::repository::ProcessOutput, crate::repository::ProcessFailure>
-            {
-                panic!("closed review must cancel before launching its read");
-            }
-        }
-        let host = "review-cancelled-load-test.invalid";
-        let api = Arc::new(crate::github::GitHubService::new(
-            "gh",
-            Arc::new(NeverExecute),
-        ));
-        let mut state = State::new(api, RepositoryService::system("git"));
-        let mut target = target(1);
-        target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
-        assert!(crate::github::polling::ready(host, false));
-        let task = state.open(target);
-        let generation = state.generation;
-        drop(state.close());
-        assert_ne!(state.generation, generation);
-
-        let mut stream = iced::runtime::task::into_stream(task).unwrap();
-        let mut completions = 0;
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(action) = action {
-                assert!(matches!(&action, Action::Loaded { result: Err(_), .. }));
-                drop(state.update_inner(action));
-                completions += 1;
-            }
-        }
-        assert_eq!(completions, 1);
-        assert_eq!(state.load, LoadState::Idle);
-        assert!(state.target.is_none());
-        assert!(crate::github::polling::ready(host, false));
-        assert!(crate::github::polling::ready(host, true));
-        assert!(crate::github::polling::rate_limit(host).is_none());
-    }
-
-    fn viewed_folder_fixture(viewed: bool) -> (tempfile::TempDir, State, Arc<ScriptedApi>) {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "--quiet"])
-                .arg(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir.path())
-                .args(["remote", "add", "origin", "https://github.com/o/r"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let (mut state, api) = state();
-        let mut target = target(1);
-        target.worktree = dir.path().into();
-        state.target = Some(target);
-        let files: Vec<_> = (0..200).map(|i| format!("folder/file-{i:03}.rs")).collect();
-        let previous = loaded(
-            files
-                .iter()
-                .map(|name| entry(name, ChangeKind::Modified))
-                .collect(),
-            files
-                .iter()
-                .map(|name| remote_file(name, !viewed))
-                .collect(),
-        );
-        *api.context.lock().unwrap() = Some(previous.context.clone());
-        state.adopt(&previous);
-        (dir, state, api)
-    }
-
-    #[tokio::test]
-    async fn two_hundred_folder_marks_recheck_authority_for_each_of_four_chunks() {
-        use cosmic::iced::futures::StreamExt;
-        for viewed in [true, false] {
-            let (_dir, mut state, api) = viewed_folder_fixture(viewed);
-            let task = state.update(Action::SetDirectoryViewed {
-                directory: path("folder"),
-                viewed,
-            });
-            let mut stream = iced::runtime::task::into_stream(task).unwrap();
-            let mut completions = 0;
-            while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(action) = action {
-                    let Action::ViewedApplied { results, .. } = &action else {
-                        panic!("expected one progress receipt per chunk: {action:?}");
-                    };
-                    assert_eq!(results.len(), 50);
-                    assert!(results.iter().all(|(_, value, outcome)| {
-                        *value == viewed && matches!(outcome, ViewedOutcome::Applied)
-                    }));
-                    drop(state.update(action));
-                    completions += 1;
-                    assert_eq!(
-                        state
-                            .files
-                            .iter()
-                            .filter(|file| file.sync == ViewedSync::Settled)
-                            .count(),
-                        completions * 50
-                    );
-                }
-            }
-            assert_eq!(completions, 4);
-            assert_eq!(
-                api.context_calls.load(std::sync::atomic::Ordering::Relaxed),
-                4
-            );
-            assert_eq!(
-                api.batch_calls.load(std::sync::atomic::Ordering::Relaxed),
-                4
-            );
-            assert_eq!(api.viewed.lock().unwrap().len(), 200);
-            assert!(
-                state
-                    .files
-                    .iter()
-                    .all(|file| file.viewed == viewed && file.sync == ViewedSync::Settled)
-            );
+impl State {
+    /// How tall the pull request list's view is, as it last said.
+    fn browser_view(&self) -> f32 {
+        match self.browser_viewport.view() {
+            view if view > 0.0 => view,
+            _ => BROWSER_VIEW,
         }
     }
-
-    #[tokio::test]
-    async fn remote_head_change_between_viewed_chunks_keeps_progress_and_refuses_the_rest() {
-        use cosmic::iced::futures::StreamExt;
-        for viewed in [true, false] {
-            let (_dir, mut state, api) = viewed_folder_fixture(viewed);
-            let original_context = state.context.clone().unwrap();
-            let task = state.update(Action::SetDirectoryViewed {
-                directory: path("folder"),
-                viewed,
-            });
-            let mut stream = iced::runtime::task::into_stream(task).unwrap();
-            let mut completions = 0;
-            let mut summaries = 0;
-            while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(action) = action {
-                    match &action {
-                        Action::ViewedApplied { results, .. } => {
-                            completions += 1;
-                            assert_eq!(results.len(), 50);
-                            assert!(results.iter().all(|(_, value, outcome)| {
-                                *value == viewed
-                                    && if completions == 1 {
-                                        matches!(outcome, ViewedOutcome::Applied)
-                                    } else {
-                                        matches!(outcome, ViewedOutcome::NotApplied(message)
-                                            if message.contains("diff revision changed"))
-                                    }
-                            }));
-                            drop(state.update(action));
-                            if completions == 1 {
-                                assert!(state.files[..50].iter().all(|file| {
-                                    file.viewed == viewed && file.sync == ViewedSync::Settled
-                                }));
-                                assert!(state.files[50..].iter().all(|file| {
-                                    file.viewed == viewed && file.sync == ViewedSync::Pending
-                                }));
-                                // Only GitHub moves to H2; no local refresh cancels H1.
-                                api.context.lock().unwrap().as_mut().unwrap().head_oid =
-                                    "d".repeat(40);
-                            } else if completions == 2 {
-                                // A refused operation must not resume if H1 returns.
-                                *api.context.lock().unwrap() = Some(original_context.clone());
-                            }
-                        }
-                        Action::ViewedBatchSummary {
-                            shortfall, total, ..
-                        } => {
-                            assert_eq!(
-                                (shortfall.refused, shortfall.unconfirmed, *total),
-                                (150, 0, 200)
-                            );
-                            summaries += 1;
-                            drop(state.update(action));
-                        }
-                        _ => panic!("unexpected viewed operation receipt: {action:?}"),
-                    }
-                    assert_eq!(state.context.as_ref(), Some(&original_context));
-                    assert!(!state.viewed_cancellation.is_cancelled());
-                }
-            }
-            assert_eq!((completions, summaries), (4, 1));
-            assert_eq!(
-                api.context_calls.load(std::sync::atomic::Ordering::Relaxed),
-                2
-            );
-            assert_eq!(
-                api.batch_calls.load(std::sync::atomic::Ordering::Relaxed),
-                1
-            );
-            let recorded = api.viewed.lock().unwrap();
-            assert_eq!(recorded.len(), 50);
-            assert!(
-                state.files[..50]
-                    .iter()
-                    .zip(recorded.iter())
-                    .all(|(file, (path, value))| {
-                        file.entry.path.display().as_ref() == path.as_str() && *value == viewed
-                    })
-            );
-            assert!(
-                state.files[..50]
-                    .iter()
-                    .all(|file| { file.viewed == viewed && file.sync == ViewedSync::Settled })
-            );
-            assert!(
-                state.files[50..]
-                    .iter()
-                    .all(|file| { file.viewed != viewed && file.sync == ViewedSync::Settled })
-            );
-            let notice = state.notice.as_deref().unwrap();
-            assert!(
-                notice.starts_with(
-                    "150 of 200 files could not be marked. The diff revision changed."
-                ),
-                "one summary, not a stack of batch notices: {notice}"
-            );
-            assert_eq!(notice.matches("could not be marked").count(), 1, "{notice}");
-        }
-    }
-
-    #[test]
-    fn unchanged_revision_refreshes_branch_names_and_preserves_loaded_checks() {
-        struct CompactRefresh {
-            calls: std::sync::atomic::AtomicUsize,
-            response: Vec<u8>,
-        }
-        impl crate::repository::ProcessExecutor for CompactRefresh {
-            fn execute(
-                &self,
-                command: &crate::repository::CommandSpec,
-                _: &CancellationToken,
-            ) -> Result<crate::repository::ProcessOutput, crate::repository::ProcessFailure>
-            {
-                assert_eq!(command.program, Path::new("gh"), "must not run Git");
-                assert_eq!(
-                    self.calls
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    0,
-                    "unchanged review needs only its compact refresh"
-                );
-                let query = command
-                    .arguments
-                    .iter()
-                    .find_map(|arg| arg.to_str()?.strip_prefix("query="))
-                    .expect("compact GraphQL refresh");
-                assert!(query.contains("baseRefName"));
-                assert!(query.contains("headRefName"));
-                assert!(!query.contains("statusCheckRollup"));
-                Ok(crate::repository::ProcessOutput {
-                    success: true,
-                    exit_code: Some(0),
-                    signal: None,
-                    stdout: self.response.clone(),
-                    stderr: vec![],
-                })
-            }
-        }
-
-        let mut previous = loaded(
-            vec![entry("file.rs", ChangeKind::Modified)],
-            vec![remote_file("file.rs", true)],
-        );
-        previous.pull_request.status_check_rollup =
-            Some(vec![crate::github::PullRequestCheckRollup::StatusContext {
-                context: "CI".into(),
-                state: RemoteValue("PENDING".into()),
-                target_url: None,
-                created_at: None,
-            }]);
-        let mut target = target(1);
-        target.repository =
-            GitHubRepoKey::new("review-metadata-refresh-test.invalid", None, "o", "r").unwrap();
-        previous.pull_request.url =
-            Url::parse("https://review-metadata-refresh-test.invalid/o/r/pull/1").unwrap();
-        target.pull_request = Arc::new(previous.pull_request.clone());
-        let body = serde_json::json!({"data":{
-            "viewer":{"login":"me"},
-            "repository":{"pullRequest":{
-                "id":"PR_1",
-                "number":1,
-                "title":"Retargeted review",
-                "body":"Updated description",
-                "state":"OPEN",
-                "isDraft":false,
-                "headRefName":"renamed-feature",
-                "headRefOid":previous.context.head_oid,
-                "baseRefName":"release",
-                "baseRefOid":previous.context.base_oid,
-                "updatedAt":"2026-10-28T00:00:00Z",
-                "url":previous.pull_request.url,
-                "viewerDidAuthor":false,
-                "reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}},
-                "files":{"nodes":[{"path":"file.rs","viewerViewedState":"VIEWED"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}
-            }}
-        }});
-        let executor = Arc::new(CompactRefresh {
-            calls: Default::default(),
-            response: format!("HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4000\r\n\r\n{body}")
-                .into_bytes(),
-        });
-        let api = crate::github::GitHubService::new("gh", executor.clone());
-        let refreshed = load_review(
-            &api,
-            &RepositoryService::new("git", executor.clone()),
-            &target,
-            Some(&previous),
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(executor.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(refreshed.context, previous.context);
-        assert_eq!(refreshed.range, previous.range);
-        assert_eq!(refreshed.entries, previous.entries);
-        assert_eq!(refreshed.pull_request.base_ref_name, "release");
-        assert_eq!(refreshed.pull_request.head_ref_name, "renamed-feature");
-        assert_eq!(refreshed.pull_request.title, "Retargeted review");
-        // The compact query does not fetch checks; keep the last loaded snapshot.
-        assert_eq!(
-            refreshed.pull_request.status_check_rollup,
-            previous.pull_request.status_check_rollup
-        );
-
-        let (mut state, _) = state();
-        state.target = Some(target);
-        state.adopt(&refreshed);
-        let summary = &state.target.as_ref().unwrap().pull_request;
-        assert_eq!(summary.base_ref_name, "release");
-        assert_eq!(summary.head_ref_name, "renamed-feature");
-    }
-
-    #[test]
-    fn adopted_metadata_replaces_stale_header() {
-        let (mut state, _) = state();
-        let mut fresh = loaded(vec![], vec![]);
-        fresh.pull_request.title = "Renamed on GitHub".into();
-        fresh.pull_request.base_ref_name = "release".into();
-        fresh.pull_request.review_decision = Some(RemoteValue("APPROVED".into()));
-        open_with(&mut state, fresh.clone());
-        assert_eq!(
-            *state.target.as_ref().unwrap().pull_request,
-            fresh.pull_request
-        );
-        assert!(metadata_matches_context(
-            &fresh.pull_request,
-            &fresh.context
-        ));
-        fresh.pull_request.head_ref_oid = "d".repeat(40);
-        assert!(!metadata_matches_context(
-            &fresh.pull_request,
-            &fresh.context
-        ));
-    }
-
-    #[test]
-    fn cached_review_is_read_only_and_survives_offline_refresh() {
-        let (mut state, _) = state();
-        drop(state.update(Action::Open(target(1))));
-        let generation = state.generation;
-        state.cache_loading = true;
-        drop(state.update(Action::Cached {
-            generation,
-            result: Ok(Some(Arc::new(cache::fixture()))),
-        }));
-        assert_eq!(state.selected, Some(path("src/main.rs")));
-        assert_eq!(state.load, LoadState::Ready);
-        assert!(state.context.is_none());
-        assert_eq!(state.files[0].sync, ViewedSync::Unverified);
-        drop(state.update(Action::ToggleViewed(path("src/main.rs"))));
-        assert!(state.files[0].viewed);
-        drop(state.update(Action::Loaded {
-            generation,
-            load: state.load_generation,
-            result: Err("Offline".into()),
-        }));
-        assert_eq!(state.load, LoadState::Ready);
-        assert!(state.context.is_none());
-        let mut fresh = loaded(
-            vec![entry("src/main.rs", ChangeKind::Modified)],
-            vec![remote_file("src/main.rs", false)],
-        );
-        fresh.context.viewer = "other-account".into();
-        state.adopt(&fresh);
-        assert!(!state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Settled);
-        assert!(state.cached_viewer.is_none());
-        assert_eq!(state.selected, Some(path("src/main.rs")));
-        drop(state.update(Action::Cached {
-            generation,
-            result: Ok(Some(Arc::new(cache::fixture()))),
-        }));
-        assert!(
-            !state.files[0].viewed,
-            "late cache cannot replace fresh authority"
-        );
-    }
-
-    #[test]
-    fn cached_old_head_restores_only_selection_and_stale_load_cannot_open_another_target() {
-        let (mut state, _) = state();
-        let mut newer = target(1);
-        Arc::make_mut(&mut newer.pull_request).head_ref_oid = "d".repeat(40);
-        drop(state.open(newer));
-        state.adopt_cache(cache::fixture());
-        assert!(state.files.is_empty());
-        assert!(state.range.is_none());
-        state.adopt(&loaded(
-            vec![entry("src/main.rs", ChangeKind::Modified)],
-            vec![remote_file("src/main.rs", false)],
-        ));
-        assert_eq!(state.selected, Some(path("src/main.rs")));
-        let generation = state.generation;
-        drop(state.open(target(2)));
-        drop(state.update(Action::Cached {
-            generation,
-            result: Ok(Some(Arc::new(cache::fixture()))),
-        }));
-        assert!(state.files.is_empty());
-        assert!(state.selected.is_none());
-    }
-
-    #[test]
-    fn cached_viewed_shortcut_does_not_advance_without_marking() {
-        let (mut state, _) = state();
-        drop(state.open(target(1)));
-        let mut snapshot = cache::fixture();
-        snapshot.files[0].viewed = false;
-        snapshot.files.push(cache::File {
-            entry: entry("z.rs", ChangeKind::Modified),
-            viewed: false,
-            unverified: false,
-        });
-        state.adopt_cache(snapshot);
-        drop(state.update(Action::ToggleViewedAndAdvance));
-        assert_eq!(state.selected, Some(path("src/main.rs")));
-        assert!(!state.files[0].viewed);
-    }
-
-    #[test]
-    fn multi_page_search_refresh_retains_loaded_depth_query_and_viewport() {
-        use cosmic::iced::futures::StreamExt;
-        let (mut state, api) = state();
-        state.source = Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        });
-        state.browser_query = "needle".into();
-        state.list = ListState::Ready(vec![listed(500)]);
-        state.search = Some(RepositorySearch {
-            query: "needle".into(),
-            rows: (1..=100).map(listed).collect(),
-            cursor: Some("page-3".into()),
-        });
-        state.list_request.last_refresh = Some(Instant::now());
-        state.search_request.last_refresh = Some(Instant::now() - Duration::from_secs(31));
-        state.browser_viewport.0 = 800.0;
-        api.search_pages.lock().unwrap().extend([
-            PullRequestPage {
-                pull_requests: (2..=51).map(pull_request).collect(),
-                next_cursor: Some("page-2".into()),
-            },
-            PullRequestPage {
-                pull_requests: (52..=101).map(pull_request).collect(),
-                next_cursor: Some("page-3".into()),
-            },
-        ]);
-        let task = state.update(Action::RefreshIfDue(Instant::now()));
-        let reply = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut stream = iced::runtime::task::into_stream(task).unwrap();
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(action @ Action::ListLoaded { .. }) =
-                        action
-                    {
-                        return action;
-                    }
-                }
-                panic!("list request produced no result");
-            });
-        drop(state.update(reply));
-        assert_eq!(
-            *api.searches.lock().unwrap(),
-            vec![
-                ("needle".into(), None),
-                ("needle".into(), Some("page-2".into()))
-            ]
-        );
-        let search = state.search.as_ref().expect("loaded search");
-        assert_eq!(search.rows.len(), 100);
-        assert!(state.listed_target(1).is_none());
-        assert!(state.listed_target(101).is_some());
-        assert!(
-            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 500),
-            "a search refresh leaves the open list alone"
-        );
-        assert_eq!(state.browser_query, "needle");
-        assert_eq!(state.browser_viewport.0, 800.0);
-    }
-
-    #[test]
-    fn visible_browser_refreshes_on_cadence_and_drops_closed_rows() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(1)],
-                next_cursor: None,
-            }),
-        }));
-        let before = state.browser_generation;
-        drop(state.update(Action::RefreshIfDue(Instant::now())));
-        assert_eq!(state.browser_generation, before);
-        let due = state.list_request.last_refresh.unwrap() + Duration::from_secs(31);
-        drop(state.update(Action::RefreshIfDue(due)));
-        assert!(state.list_request.loading);
-        assert!(state.listed_target(1).is_some());
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(2)],
-                next_cursor: None,
-            }),
-        }));
-        assert!(state.listed_target(1).is_none());
-        assert!(state.listed_target(2).is_some());
-    }
-
-    #[test]
-    fn selected_review_refresh_obeys_shared_server_and_transient_backoff() {
-        for (host, error, manual_allowed) in [
-            (
-                "review-server-limit.invalid",
-                crate::github::GitHubError::RateLimited {
-                    limit: crate::github::polling::RateLimit::secondary(
-                        crate::github::polling::now() + 120,
-                    ),
-                },
-                false,
-            ),
-            (
-                "review-transient-backoff.invalid",
-                crate::github::GitHubError::Inspection("offline".into()),
-                true,
-            ),
-        ] {
-            let (mut state, _) = state();
-            let mut selected = target(1);
-            selected.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
-            state.target = Some(selected);
-            state.load = LoadState::Ready;
-            state.last_refresh = Some(Instant::now() - Duration::from_secs(31));
-            let before = state.load_generation;
-            crate::github::polling::failed(host, &error);
-
-            drop(state.update(Action::RefreshIfDue(Instant::now())));
-            assert_eq!(state.load_generation, before, "{host}");
-            assert!(!state.refreshing, "{host}");
-            assert_eq!(state.load, LoadState::Ready);
-
-            drop(state.update(Action::Refresh));
-            assert_eq!(
-                state.load_generation,
-                before + u64::from(manual_allowed),
-                "{host}"
-            );
-            assert_eq!(state.refreshing, manual_allowed, "{host}");
-            assert_eq!(state.load, LoadState::Ready);
-            assert!(state.target.is_some());
-            if !manual_allowed {
-                assert!(state.notice.as_deref().unwrap().contains("Retrying at"));
-            }
-
-            // A UI completion has no credential authority. Only the service
-            // that completed the request may clear its captured host budget;
-            // a late callback must not alter another account's current budget.
-            finish_load(&mut state, loaded(vec![], vec![]));
-            assert!(!crate::github::polling::ready(host, false));
-            assert!(!state.refreshing);
-        }
-    }
-
-    #[test]
-    fn blocked_repository_search_keeps_rows_and_reports_its_pending_query() {
-        let (mut state, _) = state();
-        let repository =
-            GitHubRepoKey::new("browser-server-limit.invalid", None, "o", "r").unwrap();
-        state.source = Some(ReviewSource {
-            repository: repository.clone(),
-            worktree: "/repo".into(),
-        });
-        state.list = ListState::Ready(vec![listed(1)]);
-        let before = state.browser_generation;
-        crate::github::polling::failed(
-            &repository.authority(),
-            &crate::github::GitHubError::RateLimited {
-                limit: crate::github::polling::RateLimit::secondary(
-                    crate::github::polling::now() + 120,
-                ),
-            },
-        );
-
-        drop(state.update(Action::BrowserQuery("needle".into())));
-        drop(state.update(Action::BrowserSearch("needle".into())));
-        assert_eq!(state.browser_generation, before);
-        assert!(!state.search_request.loading);
-        assert!(
-            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 1)
-        );
-        assert!(state.search.is_none());
-        assert_eq!(
-            state.browser_query_status(),
-            " · repository search unavailable"
-        );
-        assert!(
-            state
-                .search_request
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("Retrying at")
-        );
-        assert!(
-            state.list_request.error.is_none(),
-            "the open list was not asked for anything"
-        );
-
-        // The same budget must give an unopened browser a truthful error,
-        // rather than a spinner for a request it did not start.
-        let (mut unopened, _) = self::state();
-        drop(unopened.set_source(state.source.clone()));
-        assert!(!unopened.list_request.loading);
-        assert!(
-            matches!(&unopened.list, ListState::Failed(message) if message.contains("Retrying at"))
-        );
-    }
-
-    #[test]
-    fn repository_search_ignores_obsolete_query_and_old_page() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let open = state.list_request.generation;
-        drop(state.update(Action::BrowserQuery("old query".into())));
-        drop(state.update(Action::BrowserSearch("old query".into())));
-        let old_search = state.search_request.generation;
-        assert!(
-            state.list_request.answers(open),
-            "a search never interrupts the open list's first load"
-        );
-        drop(state.update(Action::BrowserQuery("needle".into())));
-        assert!(
-            !state.search_request.loading,
-            "a changed query cancels the old search"
-        );
-        drop(state.update(Action::BrowserSearch("old query".into())));
-        assert!(
-            !state.search_request.loading,
-            "an obsolete debounce starts nothing"
-        );
-        drop(state.update(Action::ListLoaded {
-            generation: old_search,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(1)],
-                next_cursor: None,
-            }),
-        }));
-        assert!(state.listed_target(1).is_none());
-        assert!(state.search.is_none());
-        drop(state.update(Action::BrowserSearch("needle".into())));
-        assert!(state.search_request.loading);
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(2)],
-                next_cursor: None,
-            }),
-        }));
-        assert_eq!(state.search.as_ref().unwrap().query, "needle");
-        assert!(state.listed_target(2).is_some());
-        assert_eq!(state.list, ListState::Loading, "the open list is still due");
-        drop(state.update(Action::ListLoaded {
-            generation: open,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(3)],
-                next_cursor: None,
-            }),
-        }));
-        assert!(state.listed_target(3).is_some());
-    }
-
-    #[test]
-    fn a_failed_search_typed_during_the_first_load_leaves_the_list_loading_truthfully() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let open = state.list_request.generation;
-        drop(state.update(Action::BrowserQuery("needle".into())));
-        drop(state.update(Action::BrowserSearch("needle".into())));
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Err("offline".into()),
-        }));
-        assert!(
-            state.list_request.answers(open),
-            "the open list is still in flight"
-        );
-        assert!(state.list_request.error.is_none());
-        assert_eq!(
-            state.browser_query_status(),
-            " · repository search unavailable"
-        );
-        drop(state.update(Action::ListLoaded {
-            generation: open,
-            result: Err("offline".into()),
-        }));
-        assert_eq!(state.list, ListState::Failed("offline".into()));
-        // A new query forgets the old search's error.
-        drop(state.update(Action::BrowserQuery("other".into())));
-        assert!(state.search_request.error.is_none());
-        assert_eq!(state.browser_query_status(), " · searching repository…");
-    }
-
-    #[test]
-    fn cadence_refreshes_open_list_behind_an_active_search() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let titled = |number, title: &str| {
-            let mut pull_request = pull_request(number);
-            pull_request.title = title.into();
-            pull_request
-        };
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![titled(2, "Flux sensor"), titled(1, "Flux capacitor")],
-                next_cursor: None,
-            }),
-        }));
-        drop(state.update(Action::BrowserQuery("flux".into())));
-        drop(state.update(Action::BrowserSearch("flux".into())));
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![titled(2, "Flux sensor"), titled(1, "Flux capacitor")],
-                next_cursor: None,
-            }),
-        }));
-        let due = Instant::now() + Duration::from_secs(31);
-        drop(state.update(Action::RefreshIfDue(due)));
-        assert!(state.list_request.loading, "the open list refreshes too");
-        assert!(state.search_request.loading);
-        // #1 closed: neither list may keep showing it.
-        let still_open = || PullRequestPage {
-            pull_requests: vec![titled(2, "Flux sensor")],
-            next_cursor: None,
-        };
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(still_open()),
-        }));
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Ok(still_open()),
-        }));
-        let visible: Vec<_> = state
-            .browser_matches()
-            .iter()
-            .map(|row| row.pull_request.number)
-            .collect();
-        assert_eq!(visible, vec![2]);
-    }
-
-    /// The text the pull request browser shows, as rendered.
-    fn browser_texts(state: &State) -> Vec<String> {
-        element_texts(state.browser(false))
-    }
-
-    fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
-        use cosmic::iced::advanced::{
-            Layout, layout,
-            widget::{Operation, Tree},
-        };
-        #[derive(Default)]
-        struct Texts(Vec<String>);
-        impl Operation for Texts {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-                self.0.push(text.to_owned());
-            }
-        }
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 900.0)),
-        );
-        let mut texts = Texts::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-        texts.0
-    }
-
-    /// A device too old to answer a review tells the pane so, in those
-    /// words, rather than as a gh that isn't installed.
-    #[test]
-    fn an_older_device_tells_the_pane_to_update_it() {
-        use cosmic::iced::futures::StreamExt;
-
-        // How a daemon from before reviews answers one of its requests.
-        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
-            "/srv/demo".into(),
-            Some("studio".into()),
-            Arc::new(|_| {
-                Err(format!(
-                    "{}: unknown variant `Review`",
-                    cagents_source_control::UNREADABLE_REQUEST
-                ))
-            }),
-        ));
-        let host = "review-older-device-test.invalid";
-        let mut state = State::with_git(device.clone(), device);
-        let mut target = target(1);
-        target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
-        let mut stream = iced::runtime::task::into_stream(state.open(target)).unwrap();
-        // Read the pane only once the review has failed: its renderer
-        // starts a runtime of its own.
-        let actions = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut actions = Vec::new();
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(action) = action {
-                        actions.push(action);
-                    }
-                }
-                actions
-            });
-        for action in actions {
-            drop(state.update_inner(action));
-        }
-        let update = "studio has an older cagents. Update studio to review pull requests here.";
-        assert_eq!(state.load, LoadState::Failed(update.to_owned()));
-        let texts = element_texts(state.notice(false));
-        assert!(
-            texts.contains(&format!("Couldn’t load this pull request. {update}")),
-            "{texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
-            "{texts:?}"
-        );
-    }
-
-    /// Pull requests in project, on a device too old to list them, says to
-    /// update the device rather than that gh failed.
-    #[test]
-    fn an_older_device_tells_the_list_to_update_it() {
-        use cosmic::iced::futures::StreamExt;
-
-        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
-            "/srv/demo".into(),
-            Some("studio".into()),
-            Arc::new(|_| {
-                Err(format!(
-                    "{}: unknown variant `Review`",
-                    cagents_source_control::UNREADABLE_REQUEST
-                ))
-            }),
-        ));
-        let mut state = State::with_git(device.clone(), device);
-        let task = state.set_source(Some(ReviewSource {
-            repository: GitHubRepoKey::new("review-older-list-test.invalid", None, "o", "r")
-                .unwrap(),
-            worktree: "/srv/demo".into(),
-        }));
-        let mut stream = iced::runtime::task::into_stream(task).unwrap();
-        let actions = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut actions = Vec::new();
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(action) = action {
-                        actions.push(action);
-                    }
-                }
-                actions
-            });
-        for action in actions {
-            drop(state.update_inner(action));
-        }
-        let update = "studio has an older cagents. Update studio to review pull requests here.";
-        let texts = browser_texts(&state);
-        assert!(
-            texts.contains(&format!("Couldn’t list pull requests. {update}")),
-            "{texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
-            "{texts:?}"
-        );
-    }
-
-    /// Runs `task` to its end and hands the pane what it answered.
-    fn settle(state: &mut State, task: ActionTask) {
-        use cosmic::iced::futures::StreamExt;
-
-        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
-            return;
-        };
-        let actions = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut actions = Vec::new();
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(action) = action {
-                        actions.push(action);
-                    }
-                }
-                actions
-            });
-        for action in actions {
-            drop(state.update_inner(action));
-        }
-    }
-
-    /// A rate limit a device's gh meets pauses that device window's pull
-    /// requests until it resets: polling and Try again stop asking the
-    /// device and show when it resets, while this computer's budget for the
-    /// host stays open.
-    #[test]
-    fn a_devices_rate_limit_pauses_its_pull_requests() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let host = "review-device-rate-limit-test.invalid";
-        let reset = crate::github::polling::now() + 600;
-        let asked = Arc::new(AtomicUsize::new(0));
-        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
-            "/srv/demo".into(),
-            Some("rate-limited-pane-studio".into()),
-            Arc::new({
-                let asked = asked.clone();
-                move |_| {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    Ok(crate::repository::RepositoryReply::Review(Err(
-                        crate::repository::ReviewFailure::RateLimited(
-                            crate::github::polling::RateLimit::primary("graphql", reset),
-                        ),
-                    )))
-                }
-            }),
-        ));
-        let mut state = State::with_git(device.clone(), device);
-        let task = state.set_source(Some(ReviewSource {
-            repository: GitHubRepoKey::new(host, None, "o", "r").unwrap(),
-            worktree: "/srv/demo".into(),
-        }));
-        settle(&mut state, task);
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-        let limit = crate::github::polling::RateLimit::primary("graphql", reset).to_string();
-
-        let task = state.update(Action::RefreshIfDue(
-            Instant::now() + Duration::from_secs(600),
-        ));
-        settle(&mut state, task);
-        let task = state.update(Action::LoadList);
-        settle(&mut state, task);
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            1,
-            "the device isn't asked again"
-        );
-        assert!(state.list_request.error.is_none());
-        let texts = browser_texts(&state);
-        assert_eq!(
-            texts.iter().filter(|text| text.contains(&limit)).count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(crate::github::polling::ready(host, false));
-    }
-
-    #[test]
-    fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
-        use crate::repository::{
-            RepositoryReply, RepositoryRequest, ReviewFailure, ReviewOperation,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let reset = crate::github::polling::now() + 600;
-        let limit = crate::github::polling::RateLimit::primary("graphql", reset);
-        let load_error = "The device checkout is unavailable";
-        let asked = Arc::new(AtomicUsize::new(0));
-        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
-            "/repo".into(),
-            Some("rate-limited-selected-review".into()),
-            Arc::new({
-                let asked = asked.clone();
-                let limit = limit.clone();
-                move |request| {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    let RepositoryRequest::Review { operation, .. } = request else {
-                        panic!("expected a review request");
-                    };
-                    let failure = match operation {
-                        ReviewOperation::Refresh(_) => ReviewFailure::Failed(load_error.into()),
-                        ReviewOperation::Context(_) => ReviewFailure::RateLimited(limit.clone()),
-                        other => panic!("unexpected review operation {other:?}"),
-                    };
-                    Ok(RepositoryReply::Review(Err(failure)))
-                }
-            }),
-        ));
-        let mut target = target(1);
-        target.repository =
-            GitHubRepoKey::new("selected-review-cooldown.invalid", None, "o", "r").unwrap();
-        let key = PullRequestKey::new(target.repository.clone(), 2).unwrap();
-        let mut state = State::with_git(device.clone(), device.clone());
-        let task = state.open(target);
-        settle(&mut state, task);
-        assert_eq!(state.load, LoadState::Failed(load_error.into()));
-
-        assert!(matches!(
-            device.review_context(&key, &CancellationToken::new()),
-            Err(crate::github::GitHubError::RateLimited { .. })
-        ));
-        let task = state.update(Action::Refresh);
-        settle(&mut state, task);
-        let texts = element_texts(state.notice(false));
-        assert!(
-            texts.contains(&format!("Couldn’t load this pull request. {limit}")),
-            "{texts:?}"
-        );
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
-    }
-
-    /// A pane whose repository nothing watches for review requests, as in a
-    /// device window, doesn't say it is checking for them.
-    #[test]
-    fn an_untracked_pane_does_not_wait_for_review_requests() {
-        let (mut state, _) = state();
-        state.source = Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        });
-        let checking = "Checking review requests…".to_owned();
-        let texts = browser_texts(&state);
-        assert!(texts.contains(&checking), "{texts:?}");
-        state.set_review_requests_tracked(false);
-        let texts = browser_texts(&state);
-        assert!(!texts.contains(&checking), "{texts:?}");
-        state.set_review_requests_tracked(true);
-        let texts = browser_texts(&state);
-        assert!(texts.contains(&checking), "{texts:?}");
-    }
-
-    #[test]
-    fn request_only_rows_count_toward_the_matching_caption() {
-        use crate::github::review_requests::{
-            Current, Entry,
-            scan::{History, Requested},
-        };
-
-        let (mut state, _) = state();
-        let key = target(1).repository;
-        state.source = Some(ReviewSource {
-            repository: key.clone(),
-            worktree: "/repo".into(),
-        });
-        state.list = ListState::Ready(vec![listed(1)]);
-        let requested = [(3, History::ReRequested), (2, History::First)]
-            .into_iter()
-            .map(|(number, history)| {
-                let current = Current {
-                    id: format!("request-{number}"),
-                    as_code_owner: false,
-                    requested_reviewer: None,
-                };
-                (
-                    number,
-                    Requested {
-                        entry: Entry {
-                            number,
-                            title: format!("Requested change {number}"),
-                            url: format!("https://github.com/o/r/pull/{number}")
-                                .parse()
-                                .unwrap(),
-                            viewer_latest_review_request: Some(current.clone()),
-                        },
-                        current,
-                        history,
-                    },
-                )
-            })
-            .collect();
-        state.sync_review_requests([(
-            &key,
-            &Arc::new(request_ui::Snapshot {
-                viewer: None,
-                requested,
-                error: None,
-            }),
-        )]);
-
-        state.browser_filter = BrowserFilter::NeedsReview;
-        assert!(state.browser_matches().is_empty());
-        assert_eq!(state.request_only_rows().len(), 2);
-        // The caption the reader sees counts the two request rows it shows.
-        assert!(
-            browser_texts(&state).contains(&"2 matching · 1 loaded".to_owned()),
-            "{:?}",
-            browser_texts(&state)
-        );
-        assert_eq!(
-            state
-                .request_only_rows()
-                .iter()
-                .map(|request| request.entry.number)
-                .collect::<Vec<_>>(),
-            vec![2, 3]
-        );
-
-        state.browser_filter = BrowserFilter::ReRequested;
-        assert_eq!(state.request_only_rows().len(), 1);
-        assert_eq!(state.request_only_rows()[0].entry.number, 3);
-        state.browser_query = "no matching request".into();
-        assert_eq!(state.request_only_rows().len(), 0);
-
-        state.browser_filter = BrowserFilter::NeedsReview;
-        assert_eq!(state.request_only_rows().len(), 0);
-        state.browser_query = "  REQUESTED CHANGE 2  ".into();
-        assert_eq!(state.request_only_rows().len(), 1);
-        assert_eq!(state.request_only_rows()[0].entry.number, 2);
-        state.browser_query = " #3 ".into();
-        assert_eq!(state.request_only_rows().len(), 1);
-        assert_eq!(state.request_only_rows()[0].entry.number, 3);
-
-        state.browser_query.clear();
-        state.list = ListState::Ready(vec![listed(1), listed(2)]);
-        assert_eq!(state.request_only_rows().len(), 1);
-        assert_eq!(state.request_only_rows()[0].entry.number, 3);
-        assert_eq!(state.browser_matches().len(), 1);
-
-        state.browser_filter = BrowserFilter::All;
-        assert!(state.request_only_rows().is_empty());
-    }
-
-    #[test]
-    fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let titled = |number, title: &str| {
-            let mut pull_request = pull_request(number);
-            pull_request.title = title.into();
-            pull_request
-        };
-        drop(
-            state.update(Action::ListLoaded {
-                generation: state.list_request.generation,
-                result: Ok(PullRequestPage {
-                    pull_requests: (51..=150)
-                        .rev()
-                        .map(|number| titled(number, "Routine change"))
-                        .chain([titled(50, "Calibrate capacitor")])
-                        .collect(),
-                    next_cursor: Some("page-3".into()),
-                }),
-            }),
-        );
-        // GitHub matches whole words, so a partial word finds nothing remotely;
-        // the loaded match must not disappear when that answer arrives.
-        let visible = |state: &State| {
-            state
-                .browser_matches()
-                .iter()
-                .map(|row| row.pull_request.number)
-                .collect::<Vec<_>>()
-        };
-        drop(state.update(Action::BrowserQuery("capac".into())));
-        assert_eq!(
-            visible(&state),
-            vec![50],
-            "loaded matches show while typing"
-        );
-        drop(state.update(Action::BrowserSearch("capac".into())));
-        assert_eq!(state.search_request.query, "capac");
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: Vec::new(),
-                next_cursor: None,
-            }),
-        }));
-        assert_eq!(visible(&state), vec![50]);
-        assert_eq!(state.browser_query_status(), " · repository searched");
-        // A server match whose title lacks the literal text is still shown.
-        drop(state.update(Action::BrowserQuery("calibrate".into())));
-        drop(state.update(Action::BrowserSearch("calibrate".into())));
-        drop(state.update(Action::ListLoaded {
-            generation: state.search_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![titled(7, "Calibrating sensors")],
-                next_cursor: None,
-            }),
-        }));
-        assert_eq!(
-            visible(&state),
-            vec![50, 7],
-            "newest first, as in the open list"
-        );
-        assert!(state.listed_target(7).is_some());
-        // Clearing returns to the open list at its depth, without a reload.
-        let generation = state.browser_generation;
-        drop(state.update(Action::BrowserQuery(String::new())));
-        drop(state.update(Action::BrowserSearch(String::new())));
-        assert_eq!(state.browser_generation, generation);
-        assert!(!state.list_request.loading);
-        assert!(matches!(&state.list, ListState::Ready(rows) if rows.len() == 101));
-        assert_eq!(state.list_cursor.as_deref(), Some("page-3"));
-        assert_eq!(visible(&state).len(), 101);
-        assert!(state.listed_target(7).is_none());
-        // Whitespace does not restart a search or move the viewport.
-        state.browser_viewport.0 = 300.0;
-        drop(state.update(Action::BrowserQuery("  ".into())));
-        assert_eq!(state.browser_viewport.0, 300.0);
-    }
-
-    #[test]
-    fn browser_pages_are_lazy_deduplicated_and_retryable() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(1)],
-                next_cursor: Some("page-2".into()),
-            }),
-        }));
-        assert!(!state.list_request.loading);
-        assert!(state.listed_target(1).is_some());
-        drop(state.update(Action::LoadMore));
-        let page_generation = state.browser_generation;
-        drop(state.update(Action::LoadMore));
-        assert_eq!(
-            state.browser_generation, page_generation,
-            "one page at a time"
-        );
-        drop(state.update(Action::ListLoaded {
-            generation: page_generation,
-            result: Err("offline".into()),
-        }));
-        assert!(
-            state.listed_target(1).is_some(),
-            "failed next page retains loaded rows"
-        );
-        assert_eq!(state.list_cursor.as_deref(), Some("page-2"));
-        drop(state.update(Action::LoadMore));
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(1), pull_request(2)],
-                next_cursor: None,
-            }),
-        }));
-        let ListState::Ready(rows) = &state.list else {
-            panic!("missing rows");
-        };
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.pull_request.number)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert!(state.list_request.error.is_none());
-        let completed = state.browser_generation;
-        drop(state.update(Action::LoadMore));
-        assert_eq!(state.browser_generation, completed);
-    }
-
-    #[test]
-    fn browser_append_renews_only_rows_the_page_returned() {
-        for search in [false, true] {
-            let (mut state, _) = state();
-            drop(state.set_source(Some(ReviewSource {
-                repository: target(1).repository,
-                worktree: "/repo".into(),
-            })));
-            if search {
-                drop(state.update(Action::BrowserQuery("needle".into())));
-                drop(state.update(Action::BrowserSearch("needle".into())));
-            }
-            let complete = |state: &mut State, read_at, result| {
-                let request = if search {
-                    &mut state.search_request
-                } else {
-                    &mut state.list_request
-                };
-                request.started_at = read_at;
-                let generation = request.generation;
-                drop(state.update(Action::ListLoaded { generation, result }));
-            };
-            let first = browser_unix_ms();
-            let next = first + 1_000;
-            complete(
-                &mut state,
-                first,
-                Ok(PullRequestPage {
-                    pull_requests: vec![pull_request(1), pull_request(2)],
-                    next_cursor: Some("page-2".into()),
-                }),
-            );
-            drop(state.update(Action::LoadMore));
-            complete(&mut state, next, Err("offline".into()));
-            drop(state.update(Action::LoadMore));
-            let mut reread = pull_request(2);
-            reread.title = "Updated title".into();
-            complete(
-                &mut state,
-                next,
-                Ok(PullRequestPage {
-                    pull_requests: vec![reread, pull_request(3)],
-                    next_cursor: None,
-                }),
-            );
-
-            use WorktreePullRequestState::Open;
-            let first_lapse = Open.holds_until(Some(first));
-            assert_eq!(
-                state.browser_lapse.as_ref().map(|(at, _)| *at),
-                Some(first_lapse)
-            );
-            drop(state.update(Action::BrowserLapsed(first_lapse)));
-            let rows = if search {
-                &state.current_search().unwrap().rows
-            } else {
-                let ListState::Ready(rows) = &state.list else {
-                    panic!("expected open pull requests");
-                };
-                rows
-            };
-            assert_eq!(
-                rows.iter()
-                    .map(|row| (row.pull_request.number, row.read_at))
-                    .collect::<Vec<_>>(),
-                vec![(1, first), (2, next), (3, next)]
-            );
-            assert_eq!(rows[1].pull_request.title, "Updated title");
-            let shown = |row: &ListedPullRequest| {
-                Holds::at(state.browser_held_at, Some(row.read_at)).shows(Open)
-            };
-            assert!(!shown(&rows[0]));
-            assert!(shown(&rows[1]));
-            assert!(state.listed_target(1).is_some());
-            assert_eq!(
-                state.browser_lapse.as_ref().map(|(at, _)| *at),
-                Some(Open.holds_until(Some(next)))
-            );
-        }
-    }
-
-    #[test]
-    fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let mut old = pull_request(1);
-        old.title = "Needle".into();
-        state.list = ListState::Ready(vec![ListedPullRequest::new(old, 1_000)]);
-        state.browser_query = "needle".into();
-        let fresh = ListedPullRequest::new(pull_request(1), 2_000);
-        state.search = Some(RepositorySearch {
-            query: "needle".into(),
-            rows: vec![fresh.clone()],
-            cursor: None,
-        });
-        assert_eq!(state.browser_matches(), vec![&fresh]);
-        assert_eq!(
-            state.listed_target(1).unwrap().pull_request,
-            fresh.pull_request
-        );
-
-        state.browser_query.clear();
-        assert_eq!(state.browser_matches()[0].read_at, 1_000);
-        assert_eq!(state.listed_target(1).unwrap().pull_request.title, "Needle");
-    }
-
-    #[test]
-    fn browser_search_keeps_the_newer_lifecycle_visible_and_selectable() {
-        let (mut state, _) = state();
-        let mut open = pull_request(1);
-        open.title = "Renamed change".into();
-        open.updated_at = "2026-01-02T00:00:00Z".into();
-        let open = ListedPullRequest::new(open, 1_000);
-        state.list = ListState::Ready(vec![open.clone()]);
-        state.browser_query = "needle".into();
-        state.search = Some(RepositorySearch {
-            query: "needle".into(),
-            rows: vec![ListedPullRequest::new(pull_request(1), 2_000)],
-            cursor: None,
-        });
-
-        assert_eq!(state.browser_matches(), vec![&open]);
-        assert_eq!(state.listed_pull_request(1), Some(&open.pull_request));
-    }
-
-    #[tokio::test]
-    async fn browser_deadline_wakes_without_another_github_read() {
-        use crate::ui_controls::OPEN_HOLDS_FOR_MS;
-        use cosmic::iced::futures::StreamExt;
-
-        let (mut state, _) = state();
-        let deadline = browser_unix_ms() - 1_000;
-        state.list = ListState::Ready(vec![ListedPullRequest::new(
-            pull_request(1),
-            deadline - OPEN_HOLDS_FOR_MS,
-        )]);
-        let wake = state.hold_browser_pull_requests(deadline - 1);
-        let mut stream = iced::runtime::task::into_stream(wake).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .expect("expiry task must wake");
-        let Some(iced::runtime::Action::Output(action @ Action::BrowserLapsed(at))) = event else {
-            panic!("expected browser expiry message");
-        };
-        assert_eq!(at, deadline);
-        drop(state.update(action));
-        assert!(state.browser_held_at >= deadline);
-        assert!(state.browser_lapse.is_none());
-        assert_eq!(state.browser_matches()[0].pull_request.number, 1);
-    }
-
-    #[test]
-    fn browser_rows_keep_the_destination_when_their_indicators_expire() {
-        use cosmic::iced::Size;
-        use cosmic::iced::advanced::{
-            Layout, layout,
-            widget::{Id, Operation, Tree},
-        };
-
-        #[derive(Default)]
-        struct Text(Vec<String>);
-        impl Operation for Text {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-
-            fn text(&mut self, _: Option<&Id>, _: iced::Rectangle, text: &str) {
-                self.0.push(text.to_owned());
-            }
-        }
-
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut pr = pull_request(20);
-        pr.status_check_rollup = Some(vec![crate::github::PullRequestCheckRollup::StatusContext {
-            context: "CI".into(),
-            state: RemoteValue("SUCCESS".into()),
-            target_url: None,
-            created_at: None,
-        }]);
-        let read_at = 1_000;
-        let at = WorktreePullRequestState::Open.holds_until(Some(read_at));
-        let words = |now| {
-            let mut row = browser_row(
-                &pr,
-                Holds::at(now, Some(read_at)),
-                Some("Needs your review"),
-                false,
-                false,
-            );
-            let mut tree = Tree::new(row.as_widget());
-            let node = row.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(320.0, 140.0)),
-            );
-            let mut text = Text::default();
-            row.as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut text);
-            text.0
-        };
-        let current = words(at - 1).join(" ");
-        assert!(current.contains("Checks passing"), "{current}");
-        assert!(current.contains("Needs your review"), "{current}");
-        let lapsed = words(at).join(" ");
-        assert!(lapsed.contains("Change 20"), "{lapsed}");
-        assert!(lapsed.contains("#20"), "{lapsed}");
-        assert!(!lapsed.contains("Checks passing"), "{lapsed}");
-        assert!(!lapsed.contains("Needs your review"), "{lapsed}");
-    }
-
-    #[test]
-    fn a_new_source_or_closed_lookup_rejects_old_browser_results() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        let previous_list = state.list_request.generation;
-        drop(state.set_source(None));
-        drop(state.update(Action::ListLoaded {
-            generation: previous_list,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(1)],
-                next_cursor: None,
-            }),
-        }));
-        assert_eq!(state.list, ListState::Idle);
-        drop(state.set_source(Some(ReviewSource {
-            repository: target(1).repository,
-            worktree: "/repo".into(),
-        })));
-        drop(state.update(Action::OpenNumber(99)));
-        let first = state.generation;
-        drop(state.update(Action::OpenNumber(100)));
-        assert_ne!(state.generation, first);
-        drop(state.update(Action::TargetLoaded {
-            generation: first,
-            result: Ok(target(99)),
-        }));
-        assert!(state.target.is_none());
-        let second = state.generation;
-        drop(state.update(Action::Close));
-        drop(state.update(Action::TargetLoaded {
-            generation: second,
-            result: Ok(target(100)),
-        }));
-        assert!(state.target.is_none());
-    }
-
-    #[test]
-    fn git_entries_lead_and_github_marks_join_by_path() {
-        let files = join_files(
-            &[
-                entry("src/lib.rs", ChangeKind::Modified),
-                entry("docs/new.md", ChangeKind::Added),
-            ],
-            &PullRequestFiles {
-                files: vec![
-                    remote_file("src/lib.rs", true),
-                    remote_file("only-on-github.txt", false),
-                ],
-                truncated: false,
-            },
-        );
-        assert_eq!(
-            files
-                .iter()
-                .map(|file| (file.entry.path.display().into_owned(), file.viewed))
-                .collect::<Vec<_>>(),
-            vec![
-                ("src/lib.rs".to_owned(), true),
-                ("docs/new.md".to_owned(), false),
-                ("only-on-github.txt".to_owned(), false),
-            ]
-        );
-        assert_eq!(files[2].entry.kind, ChangeKind::Modified);
-    }
-
-    #[test]
-    fn folded_review_folder_hides_only_its_descendants_and_keeps_marks() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("src/nested/a.rs", ChangeKind::Modified),
-                    entry("src/other.rs", ChangeKind::Modified),
-                    entry("top.rs", ChangeKind::Modified),
-                ],
-                vec![remote_file("src/nested/a.rs", true)],
-            ),
-        );
-        let paths = |state: &State| {
-            visible_review_rows(&state.rows, &state.collapsed_directories)
-                .map(|(_, row)| row.path.display().into_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            paths(&state),
-            [
-                "src",
-                "src/nested",
-                "src/nested/a.rs",
-                "src/other.rs",
-                "top.rs"
-            ]
-        );
-        drop(state.update(Action::ToggleDirectory(
-            RepoPath::parse("src/nested").unwrap(),
-        )));
-        assert_eq!(
-            paths(&state),
-            ["src", "src/nested", "src/other.rs", "top.rs"]
-        );
-        drop(state.update(Action::ToggleDirectory(RepoPath::parse("src").unwrap())));
-        assert_eq!(paths(&state), ["src", "top.rs"]);
-        drop(state.update(Action::ToggleDirectory(RepoPath::parse("src").unwrap())));
-        assert_eq!(
-            paths(&state),
-            ["src", "src/nested", "src/other.rs", "top.rs"]
-        );
-        let tallies = directory_tallies(&state.rows, &state.files);
-        let src = state
-            .rows
-            .iter()
-            .position(|row| row.path == RepoPath::parse("src").unwrap())
-            .unwrap();
-        assert_eq!(tallies[src], (1, 2, 0));
-    }
-
-    #[test]
-    fn directory_marks_tally_their_files() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("src/a.rs", ChangeKind::Modified),
-                    entry("src/b.rs", ChangeKind::Modified),
-                    entry("top.rs", ChangeKind::Modified),
-                ],
-                vec![remote_file("src/a.rs", true)],
-            ),
-        );
-        let tallies = directory_tallies(&state.rows, &state.files);
-        let src = state
-            .rows
-            .iter()
-            .position(|row| row.file.is_none() && row.path == path("src"))
-            .unwrap();
-        assert_eq!(tallies[src], (1, 2, 0));
-        assert_eq!(Mark::from_tally(1, 2), Mark::Mixed);
-        assert_eq!(state.files_under(&path("src")).len(), 2);
-        assert_eq!(state.progress(), (1, 3));
-        assert_eq!(state.progress_label(), "1 of 3 viewed");
-    }
-
-    #[test]
-    fn a_file_toggle_is_optimistic_and_settles_on_success() {
-        let (mut state, api) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        assert!(state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Pending);
-        // A second toggle while pending is ignored rather than raced.
-        drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        assert!(state.files[0].viewed);
-        drop(state.update(Action::ViewedApplied {
-            authority_revision: state.authority_revision,
-            generation: state.generation,
-            results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-        }));
-        assert_eq!(state.files[0].sync, ViewedSync::Settled);
-        assert!(state.notice.is_none());
-        assert!(api.viewed.lock().unwrap().is_empty(), "the task never ran");
-    }
-
-    #[test]
-    fn viewed_marks_and_queued_toggles_do_not_cross_a_refreshed_head() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        let queued = state.fenced(Action::ToggleViewed(path("a.rs")));
-        let previous_revision = state.authority_revision;
-        drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        assert_eq!(state.files[0].sync, ViewedSync::Pending);
-        let mut next = loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]);
-        next.context.head_oid = "d".repeat(40);
-        next.range.head = Oid::parse("d".repeat(40)).unwrap();
-        state.adopt(&next);
-        assert!(!state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Settled);
-        drop(state.update(queued));
-        drop(state.update(Action::ViewedApplied {
-            generation: state.generation,
-            authority_revision: previous_revision,
-            results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-        }));
-        assert!(!state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Settled);
-    }
-
-    #[test]
-    fn a_refused_mark_reverts_and_an_unknown_one_stands_unverified() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("a.rs", ChangeKind::Modified),
-                    entry("b.rs", ChangeKind::Modified),
-                ],
-                vec![],
-            ),
-        );
-        drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        drop(state.update(Action::ToggleViewed(path("b.rs"))));
-        drop(state.update(Action::ViewedApplied {
-            authority_revision: state.authority_revision,
-            generation: state.generation,
-            results: vec![
-                (
-                    path("a.rs"),
-                    true,
-                    ViewedOutcome::NotApplied("GitHub refused.".into()),
-                ),
-                (
-                    path("b.rs"),
-                    true,
-                    ViewedOutcome::Unknown("Connection lost.".into()),
-                ),
-            ],
-        }));
-        assert!(!state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Settled);
-        assert!(state.files[1].viewed);
-        assert_eq!(state.files[1].sync, ViewedSync::Unverified);
-        assert_eq!(
-            state.notice.as_deref(),
-            Some(
-                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed; refresh to check. Connection lost."
-            )
-        );
-        // A refresh that reports GitHub's truth reconciles the unverified mark.
-        drop(state.update(Action::Refresh));
-        drop(state.update(Action::Loaded {
-            generation: state.generation,
-            load: state.load_generation,
-            result: Ok(Arc::new(loaded(
-                vec![
-                    entry("a.rs", ChangeKind::Modified),
-                    entry("b.rs", ChangeKind::Modified),
-                ],
-                vec![remote_file("b.rs", false)],
-            ))),
-        }));
-        assert!(!state.files[1].viewed);
-        assert_eq!(state.files[1].sync, ViewedSync::Settled);
-    }
-
-    #[test]
-    fn refresh_started_before_a_viewed_ack_cannot_undo_that_outcome() {
-        for (initial, requested, outcome, expected, sync) in [
-            (
-                false,
-                true,
-                ViewedOutcome::Applied,
-                true,
-                ViewedSync::Settled,
-            ),
-            (
-                true,
-                false,
-                ViewedOutcome::Applied,
-                false,
-                ViewedSync::Settled,
-            ),
-            (
-                false,
-                true,
-                ViewedOutcome::NotApplied("refused".into()),
-                false,
-                ViewedSync::Settled,
-            ),
-            (
-                false,
-                true,
-                ViewedOutcome::Unknown("lost receipt".into()),
-                true,
-                ViewedSync::Unverified,
-            ),
-        ] {
-            let (mut state, _) = state();
-            let snapshot = loaded(
-                vec![entry("a.rs", ChangeKind::Modified)],
-                vec![remote_file("a.rs", initial)],
-            );
-            open_with(&mut state, snapshot.clone());
-            drop(state.update(Action::Refresh));
-            drop(state.update(Action::ToggleViewed(path("a.rs"))));
-            drop(state.update(Action::ViewedApplied {
-                generation: state.generation,
-                authority_revision: state.authority_revision,
-                results: vec![(path("a.rs"), requested, outcome)],
-            }));
-            finish_load(&mut state, snapshot.clone());
-            assert_eq!(
-                (state.files[0].viewed, state.files[0].sync),
-                (expected, sync),
-                "an older refresh cannot undo the newer mutation outcome"
-            );
-            // A genuinely subsequent read still accepts a change from another
-            // GitHub window, instead of pinning this local mark indefinitely.
-            drop(state.update(Action::Refresh));
-            finish_load(&mut state, snapshot);
-            assert_eq!(state.files[0].viewed, initial);
-            assert_eq!(state.files[0].sync, ViewedSync::Settled);
-        }
-    }
-
-    #[test]
-    fn a_refresh_keeps_a_pending_mark_over_the_older_answer() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        drop(state.update(Action::Refresh));
-        assert!(state.refreshing);
-        drop(state.update(Action::Loaded {
-            generation: state.generation,
-            load: state.load_generation,
-            result: Ok(Arc::new(loaded(
-                vec![entry("a.rs", ChangeKind::Modified)],
-                vec![remote_file("a.rs", false)],
-            ))),
-        }));
-        assert!(!state.refreshing);
-        assert!(state.files[0].viewed);
-        assert_eq!(state.files[0].sync, ViewedSync::Pending);
-    }
-
-    #[test]
-    fn file_navigation_skips_hidden_viewed_rows_and_reveals_collapsed_ancestors() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("a.rs", ChangeKind::Modified),
-                    entry("b.rs", ChangeKind::Modified),
-                    entry("src/c.rs", ChangeKind::Modified),
-                ],
-                vec![],
-            ),
-        );
-        drop(state.update(Action::SetFileListMode(FileListMode::Flat)));
-        state.files[1].viewed = true;
-        state.hide_viewed = true;
-        state.select_file(path("a.rs"));
-        state.collapsed_directories.insert(path("src"));
-        drop(state.update(Action::NextFile));
-        assert_eq!(state.selected, Some(path("src/c.rs")));
-        assert!(!state.collapsed_directories.contains(&path("src")));
-        drop(state.update(Action::PreviousFile));
-        assert_eq!(state.selected, Some(path("a.rs")));
-        // An optimistic mark hides the current file before advancing; retain
-        // its position so navigation does not jump back to the first file.
-        state.select_file(path("b.rs"));
-        drop(state.update(Action::NextFile));
-        assert_eq!(state.selected, Some(path("src/c.rs")));
-    }
-
-    #[test]
-    fn next_unviewed_wraps_past_viewed_and_collapsed_files_in_both_layouts() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("a.rs", ChangeKind::Modified),
-                    entry("src/b.rs", ChangeKind::Modified),
-                    entry("z.rs", ChangeKind::Modified),
-                ],
-                vec![],
-            ),
-        );
-        state.files[0].viewed = true;
-        state.collapsed_directories.insert(path("src"));
-        state.select_file(path("z.rs"));
-        drop(state.update(Action::NextUnviewed));
-        assert_eq!(state.selected, Some(path("src/b.rs")));
-        assert!(!state.collapsed_directories.contains(&path("src")));
-        state.collapsed_directories.insert(path("src"));
-        drop(state.update(Action::SetFileListMode(FileListMode::Flat)));
-        assert!(
-            state
-                .rows
-                .iter()
-                .all(|row| row.file.is_some() && row.depth == 0)
-        );
-        assert_eq!(&*state.rows[1].label, "src/b.rs");
-        drop(state.update(Action::NextUnviewed));
-        assert_eq!(state.selected, Some(path("z.rs")));
-        state.files.iter_mut().for_each(|file| file.viewed = true);
-        drop(state.update(Action::NextUnviewed));
-        assert_eq!(state.selected, Some(path("z.rs")));
-        drop(state.update(Action::SetFileListMode(FileListMode::Tree)));
-        assert!(state.collapsed_directories.contains(&path("src")));
-        assert!(state.rows.iter().any(|row| row.file.is_none()));
-        state.files.clear();
-        state.rebuild_rows();
-        drop(state.update(Action::NextUnviewed));
-    }
-
-    #[test]
-    fn selection_opens_files_against_the_fetched_range_and_walks_the_tree() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(
-                vec![
-                    entry("z.rs", ChangeKind::Modified),
-                    entry("src/a.rs", ChangeKind::Modified),
-                ],
-                vec![],
-            ),
-        );
-        assert_eq!(
-            state.take_effects(),
-            vec![Effect::SelectionChanged(Some(1))]
-        );
-        drop(state.update(Action::NextFile));
-        // Tree order puts the directory first.
-        assert_eq!(state.selected, Some(path("src/a.rs")));
-        let effects = state.take_effects();
-        assert!(matches!(
-            &effects[..],
-            [Effect::OpenFile { path, basis: DiffBasis::PullRequest { number: 1, .. }, .. }]
-                if *path == self::path("src/a.rs")
-        ));
-        drop(state.update(Action::NextFile));
-        assert_eq!(state.selected, Some(path("z.rs")));
-        drop(state.update(Action::NextFile));
-        assert_eq!(state.selected, Some(path("z.rs")));
-        assert_eq!(state.take_effects().len(), 1);
-        drop(state.update(Action::PreviousFile));
-        assert_eq!(state.selected, Some(path("src/a.rs")));
-        drop(state.update(Action::ToggleViewedAndAdvance));
-        assert!(state.files[1].viewed);
-        assert_eq!(state.selected, Some(path("z.rs")));
-    }
-
-    #[test]
-    fn a_stale_load_or_mark_for_another_target_is_dropped() {
-        let (mut state, _) = state();
-        drop(state.update(Action::Open(target(1))));
-        let generation = state.generation;
-        let load = state.load_generation;
-        drop(state.update(Action::Close));
-        assert_eq!(
-            state.take_effects().last(),
-            Some(&Effect::SelectionChanged(None))
-        );
-        drop(state.update(Action::Loaded {
-            generation,
-            load,
-            result: Ok(Arc::new(loaded(
-                vec![entry("a.rs", ChangeKind::Modified)],
-                vec![],
-            ))),
-        }));
-        assert!(state.files.is_empty());
-        assert_eq!(state.load, LoadState::Idle);
-        drop(state.update(Action::Open(target(2))));
-        drop(state.update(Action::ViewedApplied {
-            authority_revision: state.authority_revision,
-            generation,
-            results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-        }));
-        assert_eq!(state.load, LoadState::Loading);
-    }
-
-    #[test]
-    fn a_selected_file_that_leaves_the_range_closes_the_viewer() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        drop(state.update(Action::SelectFile(path("a.rs"))));
-        drop(state.take_effects());
-        drop(state.update(Action::Refresh));
-        drop(state.update(Action::Loaded {
-            generation: state.generation,
-            load: state.load_generation,
-            result: Ok(Arc::new(loaded(
-                vec![entry("b.rs", ChangeKind::Modified)],
-                vec![],
-            ))),
-        }));
-        assert_eq!(state.selected, None);
-        assert_eq!(state.take_effects(), vec![Effect::CloseFile]);
-    }
-
-    #[test]
-    fn closing_with_a_file_open_closes_the_viewer_too() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        drop(state.update(Action::SelectFile(path("a.rs"))));
-        drop(state.take_effects());
-        drop(state.update(Action::Close));
-        assert_eq!(
-            state.take_effects(),
-            vec![Effect::CloseFile, Effect::SelectionChanged(None)]
-        );
-        // Already closed: nothing to tell the shell.
-        drop(state.update(Action::Close));
-        assert_eq!(state.take_effects(), vec![]);
-    }
-
-    #[test]
-    fn checkout_uses_the_loaded_commit_and_refuses_stale_or_offline_authority() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        state.take_effects();
-        let action = state.fenced(Action::Checkout);
-        drop(state.update(action.clone()));
-        let effects = state.take_effects();
-        let [Effect::Checkout(target)] = effects.as_slice() else {
-            panic!("checkout effect");
-        };
-        assert_eq!(target.repository, PathBuf::from("/repo"));
-        assert_eq!(target.head.as_str(), "a".repeat(40));
-        assert_eq!(target.suggested_branch(), "feature");
-        state.context = None;
-        drop(state.update(Action::Checkout));
-        assert!(state.take_effects().is_empty());
-        state.authority_revision += 1;
-        drop(state.update(action));
-        assert!(state.take_effects().is_empty());
-    }
-
-    /// A device window's review can't check its pull request out: the
-    /// button says how to on the device, and asking anyway says so too,
-    /// as information rather than a failure, with nothing prepared here.
-    #[test]
-    fn a_device_review_says_where_to_check_out_instead() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        state.take_effects();
-        assert_eq!(state.checkout_guidance(), None);
-        state.set_checkout_device(Some("studio".into()));
-        let guidance = state.checkout_guidance().unwrap();
-        assert!(
-            guidance.contains("\"gh pr checkout 1\"") && guidance.contains("on studio"),
-            "{guidance}"
-        );
-        let action = state.fenced(Action::Checkout);
-        drop(state.update(action));
-        assert!(state.take_effects().is_empty());
-        assert_eq!(state.notice.as_deref(), Some(guidance.as_str()));
-        assert!(!guidance.contains("Could not"));
-    }
-
-    /// A refresh after the head moved re-fetches the range; a file still in
-    /// it is reopened against the new head so the viewer is not left on
-    /// the old diff.
-    #[test]
-    fn a_refresh_that_moves_the_head_reopens_the_selected_file() {
-        let (mut state, _) = state();
-        open_with(
-            &mut state,
-            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-        );
-        drop(state.update(Action::SelectFile(path("a.rs"))));
-        drop(state.take_effects());
-
-        drop(state.update(Action::Refresh));
-        let unchanged = loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]);
-        drop(state.update(Action::Loaded {
-            generation: state.generation,
-            load: state.load_generation,
-            result: Ok(Arc::new(unchanged)),
-        }));
-        assert_eq!(state.take_effects(), vec![], "same range, nothing to redo");
-
-        drop(state.update(Action::Refresh));
-        let mut moved = loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]);
-        moved.range.head = Oid::parse("d".repeat(40)).unwrap();
-        drop(state.update(Action::Loaded {
-            generation: state.generation,
-            load: state.load_generation,
-            result: Ok(Arc::new(moved)),
-        }));
-        assert_eq!(state.selected, Some(path("a.rs")));
-        assert!(matches!(
-            &state.take_effects()[..],
-            [Effect::OpenFile { path, .. }] if *path == self::path("a.rs")
-        ));
-    }
-
-    /// A refresh that inserts a pull request above a held row shifts every
-    /// row down one position. The press must stay with the pull request it
-    /// started on rather than selecting whichever number now occupies it.
-    #[test]
-    fn refresh_cannot_move_a_held_row_press_to_another_pull_request() {
-        use crate::ui_controls::accessibility_probe::headless_renderer;
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        let mut renderer = headless_renderer();
-        let mut cache = Cache::new();
-        let mut frame = |numbers: &[u64], event: mouse::Event| {
-            let pull_requests = numbers
-                .iter()
-                .copied()
-                .map(pull_request)
-                .collect::<Vec<_>>();
-            let rows = pull_requests
-                .iter()
-                .map(|pull_request| browser_row(pull_request, Holds::default(), None, false, false))
-                .collect::<Vec<_>>();
-            let mut ui = UserInterface::build(
-                widget::column::with_children(rows).width(Length::Fixed(320.0)),
-                Size::new(320.0, 400.0),
-                std::mem::replace(&mut cache, Cache::new()),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[Event::Mouse(event)],
-                mouse::Cursor::Available(Point::new(160.0, 10.0)),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            cache = ui.into_cache();
-            messages
-        };
-        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
-        let release = mouse::Event::ButtonReleased(mouse::Button::Left);
-
-        assert!(frame(&[7, 9], press).is_empty());
-        assert!(frame(&[8, 7, 9], release).is_empty());
-        assert!(frame(&[8, 7, 9], press).is_empty());
-        assert!(matches!(
-            frame(&[8, 7, 9], release).as_slice(),
-            [Action::Select(8)]
-        ));
-    }
-
-    #[test]
-    fn the_own_list_resolves_numbers_to_targets() {
-        let (mut state, _) = state();
-        drop(state.set_source(Some(ReviewSource {
-            repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
-            worktree: PathBuf::from("/repo"),
-        })));
-        assert_eq!(state.list, ListState::Loading);
-        drop(state.update(Action::ListLoaded {
-            generation: state.list_request.generation,
-            result: Ok(PullRequestPage {
-                pull_requests: vec![pull_request(7)],
-                next_cursor: None,
-            }),
-        }));
-        assert!(state.listed_target(8).is_none());
-        drop(state.update(Action::Select(7)));
-        assert_eq!(
-            state
-                .target
-                .as_ref()
-                .map(|target| target.pull_request.number),
-            Some(7)
-        );
-        drop(state.set_source(None));
-        assert!(state.target.is_none());
-        assert_eq!(state.list, ListState::Idle);
-    }
-}
-
-fn browser_row_window(total: usize, offset: f32, height: f32) -> std::ops::Range<usize> {
-    const OVERSCAN: usize = 8;
-    let height = height.max(0.0);
-    let offset = offset
-        .max(0.0)
-        .min((total as f32 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT - height).max(0.0));
-    let first = (offset / design::PULL_REQUEST_BROWSER_ROW_HEIGHT).floor() as usize;
-    let start = first.saturating_sub(OVERSCAN).min(total);
-    let end =
-        (first + (height / design::PULL_REQUEST_BROWSER_ROW_HEIGHT).ceil() as usize + OVERSCAN)
-            .min(total);
-    start..end
 }
 
 #[cfg(test)]
-mod browser_window_tests {
-    use super::*;
-    #[test]
-    fn loaded_pr_window_is_bounded_and_reaches_the_end() {
-        let window = browser_row_window(
-            10_000,
-            5000.0 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT,
-            480.0,
-        );
-        assert!(window.len() <= 26);
-        assert!(window.contains(&5000));
-        assert_eq!(browser_row_window(10_000, f32::MAX, 480.0).end, 10_000);
-        assert!(browser_row_window(0, 10.0, 480.0).is_empty());
-    }
-}
+mod browser_window_tests;

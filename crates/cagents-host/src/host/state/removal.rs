@@ -23,7 +23,7 @@ fn removes_resident_chat(
             },
         )
     };
-    holds(record.session.clone()) || holds(record.current_session())
+    holds(record.session()) || holds(record.current_session())
 }
 
 #[cfg(test)]
@@ -63,21 +63,25 @@ mod tests {
             },
         };
         let (handle, _) = crate::chat::runtime::Handle::fixture_remote_attachment_pair();
-        state.chats.insert(
-            started.id,
+        state.chats.insert(started.id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = started.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             crate::host::chat::Record {
-                execution_instance: uuid::Uuid::nil(),
                 console_recipe: None,
                 paired_terminal: None,
-                session: started.clone(),
-                handle: handle.clone(),
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         let close = |session: &crate::chat::Session| ModelEdit::ChangeView {
             scope: Scope::Worktree {
                 repository: "/fixture".into(),
@@ -92,6 +96,7 @@ mod tests {
                     id: CardId::new(),
                     title: "quiet-heron".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.5,
                     scope: None,
@@ -169,6 +174,7 @@ mod tests {
                     id: CardId::new(),
                     title: "Fixture".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.5,
                     scope: None,
@@ -667,10 +673,7 @@ impl HostState {
             || self.terminals.values().any(|record| {
                 continues(&record.session)
                     && ((record.session.predecessor == Some(source.id)
-                        && self
-                            .subscriptions
-                            .by_terminal
-                            .contains_key(&record.session.id))
+                        && self.presentation.has_subscribers(record.session.id))
                         || self.is_live(&record.session.id)
                         || self.removal_in_transition(record.session.id))
             })
@@ -678,9 +681,9 @@ impl HostState {
 
     fn removal_chat_owner(&self, id: TerminalId) -> bool {
         self.chats.values().any(|record| {
-            record.session.id == id
+            record.session().id == id
                 || record
-                    .session
+                    .session()
                     .terminal
                     .as_ref()
                     .is_some_and(|terminal| terminal.id == id)

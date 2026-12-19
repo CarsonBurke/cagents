@@ -300,7 +300,7 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
         .unwrap();
     let _entered = executor.enter();
     let target = target();
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let first = item("The answer");
     let mut state = configured(target, &first);
     state.set_provider(Provider::Claude);
@@ -385,7 +385,7 @@ fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget
         .unwrap();
     let _entered = executor.enter();
     let target = target();
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let first = item("The answer");
     let mut state = configured(target, &first);
     state.set_provider(Provider::Claude);
@@ -463,7 +463,7 @@ fn an_update_installs_a_parse_it_did_not_wait_for_once_that_parse_has_finished()
         .unwrap();
     let _entered = executor.enter();
     let target = target();
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let named = |id: &str, body: &str| {
         let mut item = (*item(body)).clone();
         item.id = id.into();
@@ -524,7 +524,7 @@ fn the_update_that_stages_a_step_installs_every_message_it_brought() {
         .unwrap();
     let _entered = executor.enter();
     let target = target();
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let named = |id: &str, body: &str| {
         let mut item = (*item(body)).clone();
         item.id = id.into();
@@ -617,12 +617,9 @@ fn a_handover_the_chat_declines_parses_again_through_its_subscription() {
     let target = target();
     let source = item("A chat that stops presenting declines this parse.");
     let mut state = configured(target, &source);
-    state.stage(
-        &source,
-        true,
-        crate::settings::EditorSyntaxTheme::Auto,
-        |_, _| false,
-    );
+    state.stage(&source, true, crate::settings::SyntaxTheme::Auto, |_, _| {
+        false
+    });
     state.rank("message", TAIL);
     let Settled::Ready(id, run, ready) = settle_one(&mut state, target, Duration::from_secs(10))
     else {
@@ -661,7 +658,7 @@ fn pending_handoffs_reject_replaced_sources_and_contexts() {
         .unwrap();
     let _entered = executor.enter();
     let target = target();
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     for change_context in [false, true] {
         let original = item("The old answer is still being prepared.");
         let raw = Arc::downgrade(&original);
@@ -748,12 +745,9 @@ fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() 
     let source = item("The abandoned task still owns an actual parser result.");
     let raw = Arc::downgrade(&source);
     let mut state = configured(target, &source);
-    state.stage(
-        &source,
-        true,
-        crate::settings::EditorSyntaxTheme::Auto,
-        |_, _| false,
-    );
+    state.stage(&source, true, crate::settings::SyntaxTheme::Auto, |_, _| {
+        false
+    });
     state.rank("message", TAIL);
     let (_, shared) = job(&state);
     let lease = Arc::downgrade(&shared.lease);
@@ -881,7 +875,7 @@ fn a_transcript_ranks_its_newest_messages_first() {
         session,
         Connection::Live(handle),
         true,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
     );
     let ranks: Vec<u64> = (0..6)
         .map(|index| {
@@ -919,7 +913,7 @@ fn a_saved_window_at_the_old_end_is_in_the_first_staged_wave() {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
     );
     let total = 3 * QUEUED_ITEMS;
     let items: Vec<_> = (0..total)
@@ -1029,7 +1023,7 @@ fn parser_jobs_keep_the_originating_application_admission_across_executor_thread
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -1671,7 +1665,7 @@ fn local_prompt_retires_actual_raw_source_and_literal_spans_before_output_readmi
     let body_len = source.text().len();
     let target = target();
     let mut state = State::default();
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     let (_, entry) = state.local.as_ref().unwrap();
     let shared = entry.shared.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1722,15 +1716,11 @@ fn local_prompt_acceptance_is_exact_and_real_failures_retry_without_poisoning_re
     let source = prompt::LocalSource::new("original raw local\r\n".repeat(4096));
     let replacement = prompt::LocalSource::new("new source with same local role".into());
     let mut state = State::default();
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     let (_, entry) = state.local.as_ref().unwrap();
     let old_run = entry.run;
     let old = Ready::new(execute(entry.shared.clone(), permit()));
-    state.stage_local(
-        target,
-        &replacement,
-        crate::settings::EditorSyntaxTheme::Auto,
-    );
+    state.stage_local(target, &replacement, crate::settings::SyntaxTheme::Auto);
     assert!(
         state
             .accept_local(target, old_run, &replacement, old)
@@ -1769,21 +1759,13 @@ fn local_prompt_acceptance_is_exact_and_real_failures_retry_without_poisoning_re
     );
     assert!(state.local.is_none());
     assert_eq!(state.error(), Some("real local failure"));
-    state.stage_local(
-        target,
-        &replacement,
-        crate::settings::EditorSyntaxTheme::Auto,
-    );
+    state.stage_local(target, &replacement, crate::settings::SyntaxTheme::Auto);
     assert!(
         state.local.is_none(),
         "real failure is visible, not a silently stuck once-stream"
     );
     state.retry();
-    state.stage_local(
-        target,
-        &replacement,
-        crate::settings::EditorSyntaxTheme::Auto,
-    );
+    state.stage_local(target, &replacement, crate::settings::SyntaxTheme::Auto);
     let (_, entry) = state.local.as_ref().unwrap();
     let run = entry.run;
     let output = Ready::new(execute(entry.shared.clone(), permit()));
@@ -1806,7 +1788,7 @@ fn local_input_reusing_a_retained_lease_still_obeys_shared_entry_admission() {
     let target = target();
     let source = prompt::LocalSource::new("local canonical bytes".into());
     let mut state = State::default();
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     assert!(source.lease.lock().unwrap().is_some());
     state.clear_local();
     for index in 0..QUEUED_ITEMS {
@@ -1815,25 +1797,25 @@ fn local_input_reusing_a_retained_lease_still_obeys_shared_entry_admission() {
         state.stage(
             &Arc::new(next),
             false,
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             |_, _| false,
         );
     }
     assert_eq!(state.entries.len(), QUEUED_ITEMS);
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     assert!(
         state.local.is_none(),
         "retained local lease cannot bypass the shared entry bound"
     );
     state.remove("history-0");
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     assert!(state.local.is_some());
     let mut overflow = (*item("another valid source")).clone();
     overflow.id = "overflow".into();
     state.stage(
         &Arc::new(overflow),
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     assert!(
@@ -1854,12 +1836,9 @@ fn unpolled_transcript_subscription_retires_final_request_and_canonical_before_l
     let source = item(&"# Actual retained transcript\n\nlarge literal body λ\n\n".repeat(16_384));
     let raw = Arc::downgrade(&source);
     let mut state = State::default();
-    state.stage(
-        &source,
-        true,
-        crate::settings::EditorSyntaxTheme::Auto,
-        |_, _| false,
-    );
+    state.stage(&source, true, crate::settings::SyntaxTheme::Auto, |_, _| {
+        false
+    });
     let (run, shared) = job(&state);
     let lease = Arc::downgrade(&shared.lease);
     let worker = shared.clone();
@@ -1927,7 +1906,7 @@ fn unpolled_local_subscription_retires_actual_source_before_its_surviving_lease(
     let (sent, disposed) = std::sync::mpsc::channel();
     *source.disposed.lock().unwrap() = Some(sent);
     let mut state = State::default();
-    state.stage_local(target, &source, crate::settings::EditorSyntaxTheme::Auto);
+    state.stage_local(target, &source, crate::settings::SyntaxTheme::Auto);
     let (_, entry) = state.local.as_ref().unwrap();
     let lease = Arc::downgrade(&entry.shared.lease);
     let subscription = stream(&Job {
@@ -2155,7 +2134,7 @@ fn new_pull_request_labels_reparse_only_the_messages_whose_links_read_otherwise(
     // it keeps, which still shows these links' labels, so a later label
     // change still finds it.
     let card = runtime.active_item("card").cloned().expect("the card");
-    let previous = runtime.cache.remove("card");
+    let previous = runtime.cache.edit().remove("card");
     let toggled = CachedItem::updated(
         &card.content,
         runtime.syntax_theme,
@@ -2166,7 +2145,7 @@ fn new_pull_request_labels_reparse_only_the_messages_whose_links_read_otherwise(
     );
     assert!(toggled.coordination.is_some());
     assert_eq!(toggled.pull_request_links.len(), 1);
-    runtime.cache.insert("card".into(), toggled);
+    runtime.cache.edit().insert("card".into(), toggled);
     runtime.set_pull_request_labels(Arc::new(pull_request_links::Labels::default()));
     assert!(runtime.cache["card"].preparing);
     runtime.show(false);
@@ -2365,7 +2344,7 @@ fn metadata_reuse_refuses_full_resets_rewrites_shape_changes_and_inflight_work()
         let document = cached.document.as_ref().unwrap().clone();
         let previous = cached.item.as_ref().unwrap().clone();
         if case == "inflight palette" {
-            runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::SolarizedDark);
+            runtime.set_syntax_theme(crate::settings::SyntaxTheme::SolarizedDark);
             assert!(runtime.preparation.entries["message"].running);
         }
         let mut snapshot = (*handle.snapshot()).clone();
@@ -2521,7 +2500,7 @@ fn rehydrated_readers_verify_only_exact_logical_paths_and_actual_prefixes_on_wor
     assert!(state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false
     ));
     let (_, shared) = job(&state);
@@ -2565,7 +2544,7 @@ fn rehydrated_readers_verify_only_exact_logical_paths_and_actual_prefixes_on_wor
     assert!(state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false
     ));
     let (_, shared) = job(&state);
@@ -2597,7 +2576,7 @@ fn rehydrated_readers_verify_only_exact_logical_paths_and_actual_prefixes_on_wor
         .unwrap()
         .text
         .clone();
-    let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Auto);
+    let mut cached = CachedItem::preparing(&source, crate::settings::SyntaxTheme::Auto);
     prepared.install(&mut cached, false, true);
     assert!(
         Arc::ptr_eq(&worker_output, &cached.tool_output.as_ref().unwrap().text),
@@ -2666,7 +2645,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Mocha,
+        crate::settings::SyntaxTheme::Mocha,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -2678,7 +2657,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
     let expected = prose::CodeBlock::new(
         Some("rust"),
         "let value_123 = 123;\n",
-        crate::settings::EditorSyntaxTheme::Mocha,
+        crate::settings::SyntaxTheme::Mocha,
     );
     let dark = output
         .fences
@@ -2694,7 +2673,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
         .clone();
     assert_eq!(&dark, expected.highlight(true));
     assert_eq!(&light, expected.highlight(false));
-    let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Mocha);
+    let mut cached = CachedItem::preparing(&source, crate::settings::SyntaxTheme::Mocha);
     output.install(&mut cached, false, false);
     assert!(
         dark.ptr_eq(cached.block(Some("rust"), code).unwrap().highlight(true)),
@@ -2709,7 +2688,7 @@ fn a_new_reference_from_a_later_row_reprepares_unchanged_text() {
     let source = item("See [the guide][manual].");
     let target = target();
     let mut state = configured(target, &source);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     state.stage(&source, true, theme, |_, _| false);
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2744,7 +2723,7 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
     let first = item(&body);
     let target = target();
     let mut state = configured(target, &first);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     state.stage(&first, false, theme, |_, _| false);
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2792,7 +2771,7 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
     let first = item(&body);
     let target = target();
     let mut state = configured(target, &first);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     state.stage(&first, false, theme, |_, _| false);
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2832,7 +2811,7 @@ fn open_blocks_are_not_reused() {
     let source = item("```rust\nlet value = 1;\n```\n\nA final paragraph.");
     let target = target();
     let mut state = configured(target, &source);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     let code = "let value = 1;\n";
     let mut cached = CachedItem::preparing(&source, theme);
     let body = CachedItem::prose(&source.content).unwrap();
@@ -2857,7 +2836,7 @@ fn a_streamed_answer_turning_final_reuses_its_fences() {
     let source = item("```rust\nlet value = 1;\n```\n\nA final paragraph.");
     let target = target();
     let mut state = configured(target, &source);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     state.stage(&source, true, theme, |_, _| false);
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2886,7 +2865,7 @@ fn a_mid_line_fence_reuses_the_parser_until_its_synthetic_delimiter_changes() {
     let first = item(&body);
     let target = target();
     let mut state = configured(target, &first);
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let mut prepare = |source: &Arc<chat::Item>| {
         state.stage_reusing(
             (&source.id, source, ProseStart::Fence(context), None),
@@ -2938,7 +2917,7 @@ fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
     let first = item(&body);
     let target = target();
     let mut state = configured(target, &first);
-    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    let theme = crate::settings::SyntaxTheme::Mocha;
     state.stage(&first, true, theme, |_, _| false);
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -3035,7 +3014,7 @@ fn worker_primes_plain_for_all_nested_logical_leaves() {
     state.stage(
         &source,
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3059,7 +3038,7 @@ fn worker_primes_plain_for_all_nested_logical_leaves() {
 fn installation_retires_old_owned_document_before_worker_readmission() {
     let old = item(&"```rust\nlet old = 1;\n```\n\n".repeat(2_000));
     let weak = Arc::downgrade(&old);
-    let mut cached = CachedItem::new(&old.content, crate::settings::EditorSyntaxTheme::default());
+    let mut cached = CachedItem::new(&old.content, crate::settings::SyntaxTheme::default());
     cached.item = Some(old.clone());
     drop(old);
     let next = item("Replacement document.");
@@ -3068,7 +3047,7 @@ fn installation_retires_old_owned_document_before_worker_readmission() {
     state.stage(
         &next,
         false,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3095,15 +3074,12 @@ fn zero_rendered_reference_document_retires_its_actual_parser_off_thread() {
         .collect();
     let source = item(&body);
     let mut state = configured(target(), &source);
-    state.stage(
-        &source,
-        true,
-        crate::settings::EditorSyntaxTheme::Auto,
-        |_, _| false,
-    );
+    state.stage(&source, true, crate::settings::SyntaxTheme::Auto, |_, _| {
+        false
+    });
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
-    let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Auto);
+    let mut cached = CachedItem::preparing(&source, crate::settings::SyntaxTheme::Auto);
     output.install(&mut cached, true, false);
     assert!(cached.markdown.items().is_empty());
     assert!(cached.fences.is_empty());
@@ -3135,7 +3111,7 @@ fn retained_composite_factories_keep_one_real_worker_graph_until_last_ui_owner_d
         state.stage(
             &source,
             false,
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             |_, _| false,
         );
         let (_, shared) = job(&state);
@@ -3171,7 +3147,7 @@ fn retained_composite_factories_keep_one_real_worker_graph_until_last_ui_owner_d
         );
         let (sent, disposed) = std::sync::mpsc::channel();
         output.document.watch_disposal(sent);
-        let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Auto);
+        let mut cached = CachedItem::preparing(&source, crate::settings::SyntaxTheme::Auto);
         output.install(&mut cached, false, false);
         let document = cached.document.as_ref().unwrap();
         let mut leaves = Vec::new();
@@ -3272,7 +3248,7 @@ fn rejected_composite_output_destroys_raw_graph_before_reclaimer_barrier_and_adm
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3315,7 +3291,7 @@ fn large_image_title_is_a_flowed_caption_with_its_exact_selection_source() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3333,7 +3309,7 @@ fn large_image_title_is_a_flowed_caption_with_its_exact_selection_source() {
     assert!(alt.plain_ready() && title_text.plain_ready());
     assert_eq!(alt.plain().as_ref(), expected_alt);
     assert_eq!(title_text.plain().as_ref(), title);
-    let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Auto);
+    let mut cached = CachedItem::preparing(&source, crate::settings::SyntaxTheme::Auto);
     output.install(&mut cached, false, false);
     let before = markdown::materialized_bytes();
     let mut element = prose::view(
@@ -3413,7 +3389,7 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
     ] {
         let session = fresh_chat_session(provider, TerminalId::new(), "/project".into(), &Account::system(provider), false).unwrap();
         let handle = Arc::new(ClientHandle::fixture(session.clone(), Snapshot { ready:true, ..Snapshot::default() }));
-        let mut runtime = Runtime::new(target(), session, Connection::Live(handle.clone()), true, crate::settings::EditorSyntaxTheme::Auto);
+        let mut runtime = Runtime::new(target(), session, Connection::Live(handle.clone()), true, crate::settings::SyntaxTheme::Auto);
         let source = Arc::new(chat::Item { id:"message".into(), role:chat::Role::Assistant,
             content:ItemContent::Tool { name:name.into(), input, output, status:chat::ToolStatus::Succeeded }, started_at:None, at:None });
         let ui_work = coordination::preparations();
@@ -3433,7 +3409,7 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
         let cached = &runtime.cache["message"];
         let coordinated = cached.coordination.as_ref().unwrap();
         assert!(coordinated.is_card());
-        assert!(matches!(&coordinated.reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some(prompt.as_str())));
+        assert!(matches!(&coordinated.step().reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some(prompt.as_str())));
         assert!(runtime.turns.iter().flat_map(|turn| &turn.prose).any(|placed| placed.index==0 && placed.slot==turn::Slot::Card), "async completion regroups actual parent turns into the rich card slot");
         let address = coordinated.address();
         let contents = coordinated.contents().enumerate().map(|(index, content)| {
@@ -3457,11 +3433,11 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
         }
         drop(catalog);
         runtime.expanded.edit().remove("message");
-        let previous = runtime.cache.remove("message").unwrap();
+        let previous = runtime.cache.edit().remove("message").unwrap();
         let rebuilt = CachedItem::updated(&source.content, runtime.syntax_theme, Some(previous), true, false, None);
         assert_eq!(rebuilt.coordination.as_ref().unwrap().address(), address, "disclosure reuses the same prepared canonical graphs/palettes");
         assert_eq!(coordination::preparations(), ui_work);
-        runtime.cache.insert("message".into(), rebuilt);
+        runtime.cache.edit().insert("message".into(), rebuilt);
         runtime.show(false);
         runtime.cool();
         let thread = disposed.recv_timeout(Duration::from_secs(5)).expect("actual coordinated canonical graph destructor");
@@ -3493,7 +3469,7 @@ fn more_than_128_mixed_sources_settle_from_the_same_snapshot_without_retry() {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
     );
     let sources = (0..300).map(|index| Arc::new(chat::Item {
         id:format!("source-{index}"), role:chat::Role::Assistant, started_at:None, at:None,
@@ -3578,7 +3554,7 @@ fn more_than_128_mixed_sources_settle_from_the_same_snapshot_without_retry() {
         assert_eq!(cached.coordination.is_some(), index % 3 == 1);
         if let Some(coordinated) = &cached.coordination {
             assert!(
-                matches!(&coordinated.reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline().unwrap().contains(&format!("Exact prompt {index} λ")))
+                matches!(&coordinated.step().reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline().unwrap().contains(&format!("Exact prompt {index} λ")))
             );
         }
     }
@@ -3620,7 +3596,7 @@ fn deferred_history_replacement_and_selected_child_reject_old_queued_output() {
             session,
             Connection::Live(handle.clone()),
             true,
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let make = |id: String, prompt: &str| {
             Arc::new(chat::Item {
@@ -3706,7 +3682,7 @@ fn deferred_history_replacement_and_selected_child_reject_old_queued_output() {
         let cached = &runtime.presentation_cache()["old-159"];
         assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &source));
         assert!(
-            matches!(&cached.coordination.as_ref().unwrap().reading.kind,crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some("# Exact replacement λ\n\nNew graph only."))
+            matches!(&cached.coordination.as_ref().unwrap().step().reading.kind,crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some("# Exact replacement λ\n\nNew graph only."))
         );
         runtime.show(false);
         retirement_barrier();
@@ -3725,7 +3701,7 @@ fn retired_source_lease_release_emits_the_idle_admission_wake() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3769,7 +3745,7 @@ fn rejected_large_coordination_output_retires_all_raw_graphs_before_barrier() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         |_, _| false,
     );
     let (_, shared) = job(&state);
@@ -3800,7 +3776,7 @@ fn syntax_theme_change_rejects_old_worker_palette_without_losing_input() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Mocha,
+        crate::settings::SyntaxTheme::Mocha,
         |_, _| false,
     );
     let (old, shared) = job(&state);
@@ -3808,16 +3784,13 @@ fn syntax_theme_change_rejects_old_worker_palette_without_losing_input() {
     state.stage(
         &source,
         false,
-        crate::settings::EditorSyntaxTheme::Ocean,
+        crate::settings::SyntaxTheme::Ocean,
         |_, _| false,
     );
     assert!(state.accept(target, "message", old, output).is_none());
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
-    assert_eq!(
-        output.request.theme,
-        crate::settings::EditorSyntaxTheme::Ocean
-    );
+    assert_eq!(output.request.theme, crate::settings::SyntaxTheme::Ocean);
     assert!(
         state
             .accept(target, "message", run, ready(Ok(output)))
@@ -3833,14 +3806,14 @@ fn queued_inputs_coalesce_and_progressive_append_results_do_not_starve() {
     state.stage(
         &first,
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |_, _| false,
     );
     let (run, shared) = job(&state);
     state.stage(
         &latest,
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |old, new| Arc::ptr_eq(old, &first) && Arc::ptr_eq(new, &latest),
     );
     let output = execute(shared, permit()).unwrap();
@@ -3849,7 +3822,7 @@ fn queued_inputs_coalesce_and_progressive_append_results_do_not_starve() {
     state.stage(
         &newest,
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |old, new| Arc::ptr_eq(old, &latest) && Arc::ptr_eq(new, &newest),
     );
     let accepted = state
@@ -3881,7 +3854,7 @@ fn replacements_and_context_changes_reject_completed_old_outputs() {
         state.stage(
             &original,
             false,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
             |_, _| false,
         );
         let (run, shared) = job(&state);
@@ -3897,7 +3870,7 @@ fn replacements_and_context_changes_reject_completed_old_outputs() {
         state.stage(
             &replacement,
             false,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
             |_, _| false,
         );
         assert!(shared.cancelled.load(Ordering::Relaxed));
@@ -3921,7 +3894,7 @@ fn output_backpressure_and_hidden_eviction_release_actual_owners() {
     state.stage(
         &original,
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
         |_, _| false,
     );
     let (run, shared) = job(&state);
@@ -4021,7 +3994,7 @@ fn cold_result_reaches_the_mounted_transcript_without_a_new_snapshot() {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     let source = item("Worker result reaches the mounted transcript.");
     handle.replace_snapshot_for_test(Snapshot {
@@ -4180,7 +4153,7 @@ fn pending_status_is_not_copied_and_unrelated_selection_survives_ready() {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     let stable = item("Stable selected text.");
     handle.replace_snapshot_for_test(Snapshot {

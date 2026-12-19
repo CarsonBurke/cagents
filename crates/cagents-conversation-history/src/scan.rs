@@ -101,6 +101,14 @@ impl Scan {
     fn settled_negative(&self) -> bool {
         matches!(self.identity, Some(None))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_title(title: String) -> Self {
+        Self {
+            summary_title: Some(title),
+            ..Self::default()
+        }
+    }
 }
 
 /// Brings `previous` up to date with `path`, reading only what was appended

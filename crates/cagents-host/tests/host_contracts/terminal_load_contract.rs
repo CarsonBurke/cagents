@@ -208,7 +208,7 @@ fn interactive_color_survives_launcher_ci_but_respects_explicit_policy() {
     let script = r#"
 if [ -t 1 ] && [ "${CI+x}" != x ] && [ "${NO_COLOR+x}" != x ] &&
    [ "$TERM" != dumb ] && [ "$COLORTERM" = truecolor ]; then
-    printf '\033[38;2;18;52;86mX\033[0m'
+    printf '\033[38;2;52;120;190mX\033[0m'
 else
     printf X
 fi
@@ -246,9 +246,11 @@ IFS= read -r line
         };
         let foreground = snapshot.lines[0].cells[0].foreground;
         if colored {
+            // The color reads at the minimum text contrast on the default
+            // background, so the snapshot keeps it exactly.
             assert_eq!(
                 (foreground.red, foreground.green, foreground.blue),
-                (18, 52, 86)
+                (52, 120, 190)
             );
         } else {
             assert_eq!(foreground, snapshot.foreground, "{policy:?}");

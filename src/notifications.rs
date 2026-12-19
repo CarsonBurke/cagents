@@ -5,8 +5,6 @@
 
 pub mod presentation;
 pub mod review;
-#[cfg(feature = "ui")]
-pub mod ui;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -508,6 +506,8 @@ pub enum Update {
     /// The pending automation requests of the project at this repository
     /// changed.
     AutomationProposalsChanged(std::path::PathBuf),
+    /// Automations, their runs or what was recorded about them changed.
+    AutomationsChanged,
     CommandsChanged,
     CommandProposalsChanged,
     CommandRunConfirmation(Box<crate::commands::RunSummary>),

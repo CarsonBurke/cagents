@@ -34,7 +34,9 @@ enum Listing {
     Terminals,
     TerminalShow,
     Sessions,
-    ReviewerSessions,
+    /// An ordinary automation's session beside the built-in Permission
+    /// reviewer's, read with the daemon widening the scope.
+    AutomationSessions,
     /// Sessions on accounts with and without labels, some alike.
     AccountSessions,
     /// A busy machine's sessions, read outside every open project.
@@ -54,7 +56,7 @@ impl Listing {
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
             Self::Sessions
-            | Self::ReviewerSessions
+            | Self::AutomationSessions
             | Self::AccountSessions
             | Self::LargeSessions => &["sessions"],
             Self::Compact => &["compact", "fixture", "--wait"],
@@ -89,7 +91,7 @@ impl Listing {
             }
             (
                 Self::Sessions
-                | Self::ReviewerSessions
+                | Self::AutomationSessions
                 | Self::AccountSessions
                 | Self::LargeSessions,
                 ClientRequest::Agent { operation, .. },
@@ -104,7 +106,7 @@ impl Listing {
                 };
                 assert!(
                     matches!(&scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
-                        || matches!(self, Self::ReviewerSessions)
+                        || matches!(self, Self::AutomationSessions)
                             && scope == agent_execution::directory::Scope::All
                 );
                 let mut sessions = if matches!(self, Self::AccountSessions) {
@@ -147,7 +149,7 @@ impl Listing {
                 } else {
                     vec![]
                 };
-                if matches!(self, Self::ReviewerSessions)
+                if matches!(self, Self::AutomationSessions)
                     && let Some(ordinary) = sessions.first_mut()
                 {
                     use agent_execution::directory::{Delegation, Owner};
@@ -161,9 +163,11 @@ impl Listing {
                     let mut reviewer = ordinary.clone();
                     reviewer.session.id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
                     reviewer.session.lineage = agent_execution::Lineage(reviewer.session.id);
-                    reviewer.session.title = Some(cagents::permission_review::NAME.into());
-                    reviewer.session.delegation =
-                        Some(delegation(5, cagents::permission_review::AUTOMATION_ID));
+                    reviewer.session.title = Some("Permission reviewer".into());
+                    reviewer.session.delegation = Some(delegation(
+                        5,
+                        cagents::automations::builtin::PERMISSION_REVIEWER_ID,
+                    ));
                     reviewer.active_at = Some(1_000);
                     sessions.push(reviewer);
                 }
@@ -294,6 +298,7 @@ impl Listing {
                         ordinal: 1,
                         checkout: None,
                         internal: false,
+                        agent_title: None,
                     }]
                 } else {
                     vec![]
@@ -326,6 +331,8 @@ impl Listing {
                         last_state: None,
                         blocked: None,
                         visibility: automations::Visibility::Headless,
+                        event: None,
+                        builtin: None,
                     }]
                 } else {
                     vec![]
@@ -576,7 +583,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                         }
                     ),
                     Listing::Sessions
-                    | Listing::ReviewerSessions
+                    | Listing::AutomationSessions
                     | Listing::AccountSessions
                     | Listing::LargeSessions => {
                         populated
@@ -785,6 +792,7 @@ fn accepted_wait_output(
                                         ordinal: 0,
                                         checkout: None,
                                         internal: false,
+                                        agent_title: None,
                                     }],
                                     ..Default::default()
                                 },
@@ -1279,43 +1287,29 @@ fn session_listings_report_compact_rows_and_selected_fields() {
     );
 }
 
+/// The CLI lists every session the daemon sends, a built-in automation's
+/// like any other; the daemon decides which sessions only `--all` shows.
 #[test]
-fn session_listings_show_the_permission_reviewer_only_with_all() {
+fn session_listings_show_every_session_the_daemon_sends() {
     let default: serde_json::Value =
-        serde_json::from_str(&output(Listing::ReviewerSessions, true, true)).unwrap();
+        serde_json::from_str(&output(Listing::AutomationSessions, true, true)).unwrap();
     assert_eq!(
         default["data"]["scope"], "all",
         "the daemon widened the scope"
     );
-    let sessions = default["data"]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0]["title"], "Fixture session");
-
-    let selected: serde_json::Value = serde_json::from_str(&output_with(
-        Listing::ReviewerSessions,
-        true,
-        false,
-        &["--fields", "title", "--limit", "1"],
-    ))
-    .unwrap();
-    assert_eq!(
-        selected["data"],
-        serde_json::json!({"sessions": [{"title": "Fixture session"}], "omitted": 0})
-    );
-
-    let all: serde_json::Value = serde_json::from_str(&output_with(
-        Listing::ReviewerSessions,
-        true,
-        true,
-        &["--all"],
-    ))
-    .unwrap();
-    let sessions = all["data"]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 2);
+    let titles: Vec<_> = default["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].clone())
+        .collect();
+    assert_eq!(titles.len(), 2);
+    assert!(titles.contains(&serde_json::json!("Fixture session")));
+    assert!(titles.contains(&serde_json::json!("Permission reviewer")));
+    // This daemon predates the count of what a listing left out.
     assert!(
-        sessions
-            .iter()
-            .any(|row| row["title"] == cagents::permission_review::NAME)
+        default["data"].get("answerers_left_out").is_none(),
+        "{default}"
     );
 }
 

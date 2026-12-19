@@ -23,10 +23,18 @@ use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     clipboard::DndDestinationRectangles,
     layout, mouse, overlay, renderer,
-    widget::{Operation, Tree, tree},
+    widget::{Operation, Tree, operation, tree},
 };
 use iced::{Event, Rectangle, Size, Vector};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static LAYOUT_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(super) fn layout_cache_hits() -> u64 {
+    LAYOUT_CACHE_HITS.with(Cell::get)
+}
 
 type Dyn<'a, Message> = dyn Widget<Message, cosmic::Theme, cosmic::Renderer> + 'a;
 
@@ -38,21 +46,65 @@ pub fn kept<'a, Message: 'static>(
 ) -> Element<'a, Message> {
     Element::new(Retained {
         fingerprint,
-        build: Box::new(build),
+        build: Builder::Repeat(Box::new(build)),
         pending: RefCell::new(None),
     })
 }
 
-/// Bracket an exchange so an operation that changes descendant layout can
-/// discard its cached node, including changes made during a layout pass.
-pub enum LayoutInvalidation {
-    Enter,
-    Exit { changed: bool },
+/// Like [`kept`], accepting a one-shot builder box used only during `state()`
+/// or `diff()` when `fingerprint` does not match the row's existing `Tree`.
+pub(super) fn kept_once<'a, Message: 'static>(
+    fingerprint: u64,
+    build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
+) -> Element<'a, Message> {
+    Element::new(Retained {
+        fingerprint,
+        build: Builder::Once(RefCell::new(Some(build))),
+        pending: RefCell::new(None),
+    })
+}
+
+/// A `'static` shell with the same `Tree` identity as [`kept`] that delegates
+/// every widget pass to the `Element<'static, Message>` already stored inside
+/// the row's `Memo` state.
+pub(super) fn passive<Message: 'static>() -> Element<'static, Message> {
+    Element::new(Retained {
+        fingerprint: 0,
+        build: Builder::Passive,
+        pending: RefCell::new(None),
+    })
+}
+
+/// Returns `true` if `tree` is a [`kept`] row whose cached `Element` already
+/// matches `fingerprint`.
+pub(super) fn has_fingerprint<Message: 'static>(tree: &Tree, fingerprint: u64) -> bool {
+    tree.tag == tree::Tag::of::<Memo<Message>>()
+        && tree.state.downcast_ref::<Memo<Message>>().fingerprint() == Some(fingerprint)
+}
+
+enum Builder<'a, Message> {
+    Repeat(Box<dyn Fn() -> Element<'static, Message> + 'a>),
+    Once(RefCell<Option<Box<dyn FnOnce() -> Element<'static, Message> + 'a>>>),
+    Passive,
+}
+
+impl<Message: 'static> Builder<'_, Message> {
+    fn invoke(&self) -> Element<'static, Message> {
+        match self {
+            Self::Repeat(build) => build(),
+            Self::Once(build) => build
+                .borrow_mut()
+                .take()
+                .expect("kept_once builder invoked at most once")(
+            ),
+            Self::Passive => unreachable!("passive retained row cannot construct fresh content"),
+        }
+    }
 }
 
 struct Retained<'a, Message> {
     fingerprint: u64,
-    build: Box<dyn Fn() -> Element<'static, Message> + 'a>,
+    build: Builder<'a, Message>,
     /// The tree of an element built by `state`, handed to `children`, which
     /// iced asks for next when it mounts the widget.
     pending: RefCell<Option<Tree>>,
@@ -95,8 +147,8 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
     }
 
     fn state(&self) -> tree::State {
-        let element = (self.build)();
-        *self.pending.borrow_mut() = Some(Tree::new(&element));
+        let element = self.build.invoke();
+        *self.pending.borrow_mut() = Some(Tree::new_isolated(&element));
         tree::State::new(Memo {
             kept: Some((self.fingerprint, element)),
             laid_out: None,
@@ -104,10 +156,23 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![self.pending.borrow_mut().take().unwrap_or_else(Tree::empty)]
+        let pending = self.pending.borrow_mut().take();
+        debug_assert!(
+            pending.is_some(),
+            "chat_ui::retained::Retained::state() must be called before children()"
+        );
+        let child = pending.unwrap_or_else(|| {
+            let mut empty = Tree::empty();
+            empty.isolated_named = true;
+            empty
+        });
+        vec![child]
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        if matches!(self.build, Builder::Passive) {
+            return;
+        }
         let Tree {
             state, children, ..
         } = tree;
@@ -115,8 +180,8 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         if memo.fingerprint() == Some(self.fingerprint) {
             return;
         }
-        let mut element = (self.build)();
-        children[0].diff(element.as_widget_mut());
+        let mut element = self.build.invoke();
+        children[0].diff_isolated(element.as_widget_mut());
         memo.kept = Some((self.fingerprint, element));
         memo.laid_out = None;
     }
@@ -137,8 +202,10 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
             && kept_limits == limits
         {
             let _stage = chat_stage::scope(Stage::RetainedClone);
+            LAYOUT_CACHE_HITS.with(|hits| hits.set(hits.get().wrapping_add(1)));
             return node.clone();
         }
+        super::virtualized::note_layout_change();
         let (element, child) = self.parts(tree);
         let node = element.layout(child, renderer, limits).share_children();
         tree.state.downcast_mut::<Memo<Message>>().laid_out = Some((*limits, node.clone()));
@@ -152,12 +219,11 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.custom(None, layout.bounds(), &mut LayoutInvalidation::Enter);
-        let (element, child) = self.parts(tree);
-        element.operate(child, layout, renderer, operation);
-        let mut exit = LayoutInvalidation::Exit { changed: false };
-        operation.custom(None, layout.bounds(), &mut exit);
-        if matches!(exit, LayoutInvalidation::Exit { changed: true }) {
+        let (_, invalidated) = operation::track_layout_invalidation(|| {
+            let (element, child) = self.parts(tree);
+            element.operate(child, layout, renderer, operation);
+        });
+        if invalidated {
             tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
     }
@@ -173,21 +239,15 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // The exchange runs against a shell of its own, so a relayout it asks
-        // for is told apart from one a widget before it asked for.
-        let mut messages = Vec::new();
-        let mut inner = Shell::new(&mut messages);
-        if shell.is_event_captured() {
-            inner.capture_event();
-        }
-        let (element, child) = self.parts(tree);
-        element.update(
-            child, event, layout, cursor, renderer, clipboard, &mut inner, viewport,
-        );
-        if inner.is_layout_invalid() {
+        let invalidated = shell.track_layout_invalidation(|shell| {
+            let (element, child) = self.parts(tree);
+            element.update(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        });
+        if invalidated {
             tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
-        shell.merge(inner, std::convert::identity);
     }
 
     fn draw(
@@ -397,5 +457,114 @@ mod tests {
         // The update's own relayout, inside the same frame.
         assert_eq!(frames.frame(1, 400.0, &[event]), 1);
         assert_eq!(frames.frame(1, 400.0, &[]), 0);
+    }
+
+    struct NamedStateful(widget::Id);
+
+    impl Widget<Message, cosmic::Theme, cosmic::Renderer> for NamedStateful {
+        fn id(&self) -> Option<widget::Id> {
+            Some(self.0.clone())
+        }
+
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<u64>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(0_u64)
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(20.0))
+        }
+
+        fn layout(
+            &mut self,
+            _: &mut Tree,
+            _: &cosmic::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.resolve(Length::Fill, 20.0, Size::ZERO))
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut cosmic::Renderer,
+            _: &cosmic::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn retained_row_isolates_named_descendants_from_outer_sweeps_and_reconciles_privately() {
+        struct ClearNamedOnDrop;
+        impl Drop for ClearNamedOnDrop {
+            fn drop(&mut self) {
+                tree::NAMED.with(|cell| cell.borrow_mut().clear());
+            }
+        }
+        let _guard = ClearNamedOnDrop;
+
+        let named_id = widget::Id::new("retained-row.named-stateful");
+        let make = |fingerprint, wrap_in_column| {
+            let id = named_id.clone();
+            kept::<Message>(fingerprint, move || {
+                let inner: Element<'static, Message> = Element::new(NamedStateful(id.clone()));
+                if wrap_in_column {
+                    widget::column![widget::Space::new().height(4.0), inner].into()
+                } else {
+                    inner
+                }
+            })
+        };
+
+        let initial = make(1, false);
+        let mut tree = Tree::new(&initial);
+        assert!(
+            tree.children[0].isolated_named,
+            "retained row child tree must be isolated from enclosing take_all_named sweeps"
+        );
+        *tree.children[0].state.downcast_mut::<u64>() = 42;
+
+        // An outer `take_all_named` sweep must not descend into or extract the
+        // retained row's named descendant.
+        let extracted = tree.take_all_named();
+        assert!(!extracted.contains_key("retained-row.named-stateful"));
+
+        // Seed an outer NAMED entry and verify that rebuilding the retained row
+        // with a new fingerprint and shifted tree shape reconciles its internal
+        // named widget privately via `diff_isolated` (preserving state `42` at
+        // the shifted slot) while leaving the enclosing NAMED map untouched.
+        tree::NAMED.with(|cell| {
+            cell.borrow_mut().insert(
+                std::borrow::Cow::Borrowed("outer.sentinel"),
+                (tree::State::new(99_u64), Vec::new()),
+            );
+        });
+
+        let mut rebuilt = make(2, true);
+        tree.diff(rebuilt.as_widget_mut());
+        assert!(tree.children[0].isolated_named);
+        assert_eq!(
+            *tree.children[0].children[1].state.downcast_ref::<u64>(),
+            42,
+            "private diff_isolated must preserve inner named widget state across shape shifts"
+        );
+        tree::NAMED.with(|cell| {
+            let map = cell.borrow();
+            let (state, _) = map
+                .get("outer.sentinel")
+                .expect("enclosing NAMED entry must survive retained row diff");
+            assert_eq!(*state.downcast_ref::<u64>(), 99);
+            assert!(
+                !map.contains_key("retained-row.named-stateful"),
+                "retained row named state must not leak into enclosing NAMED"
+            );
+        });
     }
 }

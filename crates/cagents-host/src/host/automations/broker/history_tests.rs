@@ -58,12 +58,14 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 permission_mode: None,
                 reasoning_effort: None,
             },
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: Some(crate::automations::Precheck {
                 command: "exit 7".into(),
                 timeout_seconds: 5,
@@ -87,6 +89,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap();
@@ -122,6 +125,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut observer = Worker::recover(&root, claim.firing.id, claim.firing.revision);
@@ -318,6 +322,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 attention: Mutex::default(),
                 notifications: Mutex::default(),
                 slots: Mutex::default(),
+                unretired: Mutex::default(),
             }));
             assert!(handle.0.workers.lock().unwrap().is_empty());
             assert!(
@@ -447,6 +452,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                 Trigger::Manual { request },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap();
@@ -524,6 +530,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                         },
                         None,
                         true,
+                        None,
                         11,
                     )
                     .unwrap()
@@ -540,7 +547,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
         let registry = agent_execution::registry(&host).unwrap();
         let (notifications, mut journal) =
             JournalTestBridge::new(&directory.path().join("notices.sqlite3")).unwrap();
-        host.lock().unwrap().notifications = Some(notifications);
+        host.services().set_notifications(Some(notifications));
         let before_firing = registry
             .lock()
             .unwrap()
@@ -646,6 +653,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         handle.tick(&host).unwrap();
         assert!(

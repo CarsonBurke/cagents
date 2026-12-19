@@ -122,7 +122,8 @@ def main():
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
     fixture = require_fixture_home("CAGENTS_EVIDENCE_FIXTURE")
     require_fixture_home("HOME")
-    project = fixture / "project"
+    # As the app stores it: through the link to home/project.
+    project = (fixture / "project").resolve()
     home = fixture / "home"
     # Never write provider or forge files except inside an evidence fixture's HOME.
     if not ((fixture / "bin").is_dir() and (project / ".git").exists() and (home / ".claude").is_dir()

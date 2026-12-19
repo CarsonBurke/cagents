@@ -4,7 +4,9 @@
 //! saw it, including history a forked or resumed thread replays before its
 //! first turn. Codex's own harness context travels among the user messages
 //! and is left out. Tool calls come from the richer `item_completed` turn
-//! items, which carry exit codes and edited paths. A raw call is kept unless
+//! items, which carry exit codes and each edit's patch; a rollout written
+//! before Codex recorded those items gives an edit's patch in its
+//! `patch_apply_end` event instead. A raw call is kept unless
 //! an item in the same turn records that invocation's work, so calls no item
 //! describes stay visible beside the richer items. Turns written before Codex
 //! recorded turn items keep all their raw calls. One rollout can hold both:
@@ -13,7 +15,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read},
     ops::Range,
@@ -40,6 +42,8 @@ const OPENING_RECORD_BYTES: u64 = 256 * 1024;
 /// Tool output kept per call. A transcript clips it far shorter unless asked
 /// for whole output, and this bounds what a long session holds in memory.
 const TOOL_OUTPUT: usize = 64 * 1024;
+/// The patches kept for one edit's files, as much as a live item may hold.
+const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
 /// instructions, environment, skill bodies and app-page context.
 const HARNESS_CONTEXT: &[&str] = &[
@@ -587,6 +591,7 @@ impl IdentityRecord<'_> {
             RecordKind::Message | RecordKind::AgentMessage => payload.id,
             RecordKind::Item => payload.item.and_then(|item| item.id),
             RecordKind::RawCall
+            | RecordKind::PatchApplied
             | RecordKind::Aborted
             | RecordKind::Error
             | RecordKind::Compacted => None,
@@ -635,6 +640,7 @@ enum RecordKind {
     RawCall,
     RawOutput,
     Item,
+    PatchApplied,
     Aborted,
     Error,
     Compacted,
@@ -652,6 +658,7 @@ impl RecordKind {
                 Self::RawOutput
             }
             (Some("event_msg"), Some("item_completed")) => Self::Item,
+            (Some("event_msg"), Some("patch_apply_end")) => Self::PatchApplied,
             (Some("event_msg"), Some("turn_aborted")) => Self::Aborted,
             (Some("event_msg"), Some("error")) => Self::Error,
             (Some("compacted"), _) => Self::Compacted,
@@ -752,6 +759,138 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
     }
 }
 
+/// Tail window scanned for the latest `update_plan` call when a rollout is large.
+const PLAN_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Recovers the last plan published in a Codex rollout for `id`, if one was
+/// recorded. Used when reopening or resuming a conversation so the pinned
+/// plan card matches what Codex last published before the session closed.
+pub(super) fn latest_plan(home: &Path, id: &str) -> Option<Vec<crate::chat::PlanStep>> {
+    let path = crate::agent::codex_rollout(home, id)
+        .or_else(|_| crate::agent::codex_archived_rollout(home, id))
+        .ok()?;
+    latest_plan_at(&path, Some(id))
+}
+
+pub(super) fn latest_plan_at(
+    path: &Path,
+    expected_id: Option<&str>,
+) -> Option<Vec<crate::chat::PlanStep>> {
+    use std::io::Seek;
+
+    let (mut file, metadata) = open(path).ok()?;
+    let len = metadata.len();
+    // Verify `session_meta` at the start of the file before jumping into the tail.
+    let mut reader = BufReader::new(file.try_clone().ok()?.take(len.min(OPENING_BYTES)));
+    let mut line = Vec::new();
+    let mut exact = expected_id.is_none();
+    if let Some(expected) = expected_id {
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(OPENING_RECORD_BYTES)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if read == 0 {
+                return None;
+            }
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n').ok()?;
+                continue;
+            }
+            if !line
+                .windows(b"\"session_meta\"".len())
+                .any(|w| w == b"\"session_meta\"")
+            {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if record["type"] == "session_meta" {
+                if record["payload"]["id"].as_str() != Some(expected) {
+                    return None;
+                }
+                exact = true;
+                break;
+            }
+        }
+    }
+    if !exact {
+        return None;
+    }
+
+    let start = len.saturating_sub(PLAN_TAIL_BYTES);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut scan = BufReader::new(file.take(len - start));
+    if start > 0 {
+        // Skip the partial first line when seeking into the middle of a large file.
+        scan.skip_until(b'\n').ok()?;
+    }
+
+    let mut latest = None;
+    loop {
+        line.clear();
+        let read = (&mut scan)
+            .take(OPENING_RECORD_BYTES)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if read == 0 {
+            return latest;
+        }
+        if !line.ends_with(b"\n") && read as u64 >= OPENING_RECORD_BYTES {
+            scan.skip_until(b'\n').ok()?;
+            continue;
+        }
+        if ![b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
+            .iter()
+            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if let Some(steps) = plan_from_record(&record) {
+            latest = Some(steps);
+        }
+    }
+}
+
+fn plan_from_record(record: &Value) -> Option<Vec<crate::chat::PlanStep>> {
+    let payload = &record["payload"];
+    match (record["type"].as_str(), payload["type"].as_str()) {
+        (Some("response_item"), Some("function_call"))
+            if payload["name"].as_str() == Some("update_plan") =>
+        {
+            let parsed = match &payload["arguments"] {
+                Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+                other => other.clone(),
+            };
+            extract_explicit_plan(&parsed)
+        }
+        (Some("response_item"), Some("custom_tool_call"))
+            if payload["name"].as_str() == Some("update_plan") =>
+        {
+            let parsed = match &payload["input"] {
+                Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+                other => other.clone(),
+            };
+            extract_explicit_plan(&parsed)
+        }
+        (Some("event_msg"), Some("plan_update")) => extract_explicit_plan(payload),
+        _ => None,
+    }
+}
+
+fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
+    if value.is_array() || value["plan"].is_array() || value["steps"].is_array() {
+        Some(super::plan_steps(value))
+    } else {
+        None
+    }
+}
+
 /// Parses rollout lines in one pass. A line Codex is still writing, or one
 /// this version does not understand, is skipped rather than failing the
 /// conversation.
@@ -840,14 +979,39 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             RecordKind::RawOutput => turn.output(payload),
             RecordKind::Item => {
                 turn.record(&payload["item"]);
+                let explicit = payload["item"]["id"].as_str().filter(|id| !id.is_empty());
+                if payload["item"]["type"] == "FileChange" && !turn.edited(explicit) {
+                    continue;
+                }
                 if let Some(entry) = turn_item(&payload["item"]) {
-                    let id = payload["item"]["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map_or_else(line_id, str::to_owned);
+                    let id = explicit.map_or_else(line_id, str::to_owned);
                     items.push(item(id, entry));
                 }
             }
+            // A Codex that recorded no turn items for edits recorded each
+            // applied patch as this event, under its call's ID.
+            // An event naming no file leaves the call to show itself.
+            RecordKind::PatchApplied
+                if payload["changes"]
+                    .as_object()
+                    .is_some_and(|changes| !changes.is_empty()) =>
+            {
+                let call = payload["call_id"].as_str().filter(|id| !id.is_empty());
+                turn.record(&serde_json::json!({"type": "FileChange", "id": call}));
+                if turn.edited(call) {
+                    let status = match payload["status"].as_str() {
+                        Some(_) => item_status(payload),
+                        None if payload["success"] == false => ToolStatus::Failed,
+                        None => ToolStatus::Succeeded,
+                    };
+                    let changes = recorded_changes(&payload["changes"]);
+                    items.push(item(
+                        line_id(),
+                        (Role::Assistant, ItemContent::Changes { changes, status }),
+                    ));
+                }
+            }
+            RecordKind::PatchApplied => {}
             // The person stopped the turn: the same quiet marker a live stop
             // leaves. Any other reason is news, and names itself.
             RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
@@ -919,6 +1083,10 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
 struct RawTurn {
     calls: Vec<RawCall>,
     call_ids: HashMap<String, usize>,
+    /// The calls whose edits this turn has shown. Codex records an edit once,
+    /// as a turn item or as an event, but showing it twice would count it
+    /// twice.
+    edits: HashSet<String>,
 }
 
 struct RawCall {
@@ -946,6 +1114,11 @@ impl RawCall {
 }
 
 impl RawTurn {
+    /// Whether the edit `call` made is new to this turn, noting it if so.
+    fn edited(&mut self, call: Option<&str>) -> bool {
+        call.is_none_or(|call| self.edits.insert(call.to_owned()))
+    }
+
     fn output(&mut self, payload: &Value) {
         let Some(index) = payload["call_id"]
             .as_str()
@@ -1017,6 +1190,7 @@ impl RawTurn {
     /// Ends this turn, keeping each raw call no turn item describes.
     fn finish(&mut self, kept: &mut Vec<(usize, Item)>) {
         self.call_ids.clear();
+        self.edits.clear();
         kept.extend(
             std::mem::take(&mut self.calls)
                 .into_iter()
@@ -1127,13 +1301,98 @@ fn superseded_by(raw_name: &str) -> Option<Recorded> {
     }
 }
 
-fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
-    let status = || match item["status"].as_str() {
+fn item_status(item: &Value) -> ToolStatus {
+    match item["status"].as_str() {
         Some("failed") => ToolStatus::Failed,
         Some("declined") => ToolStatus::Denied,
         Some("in_progress" | "inProgress") => ToolStatus::Running,
         _ => ToolStatus::Succeeded,
+    }
+}
+
+/// The edits a `FileChange` item or a `patch_apply_end` event records, keyed
+/// by the path Codex read. An update gives its patch, and names where it
+/// moved the file, if it did; an added or deleted file gives its content,
+/// which becomes the patch adding or removing it, as a live change's does.
+///
+/// The patches one edit keeps are bounded as a live item is. Past
+/// [`EDIT_PATCHES`], a change keeps its path and kind without its patch, as
+/// every change did before rollouts were read for patches.
+fn recorded_changes(changes: &Value) -> Vec<FileChange> {
+    let Some(changes) = changes.as_object() else {
+        return Vec::new();
     };
+    let mut budget = EDIT_PATCHES;
+    changes
+        .iter()
+        .map(|(path, change)| {
+            let text = |key: &str| change[key].as_str().unwrap_or_default();
+            let (path, kind, diff, pre_dropped) = match change["type"].as_str() {
+                Some("add") => {
+                    let content = text("content");
+                    if content.len() > budget {
+                        (path.clone(), ChangeKind::Added, String::new(), true)
+                    } else {
+                        (
+                            path.clone(),
+                            ChangeKind::Added,
+                            super::content_patch("", content),
+                            false,
+                        )
+                    }
+                }
+                Some("delete") => {
+                    let content = text("content");
+                    if content.len() > budget {
+                        (path.clone(), ChangeKind::Deleted, String::new(), true)
+                    } else {
+                        (
+                            path.clone(),
+                            ChangeKind::Deleted,
+                            super::content_patch(content, ""),
+                            false,
+                        )
+                    }
+                }
+                _ => {
+                    let (path, kind) = match change["move_path"].as_str() {
+                        Some(moved) if !moved.is_empty() => {
+                            (moved.to_owned(), ChangeKind::Renamed { from: path.clone() })
+                        }
+                        _ => (path.clone(), ChangeKind::Updated),
+                    };
+                    let raw = text("unified_diff");
+                    if raw.len() > budget {
+                        (path, kind, String::new(), true)
+                    } else {
+                        (path, kind, raw.to_owned(), false)
+                    }
+                }
+            };
+            let (diff, patch_too_large) = if pre_dropped {
+                (String::new(), true)
+            } else {
+                match budget.checked_sub(diff.len()) {
+                    Some(left) => {
+                        budget = left;
+                        (diff, false)
+                    }
+                    None => (String::new(), true),
+                }
+            };
+            FileChange {
+                lines: crate::chat::LineOrigin::File,
+                path,
+                kind,
+                diff,
+                patch_too_large,
+            }
+        })
+        .collect()
+}
+
+fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
+    let status = || item_status(item);
     let content = match item["type"].as_str()? {
         // Messages are read from the response items, which also hold the
         // history a forked thread replays.
@@ -1155,26 +1414,7 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
             output: bounded(item["aggregated_output"].as_str().unwrap_or_default()),
         },
         "FileChange" => ItemContent::Changes {
-            changes: item["changes"]
-                .as_object()
-                .map(|changes| {
-                    changes
-                        .iter()
-                        .map(|(path, change)| FileChange {
-                            lines: crate::chat::LineOrigin::File,
-                            path: path.clone(),
-                            kind: match change["type"].as_str() {
-                                Some("add") => ChangeKind::Added,
-                                Some("delete") => ChangeKind::Deleted,
-                                _ => ChangeKind::Updated,
-                            },
-                            // A compact transcript names the paths; the diff
-                            // stays in the provider's history.
-                            diff: String::new(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            changes: recorded_changes(&item["changes"]),
             status: status(),
         },
         "McpToolCall" => ItemContent::Tool {
@@ -1585,6 +1825,183 @@ mod tests {
         ] {
             assert!(!serialized.contains(hidden), "{hidden} leaked");
         }
+    }
+
+    #[test]
+    fn reopened_edits_carry_their_patches() {
+        let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let apply = |call: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":call,"name":"apply_patch","input":"*** Begin Patch"}});
+        let rollout = lines(&[
+            started.clone(),
+            apply("edit"),
+            completed(
+                json!({"type":"FileChange","id":"edit","status":"completed","changes":{
+                    "/repo/src/auth.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":null},
+                    "/repo/src/old.rs":{"type":"update","unified_diff":"@@ -2 +2 @@\n-c\n+d\n","move_path":"/repo/src/new.rs"},
+                    "/repo/src/fresh.rs":{"type":"add","content":"fn fresh() {}\n"},
+                    "/repo/fix.patch":{"type":"add","content":"@@ -1 +1 @@\n-a\n+b\n"},
+                    "/repo/src/gone.rs":{"type":"delete","content":"gone"}
+                }}),
+            ),
+            // A Codex that recorded no turn items for edits recorded each
+            // applied patch as an event, under its call's ID.
+            started.clone(),
+            apply("older"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"older","turn_id":"t","stdout":"","stderr":"","success":true,"status":"completed","changes":{
+                "/repo/README.md":{"type":"update","unified_diff":"@@ -1 +1,2 @@\n # Title\n+More\n","move_path":null}
+            }}}),
+            apply("refused"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"refused","stdout":"","stderr":"","success":false,"changes":{
+                "/repo/src/lib.rs":{"type":"add","content":"x\n"}
+            }}}),
+            // An edit recorded both ways is shown once.
+            started,
+            apply("twice"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"twice","success":true,"status":"completed","changes":{
+                "/repo/a.rs":{"type":"add","content":"a\n"}
+            }}}),
+            completed(
+                json!({"type":"FileChange","id":"twice","status":"completed","changes":{
+                    "/repo/a.rs":{"type":"add","content":"a\n"}
+                }}),
+            ),
+        ]);
+        let items = parse(rollout.as_bytes());
+        let edits: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Changes { changes, status } => (item.id.as_str(), *status, {
+                    let mut changes = changes
+                        .iter()
+                        .map(|change| {
+                            (
+                                change.path.as_str(),
+                                change.kind.clone(),
+                                change.diff.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    changes.sort_by_key(|change| change.0);
+                    changes
+                }),
+                other => panic!("only the edits remain, not {other:?}"),
+            })
+            .collect();
+        let renamed = ChangeKind::Renamed {
+            from: "/repo/src/old.rs".into(),
+        };
+        assert_eq!(
+            edits,
+            [
+                (
+                    "edit",
+                    ToolStatus::Succeeded,
+                    vec![
+                        (
+                            "/repo/fix.patch",
+                            ChangeKind::Added,
+                            "@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n"
+                        ),
+                        (
+                            "/repo/src/auth.rs",
+                            ChangeKind::Updated,
+                            "@@ -1 +1 @@\n-a\n+b\n"
+                        ),
+                        (
+                            "/repo/src/fresh.rs",
+                            ChangeKind::Added,
+                            "@@ -0,0 +1,1 @@\n+fn fresh() {}\n"
+                        ),
+                        (
+                            "/repo/src/gone.rs",
+                            ChangeKind::Deleted,
+                            "@@ -1,1 +0,0 @@\n-gone\n"
+                        ),
+                        ("/repo/src/new.rs", renamed, "@@ -2 +2 @@\n-c\n+d\n"),
+                    ]
+                ),
+                (
+                    "line-5",
+                    ToolStatus::Succeeded,
+                    vec![(
+                        "/repo/README.md",
+                        ChangeKind::Updated,
+                        "@@ -1 +1,2 @@\n # Title\n+More\n"
+                    )]
+                ),
+                (
+                    "line-7",
+                    ToolStatus::Failed,
+                    vec![(
+                        "/repo/src/lib.rs",
+                        ChangeKind::Added,
+                        "@@ -0,0 +1,1 @@\n+x\n"
+                    )]
+                ),
+                (
+                    "line-10",
+                    ToolStatus::Succeeded,
+                    vec![("/repo/a.rs", ChangeKind::Added, "@@ -0,0 +1,1 @@\n+a\n")]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_naming_no_file_leaves_its_call_and_a_later_item_shown() {
+        let call = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":id,"name":"apply_patch","input":"*** Begin Patch"}});
+        let rollout = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            call("bare"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"bare","success":true}}),
+            call("later"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"later","success":true,"changes":{}}}),
+            completed(
+                json!({"type":"FileChange","id":"later","status":"completed","changes":{
+                    "/repo/a.rs":{"type":"add","content":"a\n"}
+                }}),
+            ),
+        ]);
+        let items = parse(rollout.as_bytes());
+        assert!(
+            matches!(&items[0].content, ItemContent::Tool { name, .. } if name == "apply_patch")
+        );
+        assert!(
+            matches!(&items[1].content, ItemContent::Changes { changes, .. } if changes[0].path == "/repo/a.rs")
+        );
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn an_edit_keeps_its_patches_only_within_its_bound() {
+        let large = format!("@@ -0,0 +1 @@\n+{}\n", "x".repeat(EDIT_PATCHES));
+        let rollout = lines(&[completed(
+            json!({"type":"FileChange","id":"edit","status":"completed","changes":{
+                "/repo/a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":null},
+                "/repo/b.rs":{"type":"update","unified_diff":large,"move_path":null}
+            }}),
+        )]);
+        let items = parse(rollout.as_bytes());
+        let ItemContent::Changes { changes, .. } = &items[0].content else {
+            panic!("an edit");
+        };
+        let diffs: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                (
+                    change.path.as_str(),
+                    change.diff.as_str(),
+                    change.patch_too_large,
+                )
+            })
+            .collect();
+        assert_eq!(
+            diffs,
+            [
+                ("/repo/a.rs", "@@ -1 +1 @@\n-a\n+b\n", false),
+                ("/repo/b.rs", "", true)
+            ]
+        );
     }
 
     #[test]
@@ -2121,5 +2538,72 @@ mod tests {
         );
         assert!(matches!(&items[3].content, ItemContent::Tool { output, .. }
             if output == "plan result"));
+    }
+
+    #[test]
+    fn latest_plan_recovers_last_update_plan_call_and_respects_clearing() {
+        use crate::chat::{PlanState, PlanStep};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-plan.jsonl");
+        let content = lines(&[
+            json!({"type":"session_meta","payload":{"id":"thread-plan"}}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p1",
+                "name":"update_plan",
+                "arguments":serde_json::to_string(&json!({
+                    "plan":[
+                        {"step":"Inspect parser","status":"in_progress"},
+                        {"step":"Write test","status":"pending"}
+                    ]
+                })).unwrap()
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"custom_tool_call",
+                "call_id":"p2",
+                "name":"update_plan",
+                "input":serde_json::to_string(&json!({
+                    "plan":[
+                        {"step":"Inspect parser","status":"completed"},
+                        {"step":"Write test","status":"in_progress"}
+                    ]
+                })).unwrap()
+            }}),
+        ]);
+        std::fs::write(&path, content).unwrap();
+
+        assert_eq!(latest_plan_at(&path, Some("wrong-thread")), None);
+        assert_eq!(
+            latest_plan_at(&path, Some("thread-plan")),
+            Some(vec![
+                PlanStep {
+                    text: "Inspect parser".into(),
+                    status: PlanState::Done,
+                },
+                PlanStep {
+                    text: "Write test".into(),
+                    status: PlanState::Active,
+                },
+            ])
+        );
+
+        let cleared = lines(&[
+            json!({"type":"session_meta","payload":{"id":"thread-plan"}}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p1",
+                "name":"update_plan",
+                "arguments":"{\"plan\":[{\"step\":\"Old\",\"status\":\"in_progress\"}]}"
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p2",
+                "name":"update_plan",
+                "arguments":"{\"plan\":[]}"
+            }}),
+        ]);
+        std::fs::write(&path, cleared).unwrap();
+        assert_eq!(latest_plan_at(&path, Some("thread-plan")), Some(Vec::new()));
     }
 }

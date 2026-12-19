@@ -115,11 +115,15 @@ impl BackgroundProbes {
     /// Take one opportunistic reading. The daemon supplies a dedicated runtime
     /// whose blocking workers stay alive for the duration of a probe.
     pub async fn run(&self, account: Account, cache: Cache) -> Outcome {
+        self.run_with_timeout(account, cache, ROUTING_TIMEOUT).await
+    }
+
+    async fn run_with_timeout(&self, account: Account, cache: Cache, timeout: Duration) -> Outcome {
         let Some(active) = self.start() else {
             return Outcome::Busy;
         };
         let second_home = second_home(&account, &|name| std::env::var(name).ok());
-        let deadline = Instant::now() + ROUTING_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         PROCESSES
             .scope(active.processes.clone(), async move {
                 let refresh = async {
@@ -654,10 +658,12 @@ done
         let hold = home.join("hold");
         std::fs::remove_file(home.join("started")).unwrap();
         std::fs::write(&hold, "").unwrap();
-        assert!(
-            matches!(probes.run(account.clone(), cache.clone()).await, Outcome::Failed(message)
-                if message == "Account usage did not refresh in time")
-        );
+        assert!(matches!(
+            probes
+                .run_with_timeout(account.clone(), cache.clone(), Duration::from_secs(2))
+                .await,
+            Outcome::Failed(message) if message == "Account usage did not refresh in time"
+        ));
         assert!(home.join("started").exists());
         std::fs::remove_file(hold).unwrap();
         assert!(

@@ -24,7 +24,7 @@ use crate::{
     automations::{Firing, FiringState, SessionMode, Trigger},
     host::{
         agent_execution,
-        model::{Claimed, SlotRetry},
+        model::{AutomationsChanged, Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -87,6 +87,9 @@ struct Inner {
     // timer. The firing is the durable part: a daemon that restarts finds it
     // and starts afresh.
     slots: Mutex<BTreeMap<Uuid, SlotBackoff>>,
+    // The idle agents whose provider couldn't be stopped when they outlived
+    // their reuse time, already reported, so each is reported once.
+    unretired: Mutex<BTreeSet<crate::model::AgentId>>,
 }
 
 /// When a firing refused for the agent concurrency limit asks again without
@@ -142,6 +145,8 @@ impl Drop for PendingLaunch<'_> {
 pub(in crate::host) struct Broker {
     handle: Handle,
     thread: Option<JoinHandle<()>>,
+    /// Tells windows when automations change, for as long as this broker runs.
+    _notices: Option<super::changes::Notices>,
 }
 
 /// How often the scheduler rechecks while it holds an active firing or a
@@ -170,6 +175,17 @@ impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
         let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
         let registry = agent_execution::registry(host)?;
+        let database = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path()
+            .to_owned();
+        let changed = AutomationsChanged::for_database(&database);
+        let notices = super::changes::Notices::start(Arc::downgrade(host), changed, database)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "windows will not see automations change until they are read again");
+            })
+            .ok();
         // Registry admission already succeeded. Optional history housekeeping
         // must not prevent durable delivery or normal coordinator startup.
         let now = service::now()?;
@@ -191,6 +207,7 @@ impl Broker {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let owner = handle.clone();
         let thread = std::thread::Builder::new()
@@ -200,6 +217,7 @@ impl Broker {
         Ok(Self {
             handle,
             thread: Some(thread),
+            _notices: notices,
         })
     }
     pub(super) fn handle(&self) -> Handle {
@@ -293,8 +311,14 @@ impl Handle {
         if automation.execution_revision != revision {
             return Err("The automation changed before this run was confirmed".into());
         }
+        if automation.definition.when.is_event() {
+            return Err(
+                "This automation runs when an agent asks for permission, not by hand".into(),
+            );
+        }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
+        self.retire_expired_reuse(&host, Some(id));
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -316,6 +340,95 @@ impl Handle {
             .map_err(Into::into)
     }
 
+    /// Starts a run of `id`, an automation that answers permission prompts,
+    /// told about `prompts` of them by `input`, after its own prompt. The
+    /// caller, the prompt-answering thread, holds shared control admission.
+    pub(super) fn fire_on_prompts(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        prompts: u32,
+        input: &str,
+    ) -> Result<Firing, String> {
+        let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        if agent_execution::mailbox::defers_for_update(&host) {
+            return Err(agent_execution::NEW_WORK_HELD.into());
+        }
+        // The scheduler closes an agent that outlived its reuse time when it
+        // wakes; a prompt can arrive first, as after the computer sleeps.
+        self.retire_expired_reuse(&host, Some(id));
+        let claim = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim_automation(
+                id,
+                execution_revision,
+                None,
+                Trigger::PermissionPrompts {
+                    request: Uuid::new_v4(),
+                    prompts,
+                },
+                None,
+                false,
+                Some(input),
+                service::now()?,
+            )?;
+        let firing = claim.firing.id;
+        let result = self.launch(&host, claim);
+        self.wake();
+        result?;
+        self.0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_firing(firing)
+    }
+
+    /// Stops the idle agents that outlived their automation's reuse time,
+    /// or only `only`'s, before a run would claim one; see
+    /// [`service::retire_expired_reuse`]. Returns how soon to look again.
+    /// The caller holds shared control admission.
+    fn retire_expired_reuse(&self, host: &SharedHost, only: Option<Uuid>) -> Option<Duration> {
+        let (now, done) = match service::now().and_then(|now| {
+            service::retire_expired_reuse(host, &self.0.registry, only, now).map(|done| (now, done))
+        }) {
+            Ok(done) => done,
+            Err(error) => {
+                tracing::warn!(%error, "cannot check automations' reuse times");
+                return Some(OWNED_WORK_RECHECK);
+            }
+        };
+        let mut unretired = self.0.unretired.lock().unwrap_or_else(|p| p.into_inner());
+        // A full pass forgets the agents it has since stopped or let go, so
+        // a later failure for one is reported again.
+        if only.is_none() {
+            unretired.retain(|agent| done.failed.iter().any(|(failed, _)| failed == agent));
+        }
+        for (agent, error) in &done.failed {
+            if unretired.insert(*agent) {
+                tracing::warn!(
+                    %agent,
+                    %error,
+                    "an automation's idle agent outlived its reuse time but couldn't be stopped; it is reused until it can be"
+                );
+            }
+        }
+        // Like a schedule, a reuse time is wall-clock: look again at least
+        // once a minute, so a suspend or clock change is noticed.
+        [
+            done.next.map(|due| {
+                Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
+            }),
+            done.settling.then_some(Duration::from_secs(1)),
+            (!done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn claim_manual(
         &self,
         id: Uuid,
@@ -333,6 +446,7 @@ impl Handle {
             Trigger::Manual { request },
             next,
             confirmed,
+            None,
             now,
         )?;
         // Publish before releasing the registry census lock. A tick that sees
@@ -518,11 +632,7 @@ impl Handle {
         // Attention custody is independent of execution admission. Never poll
         // journal receipts behind the shutdown/update control writer, which
         // may be joining this coordinator. No receiver wait crosses any gate.
-        let notifications = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
+        let notifications = host.services().notifications();
         {
             let mut attention = self.0.attention.lock().unwrap_or_else(|p| p.into_inner());
             match attention.pump(&self.0.registry, notifications.as_ref()) {
@@ -572,11 +682,7 @@ impl Handle {
     }
 
     fn advance_notifications(&self, host: &SharedHost) -> Option<Duration> {
-        let notifications = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
+        let notifications = host.services().notifications();
         let notifications = notifications?;
         match self
             .0
@@ -594,11 +700,7 @@ impl Handle {
     }
 
     fn tick_under_control(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
-        let control = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let control = Arc::clone(host.control_gate());
         // Final update admission must exclude claims and receipt acceptance,
         // not just the eventual process spawn. Never wait behind shutdown's
         // writer: it may be joining this coordinator while dropping Broker.
@@ -695,6 +797,9 @@ impl Handle {
         if agent_execution::mailbox::defers_for_update(host) {
             return Ok(Some(Duration::from_millis(250)));
         }
+        // Before this wake's claims, so a run due now starts a new
+        // conversation rather than one that outlived its reuse time.
+        let reuse_delay = self.retire_expired_reuse(host, None);
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.
         let mut slot_delay = self.retry_slots(host, now)?;
@@ -710,7 +815,10 @@ impl Handle {
             let Some(previous) = &automation.next else {
                 continue;
             };
-            let plan = Compiled::new(&automation.definition.schedule)?.due(previous, now)?;
+            let Some(schedule) = automation.definition.when.schedule() else {
+                continue;
+            };
+            let plan = Compiled::new(schedule)?.due(previous, now)?;
             if let Some(occurrence) = plan.fire {
                 let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
                     self.0
@@ -742,6 +850,7 @@ impl Handle {
                         },
                         Some(plan.next),
                         false,
+                        None,
                         now,
                     )?;
                 checking |= claim.created
@@ -807,10 +916,16 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
         let owned_delay = owns_work.then_some(OWNED_WORK_RECHECK);
-        let delay = [automation_delay, history_delay, owned_delay, slot_delay]
-            .into_iter()
-            .flatten()
-            .min();
+        let delay = [
+            automation_delay,
+            history_delay,
+            owned_delay,
+            slot_delay,
+            reuse_delay,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let delay = if checking {
             Some(delay.map_or(Duration::from_millis(250), |delay| {
                 delay.min(Duration::from_millis(250))
@@ -1080,7 +1195,7 @@ impl Handle {
         match status {
             Ok(Status::Running) => {
                 let automation = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).automation(firing.automation)?;
-                if (firing.cancel_requested || automation.execution_revision != firing.revision || (!automation.enabled && matches!(firing.trigger, Trigger::Scheduled { .. })))
+                if (firing.cancel_requested || automation.execution_revision != firing.revision || (!automation.enabled && firing.trigger.follows_enabled()))
                     && let Some(worker) = self.0.workers.lock().unwrap_or_else(|p| p.into_inner()).get(&firing.id) { worker.cancel().map_err(|e| e.to_string())?; }
                 return Ok(true);
             }
@@ -1488,1502 +1603,4 @@ mod attention_tests;
 mod slot_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::host::state::HostState;
-
-    fn manual_precheck_fixture() -> (
-        tempfile::TempDir,
-        SharedHost,
-        Handle,
-        crate::automations::Automation,
-    ) {
-        use crate::{host::model::Registry, model::ProjectKind, workspace_model::ModelEdit};
-
-        let directory = tempfile::tempdir().unwrap();
-        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        registry
-            .apply(&ModelEdit::OpenProject {
-                repository: "/fixture".into(),
-                name: "Fixture".into(),
-                kind: ProjectKind::Folder,
-            })
-            .unwrap();
-        let definition = serde_json::from_value(serde_json::json!({
-            "name":"Manual check", "prompt":"Fixture prompt",
-            "agent":{"provider":"Claude","account":null,"target":{"repository":"/fixture","directory":"/fixture","channel":null},"surface":"Chat","model":null,"permission_mode":null},
-            "schedule":{"pattern":{"daily":{"hour":9,"minute":0}},"timezone":"UTC"},
-            "session_mode":"fresh","precheck":{"command":"exit 0","timeout_seconds":1}
-        })).unwrap();
-        let automation = registry
-            .create_automation(
-                definition,
-                100,
-                crate::automations::DirectoryIdentity {
-                    device: 1,
-                    inode: 1,
-                },
-            )
-            .unwrap();
-        let host = crate::host::service::test_host();
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: Arc::new(Mutex::new(registry)),
-            root: directory.path().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        (directory, host, handle, automation)
-    }
-
-    #[test]
-    fn staging_census_waits_for_publication_to_release_workers() {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let (_directory, _host, handle, _) = manual_precheck_fixture();
-        let root = &handle.0.root;
-        crate::secure_file::prepare_private_directory(root).unwrap();
-        let firing = Uuid::new_v4();
-        let stage = root.join(format!(".{firing}.retired-{}", Uuid::new_v4()));
-        let receipt = root.join(format!("{firing}.retired"));
-        let publisher = handle.0.workers.lock().unwrap();
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&stage)
-            .unwrap();
-        *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
-
-        std::thread::scope(|scope| {
-            let (finished, done) = std::sync::mpsc::channel();
-            let handle = &handle;
-            let sweep = scope.spawn(move || {
-                assert!(!handle.sweep_prechecks().unwrap());
-                finished.send(()).unwrap();
-            });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while handle.0.cleanup.lock().unwrap().is_some() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let enumerated = handle.0.cleanup.lock().unwrap().is_none();
-            let waited = done.recv_timeout(Duration::from_millis(100))
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-            let published = std::fs::rename(&stage, &receipt);
-            drop(publisher);
-            sweep.join().unwrap();
-            assert!(enumerated, "the census never reached the staging entry");
-            assert!(
-                waited,
-                "the census completed while the publisher held the lock"
-            );
-            published.unwrap();
-        });
-        assert!(receipt.is_file());
-    }
-
-    fn overdue_daily_schedule(
-        definition: &mut crate::automations::Definition,
-        now: u64,
-    ) -> crate::automations::Occurrence {
-        let minute = (now / 60_000 + 12 * 60) % (24 * 60);
-        definition.schedule.pattern = crate::automations::SchedulePattern::Daily {
-            hour: (minute / 60).try_into().unwrap(),
-            minute: (minute % 60).try_into().unwrap(),
-        };
-        let previous = Compiled::new(&definition.schedule)
-            .unwrap()
-            .next_after(now - 24 * 60 * 60 * 1000)
-            .unwrap();
-        assert!(previous.due_ms < now);
-        previous
-    }
-
-    #[test]
-    fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication() {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-
-        let (_directory, host, handle, automation) = manual_precheck_fixture();
-        let request = Uuid::new_v4();
-        let (claim, launching) = handle
-            .claim_manual(automation.id, 1, request, None, true, 200)
-            .unwrap();
-        assert!(launching.is_some());
-        // A concurrent retry reads the same durable receipt but must not take
-        // away the original launch's custody when its own scope ends.
-        let (retried, retry_launching) = handle
-            .claim_manual(automation.id, 1, request, None, true, 201)
-            .unwrap();
-        assert!(!retried.created);
-        assert_eq!(retried.firing.id, claim.firing.id);
-        assert!(retry_launching.is_none());
-        drop(retry_launching);
-
-        // This other committed firing has no in-process launch custodian,
-        // exactly as after restart. Its absent receipt must remain uncertain.
-        let recovered = {
-            let mut registry = handle.0.registry.lock().unwrap();
-            let other = registry
-                .create_automation(
-                    automation.definition.clone(),
-                    100,
-                    automation.target_identity,
-                )
-                .unwrap();
-            registry
-                .claim_automation(
-                    other.id,
-                    1,
-                    None,
-                    Trigger::Manual {
-                        request: Uuid::new_v4(),
-                    },
-                    None,
-                    true,
-                    200,
-                )
-                .unwrap()
-                .firing
-        };
-        let observer = handle.clone();
-        let observed_host = host.clone();
-        let pending_id = claim.firing.id;
-        let recovered_id = recovered.id;
-        std::thread::spawn(move || {
-            // Obtain the actual committed active census, as tick does; do not
-            // inject a fabricated firing into the observation under test.
-            let active = observer
-                .0
-                .registry
-                .lock()
-                .unwrap()
-                .active_automation_firings()
-                .unwrap();
-            assert_eq!(active.len(), 2);
-            for firing in active {
-                assert_eq!(
-                    observer
-                        .observe_precheck(&observed_host, &firing, 300)
-                        .unwrap(),
-                    firing.id == pending_id
-                );
-            }
-        })
-        .join()
-        .unwrap();
-        {
-            let registry = handle.0.registry.lock().unwrap();
-            assert_eq!(
-                registry.automation_firing(pending_id).unwrap().state,
-                FiringState::Prechecking
-            );
-            assert_eq!(
-                registry.automation_firing(recovered_id).unwrap().state,
-                FiringState::Interrupted
-            );
-            assert!(
-                registry
-                    .automation(automation.id)
-                    .unwrap()
-                    .blocked
-                    .is_none()
-            );
-        }
-        assert!(!handle.0.workers.lock().unwrap().contains_key(&pending_id));
-
-        // Publish a real lease-backed owner record, without launching a shell
-        // or provider. Publication precedes releasing the launch guard, just
-        // as Worker::launch followed by workers.insert does in production.
-        crate::secure_file::prepare_private_directory(&handle.0.root).unwrap();
-        let owner_directory = handle.0.root.join(pending_id.to_string());
-        crate::secure_file::prepare_private_directory(&owner_directory).unwrap();
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(owner_directory.join("lease"))
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        handle.0.workers.lock().unwrap().insert(
-            pending_id,
-            Worker::recover(&handle.0.root, pending_id, claim.firing.revision),
-        );
-        drop(launching);
-        assert!(handle.observe_precheck(&host, &claim.firing, 400).unwrap());
-        assert_eq!(
-            handle
-                .0
-                .registry
-                .lock()
-                .unwrap()
-                .automation_firing(pending_id)
-                .unwrap()
-                .state,
-            FiringState::Prechecking
-        );
-        // Once ownership really disappears without a receipt, normal recovery
-        // must still record uncertainty rather than inventing success.
-        drop(lease);
-        assert!(!handle.observe_precheck(&host, &claim.firing, 500).unwrap());
-        assert_eq!(
-            handle
-                .0
-                .registry
-                .lock()
-                .unwrap()
-                .automation_firing(pending_id)
-                .unwrap()
-                .state,
-            FiringState::Interrupted
-        );
-    }
-
-    #[test]
-    fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
-        let (_directory, host, handle, automation) = manual_precheck_fixture();
-        let enabled = handle
-            .0
-            .registry
-            .lock()
-            .unwrap()
-            .set_automation_enabled(
-                automation.id,
-                automation.revision,
-                Some(crate::automations::Occurrence {
-                    due_ms: 60_000,
-                    local: "1970-01-01T00:01".into(),
-                }),
-                true,
-                100,
-            )
-            .unwrap();
-        let (mut claim, launching) = handle
-            .claim_manual(
-                automation.id,
-                enabled.execution_revision,
-                Uuid::new_v4(),
-                None,
-                true,
-                200,
-            )
-            .unwrap();
-        assert_eq!(claim.firing.state, FiringState::Prechecking);
-        // As read back from a definition saved before each provider's
-        // permission modes were checked; the fixture's target never exists,
-        // so this is refused first or not at all.
-        claim.definition.agent.permission_mode = Some("never".into());
-        let firing = claim.firing.id;
-        handle.launch(&host, claim).unwrap();
-        drop(launching);
-        let registry = handle.0.registry.lock().unwrap();
-        let firing = registry.automation_firing(firing).unwrap();
-        assert_eq!(firing.state, FiringState::Failed);
-        assert!(
-            firing
-                .diagnostic
-                .as_deref()
-                .unwrap()
-                .starts_with("Claude Code has no permission mode \"never\"")
-        );
-        assert!(!handle.0.workers.lock().unwrap().contains_key(&firing.id));
-        let automation = registry.automation(automation.id).unwrap();
-        assert!(!automation.enabled);
-        assert!(automation.next.is_none());
-    }
-
-    #[test]
-    fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
-        retired_precheck_receipt_does_not_block_due_work(true);
-    }
-
-    #[test]
-    fn an_unverifiable_retired_precheck_receipt_does_not_block_due_work() {
-        retired_precheck_receipt_does_not_block_due_work(false);
-    }
-
-    fn retired_precheck_receipt_does_not_block_due_work(block_unlink: bool) {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        let (_directory, host, handle, automation) = manual_precheck_fixture();
-        let now = service::now().unwrap();
-        let mut definition = automation.definition;
-        let previous = overdue_daily_schedule(&mut definition, now);
-        {
-            let mut registry = handle.0.registry.lock().unwrap();
-            let (_, identity) = registry.automation_for_start(automation.id).unwrap();
-            let automation = registry
-                .edit_automation(
-                    automation.id,
-                    automation.revision,
-                    definition,
-                    now,
-                    identity,
-                )
-                .unwrap();
-            registry
-                .set_automation_enabled(
-                    automation.id,
-                    automation.revision,
-                    Some(previous.clone()),
-                    true,
-                    now,
-                )
-                .unwrap();
-        }
-
-        // The firing row has already been pruned after its durable cleanup
-        // ACK. Its exact on-disk retirement receipt is all that remains.
-        let root = &handle.0.root;
-        std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
-        let firing = Uuid::new_v4();
-        let receipt = root.join(format!("{firing}.retired"));
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "version": 1, "firing": firing, "revision": 1, "device": 2, "inode": 3
-        }))
-        .unwrap();
-        std::fs::write(&receipt, &bytes).unwrap();
-        if block_unlink {
-            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
-            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500)).unwrap();
-        } else {
-            // The receipt is present, but opening it as a private proof must fail.
-            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        handle
-            .0
-            .workers
-            .lock()
-            .unwrap()
-            .insert(firing, Worker::recover(root, firing, 1));
-        let tick = handle.tick(&host);
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
-        tick.expect("receipt collection must not block other automations");
-        assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
-        let next = handle
-            .0
-            .registry
-            .lock()
-            .unwrap()
-            .automation(automation.id)
-            .unwrap()
-            .next
-            .unwrap();
-        assert!(next.due_ms > now, "overdue schedule did not advance");
-        handle.tick(&host).unwrap();
-        assert!(
-            !receipt.exists(),
-            "the next tick should reclaim the receipt"
-        );
-    }
-
-    #[test]
-    fn a_failed_precheck_retirement_ack_does_not_block_due_work() {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-        for startup in [false, true] {
-            let (_directory, host, handle, original) = manual_precheck_fixture();
-            let now = service::now().unwrap();
-            let (firing, due) = {
-                let mut registry = handle.0.registry.lock().unwrap();
-                let firing = registry
-                    .claim_automation(
-                        original.id,
-                        original.execution_revision,
-                        None,
-                        Trigger::Manual {
-                            request: Uuid::new_v4(),
-                        },
-                        None,
-                        true,
-                        now,
-                    )
-                    .unwrap()
-                    .firing;
-                registry
-                    .finish_automation_precheck(
-                        firing.id,
-                        super::super::precheck::Outcome::Stopped {
-                            state: FiringState::Skipped,
-                            skip: Some(crate::automations::SkipReason::PrecheckExit),
-                            diagnostic: "fixture precheck completed".into(),
-                        },
-                        now,
-                    )
-                    .unwrap();
-                let mut definition = original.definition;
-                let previous = overdue_daily_schedule(&mut definition, now);
-                let due = registry
-                    .create_automation(definition, now, original.target_identity)
-                    .unwrap();
-                registry
-                    .set_automation_enabled(due.id, due.revision, Some(previous), true, now)
-                    .unwrap();
-                registry
-                    .set_automation_history_ack_failure_for_test(true)
-                    .unwrap();
-                (firing, due.id)
-            };
-
-            let root = &handle.0.root;
-            std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
-            let receipt = root.join(format!("{}.retired", firing.id));
-            serde_json::to_writer(
-                std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&receipt)
-                    .unwrap(),
-                &serde_json::json!({
-                    "version": 1,
-                    "firing": firing.id,
-                    "revision": firing.revision,
-                    "device": 2,
-                    "inode": 3,
-                }),
-            )
-            .unwrap();
-            if startup {
-                *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
-            } else {
-                handle
-                    .0
-                    .workers
-                    .lock()
-                    .unwrap()
-                    .insert(firing.id, Worker::recover(root, firing.id, firing.revision));
-            }
-
-            handle
-                .tick(&host)
-                .expect("retirement ACK must not gate scheduling");
-            assert!(receipt.exists(), "failed ACK must retain exact custody");
-            {
-                let registry = handle.0.registry.lock().unwrap();
-                let next = registry.automation(due).unwrap().next.unwrap();
-                assert!(
-                    next.due_ms > now,
-                    "unrelated overdue schedule did not advance"
-                );
-                registry
-                    .set_automation_history_ack_failure_for_test(false)
-                    .unwrap();
-            }
-            handle.tick(&host).unwrap();
-            assert!(!receipt.exists(), "a successful ACK allows retirement");
-        }
-    }
-
-    #[test]
-    fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
-        for panic in [false, true] {
-            let (_directory, host, handle, automation) = manual_precheck_fixture();
-            let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (_claim, _launching) = handle
-                    .claim_manual(automation.id, 1, Uuid::new_v4(), None, true, 200)
-                    .unwrap();
-                if panic {
-                    panic!("launch interrupted before owner publication");
-                }
-                Err::<(), _>("launch failed before owner publication")
-            }));
-            if panic {
-                assert!(attempted.is_err());
-            } else {
-                assert!(attempted.unwrap().is_err());
-            }
-            let active = handle
-                .0
-                .registry
-                .lock()
-                .unwrap()
-                .active_automation_firings()
-                .unwrap();
-            assert_eq!(active.len(), 1);
-            assert!(!handle.observe_precheck(&host, &active[0], 300).unwrap());
-            let registry = handle.0.registry.lock().unwrap();
-            let interrupted = registry.automation_firing(active[0].id).unwrap();
-            assert_eq!(interrupted.state, FiringState::Interrupted);
-            assert_eq!(
-                registry.automation(automation.id).unwrap().active_firing,
-                Some(interrupted.id)
-            );
-            assert!(
-                registry
-                    .automation(automation.id)
-                    .unwrap()
-                    .blocked
-                    .is_some()
-            );
-            assert!(interrupted.run.is_none());
-        }
-    }
-
-    #[test]
-    fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
-        use crate::{
-            agent::Provider,
-            agent_execution::{Authority, Lineage, Origin, Spec, Surface, Target},
-            automations::{
-                Definition, DirectoryIdentity, ProposalState, ProposalSummary, Request, Response,
-                Schedule, SchedulePattern,
-            },
-            host::model::Registry,
-            model::{ProjectKind, TerminalId},
-            workspace_model::ModelEdit,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let repository = directory.path().to_path_buf();
-        let foreign_repository = directory.path().join("other-project");
-        let mut model = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        for path in [&repository, &foreign_repository] {
-            model
-                .apply(&ModelEdit::OpenProject {
-                    repository: path.clone(),
-                    name: "Read wake fixture".into(),
-                    kind: ProjectKind::Folder,
-                })
-                .unwrap();
-        }
-        let host = crate::host::service::test_host();
-        host.lock().unwrap().install_model(model);
-        let registry = agent_execution::registry(&host).unwrap();
-        // No coordinator thread, worker, provider, or timer is started. Inspect
-        // the actual wake generation the scheduler's Condvar observes.
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: registry.clone(),
-            root: directory.path().into(),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        host.lock().unwrap().automations = Some(handle.clone());
-        let control = host.lock().unwrap().control_gate.clone();
-        let _admission = control.shared();
-        let without_wake = |request: Request| {
-            let before = handle.0.wake.state.lock().unwrap().generation;
-            let description = format!("{request:?}");
-            let result = service::process_under_control(&host, Authority::default(), request);
-            assert_eq!(
-                handle.0.wake.state.lock().unwrap().generation,
-                before,
-                "read-only request woke the scheduler: {description}"
-            );
-            result
-        };
-        assert_eq!(
-            without_wake(Request::PendingProposals {
-                repository: repository.clone(),
-                after: None,
-                limit: 1,
-            })
-            .unwrap(),
-            Response::Proposals(Vec::new())
-        );
-        let owner = Origin::Child {
-            parent: Lineage(TerminalId::new()),
-        };
-        let mut proposals = Vec::new();
-        for (id, path) in [(1, &repository), (2, &repository), (3, &foreign_repository)] {
-            let definition = Definition {
-                name: format!("Read fixture {id}"),
-                prompt: "A saved fixture, never dispatched".into(),
-                agent: Spec {
-                    provider: Provider::Claude,
-                    account: None,
-                    target: Target {
-                        repository: path.clone(),
-                        directory: path.clone(),
-                        placement: None,
-                    },
-                    surface: Surface::Chat,
-                    model: None,
-                    reasoning_effort: None,
-                    permission_mode: None,
-                },
-                schedule: Schedule {
-                    pattern: SchedulePattern::Hourly { minute: 0 },
-                    timezone: "UTC".into(),
-                },
-                visibility: None,
-                session_mode: SessionMode::Fresh,
-                precheck: None,
-            };
-            proposals.push(
-                registry
-                    .lock()
-                    .unwrap()
-                    .propose_automation(
-                        Uuid::from_u128(id),
-                        owner.clone(),
-                        definition.clone(),
-                        definition,
-                        DirectoryIdentity {
-                            device: 1,
-                            inode: id as u64,
-                        },
-                        None,
-                        100,
-                    )
-                    .unwrap(),
-            );
-        }
-        let before_model = registry.lock().unwrap().model().unwrap();
-        assert_eq!(
-            without_wake(Request::PendingProposals {
-                repository: repository.clone(),
-                after: None,
-                limit: 1,
-            })
-            .unwrap(),
-            Response::Proposals(vec![ProposalSummary::from(&proposals[0])])
-        );
-        assert_eq!(
-            without_wake(Request::PendingProposals {
-                repository: repository.clone(),
-                after: Some(proposals[0].id),
-                limit: 100,
-            })
-            .unwrap(),
-            Response::Proposals(vec![ProposalSummary::from(&proposals[1])])
-        );
-        assert_eq!(
-            without_wake(Request::PendingProposals {
-                repository: foreign_repository,
-                after: None,
-                limit: 100,
-            })
-            .unwrap(),
-            Response::Proposals(vec![ProposalSummary::from(&proposals[2])])
-        );
-        assert_eq!(
-            without_wake(Request::Proposal {
-                id: proposals[0].id
-            })
-            .unwrap(),
-            Response::Proposal(Box::new(proposals[0].clone()))
-        );
-        let error = without_wake(Request::Proposal {
-            id: Uuid::from_u128(4),
-        })
-        .unwrap_err();
-        let service::Error::Invalid(message) = error else {
-            panic!("a missing proposal must remain an invalid request: {error}");
-        };
-        assert_eq!(message, "The automation proposal is unavailable");
-        {
-            let registry = registry.lock().unwrap();
-            assert_eq!(registry.model().unwrap(), before_model);
-            for proposal in &proposals {
-                assert_eq!(
-                    registry
-                        .automation_proposal(proposal.id, None)
-                        .unwrap()
-                        .as_ref(),
-                    Some(proposal)
-                );
-            }
-            assert!(registry.automations(None, 100).unwrap().is_empty());
-        }
-        // Windows watching notifications are told the project's pending
-        // requests changed, so they need not poll for them.
-        let (watching, unwatched) = {
-            let mut host = host.lock().unwrap();
-            let watching = host.register_client(1);
-            let unwatched = host.register_client(2);
-            host.watch_notifications(
-                1,
-                crate::notifications::Presence {
-                    window: "primary".into(),
-                    application: Default::default(),
-                    focused_target: None,
-                    sessions: Vec::new(),
-                    focused: None,
-                },
-            );
-            (watching, unwatched)
-        };
-        // Everything sent so far, without waiting for more.
-        let told = |delivery: &crate::host::delivery::DeliveryQueue| {
-            delivery.close_after_drain();
-            std::iter::from_fn(|| delivery.pop())
-                .filter_map(|envelope| match envelope.into_message() {
-                    crate::terminal_ipc::ServerMessage::AutomationProposalsChanged {
-                        repository,
-                    } => Some(repository),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = handle.0.wake.state.lock().unwrap().generation;
-        let decision = Request::ResolveProposal {
-            id: proposals[0].id,
-            revision: proposals[0].revision,
-            approved: false,
-        };
-        let mut declined = proposals[0].clone();
-        declined.state = ProposalState::Declined;
-        assert_eq!(
-            service::process_under_control(&host, Authority::default(), decision.clone()).unwrap(),
-            Response::Proposal(Box::new(declined.clone()))
-        );
-        assert_eq!(
-            handle.0.wake.state.lock().unwrap().generation,
-            before.wrapping_add(1),
-            "a newly committed decision must still wake scheduling"
-        );
-        assert_eq!(told(&watching), std::slice::from_ref(&repository));
-        assert!(told(&unwatched).is_empty());
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .automation_proposal(declined.id, None)
-                .unwrap(),
-            Some(declined.clone())
-        );
-        assert_eq!(
-            without_wake(Request::Proposal { id: declined.id }).unwrap(),
-            Response::Proposal(Box::new(declined.clone()))
-        );
-        assert_eq!(
-            without_wake(decision).unwrap(),
-            Response::Proposal(Box::new(declined)),
-            "terminal decision replay does not commit another change"
-        );
-        assert_eq!(
-            without_wake(Request::PendingProposals {
-                repository,
-                after: None,
-                limit: 100
-            })
-            .unwrap(),
-            Response::Proposals(vec![ProposalSummary::from(&proposals[1])])
-        );
-        assert!(
-            registry
-                .lock()
-                .unwrap()
-                .automations(None, 100)
-                .unwrap()
-                .is_empty(),
-            "inspection and decline never create a schedule"
-        );
-        assert!(handle.0.workers.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
-        use crate::{
-            agent_execution::{Destination, State, Update},
-            automations::{Definition, Schedule, SchedulePattern, SkipReason},
-            host::agent_execution::{
-                self,
-                tests::{fixture, isolated},
-            },
-        };
-        if isolated("host::automations::broker::tests::busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause").is_some() {
-            return;
-        }
-        let (host, request, path) = fixture();
-        let Destination::New(spec) = request.destination else {
-            unreachable!()
-        };
-        let registry = agent_execution::registry(&host).unwrap();
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: registry.clone(),
-            root: path.parent().unwrap().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
-        // a real offline native actor held busy beyond the cleanup grace.
-        for mode in [SessionMode::Fresh, SessionMode::Reuse] {
-            for pause in [false, true] {
-                let root = path.parent().unwrap();
-                let _ = std::fs::remove_file(root.join("cleanup-release"));
-                let _ = std::fs::remove_file(root.join("cleanup-busy"));
-                let automation = service::create(
-                    &host,
-                    Definition {
-                        name: "Busy cleanup fixture".into(),
-                        prompt: "HOLD_CLEANUP_BUSY".into(),
-                        agent: spec.clone(),
-                        schedule: Schedule {
-                            pattern: SchedulePattern::Hourly { minute: 0 },
-                            timezone: "UTC".into(),
-                        },
-                        visibility: None,
-                        session_mode: mode,
-                        precheck: None,
-                    },
-                )
-                .unwrap();
-                let due = crate::automations::Occurrence {
-                    due_ms: 300,
-                    local: "fixture".into(),
-                };
-                let enabled = registry
-                    .lock()
-                    .unwrap()
-                    .set_automation_enabled(
-                        automation.id,
-                        automation.revision,
-                        Some(due.clone()),
-                        true,
-                        100,
-                    )
-                    .unwrap();
-                let claim = registry
-                    .lock()
-                    .unwrap()
-                    .claim_automation(
-                        enabled.id,
-                        enabled.execution_revision,
-                        None,
-                        Trigger::Manual {
-                            request: Uuid::new_v4(),
-                        },
-                        None,
-                        true,
-                        200,
-                    )
-                    .unwrap();
-                let accepted = claim.accepted.unwrap();
-                agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while !root.join("cleanup-busy").exists() {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                // A terminal execution result does not prove its native actor
-                // is idle. Keep that distinction explicit at the model seam.
-                let current = registry.lock().unwrap().agent_run(accepted.run.id).unwrap();
-                registry
-                    .lock()
-                    .unwrap()
-                    .update_agent_run(
-                        current.id,
-                        current.revision,
-                        Update::Finished {
-                            state: State::Failed,
-                            result: Default::default(),
-                        },
-                        210,
-                    )
-                    .unwrap();
-                let firing = registry
-                    .lock()
-                    .unwrap()
-                    .reconcile_automation_run(current.id, 220)
-                    .unwrap()
-                    .unwrap();
-                let prompts = std::fs::read_to_string(root.join("prompts")).unwrap();
-                assert!(!handle.release_run(&host, &firing, 10_000).unwrap());
-                let retained = registry.lock().unwrap().automation(automation.id).unwrap();
-                assert!(retained.enabled);
-                assert_eq!(retained.next, Some(due.clone()));
-                assert_eq!(retained.active_firing, Some(firing.id));
-                assert!(retained.blocked.is_none());
-                let next = crate::automations::Occurrence {
-                    due_ms: 400,
-                    local: "next".into(),
-                };
-                let overlap = registry
-                    .lock()
-                    .unwrap()
-                    .claim_automation(
-                        enabled.id,
-                        enabled.execution_revision,
-                        Some(&due),
-                        Trigger::Scheduled {
-                            occurrence: due.clone(),
-                        },
-                        Some(next.clone()),
-                        false,
-                        300,
-                    )
-                    .unwrap();
-                assert_eq!(overlap.firing.skip, Some(SkipReason::Overlap));
-                assert!(overlap.accepted.is_none());
-                if pause {
-                    registry
-                        .lock()
-                        .unwrap()
-                        .set_automation_enabled(enabled.id, enabled.revision, None, false, 310)
-                        .unwrap();
-                    assert!(!handle.release_run(&host, &firing, 10_001).unwrap());
-                    assert!(
-                        !registry
-                            .lock()
-                            .unwrap()
-                            .automation(enabled.id)
-                            .unwrap()
-                            .enabled
-                    );
-                }
-                std::fs::write(root.join("cleanup-release"), "release").unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    handle.release_run(&host, &firing, 10_002).unwrap();
-                    let observed = registry.lock().unwrap().automation(enabled.id).unwrap();
-                    assert!(
-                        pause || observed.enabled,
-                        "cleanup unexpectedly paused {mode:?}: {observed:?}"
-                    );
-                    if registry
-                        .lock()
-                        .unwrap()
-                        .automation(enabled.id)
-                        .unwrap()
-                        .active_firing
-                        .is_none()
-                    {
-                        break;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "idle actor did not release"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let finished = registry.lock().unwrap().automation(enabled.id).unwrap();
-                assert_eq!(finished.enabled, !pause);
-                assert_eq!(finished.next, if pause { None } else { Some(next) });
-                let history = registry
-                    .lock()
-                    .unwrap()
-                    .automation_firing(firing.id)
-                    .unwrap();
-                assert_eq!(history.state, FiringState::Failed);
-                assert!(!history.release_pending);
-                assert_eq!(
-                    std::fs::read_to_string(root.join("prompts")).unwrap(),
-                    prompts
-                );
-                if !pause {
-                    let next = finished.next.as_ref().unwrap();
-                    let resumed = registry
-                        .lock()
-                        .unwrap()
-                        .claim_automation(
-                            finished.id,
-                            finished.execution_revision,
-                            Some(next),
-                            Trigger::Scheduled {
-                                occurrence: next.clone(),
-                            },
-                            Some(crate::automations::Occurrence {
-                                due_ms: 500,
-                                local: "later".into(),
-                            }),
-                            false,
-                            400,
-                        )
-                        .unwrap()
-                        .accepted
-                        .expect("future schedule should remain runnable");
-                    assert_eq!(
-                        resumed.agent.id == accepted.agent.id,
-                        mode == SessionMode::Reuse
-                    );
-                    agent_execution::dispatch_accepted(&host, resumed.clone()).unwrap();
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    loop {
-                        let run = registry.lock().unwrap().agent_run(resumed.run.id).unwrap();
-                        if run.state.is_terminal() {
-                            assert_eq!(run.state, State::Succeeded);
-                            break;
-                        }
-                        assert!(std::time::Instant::now() < deadline);
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    assert_eq!(
-                        std::fs::read_to_string(root.join("prompts")).unwrap(),
-                        format!("{prompts}prompt\n")
-                    );
-                    let latest = registry
-                        .lock()
-                        .unwrap()
-                        .latest_agent_run(resumed.agent.id)
-                        .unwrap();
-                    agent_execution::reconcile_agent_run(&host, &latest, true).unwrap();
-                }
-                let latest = registry
-                    .lock()
-                    .unwrap()
-                    .latest_agent_run(accepted.agent.id)
-                    .unwrap();
-                agent_execution::reconcile_agent_run(&host, &latest, true).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn scheduler_retries_a_panicked_tick_and_stops() {
-        let directory = tempfile::tempdir().unwrap();
-        let host = crate::host::service::test_host();
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: Arc::new(Mutex::new(
-                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            )),
-            root: directory.path().into(),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        let (reported, received) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let mut ticks = 0;
-            handle.run_with(|host| {
-                ticks += 1;
-                if ticks == 1 {
-                    handle.0.wake.notify();
-                    let _guard = host.lock().unwrap();
-                    let _reentrant = host.lock().unwrap();
-                    unreachable!();
-                }
-                let _guard = host.lock().unwrap();
-                handle.0.wake.state.lock().unwrap().stopped = true;
-                reported.send(ticks).unwrap();
-                Ok(Some(Duration::ZERO))
-            });
-        });
-        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-        thread.join().unwrap();
-    }
-
-    #[test]
-    fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
-        let directory = tempfile::tempdir().unwrap();
-        let host = crate::host::service::test_host();
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: Arc::new(Mutex::new(
-                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            )),
-            root: directory.path().into(),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        let wake = handle.clone();
-        let (reported, received) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let mut ticks = 0;
-            handle.run_with(|_| {
-                ticks += 1;
-                reported.send(ticks).unwrap();
-                if ticks == 2 {
-                    handle.0.wake.state.lock().unwrap().stopped = true;
-                }
-                Ok(None)
-            });
-        });
-        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        assert!(
-            received.recv_timeout(Duration::from_millis(100)).is_err(),
-            "an empty scheduler must not create a periodic wake"
-        );
-        wake.wake();
-        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-        thread.join().unwrap();
-    }
-
-    #[test]
-    fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
-        use crate::{
-            host::model::Registry,
-            model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
-            HostSessionProof {
-                host_session_id: HostSessionId::new("test"),
-                boot_id: BootId::new("test"),
-                host_incarnation: HostIncarnation::new("test"),
-            },
-        )));
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: Arc::new(Mutex::new(registry)),
-            root: directory.path().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        assert_eq!(handle.tick(&host).unwrap(), None);
-    }
-
-    #[test]
-    fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shutdown() {
-        use crate::{
-            host::model::Registry,
-            model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
-            workspace_model::ModelEdit,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        registry
-            .apply(&ModelEdit::OpenProject {
-                repository: "/fixture".into(),
-                name: "Fixture".into(),
-                kind: ProjectKind::Folder,
-            })
-            .unwrap();
-        let definition = serde_json::from_value(serde_json::json!({
-            "name":"Pending check", "prompt":"Fixture prompt",
-            "agent":{"provider":"Claude","account":null,"target":{"repository":"/fixture","directory":"/fixture","channel":null},"surface":"Chat","model":null,"permission_mode":null},
-            "schedule":{"pattern":{"daily":{"hour":9,"minute":0}},"timezone":"UTC"},
-            "session_mode":"fresh","precheck":{"command":"exit 0","timeout_seconds":1}
-        })).unwrap();
-        let automation = registry
-            .create_automation(
-                definition,
-                100,
-                crate::automations::DirectoryIdentity {
-                    device: 1,
-                    inode: 1,
-                },
-            )
-            .unwrap();
-        let claim = registry
-            .claim_automation(
-                automation.id,
-                1,
-                None,
-                Trigger::Manual {
-                    request: Uuid::new_v4(),
-                },
-                None,
-                true,
-                200,
-            )
-            .unwrap();
-        let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
-            HostSessionProof {
-                host_session_id: HostSessionId::new("test"),
-                boot_id: BootId::new("test"),
-                host_incarnation: HostIncarnation::new("test"),
-            },
-        )));
-        let registry = Arc::new(Mutex::new(registry));
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: registry.clone(),
-            root: directory.path().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        let gate = host.lock().unwrap().control_gate.clone();
-        let exclusive = gate.exclusive();
-        assert_eq!(
-            handle.tick(&host).unwrap(),
-            Some(Duration::from_millis(250))
-        );
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .automation_firing(claim.firing.id)
-                .unwrap()
-                .state,
-            FiringState::Prechecking
-        );
-        drop(exclusive);
-        handle.tick(&host).unwrap();
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .automation_firing(claim.firing.id)
-                .unwrap()
-                .state,
-            FiringState::Interrupted,
-            "after admission releases, the missing cleanup receipt is observed honestly"
-        );
-    }
-
-    #[test]
-    fn automation_attention_keeps_new_edges_durable_without_backfilling_acknowledged_history() {
-        use crate::{
-            agent_execution::{State, Update},
-            automations::DirectoryIdentity,
-            host::model::Registry,
-            model::ProjectKind,
-            workspace_model::ModelEdit,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        registry
-            .apply(&ModelEdit::OpenProject {
-                repository: "/fixture".into(),
-                name: "Fixture".into(),
-                kind: ProjectKind::Folder,
-            })
-            .unwrap();
-        let definition = serde_json::from_value(serde_json::json!({
-            "name":"Fixture", "prompt":"Fixture prompt",
-            "agent":{"provider":"Claude","account":null,"target":{"repository":"/fixture","directory":"/fixture","channel":null},"surface":"Chat","model":null,"permission_mode":null},
-            "schedule":{"pattern":{"daily":{"hour":9,"minute":0}},"timezone":"UTC"},
-            "session_mode":"fresh","precheck":null
-        })).unwrap();
-        let automation = registry
-            .create_automation(
-                definition,
-                100,
-                DirectoryIdentity {
-                    device: 1,
-                    inode: 1,
-                },
-            )
-            .unwrap();
-        let claim = registry
-            .claim_automation(
-                automation.id,
-                1,
-                None,
-                Trigger::Manual {
-                    request: Uuid::new_v4(),
-                },
-                None,
-                true,
-                200,
-            )
-            .unwrap();
-        let accepted = claim.accepted.unwrap();
-        assert!(
-            registry
-                .pending_automation_attention(100)
-                .unwrap()
-                .is_empty()
-        );
-        let run = registry
-            .update_agent_run(
-                accepted.run.id,
-                1,
-                Update::Started {
-                    provider_key: "turn".into(),
-                },
-                300,
-            )
-            .unwrap();
-        let run = registry
-            .update_agent_run(run.id, run.revision, Update::Waiting, 400)
-            .unwrap();
-        let first = registry
-            .pending_automation_attention(100)
-            .unwrap()
-            .remove(0);
-        assert!(registry.ack_automation_attention(first.receipt).unwrap());
-        assert!(
-            registry
-                .pending_automation_attention(100)
-                .unwrap()
-                .is_empty()
-        );
-        let run = registry
-            .update_agent_run(run.id, run.revision, Update::Resumed, 500)
-            .unwrap();
-        let run = registry
-            .update_agent_run(run.id, run.revision, Update::Waiting, 600)
-            .unwrap();
-        let second = registry
-            .pending_automation_attention(100)
-            .unwrap()
-            .remove(0);
-        assert_ne!(first.event.evidence.key, second.event.evidence.key);
-        assert_eq!(first.event.target(), second.event.target());
-        assert!(!registry.ack_automation_attention(first.receipt).unwrap());
-        assert_eq!(
-            registry.pending_automation_attention(100).unwrap()[0].receipt,
-            second.receipt
-        );
-        registry
-            .update_agent_run(
-                run.id,
-                run.revision,
-                Update::Finished {
-                    state: State::Interrupted,
-                    result: Default::default(),
-                },
-                700,
-            )
-            .unwrap();
-        let finished = registry
-            .pending_automation_attention(100)
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            finished.event.evidence.kind,
-            crate::notifications::Kind::Interrupted
-        );
-        assert_eq!(
-            finished.event.source_session(),
-            None,
-            "pre-attachment evidence needs no fabricated session"
-        );
-        assert!(!registry.ack_automation_attention(second.receipt).unwrap());
-        assert!(registry.ack_automation_attention(finished.receipt).unwrap());
-        assert!(
-            registry
-                .pending_automation_attention(100)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progress() {
-        use crate::{
-            automations::DirectoryIdentity, host::model::Registry, model::ProjectKind,
-            workspace_model::ModelEdit,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let repository = directory.path().to_owned();
-        let mut model = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        model
-            .apply(&ModelEdit::OpenProject {
-                repository: repository.clone(),
-                name: "Fixture".into(),
-                kind: ProjectKind::Folder,
-            })
-            .unwrap();
-        let definition = serde_json::from_value(serde_json::json!({
-            "name":"Private fixture", "prompt":"Private fixture prompt",
-            "agent":{"provider":"Codex","account":null,"target":{"repository":repository,"directory":repository,"placement":null},"surface":"Chat","model":null,"permission_mode":null,"reasoning_effort":null},
-            "schedule":{"pattern":{"daily":{"hour":9,"minute":0}},"timezone":"UTC"},
-            "session_mode":"fresh","precheck":null
-        })).unwrap();
-        let automation = model
-            .create_automation(
-                definition,
-                100,
-                DirectoryIdentity {
-                    device: 1,
-                    inode: 1,
-                },
-            )
-            .unwrap();
-        model
-            .set_automation_enabled(
-                automation.id,
-                automation.revision,
-                Some(crate::automations::Occurrence {
-                    due_ms: 60_000,
-                    local: "fixture".into(),
-                }),
-                true,
-                200,
-            )
-            .unwrap();
-        model
-            .apply(&ModelEdit::CloseProject { repository })
-            .unwrap();
-        let before = model.pending_automation_notifications(100).unwrap();
-        assert_eq!(before.len(), 1);
-        let host = crate::host::service::test_host();
-        // This is the actual stopped-enqueue behavior, not a fake successful
-        // journal receipt. No notification thread/portal/provider is started.
-        let (notifications, _) = crate::host::notifications::Handle::inert_for_test();
-        host.lock().unwrap().notifications = Some(notifications);
-        let registry = Arc::new(Mutex::new(model));
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: registry.clone(),
-            root: directory.path().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-        }));
-        let control = host.lock().unwrap().control_gate.clone();
-        let exclusive = control.exclusive();
-        assert_eq!(
-            handle.tick(&host).unwrap(),
-            Some(Duration::from_millis(250))
-        );
-        drop(exclusive);
-        let delay = handle.tick(&host).unwrap().unwrap();
-        assert!(delay > Duration::ZERO && delay <= notifications::RETRY);
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .pending_automation_notifications(100)
-                .unwrap(),
-            before
-        );
-        assert!(
-            registry
-                .lock()
-                .unwrap()
-                .active_automation_firings()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            registry
-                .lock()
-                .unwrap()
-                .due_automations(service::now().unwrap(), 4)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(handle.0.workers.lock().unwrap().is_empty());
-        assert_eq!(
-            handle.0.wake.state.lock().unwrap().generation,
-            0,
-            "journal progress uses the existing finite wait, not read-triggered wakes"
-        );
-        assert!(
-            handle.0.attention.lock().unwrap().in_flight.is_empty(),
-            "a no-run event cannot invent AgentRun attention"
-        );
-    }
-    include!("broker/history_tests.rs");
-}
+mod tests;

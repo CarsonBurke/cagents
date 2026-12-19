@@ -414,3 +414,96 @@ fn a_delayed_receipt_cannot_mark_attention_read_in_a_replacement_pane() {
 
     assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 }
+
+fn listed(app: &mut Cagents, sequence: u64, result: Result<Response, String>) {
+    drop(app.update(Message::AutomationReceived {
+        sequence,
+        result: Arc::new(result),
+        receipt_source: None,
+        open_from: None,
+    }));
+}
+
+/// The pane reads again when the daemon says automations changed, once the
+/// read in flight is done, and not otherwise: nothing polls it.
+#[test]
+fn a_visible_pane_reads_what_changed_and_nothing_else() {
+    let mut app = open_automations();
+    drop(app.update_automation_ui(Action::Refresh));
+    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    assert_eq!(app.automation_subscription().units(), 0, "nothing changed");
+
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_ne!(app.automation_subscription().units(), 0);
+    drop(app.update_automation_ui(Action::Tick));
+    assert_eq!(app.automation_subscription().units(), 0, "reading");
+
+    // A change while that read is in flight is read once it is done.
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_eq!(app.automation_subscription().units(), 0);
+    listed(&mut app, 2, Ok(Response::Listed(Vec::new())));
+    assert_ne!(app.automation_subscription().units(), 0);
+    drop(app.update_automation_ui(Action::Tick));
+    listed(&mut app, 3, Ok(Response::Listed(Vec::new())));
+    assert_eq!(app.automation_subscription().units(), 0);
+
+    // A read that fails is tried again, later each time.
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    drop(app.update_automation_ui(Action::Tick));
+    listed(&mut app, 4, Err("The daemon is busy".into()));
+    assert_eq!(app.automation_ui.read_failures(), 1);
+    assert_ne!(app.automation_subscription().units(), 0);
+    assert!(automation_retry(1) < automation_retry(3));
+    assert_eq!(automation_retry(40), Duration::from_secs(60));
+    // Losing the watch says nothing about the daemon, so the retry still
+    // waits; the daemon telling the window of a change is read at once.
+    drop(app.update_notifications(NotificationAction::AutomationsUnwatched));
+    assert_eq!(app.automation_ui.read_failures(), 1);
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_eq!(app.automation_ui.read_failures(), 0);
+    drop(app.update_automation_ui(Action::Tick));
+    listed(&mut app, 5, Ok(Response::Listed(Vec::new())));
+    assert_eq!(app.automation_ui.read_failures(), 0);
+    assert_eq!(app.automation_subscription().units(), 0);
+}
+
+/// A pane under a dialog reads nothing when automations change, and reads
+/// what changed once the dialog closes.
+#[test]
+fn a_covered_pane_reads_what_changed_when_it_shows() {
+    let mut app = open_automations();
+    drop(app.update_automation_ui(Action::Refresh));
+    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    app.device_ui.open = true;
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_eq!(app.automation_subscription().units(), 0, "covered");
+    app.device_ui.open = false;
+    assert_ne!(app.automation_subscription().units(), 0);
+}
+
+#[test]
+fn an_occluded_window_pauses_automations_reads_until_visible_again() {
+    let mut app = open_automations();
+    let main = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    drop(app.update_automation_ui(Action::Refresh));
+    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+
+    // Unfocused but unoccluded still reads owed automation changes.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        main, false,
+    ))));
+    assert_ne!(app.automation_subscription().units(), 0);
+
+    // Occluded pauses automation reads.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(main, true))));
+    assert_eq!(app.automation_subscription().units(), 0, "occluded");
+
+    // Visible again resumes reading owed automation changes.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        main, false,
+    ))));
+    assert_ne!(app.automation_subscription().units(), 0);
+}

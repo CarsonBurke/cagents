@@ -8,7 +8,6 @@ use cosmic::{
     widget,
 };
 
-use super::control_style;
 use crate::design::{self, space};
 
 /// How an open popover closes, and where the keyboard goes when it does.
@@ -29,6 +28,8 @@ use crate::design::{self, space};
 pub struct Close<Message> {
     outside: Message,
     dismiss: Message,
+    /// Where Escape returns the keyboard.
+    opener: widget::Id,
     /// Whether Escape dismisses it wherever the keyboard is, rather than
     /// only from inside it.
     from_anywhere: bool,
@@ -58,7 +59,8 @@ impl<Message> Close<Message> {
     ) -> Self {
         Self {
             outside,
-            dismiss: dismiss(opener),
+            dismiss: dismiss(opener.clone()),
+            opener,
             from_anywhere: true,
             closes: Outside::BeyondAnchor,
         }
@@ -97,7 +99,15 @@ impl<Message> Close<Message> {
 /// reader closed it with the pointer: see [`Close`]. Focus returned after a
 /// click would ring the opener for a reader who isn't on the keyboard, so
 /// then a later Tab only continues from it, as it would from focus there.
+///
+/// Nor is focus returned to the opener of a popover that a surface such as
+/// the command palette closed as it took the keyboard over the window, while
+/// it holds it: the popover closed because the surface took its place, and
+/// the keyboard is the surface's. Any other popover's opener takes it back.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
+    if crate::interaction::closed_beneath_front(&opener) {
+        return iced::Task::none();
+    }
     if crate::interaction::pointer_pressed_last() {
         crate::interaction::continue_tab_from(opener);
         return iced::Task::none();
@@ -213,6 +223,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: close,
+        opener: None,
         closes: Outside::Menu,
         holds_keys: true,
         placed: None,
@@ -320,6 +331,7 @@ pub fn surface_popover<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: placed.is_some().then_some(close.outside),
+        opener: Some(close.opener),
         closes: close.closes,
         holds_keys: false,
         placed,
@@ -412,6 +424,7 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: None,
+        opener: None,
         closes: Outside::BeyondAnchor,
         holds_keys: false,
         placed,
@@ -1041,6 +1054,8 @@ struct Dismissal<'a, Message> {
     content: Element<'a, Message>,
     /// The message that closes the open popover; `None` while it is closed.
     outside: Option<Message>,
+    /// Where Escape returns the keyboard from the popover, if it does.
+    opener: Option<widget::Id>,
     closes: Outside,
     /// While it is open, key presses stop here, short of the content: a
     /// menu drawn as its own surface takes no keyboard focus, and the
@@ -1064,6 +1079,9 @@ struct HeldKeys(
     Option<iced::Rectangle>,
     /// Where a [`surface_popover`]'s anchor was last said to be.
     Option<iced::Rectangle>,
+    /// Whether a surface that took the keyboard over it, such as the command
+    /// palette, asked the open popover to close.
+    crate::interaction::Raised,
 );
 
 impl HeldKeys {
@@ -1236,6 +1254,13 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         renderer: &cosmic::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        if self.outside.is_some() {
+            tree.state.downcast_mut::<HeldKeys>().3.offer(
+                layout.bounds(),
+                self.opener.as_ref(),
+                operation,
+            );
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -1252,6 +1277,14 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         shell: &mut iced::advanced::Shell<'_, Message>,
         viewport: &iced::Rectangle,
     ) {
+        // Asked to close by what took its place, it closes as a press
+        // outside closes it; its opener doesn't take the keyboard back from
+        // what did.
+        if tree.state.downcast_mut::<HeldKeys>().3.take()
+            && let Some(outside) = &self.outside
+        {
+            shell.publish(outside.clone());
+        }
         let over_anchor = cursor.is_over(layout.bounds());
         let reported = &mut tree.state.downcast_mut::<HeldKeys>().2;
         match &self.placed {
@@ -1436,11 +1469,12 @@ fn menu_column<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     // The native menu's column, which rounds the first and last rows'
     // highlight into the surface's corners.
-    widget::menu::menu_column::MenuColumn::from_vec(
-        items.into_iter().map(|item| item.element).collect(),
+    super::pointer_moves_focus(
+        widget::menu::menu_column::MenuColumn::from_vec(
+            items.into_iter().map(|item| item.element).collect(),
+        )
+        .width(Length::Fixed(width)),
     )
-    .width(Length::Fixed(width))
-    .into()
 }
 
 /// The narrowest a native menu draws, and the widest it grows for its
@@ -1536,7 +1570,7 @@ pub fn menu_choice<'a, Message: Clone + 'a>(
                 .on_exit(steer.on_exit)
                 .into()
         }
-        None => row.into(),
+        None => row.class(focused_row()).into(),
     };
     MenuItem {
         element,
@@ -1563,6 +1597,34 @@ fn steered_row(highlighted: bool) -> cosmic::theme::Button {
         disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
         hovered: Box::new(shown),
         pressed: Box::new(|focused, theme| theme.pressed(focused, false, &Button::MenuItem)),
+    }
+}
+
+/// A native menu row drawn as the pointer's hover draws it while the
+/// keyboard is on it, rather than ringed: in a menu the keyboard's row is the
+/// current row, as the pointer's is (see [`crate::sidebar::menu_row_style`]).
+/// A high-contrast theme rings it as well.
+fn focused_row() -> cosmic::theme::Button {
+    use cosmic::theme::Button;
+    use cosmic::widget::button::Catalog;
+    fn ring(theme: &cosmic::Theme) -> bool {
+        theme.cosmic().is_high_contrast
+    }
+    Button::Custom {
+        active: Box::new(|focused, theme| {
+            if focused {
+                theme.hovered(ring(theme), false, &Button::MenuItem)
+            } else {
+                theme.active(false, false, &Button::MenuItem)
+            }
+        }),
+        disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
+        hovered: Box::new(|focused, theme| {
+            theme.hovered(focused && ring(theme), false, &Button::MenuItem)
+        }),
+        pressed: Box::new(|focused, theme| {
+            theme.pressed(focused && ring(theme), false, &Button::MenuItem)
+        }),
     }
 }
 
@@ -1695,19 +1757,12 @@ fn framed<'a, Message: Clone + 'static>(
     let Close {
         outside,
         dismiss,
+        opener,
         from_anywhere,
         closes,
     } = close;
     let open = content.is_some();
     let mut popup = widget::popover(anchor).position(position);
-    // COSMIC answers presses beyond the anchor itself; a `Dismissal` around
-    // it answers the rest.
-    let outside = if matches!(closes, Outside::BeyondAnchor) {
-        popup = popup.on_close(outside);
-        None
-    } else {
-        Some(outside)
-    };
     if let Some(content) = content {
         // iced masks the cursor beneath an overlay only when its surface
         // reports a mouse interaction. Include the frame's padding and inert
@@ -1720,19 +1775,22 @@ fn framed<'a, Message: Clone + 'static>(
             crate::interaction::focused_escape(surface, move || dismiss.clone())
         }));
     }
-    match outside {
-        Some(outside) => Element::new(Dismissal {
-            content: popup.into(),
-            outside: open.then_some(outside),
-            closes,
-            holds_keys: false,
-            placed: None,
-        }),
-        None => popup.into(),
-    }
+    // A `Dismissal` around it answers presses outside it, beyond the anchor
+    // as COSMIC's own test does or as `closes` asks otherwise, and closes it
+    // when a surface that takes the keyboard takes its place.
+    Element::new(Dismissal {
+        content: popup.into(),
+        outside: open.then_some(outside),
+        opener: Some(opener),
+        closes,
+        holds_keys: false,
+        placed: None,
+    })
 }
 
-/// A full-width menu action with a stable icon column and a secondary description.
+/// A full-width menu action with a stable icon column and a secondary
+/// description, filled while the keyboard or the pointer is on it. Put a
+/// menu's items in a [`super::pointer_moves_focus`].
 pub fn popover_item<'a, Message: Clone + 'a>(
     icon: impl Into<widget::icon::Handle>,
     title: impl Into<Cow<'a, str>>,
@@ -1740,28 +1798,91 @@ pub fn popover_item<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> widget::button::Button<'a, Message> {
     let title = title.into();
+    widget::button::custom(item_body(icon.into(), title.clone(), description.into()))
+        .name(title)
+        .class(crate::sidebar::menu_row_style())
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .on_press(on_press)
+}
+
+/// A [`popover_item`]'s icon, title and description.
+fn item_body<'a, Message: 'a>(
+    icon: widget::icon::Handle,
+    title: Cow<'a, str>,
+    description: Cow<'a, str>,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        // As wide as the icon, so the icon starts on the row's inset,
+        // where a heading above the items starts its text.
+        widget::container(widget::icon(icon).size(design::STATUS_ICON_SIZE))
+            .class(design::transparent())
+            .center_x(f32::from(design::STATUS_ICON_SIZE))
+            .center_y(design::ROW_HEIGHT + space::XS)
+            .into(),
+        // An empty description leaves no blank line under the title.
+        widget::column::with_children(
+            [
+                Some(design::body(title).into()),
+                (!description.is_empty()).then(|| design::caption(description).into()),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .spacing(space::XXS)
+        .width(Length::Fill)
+        .into(),
+    ])
+    .spacing(space::S)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The mark at the end of a menu's or a picker's row that says it is the
+/// current choice: an accent check, as a dropdown marks its option, or as
+/// much room where the row is not, so every row's text ends alike. A row's
+/// fill is left to say where the keyboard and the pointer are; see
+/// [`crate::sidebar::menu_row_style`].
+pub fn choice_mark<'a, Message: 'a>(chosen: bool) -> Element<'a, Message> {
+    if chosen {
+        widget::icon(super::Icon::Check.handle())
+            .size(design::ROW_ICON_SIZE)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                iced::widget::svg::Style {
+                    color: Some(design::accent_color(theme)),
+                }
+            })))
+            .into()
+    } else {
+        iced::widget::Space::new()
+            .width(f32::from(design::ROW_ICON_SIZE))
+            .into()
+    }
+}
+
+/// A [`popover_item`] that is one of a menu's choices, marked with a check
+/// at its end while it is the `chosen` one, as a dropdown marks its current
+/// option: a menu's fill is where the keyboard and the pointer are.
+pub fn popover_choice<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    description: impl Into<Cow<'a, str>> + 'a,
+    chosen: bool,
+    on_press: Message,
+) -> widget::button::Button<'a, Message> {
+    let title = title.into();
     widget::button::custom(
         widget::row::with_children(vec![
-            // As wide as the icon, so the icon starts on the row's inset,
-            // where a heading above the items starts its text.
-            widget::container(widget::icon(icon.into()).size(design::STATUS_ICON_SIZE))
-                .class(design::transparent())
-                .center_x(f32::from(design::STATUS_ICON_SIZE))
-                .center_y(design::ROW_HEIGHT + space::XS)
-                .into(),
-            widget::column::with_children(vec![
-                design::body(title.clone()).into(),
-                design::caption(description).into(),
-            ])
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
+            item_body(icon.into(), title.clone(), description.into()),
+            choice_mark(chosen),
         ])
         .spacing(space::S)
         .align_y(iced::Alignment::Center),
     )
     .name(title)
-    .class(control_style(false, None))
+    .selected(chosen)
+    .class(crate::sidebar::menu_row_style())
     .padding([space::XS + space::XXS, space::S])
     .width(Length::Fill)
     .on_press(on_press)
@@ -1926,1214 +2047,4 @@ fn reveal_in<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui_controls::accessibility_probe::headless_renderer;
-
-    /// Tab in a popover drawn as a surface of its own walks its controls
-    /// alone, round from the last to the first and back, and takes the
-    /// keyboard off the control outside it that had it.
-    #[test]
-    fn focus_within_walks_the_scope_alone() {
-        use cosmic::iced::advanced::widget::{Tree, operation::Outcome};
-        use cosmic::iced::advanced::{Layout, layout, widget::Operation};
-        use cosmic::iced::futures::{FutureExt, StreamExt};
-        use std::sync::{Arc, Mutex};
-
-        let renderer = headless_renderer();
-        let scope = widget::Id::new("popover");
-        let [outside, first, second] = ["outside", "first", "second"].map(widget::Id::new);
-        let button = |id: &widget::Id| -> Element<'static, ()> {
-            widget::button::custom(design::caption("Action"))
-                .id(id.clone())
-                .on_press(())
-                .into()
-        };
-        let mut element: Element<'static, ()> = widget::row::with_children(vec![
-            button(&outside),
-            widget::container(widget::row::with_children(vec![
-                button(&first),
-                button(&second),
-            ]))
-            .id(scope.clone())
-            .into(),
-        ])
-        .into();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
-        );
-        let mut run = |mut operation: Box<dyn Operation>| loop {
-            element.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                operation.as_mut(),
-            );
-            match operation.finish() {
-                Outcome::Chain(next) => operation = next,
-                _ => break,
-            }
-        };
-        let step = |run: &mut dyn FnMut(Box<dyn Operation>), task: iced::Task<()>| {
-            let mut stream = cosmic::iced::runtime::task::into_stream(task).expect("an operation");
-            while let Some(Some(action)) = stream.next().now_or_never() {
-                if let cosmic::iced::runtime::Action::Widget(operation) = action {
-                    run(operation);
-                }
-            }
-        };
-        let focused = |run: &mut dyn FnMut(Box<dyn Operation>)| {
-            let found: Arc<Mutex<Vec<widget::Id>>> = Arc::default();
-            struct Find(Arc<Mutex<Vec<widget::Id>>>);
-            impl Operation for Find {
-                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                    visit(self);
-                }
-                fn focusable(
-                    &mut self,
-                    id: Option<&widget::Id>,
-                    _bounds: iced::Rectangle,
-                    state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
-                ) {
-                    if state.is_focused() {
-                        self.0.lock().unwrap().extend(id.cloned());
-                    }
-                }
-            }
-            run(Box::new(Find(Arc::clone(&found))));
-            Arc::try_unwrap(found).unwrap().into_inner().unwrap()
-        };
-
-        step(&mut run, iced::widget::operation::focus(outside.clone()));
-        assert_eq!(focused(&mut run), [outside.clone()]);
-        step(&mut run, focus_within(scope.clone(), FocusStep::First));
-        assert_eq!(
-            focused(&mut run),
-            [first.clone()],
-            "off the control outside"
-        );
-        step(&mut run, focus_within(scope.clone(), FocusStep::Next));
-        assert_eq!(focused(&mut run), [second.clone()]);
-        step(&mut run, focus_within(scope.clone(), FocusStep::Next));
-        assert_eq!(focused(&mut run), [first.clone()], "round to the first");
-        step(&mut run, focus_within(scope.clone(), FocusStep::Previous));
-        assert_eq!(
-            focused(&mut run),
-            [second.clone()],
-            "back round to the last"
-        );
-        step(
-            &mut run,
-            focus_within(widget::Id::new("nowhere"), FocusStep::Next),
-        );
-        assert_eq!(focused(&mut run), [second], "no stops leave the focus");
-    }
-
-    /// A Work card's actions menu is a popover inside the card's
-    /// `button::custom`; it must open beneath its anchor, not displaced by
-    /// the card's origin.
-    #[test]
-    fn popovers_inside_an_offset_button_open_beneath_their_anchor() {
-        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
-        use cosmic::iced::{Padding, Point, Rectangle, Size, Vector};
-
-        let renderer = headless_renderer();
-        let screen = Size::new(600.0, 400.0);
-        let anchor = Size::new(24.0, 24.0);
-        let mut element: Element<'_, ()> = widget::container(
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    iced::widget::Space::new().width(100).height(24).into(),
-                    popover(
-                        iced::widget::Space::new()
-                            .width(anchor.width)
-                            .height(anchor.height),
-                        Some(iced::widget::Space::new().width(120).height(60).into()),
-                        widget::popover::Position::Bottom,
-                        Close::new((), widget::Id::new("opener"), |_| ()),
-                    ),
-                ])
-                .spacing(8),
-            )
-            .padding(10)
-            .on_press(()),
-        )
-        .padding(Padding {
-            left: 140.0,
-            top: 90.0,
-            ..Padding::ZERO
-        })
-        .into();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, screen),
-        );
-        let anchor = Rectangle::new(Point::new(140.0 + 10.0 + 100.0 + 8.0, 90.0 + 10.0), anchor);
-        let viewport = Rectangle::with_size(screen);
-        for camera in [Vector::ZERO, Vector::new(-60.0, 35.0)] {
-            let mut overlay = element
-                .as_widget_mut()
-                .overlay(&mut tree, Layout::new(&node), &renderer, &viewport, camera)
-                .expect("an open popover raises its surface");
-            // An overlay group spans the screen; the surface is its child.
-            let surface = overlay
-                .as_overlay_mut()
-                .layout(&renderer, screen)
-                .children()[0]
-                .bounds();
-            let anchor = anchor + camera;
-            assert!(
-                (surface.center_x() - anchor.center_x()).abs() <= 1.0
-                    && (surface.y - (anchor.y + anchor.height)).abs() <= 1.0,
-                "popover {surface:?} is not beneath its anchor {anchor:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn queued_overlay_clicks_use_the_position_before_later_motion() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Action {
-            Press,
-            Close,
-        }
-
-        let mut renderer = headless_renderer();
-        let inside = Point::new(60.0, 60.0);
-        let outside = Point::new(180.0, 160.0);
-        for (start, finish, expected_press) in [(inside, outside, false), (outside, inside, true)] {
-            let base = iced::widget::mouse_area(iced::widget::Space::new().width(200).height(200))
-                .on_press(Action::Press);
-            let element = popover(
-                base,
-                Some(iced::widget::Space::new().width(100).height(60).into()),
-                widget::popover::Position::Point(Point::new(40.0, 40.0)),
-                Close::new(Action::Close, widget::Id::new("opener"), |_| Action::Close),
-            );
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(200.0, 200.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: start }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Event::Mouse(mouse::Event::CursorMoved { position: finish }),
-                ],
-                mouse::Cursor::Available(finish),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            assert_eq!(
-                messages.contains(&Action::Press),
-                expected_press,
-                "{start:?} to {finish:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn popover_inert_surface_blocks_underlying_hover_and_clicks() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Action {
-            Hover,
-            Press,
-            Close,
-        }
-
-        let mut renderer = headless_renderer();
-        // The popup covers x=40..148, y=40..108. Probe its padding,
-        // disabled control and empty area, then the exposed background.
-        for (point, covered) in [
-            (Point::new(42.0, 42.0), true),
-            (Point::new(60.0, 55.0), true),
-            (Point::new(60.0, 95.0), true),
-            (Point::new(180.0, 160.0), false),
-        ] {
-            let base = iced::widget::mouse_area(iced::widget::Space::new().width(200).height(200))
-                .on_enter(Action::Hover)
-                .on_press(Action::Press);
-            let content = widget::column::with_children(vec![
-                widget::button::text("Disabled")
-                    .width(100)
-                    .height(30)
-                    .into(),
-                iced::widget::Space::new().width(100).height(30).into(),
-            ]);
-            let element = popover(
-                base,
-                Some(content.into()),
-                widget::popover::Position::Point(Point::new(40.0, 40.0)),
-                Close::new(Action::Close, widget::Id::new("opener"), |_| Action::Close),
-            );
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(200.0, 200.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                ],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            assert_eq!(messages.contains(&Action::Hover), !covered, "{point:?}");
-            assert_eq!(messages.contains(&Action::Press), !covered, "{point:?}");
-            assert!(!messages.contains(&Action::Close));
-        }
-    }
-
-    #[test]
-    fn popover_dismisses_when_clicking_outside_its_anchor_and_surface() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        let mut renderer = headless_renderer();
-        let element = popover(
-            iced::widget::Space::new().width(20).height(20),
-            Some(iced::widget::Space::new().width(100).height(60).into()),
-            widget::popover::Position::Bottom,
-            Close::new((), widget::Id::new("opener"), |_| ()),
-        );
-        let mut ui = UserInterface::build(
-            element,
-            Size::new(200.0, 200.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            mouse::Cursor::Available(Point::new(180.0, 160.0)),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        assert_eq!(messages, vec![()]);
-    }
-
-    /// A surface popover's frame ends on a whole pixel of its surface at any
-    /// interface scale, and a hair over one is that pixel.
-    #[test]
-    fn a_surface_popover_frame_is_whole_surface_pixels() {
-        let size = whole_pixels(iced::Size::new(300.0, 123.4), 1.25);
-        assert_eq!((size.width * 1.25, size.height * 1.25), (375.0, 155.0));
-        let size = whole_pixels(iced::Size::new(100.0004, 20.0), 1.0);
-        assert_eq!((size.width, size.height), (100.0, 20.0));
-    }
-
-    /// A popover drawn as its own surface is told where its anchor is when
-    /// it opens and again only once the anchor moves, and closes on a press
-    /// in the window beyond the anchor, which goes on to do what it would,
-    /// but not on one on the anchor, whose toggle that press is.
-    #[test]
-    fn a_surface_popover_reports_its_anchor_and_closes_on_a_press_beyond_it() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Popover {
-            Placed(Rectangle),
-            Toggled,
-            Beside,
-            Closed,
-        }
-
-        let view = |inset: f32, open: bool| -> Element<'static, Popover> {
-            widget::row::with_children(vec![
-                iced::widget::Space::new().width(inset).height(20).into(),
-                surface_popover(
-                    widget::button::custom(iced::widget::Space::new().width(20).height(20))
-                        .padding(0)
-                        .on_press(Popover::Toggled),
-                    open.then(|| Box::new(Popover::Placed) as Box<dyn Fn(Rectangle) -> Popover>),
-                    Close::new(Popover::Closed, widget::Id::new("opener"), |_| {
-                        Popover::Closed
-                    }),
-                ),
-                iced::widget::mouse_area(iced::widget::Space::new().width(100).height(20))
-                    .on_press(Popover::Beside)
-                    .into(),
-            ])
-            .into()
-        };
-        let mut renderer = headless_renderer();
-        let mut cache = Cache::new();
-        let mut step = |inset: f32, open: bool, events: &[Event], at: Point| {
-            let mut ui = UserInterface::build(
-                view(inset, open),
-                Size::new(200.0, 200.0),
-                std::mem::take(&mut cache),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                events,
-                mouse::Cursor::Available(at),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            cache = ui.into_cache();
-            messages
-        };
-        let moved = Event::Mouse(mouse::Event::CursorMoved {
-            position: Point::new(150.0, 150.0),
-        });
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-        let anchor = |x| Rectangle::new(Point::new(x, 0.0), Size::new(20.0, 20.0));
-
-        assert!(step(10.0, false, &[moved.clone()], Point::ORIGIN).is_empty());
-        assert_eq!(
-            step(10.0, true, &[moved.clone()], Point::ORIGIN),
-            [Popover::Placed(anchor(10.0))]
-        );
-        assert!(step(10.0, true, &[moved.clone()], Point::ORIGIN).is_empty());
-        assert_eq!(
-            step(30.0, true, &[moved.clone()], Point::ORIGIN),
-            [Popover::Placed(anchor(30.0))],
-            "the anchor moved"
-        );
-        assert_eq!(
-            step(
-                30.0,
-                true,
-                &[press.clone(), release.clone()],
-                Point::new(40.0, 10.0)
-            ),
-            [Popover::Toggled],
-            "a press on the anchor is the toggle's"
-        );
-        assert_eq!(
-            step(30.0, true, &[press.clone()], Point::new(100.0, 10.0)),
-            [Popover::Closed, Popover::Beside],
-            "a press beyond the anchor closes it and does what it would"
-        );
-        assert!(step(30.0, false, &[press], Point::new(100.0, 10.0)) == [Popover::Beside]);
-        assert_eq!(
-            step(30.0, true, &[moved], Point::ORIGIN),
-            [Popover::Placed(anchor(30.0))],
-            "opened again, it is told afresh"
-        );
-    }
-
-    /// A menu opened at a point on a surface, as the terminal opens its own,
-    /// closes as the native menu does, wherever on that surface the reader
-    /// presses: COSMIC's test spares the whole anchor, so a click on the
-    /// terminal beside the menu left it open.
-    #[test]
-    fn a_menu_opened_on_a_surface_closes_on_a_press_anywhere_outside_it() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse, window};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Menu {
-            /// The surface beneath took a press, as a terminal opens its
-            /// menu on a right click or starts a selection on a left one.
-            Surface,
-            Chosen,
-            Closed,
-            Dismissed,
-        }
-
-        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
-        });
-        let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
-        let left = press(mouse::Button::Left);
-        let right = press(mouse::Button::Right);
-        // The surface fills 300 by 200 of a 400 by 300 window; the menu
-        // opens at (40, 40) on it and is at least 240 wide.
-        let menu_row = Point::new(60.0, 50.0);
-        let on_surface = Point::new(200.0, 180.0);
-        let beside = Point::new(360.0, 260.0);
-        let unfocused = Event::Window(window::Event::Unfocused);
-        let still = Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
-        });
-        let cases: [(&str, Point, &Event, bool, &[Menu]); 9] = [
-            // A press on the surface only closes the menu.
-            (
-                "a click on the surface",
-                on_surface,
-                &left,
-                true,
-                &[Menu::Closed],
-            ),
-            (
-                "a second right click",
-                on_surface,
-                &right,
-                true,
-                &[Menu::Closed],
-            ),
-            (
-                "a click beside the surface",
-                beside,
-                &left,
-                true,
-                &[Menu::Closed],
-            ),
-            (
-                "the wheel over the surface",
-                on_surface,
-                &wheel,
-                true,
-                &[Menu::Closed],
-            ),
-            ("the wheel beside the surface", beside, &wheel, true, &[]),
-            (
-                "the window losing focus",
-                on_surface,
-                &unfocused,
-                true,
-                &[Menu::Closed],
-            ),
-            ("a closed menu", on_surface, &left, false, &[Menu::Surface]),
-            ("the wheel over the menu", menu_row, &wheel, true, &[]),
-            (
-                "a touchpad lifting over the surface",
-                on_surface,
-                &still,
-                true,
-                &[],
-            ),
-        ];
-        let mut renderer = headless_renderer();
-        for (case, point, event, open, expected) in cases {
-            let surface =
-                iced::widget::mouse_area(iced::widget::Space::new().width(300).height(200))
-                    .on_press(Menu::Surface)
-                    .on_right_press(Menu::Surface);
-            let element = widget::container(popover_menu(
-                surface,
-                open.then(|| {
-                    vec![
-                        menu_item("Copy", None, Some(Menu::Chosen)),
-                        menu_item("Paste", None, Some(Menu::Chosen)),
-                    ]
-                }),
-                widget::popover::Position::Point(Point::new(40.0, 40.0)),
-                Close::new(Menu::Closed, widget::Id::new("opener"), |_| Menu::Dismissed),
-            ))
-            .width(400)
-            .height(300);
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(400.0, 300.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                    event.clone(),
-                ],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            assert_eq!(messages, expected, "{case}");
-        }
-    }
-
-    /// Choosing a row runs it and leaves closing to its handler, as every
-    /// terminal action does; the press never reaches the surface beneath.
-    #[test]
-    fn a_menu_row_takes_its_press_without_closing_the_menu_twice() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Menu {
-            Surface,
-            Chosen,
-            Closed,
-        }
-
-        let mut renderer = headless_renderer();
-        let row = Point::new(60.0, 50.0);
-        let surface = iced::widget::mouse_area(iced::widget::Space::new().width(300).height(200))
-            .on_press(Menu::Surface);
-        let element = popover_menu(
-            surface,
-            Some(vec![menu_item("Copy", None, Some(Menu::Chosen))]),
-            widget::popover::Position::Point(Point::new(40.0, 40.0)),
-            Close::new(Menu::Closed, widget::Id::new("opener"), |_| Menu::Closed),
-        );
-        let mut ui = UserInterface::build(
-            element,
-            Size::new(300.0, 200.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved { position: row }),
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(row),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        assert_eq!(messages, [Menu::Chosen]);
-    }
-
-    /// A popover its anchor only places closes on a press anywhere outside
-    /// it, the anchor included, but for its toggles, whose press and release
-    /// close it once; the press still does what it does on the anchor.
-    #[test]
-    fn a_popover_placed_by_its_anchor_closes_on_a_press_beside_its_toggle() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        enum Picker {
-            Footer,
-            Toggled,
-            Resolved,
-            Chosen,
-            Closed,
-        }
-
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-        // The footer is 400 by 40 at the foot of a 400 by 300 window, with
-        // two 80 wide toggles at its start, the second under a tooltip as
-        // the composer's are; the picker opens above its middle.
-        let on_toggle = Point::new(40.0, 280.0);
-        let on_resolve = Point::new(120.0, 280.0);
-        let on_footer = Point::new(300.0, 280.0);
-        let above = Point::new(300.0, 40.0);
-        let in_picker = Point::new(200.0, 245.0);
-        let cases: [(&str, Point, &[Picker]); 5] = [
-            (
-                "empty footer space",
-                on_footer,
-                &[Picker::Closed, Picker::Footer],
-            ),
-            ("the toggle", on_toggle, &[Picker::Toggled]),
-            ("a toggle under a tooltip", on_resolve, &[Picker::Resolved]),
-            ("above the footer", above, &[Picker::Closed]),
-            ("a row in the picker", in_picker, &[Picker::Chosen]),
-        ];
-        let mut renderer = headless_renderer();
-        for (case, point, expected) in cases {
-            let toggle = widget::Id::new("toggle");
-            let resolve = widget::Id::new("resolve");
-            let footer = widget::row::with_children(vec![
-                widget::button::custom(iced::widget::Space::new().width(80).height(40))
-                    .id(toggle.clone())
-                    .on_press(Picker::Toggled)
-                    .into(),
-                crate::interaction::tooltip_above(
-                    widget::button::custom(iced::widget::Space::new().width(80).height(40))
-                        .id(resolve.clone())
-                        .on_press(Picker::Resolved),
-                    "Resolve",
-                ),
-                iced::widget::mouse_area(iced::widget::Space::new().width(240).height(40))
-                    .on_press(Picker::Footer)
-                    .into(),
-            ]);
-            let element = widget::column::with_children(vec![
-                iced::widget::Space::new().width(400).height(260).into(),
-                scrolling_popover(
-                    footer,
-                    Some(
-                        widget::button::custom(iced::widget::Space::new().width(200).height(30))
-                            .on_press(Picker::Chosen)
-                            .into(),
-                    ),
-                    widget::popover::Position::Top,
-                    Close::new(Picker::Closed, widget::Id::new("opener"), |_| {
-                        Picker::Closed
-                    })
-                    .placed_by_anchor([toggle, resolve]),
-                ),
-            ]);
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(400.0, 300.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                    press.clone(),
-                    release.clone(),
-                ],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            assert_eq!(messages, expected, "{case}");
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    enum Closed {
-        Outside,
-        Dismissed(widget::Id),
-        Typed,
-    }
-
-    fn escape() -> cosmic::iced::Event {
-        use cosmic::iced::keyboard;
-        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-        cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        })
-    }
-
-    /// The messages `events` raise in an open popover whose surface holds
-    /// a search field, focused when `focused`, over a base that takes keys.
-    fn closes(events: &[cosmic::iced::Event], focused: bool) -> Vec<Closed> {
-        closes_with(events, focused, true)
-    }
-
-    fn closes_with(
-        events: &[cosmic::iced::Event],
-        focused: bool,
-        from_anywhere: bool,
-    ) -> Vec<Closed> {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Point, Size, mouse};
-
-        let mut renderer = headless_renderer();
-        let field = widget::Id::new("popover.search");
-        // The opener, which, like a terminal beneath, reads every key.
-        let base = crate::interaction::unclaimed_key(
-            iced::widget::Space::new().width(20).height(20),
-            |_| Some(Closed::Typed),
-        );
-        let close = Close::new(
-            Closed::Outside,
-            widget::Id::new("opener"),
-            Closed::Dismissed,
-        );
-        let element = popover(
-            base,
-            Some(
-                widget::text_input("Search", "")
-                    .id(field.clone())
-                    .on_input(|_| Closed::Typed)
-                    .width(100)
-                    .into(),
-            ),
-            widget::popover::Position::Point(Point::new(40.0, 40.0)),
-            if from_anywhere {
-                close
-            } else {
-                close.only_from_inside()
-            },
-        );
-        let mut ui = UserInterface::build(
-            element,
-            Size::new(200.0, 200.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        if focused {
-            let mut focus = cosmic::iced::advanced::widget::operation::focusable::focus(field);
-            ui.operate(&renderer, &mut focus);
-        }
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            events,
-            mouse::Cursor::Available(Point::new(180.0, 160.0)),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        messages
-    }
-
-    /// Escape dismisses the popover, naming the opener to return to, from
-    /// wherever the keyboard is: before a focused field in it can take the
-    /// key to blur itself, and before the window beneath can read it.
-    #[test]
-    fn escape_dismisses_back_to_the_opener_before_the_field_or_window_takes_it() {
-        let dismissed = vec![Closed::Dismissed(widget::Id::new("opener"))];
-        assert_eq!(closes(&[escape()], false), dismissed, "nothing focused");
-        assert_eq!(closes(&[escape()], true), dismissed, "its field focused");
-    }
-
-    /// A popover that opened by itself answers Escape only from inside it,
-    /// leaving the key to the window the reader is still in.
-    #[test]
-    fn a_popover_open_by_itself_leaves_escape_outside_it_to_the_window() {
-        assert_eq!(
-            closes_with(&[escape()], false, false),
-            vec![Closed::Typed],
-            "the window beneath reads it"
-        );
-        assert_eq!(
-            closes_with(&[escape()], true, false),
-            vec![Closed::Dismissed(widget::Id::new("opener"))],
-            "from inside, it dismisses"
-        );
-    }
-
-    /// A press outside closes the popover without naming anywhere to
-    /// return to: focus stays where the press put it.
-    #[test]
-    fn a_press_outside_closes_without_returning_focus() {
-        use cosmic::iced::{Event, mouse};
-        assert_eq!(
-            closes(
-                &[Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left
-                ))],
-                false
-            ),
-            vec![Closed::Outside]
-        );
-    }
-
-    /// The task a dismissal's handler returns focuses the opener.
-    #[test]
-    fn return_focus_focuses_the_opener() {
-        let opener = widget::Id::new("opener");
-        assert!(focuses(return_focus::<()>(opener.clone()), &opener));
-        assert!(!focuses(iced::Task::<()>::none(), &opener));
-    }
-
-    /// A Close control pressed from the keyboard hands focus back to the
-    /// opener, and so does Escape. Clicked with the pointer, it leaves focus
-    /// where the click put it, so the opener doesn't wear the focus ring for
-    /// a reader using the mouse.
-    #[test]
-    fn only_a_keyboard_dismissal_returns_focus_to_the_opener() {
-        use cosmic::iced::{Event, keyboard, mouse};
-
-        let opener = widget::Id::new("opener");
-        let dismissed = vec![Closed::Dismissed(opener.clone())];
-        let enter = {
-            let key = keyboard::Key::Named(keyboard::key::Named::Enter);
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        };
-        let click = [
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ];
-
-        assert_eq!(close_control(&click, false), dismissed, "clicked");
-        assert!(
-            !focuses(return_focus::<()>(opener.clone()), &opener),
-            "a click leaves focus where it put it"
-        );
-        assert_eq!(close_control(&[enter], true), dismissed, "Enter");
-        assert!(focuses(return_focus::<()>(opener.clone()), &opener));
-        assert_eq!(close_control(&click, false), dismissed, "clicked again");
-        assert_eq!(close_control(&[escape()], false), dismissed, "Escape");
-        assert!(focuses(return_focus::<()>(opener.clone()), &opener));
-    }
-
-    /// The messages `events` raise in an open popover holding a Close
-    /// control, focused when `focused`, under a pointer over that control.
-    fn close_control(events: &[cosmic::iced::Event], focused: bool) -> Vec<Closed> {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Point, Size, mouse};
-
-        let mut renderer = headless_renderer();
-        let control = widget::Id::new("popover.close");
-        let close = Close::new(
-            Closed::Outside,
-            widget::Id::new("opener"),
-            Closed::Dismissed,
-        );
-        let element = popover(
-            iced::widget::Space::new().width(20).height(20),
-            Some(
-                widget::button::text("Close")
-                    .id(control.clone())
-                    .on_press(close.dismiss())
-                    .width(120)
-                    .height(80)
-                    .into(),
-            ),
-            widget::popover::Position::Point(Point::new(40.0, 40.0)),
-            close,
-        );
-        let mut ui = UserInterface::build(
-            element,
-            Size::new(200.0, 200.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        if focused {
-            let mut focus = cosmic::iced::advanced::widget::operation::focusable::focus(control);
-            ui.operate(&renderer, &mut focus);
-        }
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            events,
-            mouse::Cursor::Available(Point::new(90.0, 80.0)),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        messages
-    }
-
-    /// A page beneath a menu drawn as its own surface: what reaches it.
-    mod menu_anchor_page {
-        use super::*;
-        use cosmic::iced::advanced::{Shell, layout, renderer, widget::Tree};
-        use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
-
-        #[derive(Clone, Debug, PartialEq)]
-        pub(super) enum Seen {
-            Close,
-            Pressed(keyboard::key::Code),
-            Released(keyboard::key::Code),
-            Button(mouse::Button),
-        }
-
-        /// Answers every key and press it is given with what it saw.
-        pub(super) struct Page;
-
-        impl iced::advanced::Widget<Seen, cosmic::Theme, cosmic::Renderer> for Page {
-            fn size(&self) -> Size<Length> {
-                Size::new(Length::Fixed(200.0), Length::Fixed(200.0))
-            }
-
-            fn layout(
-                &mut self,
-                _tree: &mut Tree,
-                _renderer: &cosmic::Renderer,
-                _limits: &layout::Limits,
-            ) -> layout::Node {
-                layout::Node::new(Size::new(200.0, 200.0))
-            }
-
-            fn draw(
-                &self,
-                _tree: &Tree,
-                _renderer: &mut cosmic::Renderer,
-                _theme: &cosmic::Theme,
-                _style: &renderer::Style,
-                _layout: layout::Layout<'_>,
-                _cursor: mouse::Cursor,
-                _viewport: &Rectangle,
-            ) {
-            }
-
-            fn update(
-                &mut self,
-                _tree: &mut Tree,
-                event: &Event,
-                _layout: layout::Layout<'_>,
-                _cursor: mouse::Cursor,
-                _renderer: &cosmic::Renderer,
-                _clipboard: &mut dyn iced::advanced::Clipboard,
-                shell: &mut Shell<'_, Seen>,
-                _viewport: &Rectangle,
-            ) {
-                let code = |key: &keyboard::key::Physical| match key {
-                    keyboard::key::Physical::Code(code) => Some(*code),
-                    keyboard::key::Physical::Unidentified(_) => None,
-                };
-                let seen = match event {
-                    Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
-                        code(physical_key).map(Seen::Pressed)
-                    }
-                    Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
-                        code(physical_key).map(Seen::Released)
-                    }
-                    Event::Mouse(mouse::Event::ButtonPressed(button)) => {
-                        Some(Seen::Button(*button))
-                    }
-                    _ => None,
-                };
-                if let Some(seen) = seen {
-                    shell.publish(seen);
-                }
-            }
-        }
-    }
-
-    /// Keys reach a page beneath a surface menu as they would with no menu,
-    /// except those steering the menu: a key held down as the menu opened,
-    /// such as the Shift of Shift+F10, is let go of in the page too, so it
-    /// isn't left held there.
-    #[test]
-    fn a_surface_menus_frame_is_a_whole_number_of_its_surfaces_pixels() {
-        let items = vec![
-            menu_item::<()>("Open link in system browser", None, Some(())),
-            menu_divider(),
-            menu_item("Copy", Some("Ctrl+C"), Some(())),
-        ];
-        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
-            let width = menu_frame_width(&items, scale);
-            // The shell sizes the surface as the frame's width rounded up.
-            let pixels = (f64::from(width) * f64::from(scale)).ceil();
-            assert!(pixels - f64::from(width * scale) < 1e-2, "{scale}: {width}");
-            assert!(width > menu_rows_width(&items) + 2.0 * design::BORDER_WIDTH - 1e-2);
-            assert_eq!(f64::from(menu_frame_size(&items, scale).0), pixels);
-        }
-    }
-
-    #[test]
-    fn a_surface_menu_keeps_the_keys_that_steer_it_and_only_those() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, keyboard, mouse};
-        use keyboard::key::Code;
-        use menu_anchor_page::{Page, Seen};
-
-        fn key(code: Code, pressed: bool) -> Event {
-            let (key, physical_key) = (
-                keyboard::Key::Unidentified,
-                keyboard::key::Physical::Code(code),
-            );
-            Event::Keyboard(if pressed {
-                keyboard::Event::KeyPressed {
-                    modified_key: key.clone(),
-                    key,
-                    physical_key,
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: false,
-                }
-            } else {
-                keyboard::Event::KeyReleased {
-                    modified_key: key.clone(),
-                    key,
-                    physical_key,
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                }
-            })
-        }
-
-        let mut renderer = headless_renderer();
-        let mut cache = Cache::new();
-        let at = Point::new(100.0, 100.0);
-        let mut send_at = |left: f32, open: bool, events: &[Event]| {
-            let anchor =
-                widget::container(menu_anchor(Element::new(Page), open.then_some(Seen::Close)))
-                    .padding(iced::Padding {
-                        left,
-                        ..iced::Padding::ZERO
-                    });
-            let mut ui = UserInterface::build(
-                anchor,
-                Size::new(400.0, 200.0),
-                std::mem::take(&mut cache),
-                &mut renderer,
-            );
-            let mut seen = Vec::new();
-            let _ = ui.update(
-                events,
-                mouse::Cursor::Available(at),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut seen,
-            );
-            cache = ui.into_cache();
-            seen
-        };
-
-        // Shift+F10 reaches the page, which asks for its menu.
-        assert_eq!(
-            send_at(
-                0.0,
-                false,
-                &[key(Code::ShiftLeft, true), key(Code::F10, true)]
-            ),
-            [Seen::Pressed(Code::ShiftLeft), Seen::Pressed(Code::F10)]
-        );
-        // With the menu open, the arrows steer it, but Shift and F10 are
-        // let go of in the page.
-        assert_eq!(
-            send_at(
-                0.0,
-                true,
-                &[
-                    key(Code::ArrowDown, true),
-                    key(Code::F10, false),
-                    key(Code::ArrowDown, false),
-                    key(Code::ShiftLeft, false),
-                ]
-            ),
-            [Seen::Released(Code::F10), Seen::Released(Code::ShiftLeft)]
-        );
-        // Enter chooses, closing the menu: its release, after, is the
-        // menu's still, and the next key is the page's.
-        assert!(send_at(0.0, true, &[key(Code::Enter, true)]).is_empty());
-        assert_eq!(
-            send_at(
-                0.0,
-                false,
-                &[key(Code::Enter, false), key(Code::KeyA, true)]
-            ),
-            [Seen::Pressed(Code::KeyA)]
-        );
-        // A left press on the page only closes the menu; a right press also
-        // asks the page for one at its point.
-        let left = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
-        assert_eq!(send_at(0.0, true, &[left]), [Seen::Close]);
-        assert_eq!(
-            send_at(0.0, true, &[right]),
-            [Seen::Close, Seen::Button(mouse::Button::Right)]
-        );
-        // Alt pressed with the menu open and let go of in another window,
-        // after Alt+Tab, is the page's again the next time it is pressed.
-        assert!(send_at(0.0, true, &[key(Code::AltLeft, true)]).is_empty());
-        assert_eq!(
-            send_at(
-                0.0,
-                false,
-                &[key(Code::AltLeft, true), key(Code::AltLeft, false)]
-            ),
-            [Seen::Pressed(Code::AltLeft), Seen::Released(Code::AltLeft)]
-        );
-        // The window losing focus forgets the keys held for the menu.
-        let unfocused = Event::Window(iced::window::Event::Unfocused);
-        assert_eq!(
-            send_at(0.0, true, &[key(Code::AltLeft, true), unfocused]),
-            [Seen::Close]
-        );
-        assert_eq!(
-            send_at(0.0, false, &[key(Code::AltLeft, false)]),
-            [Seen::Released(Code::AltLeft)]
-        );
-        // The page moving, as a pane does when the panes beside it change,
-        // closes the menu once, and nothing else does.
-        let redraw = Event::Window(iced::window::Event::RedrawRequested(
-            std::time::Instant::now(),
-        ));
-        assert!(send_at(0.0, true, std::slice::from_ref(&redraw)).is_empty());
-        assert_eq!(send_at(40.0, true, &[redraw.clone()]), [Seen::Close]);
-        assert!(send_at(40.0, true, &[redraw]).is_empty());
-    }
-
-    /// A dialog on a surface of its own leaves its copy in the window to
-    /// take the window's keys: the copy, laid out but not drawn, keeps a
-    /// keyboard-modal dialog modal there, so no key reaches what it covers,
-    /// as it didn't while the window drew the dialog (#5925). Without the
-    /// modal, the keys pass through.
-    #[test]
-    fn a_hidden_dialogs_keyboard_modal_takes_the_windows_keys() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::event::Status;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, keyboard, mouse};
-
-        fn press(key: keyboard::Key) -> Event {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                modified_key: key.clone(),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                key,
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        }
-
-        let mut renderer = headless_renderer();
-        let keys = [
-            press(keyboard::Key::Character("w".into())),
-            press(keyboard::Key::Named(keyboard::key::Named::Tab)),
-            press(keyboard::Key::Named(keyboard::key::Named::Enter)),
-        ];
-        let mut statuses = |modal: bool, kept: InWindow| {
-            let content = cosmic::iced::widget::Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill);
-            let content = if modal {
-                crate::interaction::keyboard_modal(content)
-            } else {
-                content.into()
-            };
-            let mut ui = UserInterface::build(
-                dialog_in_window::<()>(content, kept),
-                Size::new(400.0, 300.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let (_, statuses) = ui.update(
-                &keys,
-                mouse::Cursor::Available(Point::new(200.0, 150.0)),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::new(),
-            );
-            statuses
-        };
-        for kept in [InWindow::Hidden, InWindow::Opening, InWindow::Shown] {
-            assert_eq!(
-                statuses(true, kept),
-                [Status::Captured; 3],
-                "{kept:?}: a key left a modal dialog"
-            );
-        }
-        assert_eq!(statuses(false, InWindow::Hidden), [Status::Ignored; 3]);
-    }
-}
+mod tests;

@@ -109,6 +109,10 @@ pub(super) fn remember_slots(
     )
 }
 
+pub(super) fn forget_slots(state: &Path, job: &UpdateJob) {
+    let _ = fs::remove_file(state.join(artifact(&job.id)));
+}
+
 fn probe(
     state: &Path,
     executable: impl FnOnce() -> Result<File, UpdateError>,
@@ -257,6 +261,16 @@ fn configure_display(command: &mut Command) -> io::Result<()> {
 
 fn artifact(id: &str) -> String {
     format!("{id}.saved-windows.json")
+}
+
+#[allow(dead_code)]
+pub(super) fn has_restore_failure(state: &Path, id: &str) -> bool {
+    let path = state.join(artifact(id));
+    match path.try_exists() {
+        Ok(false) => false,
+        Ok(true) => load(state, id).map_or(true, |saved| saved.restore_failed),
+        Err(_) => true,
+    }
 }
 
 fn load(state: &Path, id: &str) -> Result<SavedWindows, UpdateError> {
@@ -544,7 +558,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
         ));
     }
     let census = recovery::Census::load(&recovery::census_path(&state, id))?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let selected = served_version_root(&layout)?;
     if saved.version != job.version
         || selected.file_name().and_then(|name| name.to_str()) != Some(saved.version.as_str())

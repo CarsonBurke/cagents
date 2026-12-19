@@ -17,6 +17,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from script_loader import load_script
+
 PRUNER = ROOT / "scripts/prune-build-dirs"
 # A change time cannot be faked, so time passes for real. Most tests need
 # build output only to count as idle, and prune with no idle time at all;
@@ -437,14 +440,15 @@ class PruneBuildDirs(unittest.TestCase):
     def homes(self, registered=True):
         """The pruner's default roots and never-touched directories."""
         probe = """
-import importlib.machinery, importlib.util, json, pwd, sys
+import json, pwd, sys
+from pathlib import Path
 def unregistered(uid):
     raise KeyError(uid)
 if sys.argv[2] == "unregistered":
     pwd.getpwuid = unregistered
-loader = importlib.machinery.SourceFileLoader("pruner", sys.argv[1])
-pruner = importlib.util.module_from_spec(importlib.util.spec_from_loader("pruner", loader))
-loader.exec_module(pruner)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from script_loader import load_script
+pruner = load_script("pruner", sys.argv[1])
 print(json.dumps([[str(path) for path in pruner.default_roots()],
                   [str(path) for path in pruner.never()]]))
 """
@@ -801,11 +805,11 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
     # Runs the pruner with in_use and survey replaced, to reach the moments
     # between its checks that a real build could only hit by chance.
     DRIVER = """
-import importlib.machinery, importlib.util, os, sys
+import os, sys
 from pathlib import Path
-loader = importlib.machinery.SourceFileLoader("pruner", sys.argv[1])
-pruner = importlib.util.module_from_spec(importlib.util.spec_from_loader("pruner", loader))
-loader.exec_module(pruner)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from script_loader import load_script
+pruner = load_script("pruner", sys.argv[1])
 in_use, survey, recreate = pruner.in_use, pruner.survey, sys.argv[2]
 def late_user(directory, task=None):
     if ".cagents-pruned-" not in directory.name:
@@ -868,6 +872,355 @@ sys.exit(pruner.main())
         self.assertFalse(path.exists())
         self.assertEqual(list((self.roots / "lane").iterdir()), [])
 
+
+    # ---- Idle native-evidence tasks -----------------------------------------
+
+    def full_task(self, path):
+        """A task as sessions leave it: builds, fixture, seed, session state
+        with its locks, logs, an older layout's installation, and shots."""
+        self.evidence_task(path)
+        (path / "fixture-seed/home").mkdir(parents=True)
+        (path / "installation-before/bin").mkdir(parents=True)
+        (path / "installation-before/bin/cagents").write_bytes(b"x" * 8192)
+        (path / "session").mkdir()
+        (path / "session/fixture-lifecycle.lock").write_text("")
+        (path / "logs").mkdir()
+        (path / "logs/session-after.log").write_text("log\n")
+        (path / "demo-cwd").write_text("/somewhere\n")
+        return path
+
+    def reclaim(self, *arguments, **options):
+        return self.prune("--evidence-task-days", str(self.idle / 86400),
+                          "--evidence-tasks", str(self.roots / "cev"), *arguments, **options)
+
+    def repository(self):
+        """A repository whose .worktrees holds the remote route's checkouts."""
+        repository = self.roots / "repo"
+        repository.mkdir()
+        git = ["git", "-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        (repository / "Cargo.toml").write_text("[workspace]\n")
+        subprocess.run(git + ["add", "Cargo.toml"], check=True)
+        subprocess.run(git + ["commit", "-qm", "init"], check=True)
+        self.git = git
+        return repository
+
+    def checkout(self, repository, name, role):
+        path = repository / ".worktrees" / f"cev-{name}-{role}"
+        subprocess.run(self.git + ["worktree", "add", "-q", "--detach", str(path)], check=True)
+        subprocess.run(self.git + ["update-ref", f"refs/native-evidence/{name}/{role}", "HEAD"], check=True)
+        return path
+
+    def refs(self, name):
+        return subprocess.run(self.git + ["for-each-ref", "--format=%(refname)", f"refs/native-evidence/{name}/"],
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    def test_an_idle_task_keeps_only_its_screenshots(self):
+        task = self.full_task(self.roots / "cev/task")
+        self.settle()
+        output = self.reclaim(apply=False)
+        self.assertIn(f"would reclaim {task}", output)
+        self.assertTrue((task / "fixture-seed").exists())
+        output = self.reclaim()
+        self.assertIn(f"reclaimed {task}", output)
+        self.assertIn("reclaimed 1 native-evidence tasks", output)
+        self.assertEqual(sorted(os.listdir(task)), [".native-evidence", "reclaimed", "shots"])
+        self.assertEqual((task / "shots/after-board.webp").read_bytes(), b"webp")
+        self.assertIn("Its shots stay", (task / "reclaimed").read_text())
+        # Nothing is left aside, and the reclaimed task is left alone after.
+        self.assertEqual(os.listdir(self.roots / "cev"), ["task"])
+        output = self.reclaim()
+        self.assertIn("reclaimed 0 native-evidence tasks", output)
+        self.assertIn(f"{task}\t", self.log.read_text())
+
+    def test_a_task_used_within_its_days_stays_whole(self):
+        task = self.full_task(self.roots / "cev/task")
+        self.settle()
+        self.reclaim("--evidence-task-days", "7")
+        self.assertTrue((task / "fixture-seed").exists())
+        # A new screenshot is use of the task too.
+        self.real_idle()
+        self.settle()
+        (task / "shots/after-new.webp").write_bytes(b"webp")
+        output = self.reclaim()
+        self.assertTrue((task / "fixture-seed").exists())
+        self.assertIn(f"keep {task / 'shots'}: written within", output)
+
+    def test_the_reclaim_note_alone_does_not_make_a_task_recent(self):
+        task = self.full_task(self.roots / "cev/task")
+        self.real_idle()
+        self.settle()
+        self.reclaim()
+        (task / "fixture").mkdir()
+        self.settle()
+        # Only the fixture made since counts, and it is idle by now.
+        self.reclaim()
+        self.assertFalse((task / "fixture").exists())
+
+    def test_a_process_or_command_on_the_task_keeps_it(self):
+        task = self.full_task(self.roots / "cev/task")
+        self.settle()
+        inside = subprocess.Popen(["sleep", "infinity"], cwd=task / "logs")
+        self.addCleanup(inside.wait)
+        self.addCleanup(inside.kill)
+        output = self.reclaim()
+        self.assertIn(f"keep {task}: process {inside.pid} uses it", output)
+        self.assertTrue((task / "fixture-seed").exists())
+        inside.kill()
+        inside.wait()
+        # A native-evidence command naming the task, as a session waiting
+        # for a native slot does, holding nothing in it.
+        script = self.root / "tool/scripts/native-evidence"
+        script.parent.mkdir(parents=True)
+        script.write_text("sleep infinity\n")
+        command = subprocess.Popen(["bash", str(script), "--task", str(task), "start", "after"],
+                                   start_new_session=True)
+        self.addCleanup(command.wait)
+        self.addCleanup(self.end_group, command.pid)
+        output = self.reclaim()
+        self.assertIn(f"keep {task}: process {command.pid} uses it", output)
+        self.assertTrue((task / "fixture-seed").exists())
+
+    def test_a_held_session_or_remote_lock_keeps_the_task(self):
+        task = self.full_task(self.roots / "cev/task")
+        remote_lock = self.roots / "cev-locks/task"
+        remote_lock.parent.mkdir()
+        remote_lock.write_text("")
+        self.settle()
+        for lock in (task / "session/fixture-lifecycle.lock", remote_lock):
+            # Held by another open file description, as a command's own.
+            with open(lock) as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                output = self.reclaim(apply=True)
+            self.assertIn(f"keep {task}: a native-evidence command holds its lock", output)
+            self.assertTrue((task / "fixture-seed").exists())
+        self.reclaim()
+        self.assertFalse((task / "fixture-seed").exists())
+
+    def test_the_remote_routes_checkouts_go_with_their_task(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        checkouts = [self.checkout(repository, "task", role) for role in ("before", "after", "tool")]
+        other = self.full_task(self.roots / "cev/other")
+        (other / "shots/after-new.webp").write_bytes(b"webp")
+        others = [self.checkout(repository, "other", "tool")]
+        locked = self.checkout(repository, "kept", "tool")
+        subprocess.run(self.git + ["worktree", "lock", str(locked)], check=True)
+        self.real_idle()
+        self.settle()
+        (other / "shots/after-new.webp").write_bytes(b"webp")
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn(f"reclaimed {task}", output)
+        for checkout in checkouts:
+            self.assertFalse(checkout.exists(), checkout)
+        self.assertEqual(self.refs("task"), [])
+        listed = subprocess.run(self.git + ["worktree", "list", "--porcelain"],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertNotIn("cev-task-", listed)
+        # A task in use keeps its checkouts, and a locked worktree stays.
+        self.assertTrue(others[0].exists())
+        self.assertEqual(self.refs("other"), ["refs/native-evidence/other/tool"])
+        self.assertTrue(locked.exists())
+        self.assertEqual(sorted(os.listdir(repository / ".worktrees")), ["cev-kept-tool", "cev-other-tool"])
+
+    def test_checkouts_whose_task_is_gone_go_after_the_same_time(self):
+        repository = self.repository()
+        orphans = [self.checkout(repository, "gone-task", role) for role in ("after", "tool")]
+        self.settle()
+        output = self.reclaim("--keep-checkout", str(repository), "--evidence-task-days", "7")
+        self.assertTrue(all(path.exists() for path in orphans))
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn("native-evidence checkouts of a removed task", output)
+        self.assertEqual(os.listdir(repository / ".worktrees"), [])
+        self.assertEqual(self.refs("gone-task"), [])
+
+    def test_a_task_elsewhere_never_takes_the_remote_routes_checkouts(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "elsewhere/task")
+        mine = self.checkout(repository, "task", "tool")
+        # The remote route's task of that name, which is not a task yet.
+        (self.roots / "cev/task").mkdir(parents=True)
+        self.settle()
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse((task / "fixture-seed").exists())
+        self.assertTrue(mine.exists())
+
+
+    def worktrees_listed(self):
+        return subprocess.run(self.git + ["worktree", "list", "--porcelain"],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_a_worktree_named_as_the_routes_but_not_left_as_it_leaves_one_stays(self):
+        repository = self.repository()
+        worktrees = repository / ".worktrees"
+        route = self.checkout(repository, "gone", "tool")
+        # Somebody's own, on a branch, with work in progress.
+        branch = worktrees / "cev-foo-after"
+        subprocess.run(self.git + ["worktree", "add", "-q", "-b", "my-feature", str(branch)], check=True)
+        (branch / "wip.txt").write_text("work\n")
+        # Detached with no ref naming it, and detached at another commit than its ref's.
+        unnamed = worktrees / "cev-bar-tool"
+        subprocess.run(self.git + ["worktree", "add", "-q", "--detach", str(unnamed)], check=True)
+        moved = self.checkout(repository, "baz", "before")
+        subprocess.run(["git", "-C", str(moved), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", "mine"], check=True)
+        # The route's, but changed since, tracked, untracked or ignored.
+        changed = self.checkout(repository, "qux", "after")
+        (changed / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        untracked = self.checkout(repository, "quux", "after")
+        (untracked / "notes.txt").write_text("notes\n")
+        ignored = self.checkout(repository, "corge", "after")
+        subprocess.run(self.git + ["config", "core.excludesFile", str(self.root / "excludes")], check=True)
+        (self.root / "excludes").write_text("secret.env\n")
+        (ignored / "secret.env").write_text("token\n")
+        self.settle()
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse(route.exists())
+        self.assertEqual(self.refs("gone"), [])
+        for path in (branch, unnamed, moved, changed, untracked, ignored):
+            self.assertTrue((path / "Cargo.toml").exists(), path)
+            self.assertIn(f"worktree {path}\n", self.worktrees_listed())
+        self.assertEqual((branch / "wip.txt").read_text(), "work\n")
+        self.assertEqual((ignored / "secret.env").read_text(), "token\n")
+        self.assertIn(f"keep {changed}: it holds changes to its commit", output)
+        self.assertEqual(self.refs("baz"), ["refs/native-evidence/baz/before"])
+
+    def test_a_namesake_worktree_in_use_keeps_the_task(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        branch = repository / ".worktrees/cev-task-after"
+        subprocess.run(self.git + ["worktree", "add", "-q", "-b", "mine", str(branch)], check=True)
+        self.real_idle()
+        self.settle()
+        (branch / "wip.txt").write_text("work\n")
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn(f"keep {branch}: written within", output)
+        self.assertTrue((task / "fixture-seed").exists())
+        self.assertTrue((branch / "wip.txt").exists())
+
+    def test_a_reclaimed_task_takes_its_refs_even_without_checkouts(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        subprocess.run(self.git + ["update-ref", "refs/native-evidence/task/after", "HEAD"], check=True)
+        self.settle()
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse((task / "fixture-seed").exists())
+        self.assertEqual(self.refs("task"), [])
+
+    def test_a_checkout_that_cannot_move_puts_everything_back_as_it_was(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        checkout = self.checkout(repository, "task", "tool")
+        self.settle()
+        worktrees = repository / ".worktrees"
+        worktrees.chmod(0o555)
+        self.addCleanup(worktrees.chmod, 0o755)
+        output = self.reclaim("--keep-checkout", str(repository), status=1)
+        self.assertIn(f"keep {task}: could not move it aside", output)
+        self.assertTrue((task / "fixture-seed/home").exists())
+        self.assertEqual(sorted(os.listdir(self.roots / "cev")), ["task"])
+        self.assertEqual(self.refs("task"), ["refs/native-evidence/task/tool"])
+        # Git's record of it is as it was: unlocked, and a working worktree.
+        worktrees.chmod(0o755)
+        self.assertNotIn("locked", self.worktrees_listed())
+        subprocess.run(["git", "-C", str(checkout), "status", "-s"], check=True, capture_output=True)
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse(checkout.exists())
+        self.assertNotIn("cev-task-tool", self.worktrees_listed())
+
+    def test_the_next_run_finishes_an_interrupted_checkout_removal(self):
+        repository = self.repository()
+        renamed = self.checkout(repository, "gone", "tool")
+        locked_only = self.checkout(repository, "gone", "after")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        for checkout in (renamed, locked_only):
+            admin = Path(subprocess.run(["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+                                        capture_output=True, text=True, check=True).stdout.strip())
+            (admin / "locked").write_text(f"scripts/prune-build-dirs is removing this native-evidence "
+                                          f"checkout, process {ended.pid}\n")
+        aside = renamed.with_name(f".{renamed.name}.cagents-pruned-{ended.pid}")
+        renamed.rename(aside)
+        # The record outlives a prune while its checkout is renamed aside.
+        subprocess.run(self.git + ["worktree", "prune"], check=True)
+        self.assertIn(str(renamed), self.worktrees_listed())
+        self.settle()
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn(f"removed {aside} (interrupted removal)", output)
+        self.assertFalse(aside.exists())
+        self.assertFalse(locked_only.exists())
+        self.assertNotIn("cev-gone-", self.worktrees_listed())
+        self.assertEqual(self.refs("gone"), [])
+
+    def test_a_checkout_that_stays_keeps_its_ref(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        before = self.checkout(repository, "task", "before")
+        tool = self.checkout(repository, "task", "tool")
+        (tool / "notes.txt").write_text("notes\n")
+        # A ref whose checkout is already gone.
+        subprocess.run(self.git + ["update-ref", "refs/native-evidence/task/after", "HEAD"], check=True)
+        self.settle()
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse((task / "fixture-seed").exists())
+        self.assertFalse(before.exists())
+        self.assertTrue((tool / "notes.txt").exists())
+        self.assertEqual(self.refs("task"), ["refs/native-evidence/task/tool"])
+
+    def test_a_record_an_ended_run_left_locked_is_unlocked(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        checkout = self.checkout(repository, "task", "tool")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        admin = Path(subprocess.run(["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+                                    capture_output=True, text=True, check=True).stdout.strip())
+        (admin / "locked").write_text(f"scripts/prune-build-dirs is removing this native-evidence "
+                                      f"checkout, process {ended.pid}\n")
+        # Somebody else's lock stays.
+        other = self.checkout(repository, "other", "tool")
+        subprocess.run(self.git + ["worktree", "lock", "--reason", "mine", str(other)], check=True)
+        # The task is in use, so its checkout stays, but `clean` can remove it again.
+        self.reclaim("--keep-checkout", str(repository), "--evidence-task-days", "7")
+        self.assertTrue((task / "fixture-seed").exists())
+        self.assertFalse((admin / "locked").exists())
+        self.assertIn("locked mine", self.worktrees_listed())
+        subprocess.run(self.git + ["worktree", "remove", "--force", str(checkout)], check=True)
+
+    def test_what_a_command_made_meanwhile_is_merged_with_never_replaced(self):
+        pruner = load_script("prune_build_dirs", PRUNER)
+        task = self.roots / "task"
+        staging = self.roots / ".task.cagents-pruned-1"
+        (staging / "logs").mkdir(parents=True)
+        (staging / "logs/old.log").write_text("old\n")
+        (staging / "logs/both.log").write_text("aside\n")
+        (staging / "session").mkdir()
+        (staging / "session/instance").write_text("1\n")
+        # select_task made these again while the task was aside.
+        (task / "logs").mkdir(parents=True)
+        (task / "logs/both.log").write_text("new\n")
+        (task / "session").mkdir()
+        self.assertTrue(pruner.merge_back(staging / "session", task / "session"))
+        self.assertEqual((task / "session/instance").read_text(), "1\n")
+        self.assertFalse(pruner.merge_back(staging / "logs", task / "logs"))
+        self.assertEqual((task / "logs/old.log").read_text(), "old\n")
+        self.assertEqual((task / "logs/both.log").read_text(), "new\n")
+        self.assertEqual((staging / "logs/both.log").read_text(), "aside\n")
+        with self.assertRaises(FileExistsError):
+            pruner.rename_noreplace(staging / "logs", task / "session")
+
+    def test_it_reports_what_takes_the_space(self):
+        repository = self.repository()
+        self.checkout(repository, "task", "tool")
+        task = self.full_task(self.roots / "cev/task")
+        (task / "fixture-seed/home/big").write_bytes(b"x" * 3 * 2**20)
+        output = self.prune("--usage", str(self.roots), "--keep-checkout", str(repository),
+                            "--evidence-tasks", str(self.roots / "cev"), apply=False)
+        lines = output.splitlines()
+        self.assertRegex(lines[0], rf"^ +3 MiB  {self.roots / 'cev'}: native-evidence tasks")
+        self.assertTrue(any(f"{repository / '.worktrees'}: worktrees" in line for line in lines), output)
+        # A report removes nothing.
+        self.assertTrue((task / "fixture-seed/home/big").exists())
 
 if __name__ == "__main__":
     unittest.main()

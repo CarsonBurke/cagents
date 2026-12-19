@@ -65,7 +65,9 @@ pub(in crate::host) fn resume_source<'a>(
         state
             .chats
             .get(&requested.id)
-            .filter(|record| record.handle.is_read_only_history() && record.session == *requested)
+            .filter(|record| {
+                record.handle().is_read_only_history() && record.session() == *requested
+            })
             .and_then(|_| state.upgrade_chats.get(&requested.id)?.first())
             .map(|entry| entry.source.clone())
     })
@@ -233,7 +235,7 @@ fn install(
             if state.chats.contains_key(&id) {
                 return Ok(());
             }
-            if state.shutting_down
+            if state.shutting_down()
                 || state.chat_spawning.contains_key(&id)
                 || state.native_closing.contains_key(&id)
                 || state.native_actor_startups.contains_key(&id)
@@ -259,7 +261,7 @@ fn install(
             move |update| changed(&weak, id, update),
         )?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chats.contains_key(&id)
             || !admission
                 .as_ref()
@@ -280,19 +282,22 @@ fn install(
             });
         }
         state.upgrade_chats.insert(id, sources);
+        let execution_instance = uuid::Uuid::new_v4();
+        let stream = super::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         state.chats.insert(
             id,
             Record {
-                session,
-                handle,
-                execution_instance: uuid::Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
+                stream,
                 completion_observed: false,
-                returning_terminal: false,
             },
         );
         state.chat_added(id);
@@ -329,13 +334,13 @@ pub(super) fn prepare_resume(
         .clone();
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chat_spawning.contains_key(&source.id)
             || state.native_closing.contains_key(&source.id)
             || state.chats.values().any(|record| {
-                record.handle.owns_work()
-                    && record.session.launch.provider == source.launch.provider
-                    && record.handle.session_id().as_deref() == Some(conversation)
+                record.handle().owns_work()
+                    && record.session().launch.provider == source.launch.provider
+                    && record.handle().session_id().as_deref() == Some(conversation)
             })
         {
             return Err(unavailable(
@@ -362,10 +367,7 @@ pub(super) fn prepare_resume(
         .is_some_and(|old| old.boot_id == proof.boot_id)
     {
         verify_resume_processes(host, source, &proof).map_err(unavailable)?;
-        if matches!(
-            source.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) {
+        if source.native_continuity.is_retained_actor() {
             let retirement =
                 retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
             if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
@@ -376,7 +378,7 @@ pub(super) fn prepare_resume(
                 ));
             }
         }
-    } else if source.launch.provider == Provider::Claude {
+    } else if retained_resume::uses_retained_resume(source) {
         // The next ID has no ownership rows for the old account home.
         retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
     }
@@ -569,7 +571,7 @@ mod tests {
             .chats
             .get(&source.id)
             .unwrap()
-            .handle
+            .handle()
             .clone();
         // The reader applies its frame's read-only reason before its exit,
         // so wait for the exit, which ends the frame (#2964).
@@ -653,7 +655,7 @@ mod flow_tests {
         .unwrap()
         .0;
         assert!(matches!(response, ServerResponse::ChatAttached { .. }));
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let snapshot =
             crate::test_timing::wait_for("the provider history reader to settle", || {
                 handle.snapshot(None).filter(|snapshot| snapshot.exited)
@@ -680,7 +682,7 @@ mod flow_tests {
             session
         };
         let resolved = resolve(1);
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         crate::test_timing::wait_for("the resolved history reader to settle", || {
             handle.snapshot(None).filter(|snapshot| snapshot.exited)
         });
@@ -710,7 +712,7 @@ mod flow_tests {
                 session: resolved.clone(),
             },
         );
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         host.lock().unwrap().register_client(2);
         request(
             2,
@@ -734,6 +736,7 @@ mod flow_tests {
             id: CardId::new(),
             title: "Paused history".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: CardKind::Chat(resolved.clone()),
@@ -798,7 +801,7 @@ mod flow_tests {
         let ledger = crate::upgrade::floor::load().unwrap();
         assert!(ledger.history_replacement(&competing, &resolved));
         assert_eq!(resume_source(host, &ledger, &resolved), Ok(Some(original)));
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         crate::test_timing::wait_for("the resolved history reader to settle", || {
             handle.snapshot(None).filter(|snapshot| snapshot.exited)
         });
@@ -1020,7 +1023,7 @@ mod flow_tests {
                 .chats
                 .get(&original.id)
                 .unwrap()
-                .handle
+                .handle()
                 .clone();
             // The reader applies its saved frame after attach returns; its exit
             // ends that frame.
@@ -1195,21 +1198,25 @@ mod flow_tests {
         )
         .unwrap();
         assert!(live_handle.owns_work());
-        host.lock().unwrap().chats.insert(
-            live.id,
+        host.lock().unwrap().chats.insert(live.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = live;
+            let __handle = live_handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
             Record {
-                session: live,
-                handle: live_handle.clone(),
-                execution_instance: uuid::Uuid::new_v4(),
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
                 completion_observed: false,
-                returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         assert!(
             prepare_resume(&host, source, None)
                 .unwrap_err()
@@ -1222,7 +1229,7 @@ mod flow_tests {
             .unwrap()
             .chats
             .values()
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .collect();
         for handle in handles {
             handle.close().unwrap();

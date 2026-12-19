@@ -505,7 +505,7 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
-    .style(Shell::style)
+    .style(crate::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,

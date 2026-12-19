@@ -1,17 +1,16 @@
 """Contracts for scripts/check-credential-guard."""
 
-import importlib.machinery
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SCRIPT = ROOT / "scripts" / "check-credential-guard"
-loader = importlib.machinery.SourceFileLoader("check_credential_guard", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-guard = importlib.util.module_from_spec(spec)
-loader.exec_module(guard)
+guard = script_loader.load_script("check_credential_guard", SCRIPT)
 
 # Needles assembled here too, so this suite does not name them literally.
 SIGN_IN = "".join(("auth", ".json"))
@@ -106,7 +105,7 @@ class Exceptions(unittest.TestCase):
                 self.assertIn(SIGN_IN, guard.without_muse_sign_in_record(file, source))
 
     def test_native_refresh_exception_allows_only_the_boolean_request_expression(self):
-        adapter = Path("src/chat/protocol/codex.rs")
+        adapter = Path("src/chat/protocol/codex/adapter.rs")
         probe = Path("src/account/probe.rs")
         fixture = Path("crates/cagents-host/src/host/agent_execution/account_selection.rs")
         replacement = guard.without_native_refresh_request

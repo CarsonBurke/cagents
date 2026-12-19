@@ -33,8 +33,10 @@ mod agent_run_retention;
 mod archived_history;
 mod automation_attention;
 mod automation_audit;
+mod automation_changes;
 pub(super) use archived_history::ArchivedHistory;
 pub(super) use automation_attention::AutomationAttentionReceipt;
+pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
 mod automations;
@@ -57,16 +59,17 @@ pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ExecutionError, ResidentRelease, Retained};
 mod lineage;
 mod mailbox;
+mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
-pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
 mod pane_chat_starts;
-mod permission_review;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
@@ -76,6 +79,7 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+mod device_relay;
 mod navigation;
 mod project_order;
 #[cfg(test)]
@@ -92,7 +96,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 57;
+const SCHEMA_VERSION: u32 = 62;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -106,6 +110,17 @@ const SCOPE_RETIREMENTS_SCHEMA: u32 = 53;
 const AUTOMATION_PANES_SCHEMA: u32 = 55;
 const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 56;
 const LIVE_AGENTS_SCHEMA: u32 = 57;
+const DEVICE_RELAY_SCHEMA: u32 = 58;
+/// Panes and channels keep the name an agent gave them apart from the
+/// person's.
+const AGENT_NAMES_SCHEMA: u32 = 59;
+/// Automations start on a schedule or an event, and some are built-in
+/// defaults; those answering permission prompts keep what they decided.
+const AUTOMATION_TRIGGERS_SCHEMA: u32 = 60;
+/// The main checkout's channel is no longer named only after its branch or
+/// folder.
+const UNNAMED_MAIN_CHANNELS_SCHEMA: u32 = 61;
+const DEVICE_PEER_LINEAGE_SEEN_SCHEMA: u32 = 62;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -115,6 +130,84 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+
+/// A registry locked, with its write turn, to be written under the host
+/// mutex. Unlocking it gives the turn back.
+pub(in crate::host) struct HostWrites<'a> {
+    registry: std::sync::MutexGuard<'a, Registry>,
+    _turn: super::lock::TakenTurn,
+}
+
+impl std::ops::Deref for HostWrites<'_> {
+    type Target = Registry;
+
+    fn deref(&self) -> &Registry {
+        &self.registry
+    }
+}
+
+impl std::ops::DerefMut for HostWrites<'_> {
+    fn deref_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+}
+
+/// A connection setting changed for one operation and restored after it,
+/// even when the operation panics: a client handler catches the panic and
+/// keeps using the connection, which must not stay downgraded.
+pub(super) struct PragmaOverride<'a> {
+    db: &'a mut Connection,
+    pragma: &'static str,
+    previous: Option<i64>,
+}
+
+impl<'a> PragmaOverride<'a> {
+    pub(super) fn set(
+        db: &'a mut Connection,
+        pragma: &'static str,
+        value: impl rusqlite::ToSql,
+    ) -> rusqlite::Result<Self> {
+        let previous = db.pragma_query_value(None, pragma, |row| row.get(0))?;
+        db.pragma_update(None, pragma, value)?;
+        Ok(Self {
+            db,
+            pragma,
+            previous: Some(previous),
+        })
+    }
+
+    /// Restores the setting, reporting a failure to the caller.
+    pub(super) fn restore(mut self) -> rusqlite::Result<()> {
+        match self.previous.take() {
+            Some(previous) => self.db.pragma_update(None, self.pragma, previous),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::ops::Deref for PragmaOverride<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db
+    }
+}
+
+impl std::ops::DerefMut for PragmaOverride<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.db
+    }
+}
+
+impl Drop for PragmaOverride<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take()
+            && let Err(error) = self.db.pragma_update(None, self.pragma, previous)
+        {
+            tracing::error!(%error, pragma = self.pragma, "could not restore a registry connection setting");
+        }
+    }
+}
 
 /// The registry rows a session listing uses to locate and name conversations.
 #[derive(Default)]
@@ -231,6 +324,12 @@ pub(crate) struct Registry {
     /// The agent concurrency limits, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
+    /// Signalled whenever a message is left, by any connection opened from
+    /// this one.
+    mail_posted: std::sync::Arc<mailbox::MailPosted>,
+    /// Shared by every connection opened from this one; see
+    /// [`super::lock::WriteTurn`].
+    write_turn: std::sync::Arc<super::lock::WriteTurn>,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -317,26 +416,17 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let synchronous: i64 = self
-            .db
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        self.db
-            .pragma_update(None, "synchronous", "NORMAL")
+        let mut db = PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
         let committed = (|| {
-            let tx = self
-                .db
+            let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let result = write(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result)
         })();
-        let restored = self
-            .db
-            .pragma_update(None, "synchronous", synchronous)
-            .map_err(|error| error.to_string());
+        let restored = db.restore().map_err(|error| error.to_string());
         committed.and_then(|result| restored.map(|()| result))
     }
 
@@ -351,6 +441,11 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
+        automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
+        // Opening admits the schema in a write transaction. The daemon opens
+        // its connections before it locks the host; watch what follows.
+        #[cfg(debug_assertions)]
+        crate::host::lock::write_order::watch(&db);
         Ok(Self::with_connection(path, db))
     }
 
@@ -363,6 +458,8 @@ impl Registry {
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
+            mail_posted: Default::default(),
+            write_turn: super::lock::WriteTurn::for_database(path),
         }
     }
 
@@ -450,7 +547,36 @@ impl Registry {
     pub(crate) fn execution_connection(&self) -> Result<Self, String> {
         let mut connection = Self::at(&self.path)?;
         connection.concurrency = self.concurrency.clone();
+        connection.mail_posted = self.mail_posted.clone();
         Ok(connection)
+    }
+
+    /// Locks `registry` to write it while holding the host mutex, which the
+    /// caller locks after this.
+    #[track_caller]
+    pub(in crate::host) fn lock_for_host_writes(
+        registry: &std::sync::Mutex<Self>,
+    ) -> HostWrites<'_> {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        HostWrites {
+            _turn: registry.take_write_turn(),
+            registry,
+        }
+    }
+
+    /// This database's write turn, for a test that writes the host's own
+    /// registry while holding the host or watches the turn.
+    #[cfg(test)]
+    pub(in crate::host) fn write_turn(&self) -> Arc<super::lock::WriteTurn> {
+        Arc::clone(&self.write_turn)
+    }
+
+    /// Takes this database's turn to write while holding the host mutex, or
+    /// to lock the host inside a write; see [`super::lock::WriteTurn`]. Take
+    /// it before locking the host.
+    #[track_caller]
+    pub(in crate::host) fn take_write_turn(&self) -> super::lock::TakenTurn {
+        self.write_turn.take(BUSY_TIMEOUT)
     }
 
     /// Open projects in registry order. A single query is a coherent read.
@@ -573,6 +699,25 @@ impl Registry {
 
     pub(crate) fn channel(&self, id: ChannelId) -> Result<Option<ModelChannel>, String> {
         channel_row(&self.db, id)
+    }
+
+    /// The channels that show no name yet: none given by a person, an agent
+    /// or their conversation.
+    pub(crate) fn unnamed_channels(&self) -> Result<Vec<ChannelId>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT id FROM channels
+                  WHERE title = '' AND agent_title IS NULL AND internal = 0",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|id| parse_channel_id(id))
+            .collect()
     }
 
     /// Called by the workspace writer immediately after it creates a move's
@@ -917,6 +1062,8 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
+        // The guard may lock the host inside the transaction.
+        let _turn = self.take_write_turn();
         let transaction = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1072,23 +1219,33 @@ impl Registry {
                         ).into());
                     }
                     let ordinal = take_ordinal(&transaction, "next_channel_ordinal")?;
+                    // An agent's name is kept apart, over a channel that
+                    // still awaits its conversation's name.
+                    let created = ModelChannel::created(
+                        *id,
+                        repository.clone(),
+                        title.clone(),
+                        *title_source,
+                        None,
+                    );
                     transaction
                         .execute(
-                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                             params![
                                 id.to_string(),
                                 key,
-                                title,
+                                created.title,
                                 ordinal,
-                                *title_source as i64,
+                                stored_title_source(created.title_source),
                                 checkout.as_deref().map(checkout_key).transpose()?,
+                                created.agent_title,
                             ],
                         )
                         .map_err(|error| error.to_string())?;
                     // A named channel survives an unattended empty view. Seed
                     // it here so opening its first pane needs one fewer write.
-                    if *title_source == ChannelTitleSource::Manual && !title.is_empty() {
+                    if title_source.is_given() && !title.is_empty() {
                         views::apply_recorded(
                             &transaction,
                             &ModelEdit::SeedView {
@@ -1116,8 +1273,20 @@ impl Registry {
                     .map_err(|error| error.to_string())?
                     > 0
             }
+            // The agent's name is kept apart from the person's, which it
+            // never changes; the channel's row says which one shows.
+            ModelEdit::AgentRetitleChannel { id, title } => {
+                let title = (!title.is_empty()).then_some(title);
+                transaction
+                    .execute(
+                        "UPDATE channels SET agent_title = ?2 WHERE id = ?1 AND agent_title IS NOT ?2",
+                        params![id.to_string(), title],
+                    )
+                    .map_err(|error| error.to_string())?
+                    > 0
+            }
             ModelEdit::SuggestChannelTitle { id, title, source } => {
-                if *source == ChannelTitleSource::Manual || title.is_empty() {
+                if source.is_given() || title.is_empty() {
                     return Err("channel title suggestions require a nonempty inferred title"
                         .to_owned()
                         .into());
@@ -1128,7 +1297,7 @@ impl Registry {
                 ).map_err(|error| error.to_string())? > 0
             }
             ModelEdit::SuggestConversationTitle { id, card, expected_revision, title, source } => {
-                if *source == ChannelTitleSource::Manual || (title.is_empty() && !provider_title_cleared) {
+                if source.is_given() || (title.is_empty() && !provider_title_cleared) {
                     return Err("channel title suggestions require a nonempty inferred title"
                         .to_owned()
                         .into());
@@ -1357,8 +1526,10 @@ fn project_reopen_needed(
 }
 
 fn channel_rows(db: &Connection, version: u32) -> Result<Vec<ModelChannel>, String> {
-    let columns = if version >= INTERNAL_CHANNELS_SCHEMA {
+    let columns = if version >= AGENT_NAMES_SCHEMA {
         CHANNEL_COLUMNS
+    } else if version >= INTERNAL_CHANNELS_SCHEMA {
+        CHANNEL_COLUMNS_BEFORE_AGENT_NAMES
     } else {
         CHANNEL_COLUMNS_BEFORE_INTERNAL
     };
@@ -1441,6 +1612,7 @@ fn public_effects(
         }
         ModelEdit::CreateChannel { id, .. }
         | ModelEdit::RetitleChannel { id, .. }
+        | ModelEdit::AgentRetitleChannel { id, .. }
         | ModelEdit::SuggestChannelTitle { id, .. }
         | ModelEdit::SuggestConversationTitle { id, .. }
         | ModelEdit::DeleteChannel { id } => record_channel(db, *id, effects)?,
@@ -1494,11 +1666,16 @@ fn record_channel(
     Ok(())
 }
 
-const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout, internal";
+const CHANNEL_COLUMNS: &str =
+    "id, repository, title, ordinal, title_source, checkout, internal, agent_title";
+/// [`CHANNEL_COLUMNS`] of a published schema from before agents named
+/// channels (59), as a reopening daemon reads its predecessor's.
+const CHANNEL_COLUMNS_BEFORE_AGENT_NAMES: &str =
+    "id, repository, title, ordinal, title_source, checkout, internal, NULL";
 /// [`CHANNEL_COLUMNS`] of a published schema from before channels were
-/// marked internal (51), as a reopening daemon reads its predecessor's.
+/// marked internal (51).
 const CHANNEL_COLUMNS_BEFORE_INTERNAL: &str =
-    "id, repository, title, ordinal, title_source, checkout, 0";
+    "id, repository, title, ordinal, title_source, checkout, 0, NULL";
 
 /// A `channels` row as [`CHANNEL_COLUMNS`] selects it.
 struct ChannelColumns {
@@ -1509,6 +1686,7 @@ struct ChannelColumns {
     title_source: i64,
     checkout: Option<String>,
     internal: bool,
+    agent_title: Option<String>,
 }
 
 fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> {
@@ -1520,24 +1698,35 @@ fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> 
         title_source: row.get(4)?,
         checkout: row.get(5)?,
         internal: row.get(6)?,
+        agent_title: row.get(7)?,
     })
 }
 
 impl ChannelColumns {
+    /// The channel as the model lists it: `title` and `title_source` hold
+    /// the person's name or else the conversation's, and an agent's name
+    /// shows over the conversation's but not over the person's.
     fn channel(self) -> Result<ModelChannel, String> {
+        let title_source = match self.title_source {
+            0 => ChannelTitleSource::Prompt,
+            1 => ChannelTitleSource::Provider,
+            2 => ChannelTitleSource::Manual,
+            _ => return Err("invalid stored channel title source".into()),
+        };
+        let named_by_person = title_source == ChannelTitleSource::Manual && !self.title.is_empty();
+        let (title, title_source) = match &self.agent_title {
+            Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),
+            _ => (self.title, title_source),
+        };
         Ok(ModelChannel {
-            title_source: match self.title_source {
-                0 => ChannelTitleSource::Prompt,
-                1 => ChannelTitleSource::Provider,
-                2 => ChannelTitleSource::Manual,
-                _ => return Err("invalid stored channel title source".into()),
-            },
+            title_source,
             id: parse_channel_id(&self.id)?,
             repository: PathBuf::from(self.repository),
-            title: self.title,
+            title,
             ordinal: self.ordinal as u32,
             checkout: self.checkout.map(PathBuf::from),
             internal: self.internal,
+            agent_title: self.agent_title,
         })
     }
 }
@@ -1562,6 +1751,16 @@ fn channel_row(db: &Connection, id: ChannelId) -> Result<Option<ModelChannel>, S
 /// A rank is never reused, so deleting the newest channel does not hand its
 /// number to the next one: two windows compare ranks to agree on order, and a
 /// reused rank would make a new channel sort where the deleted one used to be.
+/// The `channels.title_source` of the person's or the conversation's name.
+/// An agent's name is kept in `agent_title` instead, so never stored here.
+fn stored_title_source(source: ChannelTitleSource) -> i64 {
+    match source {
+        ChannelTitleSource::Prompt => 0,
+        ChannelTitleSource::Provider => 1,
+        ChannelTitleSource::Manual | ChannelTitleSource::Agent => 2,
+    }
+}
+
 fn take_ordinal(transaction: &rusqlite::Transaction<'_>, column: &str) -> Result<i64, String> {
     let ordinal: i64 = transaction
         .query_row(
@@ -1898,7 +2097,7 @@ fn migrate_through(
     // Mark the channels the Permission reviewer's sessions run in as
     // internal, which windows leave out of their lists.
     if version < INTERNAL_CHANNELS_SCHEMA && target >= INTERNAL_CHANNELS_SCHEMA {
-        permission_review::migrate_internal_channels(tx)?;
+        automation_prompts::migrate_internal_channels(tx)?;
         schema::migration_checkpoint(INTERNAL_CHANNELS_SCHEMA)?;
     }
     // Remember which allocations Start a new conversation replaced in an
@@ -1937,12 +2136,98 @@ fn migrate_through(
         browser_owners::migrate_live_agents(tx)?;
         schema::migration_checkpoint(LIVE_AGENTS_SCHEMA)?;
     }
+    if version < DEVICE_RELAY_SCHEMA && target >= DEVICE_RELAY_SCHEMA {
+        device_relay::migrate(tx)?;
+        schema::migration_checkpoint(DEVICE_RELAY_SCHEMA)?;
+    }
+    if version < AGENT_NAMES_SCHEMA && target >= AGENT_NAMES_SCHEMA {
+        tx.execute_batch(
+            "ALTER TABLE panes ADD COLUMN agent_title TEXT;
+             ALTER TABLE channels ADD COLUMN agent_title TEXT;",
+        )
+        .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(AGENT_NAMES_SCHEMA)?;
+    }
+    if version < AUTOMATION_TRIGGERS_SCHEMA && target >= AUTOMATION_TRIGGERS_SCHEMA {
+        automations::migrate_when(tx)?;
+        automation_prompts::migrate(tx)?;
+        schema::migration_checkpoint(AUTOMATION_TRIGGERS_SCHEMA)?;
+    }
+    if version < UNNAMED_MAIN_CHANNELS_SCHEMA && target >= UNNAMED_MAIN_CHANNELS_SCHEMA {
+        main_channel_names::migrate(tx)?;
+        schema::migration_checkpoint(UNNAMED_MAIN_CHANNELS_SCHEMA)?;
+    }
+    if version < DEVICE_PEER_LINEAGE_SEEN_SCHEMA && target >= DEVICE_PEER_LINEAGE_SEEN_SCHEMA {
+        device_relay::migrate_seen(tx)?;
+        schema::migration_checkpoint(DEVICE_PEER_LINEAGE_SEEN_SCHEMA)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_setting_is_restored_after_a_panicking_operation() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let overridden = PragmaOverride::set(&mut db, "busy_timeout", 0).unwrap();
+            let timeout: i64 = overridden
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(timeout, 0);
+            panic!("the operation failed");
+        }));
+        assert!(outcome.is_err());
+        let timeout: u128 = db
+            .pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis());
+    }
+
+    /// One writer locks the host inside its write transaction while another
+    /// writes while holding the host. Without a common turn taken first, each
+    /// waits on the lock the other holds until SQLite's busy timeout fails the
+    /// second write.
+    #[test]
+    fn writers_on_either_side_of_the_host_mutex_take_turns() {
+        let (mut registry, _directory) = registry();
+        registry.apply(&open("/lock-order")).unwrap();
+        let execution = std::sync::Mutex::new(registry.execution_connection().unwrap());
+        let turn = registry.write_turn();
+        let host = crate::host::lock::HostMutex::new(());
+        let (began, beginning) = std::sync::mpsc::channel();
+        let (locked, locking) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let host = &host;
+            scope.spawn(move || {
+                let edit = create(ChannelId::new(), "/lock-order", "inside");
+                registry
+                    .apply_delta_guarded(&edit, None, None, |_, _| {
+                        began.send(()).unwrap();
+                        // Lock the host once the other writer waits for the
+                        // turn, or, were there no turn, holds the host.
+                        while turn.waiting() == 0 && locking.try_recv().is_err() {
+                            std::thread::yield_now();
+                        }
+                        Ok(host.lock().unwrap())
+                    })
+                    .unwrap();
+            });
+            beginning.recv().unwrap();
+            let mut writes = Registry::lock_for_host_writes(&execution);
+            let _held = host.lock().unwrap();
+            let _ = locked.send(());
+            let edit = create(ChannelId::new(), "/lock-order", "under");
+            assert!(writes.apply(&edit).unwrap().changed);
+        });
+        assert!(started.elapsed() < BUSY_TIMEOUT);
+    }
 
     /// Functional coverage for the two independently retained production WAL
     /// connections. This is not a reproduction of SQLite's rare reset race.
@@ -2419,6 +2704,7 @@ mod tests {
             id: CardId::new(),
             title: "Chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: Some("/project".into()),

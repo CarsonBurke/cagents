@@ -9,13 +9,18 @@ use crate::{
     terminal::ipc::{read_frame_with_limit, write_frame},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::Digest as _;
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
+        unix::{
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
@@ -139,6 +144,17 @@ enum Request {
     Copy,
     /// [`Request::Copy`] that stops after this many bytes.
     CopyUpTo(u64),
+    /// Computes the lowercase SHA-256 hex digest of the opened file, verifying
+    /// its version did not change during the read, and keeps the helper alive
+    /// for subsequent [`Request::ReadChunk`] calls.
+    Digest,
+    /// Reads an exact chunk at `offset` (verifying the opened version on both
+    /// ends), reports the byte count on `control`, then writes the bytes on
+    /// `stdout`, keeping the helper alive for further chunks.
+    ReadChunk {
+        offset: u64,
+        bytes: u32,
+    },
 }
 
 /// One open file in a child process. Metadata, probes and bytes describe the
@@ -307,6 +323,38 @@ impl Reader {
         self.copy_with(target, Request::CopyUpTo(bytes))
     }
 
+    /// Computes the lowercase SHA-256 digest of the opened descriptor from
+    /// start to finish, failing with [`io::ErrorKind::WouldBlock`] if the
+    /// underlying inode is modified in place during the read. Keeps the reader
+    /// open for subsequent [`Self::read_chunk`] calls.
+    pub fn digest(&mut self) -> io::Result<String> {
+        send(&mut self.control, &Request::Digest)?;
+        receive::<Result<String, FileError>>(&mut self.control)?.map_err(Into::into)
+    }
+
+    /// Reads exactly `bytes` starting at `offset` from the opened descriptor,
+    /// failing with [`io::ErrorKind::WouldBlock`] if the underlying inode was
+    /// modified in place since open. Keeps the reader open for further chunks.
+    pub fn read_chunk(&mut self, offset: u64, bytes: u32) -> io::Result<Vec<u8>> {
+        send(&mut self.control, &Request::ReadChunk { offset, bytes })?;
+        let length = receive::<Result<u32, FileError>>(&mut self.control)??;
+        if length != bytes {
+            return Err(io::Error::other(
+                "the file reader returned an unexpected chunk size",
+            ));
+        }
+        let mut contents = vec![0; length as usize];
+        if length > 0 {
+            let output = self
+                .child
+                .stdout
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing piped file reader output"))?;
+            output.read_exact(&mut contents)?;
+        }
+        Ok(contents)
+    }
+
     fn copy_with(mut self, target: &File, request: Request) -> io::Result<u64> {
         send(&mut self.control, &request)?;
         send_json_with_fds_until(
@@ -373,6 +421,7 @@ fn serve() -> io::Result<()> {
         Ok((
             file,
             FileRevision::from_metadata(&metadata),
+            content_identity(&metadata),
             FileInfo {
                 bytes: metadata.len(),
                 regular: metadata.is_file(),
@@ -381,7 +430,7 @@ fn serve() -> io::Result<()> {
             },
         ))
     });
-    let (mut file, opened_revision, info) = match opened {
+    let (mut file, opened_revision, opened_content, info) = match opened {
         Ok(opened) => opened,
         Err(error) => return send(&mut control, &Err::<FileInfo, _>(error)),
     };
@@ -393,6 +442,16 @@ fn serve() -> io::Result<()> {
         if FileRevision::from_metadata(&metadata) != opened_revision
             || crate::repository::editor_file::FileFingerprint::of(&metadata) != info.fingerprint
         {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        Ok(())
+    };
+    // Streaming digest/chunk reads check inode content stability without
+    // `st_ctime`: unlinking or atomically replacing a file updates `st_ctime`
+    // (decrementing `st_nlink`) without changing the opened inode's bytes.
+    let check_content_unchanged = |file: &File| -> io::Result<()> {
+        let metadata = file.metadata()?;
+        if content_identity(&metadata) != opened_content {
             return Err(io::Error::from_raw_os_error(libc::EAGAIN));
         }
         Ok(())
@@ -430,6 +489,35 @@ fn serve() -> io::Result<()> {
                 })()
                 .map_err(FileError::from);
                 return send(&mut control, &result);
+            }
+            Request::Digest => {
+                let result = digest_versioned(&mut file, info.bytes, &check_content_unchanged)
+                    .map_err(FileError::from);
+                send(&mut control, &result)?;
+            }
+            Request::ReadChunk { offset, bytes } => {
+                let result = read_chunk_versioned(
+                    &file,
+                    offset,
+                    bytes,
+                    info.bytes,
+                    &check_content_unchanged,
+                );
+                match result {
+                    Ok(chunk) => {
+                        // Report the byte count on `control` before streaming
+                        // the payload on `stdout` so multi-megabyte chunks
+                        // never deadlock against the OS pipe buffer.
+                        send(&mut control, &Ok::<u32, FileError>(bytes))?;
+                        if !chunk.is_empty() {
+                            let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+                            output.write_all(&chunk)?;
+                        }
+                    }
+                    Err(error) => {
+                        send(&mut control, &Err::<u32, FileError>(error.into()))?;
+                    }
+                }
             }
             request @ (Request::Copy | Request::CopyUpTo(_)) => {
                 let ((), targets) = receive_json_with_fds_until(
@@ -491,6 +579,78 @@ fn probe(file: &mut File, bytes: u8) -> io::Result<Vec<u8>> {
     file.take(u64::from(bytes)).read_to_end(&mut prefix)?;
     file.rewind()?;
     Ok(prefix)
+}
+
+fn digest_versioned(
+    file: &mut File,
+    expected_bytes: u64,
+    check_opened_version: &impl Fn(&File) -> io::Result<()>,
+) -> io::Result<String> {
+    check_opened_version(file)?;
+    file.rewind()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                total = total
+                    .checked_add(read as u64)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EAGAIN))?;
+                if total > expected_bytes {
+                    return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+                hasher.update(&buffer[..read]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if total != expected_bytes {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    check_opened_version(file)?;
+    file.rewind()?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn content_identity(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
+}
+
+fn read_chunk_versioned(
+    file: &File,
+    offset: u64,
+    bytes: u32,
+    expected_bytes: u64,
+    check_opened_version: &impl Fn(&File) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    check_opened_version(file)?;
+    let Some(end) = offset.checked_add(u64::from(bytes)) else {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    };
+    if end > expected_bytes {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    let mut buffer = vec![0u8; bytes as usize];
+    if bytes > 0 {
+        file.read_exact_at(&mut buffer, offset).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::from_raw_os_error(libc::EAGAIN)
+            } else {
+                error
+            }
+        })?;
+    }
+    check_opened_version(file)?;
+    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -679,7 +839,78 @@ mod tests {
             assert_eq!(copied, copy.len() as u64);
             assert!(copy.starts_with(&bytes));
             verify_locks();
+
+            let mut file = Reader::open(&directory.path().join(name)).unwrap();
+            let digest = file.digest().unwrap();
+            assert_eq!(digest, format!("{:x}", sha2::Sha256::digest(&copy)));
+            let chunk = file.read_chunk(0, copy.len().min(64) as u32).unwrap();
+            assert_eq!(chunk, copy[..chunk.len()]);
+            drop(file);
+            verify_locks();
         }
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn streams_multi_megabyte_file_via_digest_and_chunks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large.bin");
+        let chunk_size = 1024 * 1024u32;
+        let payload: Vec<u8> = (0..(chunk_size as usize * 2 + 123))
+            .map(|n| ((n * 31) % 251) as u8)
+            .collect();
+        fs::write(&path, &payload).unwrap();
+
+        let mut reader = Reader::open_nonblocking(&path).unwrap();
+        assert_eq!(reader.info.bytes, payload.len() as u64);
+        let expected_digest = format!("{:x}", sha2::Sha256::digest(&payload));
+        assert_eq!(reader.digest().unwrap(), expected_digest);
+
+        let mut reassembled = Vec::with_capacity(payload.len());
+        let mut offset = 0u64;
+        while offset < reader.info.bytes {
+            let want = (reader.info.bytes - offset).min(u64::from(chunk_size)) as u32;
+            let part = reader.read_chunk(offset, want).unwrap();
+            assert_eq!(part.len(), want as usize);
+            reassembled.extend_from_slice(&part);
+            offset += u64::from(want);
+        }
+        assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn streaming_survives_atomic_replacement_and_refuses_in_place_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("atomic.bin");
+        let original = b"original-contents-before-rename";
+        fs::write(&path, original).unwrap();
+
+        let mut reader = Reader::open_nonblocking(&path).unwrap();
+        let expected = format!("{:x}", sha2::Sha256::digest(original));
+        assert_eq!(reader.digest().unwrap(), expected);
+
+        // Atomic replacement swaps the directory entry to a new inode and
+        // updates `st_ctime` on the unlinked inode; the held descriptor keeps
+        // reading the original file intact.
+        std::thread::sleep(Duration::from_millis(20));
+        let replacement = directory.path().join("replacement.tmp");
+        fs::write(&replacement, b"replaced").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            reader.read_chunk(0, original.len() as u32).unwrap(),
+            original
+        );
+
+        // In-place overwrite mutates the same inode and must fail with
+        // WouldBlock rather than serving mismatched bytes.
+        let mut live = Reader::open_nonblocking(&path).unwrap();
+        assert_eq!(live.info.bytes, 8);
+        assert_eq!(
+            live.digest().unwrap(),
+            format!("{:x}", sha2::Sha256::digest(b"replaced"))
+        );
+        fs::write(&path, b"mutated-in-place").unwrap();
+        let error = live.read_chunk(0, 8).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }

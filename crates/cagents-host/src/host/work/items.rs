@@ -302,6 +302,7 @@ mod tests {
                         kind: ChangeKind::Updated,
                         diff: String::new(),
                         lines: crate::chat::LineOrigin::File,
+                        patch_too_large: false,
                     }],
                     status,
                 },

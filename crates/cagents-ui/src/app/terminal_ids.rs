@@ -187,7 +187,7 @@ mod tests {
         let opener = app.workspace.focused().unwrap();
         assert_eq!(terminal(&app, opener).id, primary[0]);
         place_card_on(&mut app, opener, away());
-        app.slots_installed = true;
+        app.slots_ui.installed = true;
         assert_eq!(app.durable.active_channel, None);
         assert_eq!(app.placement_anchor(), Some(opener));
         assert_eq!(app.new_pane_device(), away());

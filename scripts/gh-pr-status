@@ -34,6 +34,7 @@ HEAD_NOT_SHOWN = 5  # A readable snapshot that does not yet show --expect-head.
 # that this host could not start a process just now (EAGAIN, ENOMEM).
 UNUSABLE_BINARY = {errno.ENOEXEC, errno.EACCES, errno.ELIBBAD}
 DEFAULT_SOURCE = "refs/remotes/origin/main"
+BUILD_WORKTREE = "gh-pr-status-build"
 # Cache the status implementation, not every unrelated change to the app.
 BUILD_INPUTS = ["src/github*", "src/control/gh.rs", "src/control.rs", "src/modules.rs",
                 "src/control/grammar.rs", "src/control/grammar/gh.rs",
@@ -172,8 +173,34 @@ def prune_cache(root, requested, now):
         pass
 
 
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
+IN_PROGRESS_GIT_STATE = (
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "BISECT_START",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+)
+
+
+def clean_git_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+
+
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.PIPE)
+    return subprocess.check_output(["git", "-C", str(root), *args], env=clean_git_env(),
+                                   stderr=subprocess.PIPE)
 
 
 def build_context(root, source_ref):
@@ -193,6 +220,59 @@ def build_context(root, source_ref):
     return common, revision, key
 
 
+def prepare_build_worktree(common, source, revision, log, lock_fd):
+    """Create or reuse the single builder worktree at `revision` without clobbering edits."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", revision):
+        raise OSError(f"Invalid build revision: {revision}")
+    if source.parent.is_symlink() or source.is_symlink():
+        raise OSError("Build snapshot path must not be a symlink")
+    git_env = clean_git_env()
+    if not source.exists():
+        # `--force` only clears a stale worktree registration at this exact
+        # missing path (e.g., if `.worktrees/gh-pr-status-build` was manually
+        # deleted); the existence and symlink guards above prevent overwriting
+        # any live path.
+        subprocess.run(["git", "--git-dir", str(common), "worktree", "add",
+                        "--force", "--detach", str(source), revision], env=git_env,
+                       stdout=log, stderr=log, pass_fds=(lock_fd,), check=True)
+        return
+    if not source.is_dir():
+        raise OSError("Build snapshot changed; it was preserved")
+    git_marker = source / ".git"
+    if git_marker.is_symlink() or not git_marker.is_file():
+        raise OSError("Build snapshot changed; it was preserved")
+    lines = os.fsdecode(
+        git(source, "rev-parse", "--path-format=absolute",
+            "--git-dir", "--git-common-dir", "--show-toplevel")
+    ).splitlines()
+    if len(lines) != 3:
+        raise OSError("Build snapshot changed; it was preserved")
+    git_dir, worktree_common, toplevel = (Path(line).resolve() for line in lines)
+    worktrees_root = (common / "worktrees").resolve()
+    backlink_file = git_dir / "gitdir"
+    if (worktree_common != common
+            or toplevel != source.resolve()
+            or git_dir.parent != worktrees_root
+            or backlink_file.is_symlink()
+            or not backlink_file.is_file()):
+        raise OSError("Build snapshot changed; it was preserved")
+    backlink = backlink_file.read_text(encoding="utf-8").strip()
+    if not backlink or (git_dir / backlink).resolve() != git_marker.resolve():
+        raise OSError("Build snapshot changed; it was preserved")
+    if any((git_dir / entry).exists() or (git_dir / entry).is_symlink()
+           for entry in IN_PROGRESS_GIT_STATE):
+        raise OSError("Build snapshot changed; it was preserved")
+    on_branch = subprocess.run(["git", "-C", str(source), "symbolic-ref", "--quiet", "HEAD"],
+                               env=git_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if on_branch.returncode == 0 or git(source, "status", "--porcelain",
+                                        "--untracked-files=all", "--ignore-submodules=none").strip():
+        raise OSError("Build snapshot changed; it was preserved")
+    if git(source, "rev-parse", "HEAD").decode().strip() != revision:
+        subprocess.run(["git", "-C", str(source), "checkout", "--detach",
+                        "--no-overwrite-ignore", revision], env=git_env,
+                       stdout=log, stderr=log, pass_fds=(lock_fd,), check=True)
+
+
 def build(common, revision, key, main):
     """A detached, single builder; it never contacts GitHub or installs the CLI."""
     root = private(common / "gh-pr-status")
@@ -209,17 +289,10 @@ def build(common, revision, key, main):
                             "retry_at": int(time.time()) + BUILD_RETRY})
             primary = os.fsdecode(git(common, "worktree", "list", "--porcelain", "-z")
                                   .split(b"\0", 1)[0]).removeprefix("worktree ")
-            source = Path(primary) / ".worktrees" / ("gh-pr-status-" + key)
-            created = not source.exists()
+            source = Path(primary) / ".worktrees" / BUILD_WORKTREE
             with (destination / "build.log").open("wb") as log:
                 try:
-                    if created:
-                        subprocess.run(["git", "--git-dir", str(common), "worktree", "add",
-                                        "--detach", str(source), revision], stdout=log,
-                                       stderr=log, check=True)
-                    elif (git(source, "rev-parse", "HEAD").decode().strip() != revision
-                          or git(source, "status", "--porcelain").strip()):
-                        raise OSError("Build snapshot changed; it was preserved")
+                    prepare_build_worktree(common, source, revision, log, build_flight)
                     command = [str(source / "scripts/cargo-gate"), "build", "--locked",
                                "--no-default-features"]
                     if (source / "crates/cagents-cli/Cargo.toml").is_file():
@@ -229,7 +302,7 @@ def build(common, revision, key, main):
                     # Every agent runs this executable. Build it without the
                     # slot's incremental state, which the parallel frontend may
                     # have left wrong in a way rustc doesn't detect.
-                    environment = {**os.environ, "CARGO_INCREMENTAL": "0"}
+                    environment = {**clean_git_env(), "CARGO_INCREMENTAL": "0"}
                     with subprocess.Popen(command, cwd=source, env=environment,
                                           stdout=subprocess.PIPE, stderr=log, text=True,
                                           pass_fds=(build_flight,)) as child:
@@ -256,10 +329,6 @@ def build(common, revision, key, main):
                     log.write((str(error) + "\n").encode())
                     store(attempt, {"key": key, "revision": revision,
                                     "retry_at": int(time.time()) + BUILD_RETRY})
-                finally:
-                    if created and source.exists():
-                        subprocess.run(["git", "--git-dir", str(common), "worktree", "remove",
-                                        str(source)], stdout=log, stderr=log)
     except BlockingIOError:
         pass  # Another invocation already owns the builder.
 
@@ -267,8 +336,8 @@ def build(common, revision, key, main):
 def on_main(common, revision):
     """Whether `revision` is what `origin/main` points to right now."""
     main = subprocess.run(["git", "--git-dir", str(common), "rev-parse", "--verify", "--quiet",
-                           DEFAULT_SOURCE + "^{commit}"], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL)
+                           DEFAULT_SOURCE + "^{commit}"], env=clean_git_env(),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return main.returncode == 0 and main.stdout.decode().strip() == revision
 
 
@@ -296,12 +365,13 @@ def earlier_builds(common, revision, key):
                     or not re.fullmatch(r"[0-9a-f]{40,64}", built)
                     or not binary.is_file() or not os.access(binary, os.X_OK)):
                 continue
+            git_env = clean_git_env()
             distance = subprocess.run(
                 ["git", "--git-dir", str(common), "rev-list", "--count", "--end-of-options",
-                 f"{built}..{revision}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                 f"{built}..{revision}"], env=git_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             ancestor = subprocess.run(
                 ["git", "--git-dir", str(common), "merge-base", "--is-ancestor", built, revision],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                env=git_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if distance.returncode == 0 and ancestor.returncode == 0:
                 builds.append((int(distance.stdout), entry))
         except (OSError, ValueError):
@@ -429,12 +499,29 @@ def snapshot(body, key):
             "checks_complete": False, "primary_cost": None}
 
 
-def rest(key):
-    """One read, sharing the Rust CLI's cache/flight/credential/cooldown format."""
+def status_root():
+    """The private directory every shared GitHub read keeps its records in."""
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     if not base.is_absolute():
         base = Path.home() / ".local/state"
-    root = private(base / "cagents/github-status")
+    return private(base / "cagents/github-status")
+
+
+def rest(key):
+    """One read, sharing the Rust CLI's cache/flight/credential/cooldown format."""
+    repo = key["repository"]
+    return shared_read("pr-status-v1", authority(key),
+                       (repo["owner"].lower(), repo["name"].lower(), str(key["number"])),
+                       f'repos/{repo["owner"]}/{repo["name"]}/pulls/{key["number"]}',
+                       lambda body: snapshot(body, key))
+
+
+def shared_read(kind, host, parts, endpoint, parse):
+    """GET ENDPOINT at most once per REFRESH across every local caller, as `rest`.
+
+    The record is named for KIND, the credentials, HOST and PARTS, and keeps
+    PARSE(body) as its snapshot. The host's REST cooldown applies to it."""
+    root = status_root()
     credential = credentials()
 
     def checked(value):
@@ -442,10 +529,7 @@ def rest(key):
             raise ValueError("GitHub credentials changed while reading status; result discarded")
         return value
 
-    repo = key["repository"]
-    host = authority(key)
-    name = digest("pr-status-v1", credential, host, repo["owner"].lower(),
-                  repo["name"].lower(), str(key["number"]))
+    name = digest(kind, credential, host, *parts)
     path = root / (name + ".json")
     retry_path = root / (name + ".rest-retry")
     prune_cache(root, name, time.time())
@@ -482,8 +566,7 @@ def rest(key):
                 env.pop(variable, None)
             try:
                 result = subprocess.run(["gh", "api", "--method", "GET", "--include",
-                                         "--hostname", host,
-                                         f'repos/{repo["owner"]}/{repo["name"]}/pulls/{key["number"]}'],
+                                         "--hostname", host, endpoint],
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         timeout=30, pass_fds=(flight,))
                 headers, body = response(result.stdout)
@@ -513,7 +596,7 @@ def rest(key):
                                       "this PR's retry deadline is retained") from None
                 if result.returncode:
                     raise ValueError(body.get("message") or "GitHub REST request failed")
-                saved.update(snapshot=snapshot(body, key), fetched_at=int(time.time()), error=None)
+                saved.update(snapshot=parse(body), fetched_at=int(time.time()), error=None)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 saved["error"] = str(error)
             checked(saved)

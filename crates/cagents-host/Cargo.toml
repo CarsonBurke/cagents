@@ -1,7 +1,7 @@
 [package]
 name = "cagents-host"
 # The daemon ships in every release, so it carries the product version.
-version = "0.2.10"
+version = "0.2.19"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -13,7 +13,7 @@ workspace = true
 # The terminal and conversation daemon, `cagentsd`, and the host it runs. A
 # crate of its own so that editing the daemon recompiles only it, and so its
 # tests build beside the shared library's rather than inside one harness.
-# Never libcosmic or Servo.
+# Never libcosmic or CEF.
 [features]
 default = ["full"]
 # Product identity, as the shared library's `full` feature.
@@ -49,7 +49,6 @@ cagents-terminal-host = { path = "../cagents-terminal-host", default-features = 
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
 directories = "6.0"
-diesel = { version = "2.3.13", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
 futures-util = "0.3"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.22"
@@ -60,7 +59,7 @@ jiff = "0.2.35"
 libc = "0.2.189"
 notify.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 rustix = { version = "1.1.4", features = ["fs"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }

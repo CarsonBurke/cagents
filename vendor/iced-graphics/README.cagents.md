@@ -66,3 +66,14 @@ which expand a word or line selection to the words or lines around its anchor
 and caret. Its moving end is the caret's side: the end when the anchor is at
 or before the caret, the start otherwise. An empty span is no selection.
 Remove it when the pinned upstream editor reports a selection's bounds.
+
+# Inline boxes
+
+`Editor::set_inline_boxes` implements `text::Editor::set_inline_boxes`
+(vendor/iced-core/README.cagents.md). Before shaping, each line that will be
+shaped gets an attribute span per token occurrence: transparent text with
+cosmic-text's `inline_box` of the token's width, which shapes the token as one
+atomic box without changing the line's height. A change of tokens or font
+re-attributes every line; otherwise only unshaped lines around the viewport
+are, so typing costs one line. `inline_boxes` reads each box's first glyph
+from the drawn runs. Remove it with the core extension.

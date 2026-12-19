@@ -6,8 +6,9 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIST_DIR=
 VERSION=
 BUNDLED_EDITOR=1
+BROWSER_HOST=1
 REQUIRE_APPIMAGE=0
-BASE_ROOT=${CAGENTS_RELEASE_SMOKE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v5"}/rootfs
+BASE_ROOT=${CAGENTS_RELEASE_SMOKE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v6"}/rootfs
 fail() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
 while (($#)); do
     case $1 in
@@ -20,11 +21,13 @@ while (($#)); do
             esac
             shift 2 ;;
         --legacy-editor-layout) BUNDLED_EDITOR=0; shift ;;
+        --without-browser-host) BROWSER_HOST=0; shift ;;
         --appimage) REQUIRE_APPIMAGE=1; shift ;;
         --help)
-            printf '%s\n' 'Usage: scripts/smoke-release-artifacts --dist DIR --version VERSION [--rootfs DIR] [--legacy-editor-layout] [--appimage]' \
+            printf '%s\n' 'Usage: scripts/smoke-release-artifacts --dist DIR --version VERSION [--rootfs DIR] [--legacy-editor-layout] [--without-browser-host] [--appimage]' \
                 'Install, exercise and remove every shipped artifact in offline disposable Ubuntu root filesystems.' \
                 '--legacy-editor-layout selects releases that shipped the editor-only archive before bundling Ceditor.' \
+                '--without-browser-host selects releases from before the full package shipped the CEF browser host.' \
                 '--appimage requires the versioned AppImage and its identical stable alias.' \
                 'Prepare the default runtime image with scripts/prepare-release-smoke-rootfs. No network or host installation is used by smoke runs.'
             exit 0 ;;
@@ -60,17 +63,13 @@ trap 'exit 1' HUP INT TERM
 cp -- "$ROOT_DIR/packaging/smoke-release-artifact" "$WORK/smoke"
 
 full_deb="cagents_${VERSION}_amd64.deb"
-browserless_deb="cagents-browserless_${VERSION}_amd64.deb"
 full_archive="cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-browserless_archive="cagents-browserless-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 editor_archive="ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 appimage="cagents-${VERSION}-x86_64.AppImage"
 appimage_alias=cagents-x86_64.AppImage
 artifacts=(
     "$full_deb"
-    "$browserless_deb"
     "$full_archive"
-    "$browserless_archive"
     "$editor_archive"
 )
 if ((REQUIRE_APPIMAGE)) || [[ -e $DIST_DIR/$appimage || -L $DIST_DIR/$appimage ||
@@ -84,7 +83,6 @@ if ((REQUIRE_APPIMAGE)) || [[ -e $DIST_DIR/$appimage || -L $DIST_DIR/$appimage |
 fi
 declare -A debian_for=(
     ["$full_archive"]=$full_deb
-    ["$browserless_archive"]=$browserless_deb
     ["$appimage"]=$full_deb
 )
 for artifact in "${artifacts[@]}"; do
@@ -123,6 +121,7 @@ smoke() {
         --ro-bind "$DIST_DIR/$artifact" /artifact --ro-bind "$WORK/smoke" /smoke \
         --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv LANG C.UTF-8 \
         --setenv CAGENTS_SMOKE_BUNDLED_EDITOR "$BUNDLED_EDITOR" \
+        --setenv CAGENTS_SMOKE_BROWSER_HOST "$BROWSER_HOST" \
         --setenv RUST_LOG warn,cagents_ui=info,cagentsd=info \
         --setenv HOME "$home" --setenv XDG_CONFIG_HOME "$home/config" --setenv XDG_DATA_HOME "$home/data" \
         --setenv XDG_CACHE_HOME "$home/cache" --setenv XDG_STATE_HOME "$home/state" \
@@ -132,9 +131,18 @@ smoke() {
 compare_payload() {
     local artifact=$1 report=$2 peer
     if [[ ! -f $report || -L $report ]] || ! LC_ALL=C awk '
-        BEGIN { count = split("cagents cagents-ui cagentsd cagents-dictate", names) }
-        NF != 2 || length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 != names[NR] { exit 1 }
-        END { if (NR != count - 1 && NR != count) exit 1 }
+        # The core programs, then those later packages added, in order.
+        BEGIN { count = split("cagents cagents-ui cagentsd cagents-dictate browser/cagents-browser browser/libcef.so", names) }
+        NF != 2 || length($1) != 64 || $1 !~ /^[a-f0-9]+$/ { exit 1 }
+        {
+            # Skip only optional programs; the first three are always there.
+            while (++position <= count && names[position] != $2)
+                if (position <= 3) exit 1
+            if (position > count) exit 1
+            if ($2 == "browser/cagents-browser") saw_host = 1
+            if ($2 == "browser/libcef.so") saw_libcef = 1
+        }
+        END { if (NR < 3 || saw_host != saw_libcef) exit 1 }
     ' "$report"; then
         printf '%s: %s produced no valid payload digests\n' "$PROGRAM" "$artifact" >&2
         return 1

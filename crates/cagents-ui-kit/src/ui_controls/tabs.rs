@@ -41,8 +41,12 @@ pub struct ViewTab<'a, Message> {
 /// hovered. Nothing else belongs in the row; a view's own options live in the
 /// pane's header, beside the identity they act on.
 ///
-/// `compact` tightens each tab's inset for a narrow pane. The row clips
-/// rather than spilling past the pane if its words still do not fit.
+/// `compact` tightens each tab's inset for a narrow pane. Tabs that still do
+/// not fit wrap onto a line beneath, each whole, and the row is only as wide
+/// as its tabs, so the controls after it in a [`pane_toolbar`] can share
+/// its line. Only a tab wider than the pane by itself is clipped.
+///
+/// [`pane_toolbar`]: crate::ui_controls::pane_toolbar
 pub fn view_tabs<'a, Message: Clone + 'a>(
     tabs: Vec<ViewTab<'a, Message>>,
     compact: bool,
@@ -70,13 +74,13 @@ fn tab_row<'a, Message: Clone + 'a>(
     // A tab's count comes, grows and goes with what its view holds; while
     // the pointer is on the row, the tabs keep their widths so none slides
     // under it.
-    let row = crate::interaction::hover_hold::held_row(
+    let row = crate::interaction::hover_hold::held_wrapping_row(
         tabs.into_iter()
             .map(|tab| tab_button(tab, compact, returns))
             .collect(),
         space::XS,
     );
-    widget::container(row).width(Length::Fill).clip(true).into()
+    widget::container(row).clip(true).into()
 }
 
 /// One tab of a [`quiet_tab`] strip.
@@ -300,7 +304,14 @@ fn tab_button<'a, Message: Clone + 'a>(
         .spacing(space::S)
         .align_y(iced::Alignment::Center);
     let label = if compact {
-        design::caption(label)
+        let caption = design::caption(label);
+        if selected {
+            caption.font(design::heading_font())
+        } else {
+            caption
+        }
+    } else if selected {
+        design::heading(label)
     } else {
         design::body(label)
     };
@@ -311,6 +322,11 @@ fn tab_button<'a, Message: Clone + 'a>(
         None => description,
     };
     if let Some((count, tone)) = count {
+        let tone = if selected && tone == crate::ui_controls::CountTone::Neutral {
+            crate::ui_controls::CountTone::Selected
+        } else {
+            tone
+        };
         content = content.push(crate::ui_controls::count_badge(count, tone));
     }
     let mut button = widget::button::custom(widget::container(content).center_y(Length::Fill))
@@ -334,14 +350,16 @@ fn tab_button<'a, Message: Clone + 'a>(
 /// description, as a [`view_tabs`] count is.
 ///
 /// The selected pill publishes nothing; choosing the view on screen is not
-/// an intent. The row clips rather than spilling past a narrow pane.
+/// an intent. In a pane too narrow for every pill, the pills that do not
+/// fit start another line rather than being cut off at its edge.
 pub fn pill_tabs<'a, Message: Clone + 'a>(tabs: Vec<ViewTab<'a, Message>>) -> Element<'a, Message> {
-    let row = crate::interaction::hover_hold::held_row(
+    let row = crate::interaction::hover_hold::held_wrapping_row(
         tabs.into_iter().map(pill_tab).collect(),
         space::XXS,
     );
+    // One line of pills keeps a dense row's height.
     widget::container(row)
-        .center_y(design::DENSE_ROW_HEIGHT)
+        .padding([(design::DENSE_ROW_HEIGHT - PILL_TAB_HEIGHT) / 2.0, 0.0])
         .width(Length::Fill)
         .clip(true)
         .into()
@@ -444,6 +462,50 @@ fn tab_style(selected: bool, radius: f32) -> cosmic::theme::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7962: a pane's view tabs that don't fit its width wrap beneath one
+    /// another, each whole, as a candidate's Conversation, Commits and Files
+    /// changed do in a pane beside a chat, rather than clip the last.
+    #[test]
+    fn view_tabs_and_pills_wrap_whole_in_a_narrow_pane() {
+        fn tabs() -> Vec<ViewTab<'static, ()>> {
+            [
+                ("Conversation", "What happened", Some("12")),
+                ("Commits", "The commits its base does not have", Some("3")),
+                ("Files changed", "What it changes", Some("27")),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, description, count))| ViewTab {
+                label: label.into(),
+                description: description.into(),
+                count: count.map(|count| (count.into(), crate::ui_controls::CountTone::Neutral)),
+                selected: index == 0,
+                id: None,
+                on_press: (index != 0).then_some(()),
+            })
+            .collect()
+        }
+        let rows: [(&str, fn() -> Element<'static, ()>); 2] = [
+            ("view tabs", || view_tabs(tabs(), true)),
+            ("pill tabs", || pill_tabs(tabs())),
+        ];
+        for (kind, row) in rows {
+            let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
+                row,
+                1200.0,
+                &[360.0, 285.0, 160.0],
+            );
+            assert_eq!(names.len(), 3, "{kind}: {names:?}");
+            let wide = crate::ui_controls::accessibility_probe::control_bounds(row(), 1200.0);
+            let narrow = crate::ui_controls::accessibility_probe::control_bounds(row(), 160.0);
+            assert!(
+                wide.iter().all(|(_, bounds)| bounds.y == wide[0].1.y),
+                "{kind}: one line when they fit: {wide:?}"
+            );
+            assert!(narrow[2].1.y > narrow[0].1.y, "{kind}: {narrow:?}");
+        }
+    }
 
     #[test]
     fn only_the_selected_tab_draws_the_selected_fill() {

@@ -3,13 +3,14 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
-    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList,
-    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren,
-    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, TerminalHookActivity,
+    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
+    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAccountRoute,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
     UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
@@ -62,6 +63,21 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
+    // A connection that relays a linked computer's mail may do nothing else.
+    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
+    {
+        return push_error(
+            delivery,
+            host,
+            frame.request_id,
+            ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "This connection relays a linked computer's mail and may do nothing else",
+                false,
+            ),
+        )
+        .is_ok();
+    }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
@@ -96,11 +112,7 @@ pub(super) fn serve(
             if capability == Some(AutomationOpenPane::CAPABILITY) {
                 // Delay only delivery on this connection. Dispatch has
                 // released the control and agent gates and published the edit.
-                reply_fixture::delay_open_pane_reply(|| {
-                    host.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .client_peer_pid(client_id)
-                });
+                reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
             let reply = super::super::delivery::Outbound::named(reply);
             if let Some(replay) = replay {
@@ -222,14 +234,46 @@ fn dispatch(
             drop(shared);
             let cache = Cache::installation()
                 .ok_or_else(|| invalid("The account cache is unavailable".into()))?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| invalid(error.to_string()))?;
-            let outcome = runtime.block_on(probe::run_for_routing(account, cache));
+            let outcome = super::super::account_refresh::run_foreground(
+                host,
+                probe::run_for_routing(account, cache),
+            )?;
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+        }
+        Some(ChatAccountRoute::CAPABILITY) => {
+            let request = payload::<ChatAccountRoute>(frame)?;
+            let gate = control_gate(host);
+            let accounts_read = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::AccountsRead,
+            };
+            // A Send waits on this answer; while the gate is held for a
+            // change, the chat starts on its draft's account instead.
+            let mut shared = Some(gate.try_shared().ok_or_else(control_gate::busy)?);
+            // Admitted as reading the accounts is: routing reads their usage
+            // and reserves one for a chat this connection is about to start.
+            admit_shared_request(host, client_id, &accounts_read)?;
+            let routed = super::super::agent_execution::account_selection::route_chat(
+                host,
+                &request,
+                || request_abandoned(stream, true),
+                |refresh| {
+                    // Account probes hold their own account-home lock and
+                    // launch admission. Release control admission while a
+                    // provider answers so shutdown and updates don't wait,
+                    // then wait for shared admission again before reserving.
+                    drop(shared.take());
+                    refresh.run(host)?;
+                    shared = Some(gate.shared());
+                    if request_abandoned(stream, true) {
+                        return Err(WireFailure::Abandoned.reply());
+                    }
+                    admit_shared_request(host, client_id, &accounts_read)?;
+                    Ok(())
+                },
+            )?;
+            reply::<ChatAccountRoute>(frame, proof, routed, Vec::new())
         }
         Some(ChatChildren::CAPABILITY) => {
             let request = payload::<ChatChildren>(frame)?;
@@ -251,6 +295,22 @@ fn dispatch(
                 request.limit,
             )?;
             reply::<ChatChildren>(frame, proof, children, Vec::new())
+        }
+        Some(crate::device_trust::Relay::CAPABILITY) => {
+            let request = payload::<crate::device_trust::Relay>(frame)?;
+            // The relay proves its own standing; it is no person's request.
+            // What changes mail is admitted as any request is, while a watch,
+            // which only waits for it, holds back no shutdown or update.
+            let gate = control_gate(host);
+            let _shared = (!matches!(request, crate::device_trust::Relay::Watch { .. }))
+                .then(|| gate.shared());
+            if _shared.is_some() {
+                super::ensure_control_open(host)?;
+            }
+            super::super::recovery_admission::admit_relay(host, &request)?;
+            let relayed =
+                super::super::agent_execution::mailbox::relay::serve(host, client_id, request)?;
+            reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
         }
         Some(AgentSchedule::CAPABILITY) => {
             let AgentSchedule { authority, request } = payload::<AgentSchedule>(frame)?;
@@ -292,6 +352,34 @@ fn dispatch(
                 super::super::chat_activity::automations(host, &request.authority, request.chat)?;
             reply::<ChatAutomations>(frame, proof, related, Vec::new())
         }
+        Some(SessionListing::CAPABILITY) => {
+            use crate::agent_execution::{Operation, directory::Listed};
+            let SessionListing {
+                authority,
+                listed,
+                answerers,
+            } = payload::<SessionListing>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline read of the same sessions is.
+            let operation = match &listed {
+                Listed::Scope(scope) => Operation::SessionsWithPlacement(scope.clone()),
+                Listed::Channel(channel) => Operation::Members(*channel),
+            };
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Agent {
+                    authority: authority.clone(),
+                    operation,
+                },
+            )?;
+            let listing =
+                super::super::agent_execution::session_listing(host, &authority, listed, answerers)
+                    // Refused as the baseline read's sentence is.
+                    .map_err(|error| super::agent_acceptance_refusal(error.into()))?;
+            reply::<SessionListing>(frame, proof, listing, Vec::new())
+        }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
             let candidates = candidate_reader(host, client_id)?;
@@ -322,10 +410,7 @@ fn dispatch(
             super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
             super::super::account_lifecycle::admit(host, &baseline)?;
             super::super::worktree_removal::admit(host, &baseline)?;
-            let peer = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .client_peer_pid(client_id);
+            let peer = host.client_standing().peer_pid(client_id);
             let text = super::super::agent_execution::mailbox::take_for_hook(
                 host,
                 &request.authority,
@@ -360,9 +445,34 @@ fn dispatch(
             if let Some(definition) = operation.definition_mut() {
                 definition.visibility = visibility;
             }
+            refuse_event_automation_to_older_peer(host, &operation)?;
+            crate::host::automations::service::keep_saved_reuse_time(host, &mut operation);
             let (response, extras) =
                 automation_response(host, client_id, stream, authority, operation)?;
+            if carries_event_definition(&response) {
+                return Err(needs_newer_peer());
+            }
             reply::<AutomationWithVisibility>(
+                frame,
+                proof,
+                AutomationWithVisibilityReply(response),
+                extras,
+            )
+        }
+        Some(AutomationJson::CAPABILITY) => {
+            let AutomationJson {
+                authority,
+                operation,
+            } = frame.decode_payload().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid automation request payload",
+                    false,
+                )
+            })?;
+            let (response, extras) =
+                automation_response(host, client_id, stream, authority, operation)?;
+            reply::<AutomationJson>(
                 frame,
                 proof,
                 AutomationWithVisibilityReply(response),
@@ -422,7 +532,12 @@ fn dispatch(
                 .map_err(super::super::automations::service::Error::from)
                 .map_err(super::super::automations::service::Error::into_protocol)?;
             super::super::agent_execution::announce(host, &registry);
-            reply::<AutomationOpenPane>(frame, proof, pane, Vec::new())
+            reply::<AutomationOpenPane>(
+                frame,
+                proof,
+                crate::terminal_ipc::named::OpenedPane(pane),
+                Vec::new(),
+            )
         }
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
@@ -763,13 +878,65 @@ fn dispatch(
     }
 }
 
+/// A peer on [`AutomationWithVisibility`] predates automations an event
+/// starts and reads every definition as a schedule. It is refused anything
+/// about one, before it changes it, rather than sent a definition it can't
+/// read; [`AutomationJson`] carries them to newer peers.
+fn refuse_event_automation_to_older_peer(
+    host: &SharedHost,
+    operation: &crate::automations::Request,
+) -> Result<(), ProtocolError> {
+    use crate::automations::Request;
+    let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
+        operation
+    else {
+        return Ok(());
+    };
+    let registry = super::super::agent_execution::registry(host)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
+    // A missing automation is the request's own refusal to give.
+    let event = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .automation(*id)
+        .is_ok_and(|automation| automation.definition.when.is_event());
+    if event {
+        return Err(needs_newer_peer());
+    }
+    Ok(())
+}
+
+fn carries_event_definition(response: &crate::automations::Response) -> bool {
+    use crate::automations::Response;
+    match response {
+        Response::Automation(automation) => automation.definition.when.is_event(),
+        Response::Proposal(proposal) => {
+            proposal.definition.when.is_event() || proposal.requested.when.is_event()
+        }
+        _ => false,
+    }
+}
+
+fn needs_newer_peer() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        crate::automations::NEEDS_NEWER_PEER,
+        false,
+    )
+}
+
 fn automation_response(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
-    authority: crate::agent_execution::Authority,
+    mut authority: crate::agent_execution::Authority,
     operation: crate::automations::Request,
 ) -> Result<(crate::automations::Response, Vec<ServerMessage>), ProtocolError> {
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
     let outcome = process_wire_request(
         host,
         client_id,
@@ -814,10 +981,8 @@ fn candidate_reader(
             },
         },
     )?;
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .candidates
-        .clone()
+    host.services()
+        .candidates()
         .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
 }
 
@@ -985,12 +1150,8 @@ fn report_phone_watching(
             false,
         ));
     }
-    let watch = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .phone_watch
-        .clone();
-    watch.report(client_id, report.phone, report.watching);
+    host.phone_watch()
+        .report(client_id, report.phone, report.watching);
     Ok(())
 }
 

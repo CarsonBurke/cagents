@@ -1,5 +1,6 @@
 //! Image actions shared by transcript previews and the image viewer: the
-//! context menu, the viewer's Copy control and Ctrl+C.
+//! context menu, the viewer's Copy control and Ctrl+C. A file pane's image
+//! is copied here too, so every Copy image reports and supersedes alike.
 //!
 //! An action names the exact decoded handle the reader acted on, never an
 //! item ID, so a preview replaced or re-decoded in the meantime cannot copy or
@@ -9,11 +10,9 @@
 //! way they are encoded (already oriented) as PNG on an image worker, and the
 //! UI thread only hands the encoded bytes to the clipboard.
 use super::*;
+use cagents_ui_kit::image_surface::TiledImage;
 use iced::advanced::image::Id;
-use iced::clipboard::mime::AsMimeTypes;
 use iced::widget::image::Handle;
-
-const PNG: &str = "image/png";
 
 /// Which displayed image an action refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,54 +45,11 @@ pub(in crate::app) struct Resolved {
     pub(in crate::app) external: Option<External>,
 }
 
-/// Encoded PNG offered to the clipboard, shared rather than copied as it moves
-/// through messages. Each paste request receives its own copy on the clipboard
-/// worker thread.
-#[derive(Clone)]
-pub struct Png(std::sync::Arc<[u8]>);
-
-impl AsMimeTypes for Png {
-    fn available(&self) -> Cow<'static, [String]> {
-        Cow::Owned(vec![PNG.to_owned()])
-    }
-
-    fn as_bytes(&self, mime_type: &str) -> Option<Cow<'static, [u8]>> {
-        (mime_type == PNG).then(|| Cow::Owned(self.0.to_vec()))
-    }
-}
-
-/// The pinned X11 clipboard backend accepts only text and silently drops
-/// image data, so do not claim a copy there. An unknown backend (tests,
-/// before the first window) is treated as capable.
-pub(in crate::app) fn supported() -> bool {
-    use cosmic::app::cosmic::WindowingSystem;
-    !matches!(
-        cosmic::app::cosmic::windowing_system(),
-        Some(WindowingSystem::Xlib | WindowingSystem::Xcb)
-    )
-}
-
-pub(in crate::app) const UNSUPPORTED: &str =
-    "Copying image data needs a Wayland session: the X11 clipboard here accepts only text.";
-
-fn encode(handle: &Handle) -> Result<Png, String> {
-    use image::ImageEncoder;
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let Handle::Rgba {
-        width,
-        height,
-        pixels,
-        ..
-    } = handle
-    else {
-        return Err("The image has no decoded pixels to copy.".into());
-    };
-    let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
-        .write_image(pixels, *width, *height, image::ExtendedColorType::Rgba8)
-        .map_err(|error| format!("Could not encode the image as PNG: {error}"))?;
-    Ok(Png(png.into()))
-}
+pub use cagents_ui_kit::image_clipboard::Png;
+#[cfg(test)]
+use cagents_ui_kit::image_clipboard::encode_rgba;
+pub(in crate::app) use cagents_ui_kit::image_clipboard::{UNSUPPORTED, supported};
+use cagents_ui_kit::image_clipboard::{encode_handle, encode_tiles};
 
 /// Encoder scratch and output are admitted against the decode budget at the
 /// size of the raw pixels (fast PNG output rarely exceeds it), so concurrent
@@ -114,7 +70,26 @@ pub(in crate::app) fn copy(handle: Handle) -> Task<Message> {
     let intent = text_copy::Intent::begin();
     let current = intent.clone();
     cosmic::task::future(async move {
-        let result = encode_admitted(handle, current).await;
+        let result = encode_admitted(
+            encode_admission(&handle),
+            move || encode_handle(&handle),
+            current,
+        )
+        .await;
+        action(Action::ImageCopied(intent, result))
+    })
+}
+
+/// Start copying the image a file pane shows. Its tiles together are every
+/// pixel decoded from the file, so nothing is read again: a file on another
+/// device is copied as it arrived, without another transfer.
+fn copy_tiles(image: TiledImage) -> Task<Message> {
+    let intent = text_copy::Intent::begin();
+    let current = intent.clone();
+    cosmic::task::future(async move {
+        let bytes = u64::from(image.width) * u64::from(image.height) * 4;
+        let admission = bytes.min(DECODE_BUDGET as u64) as u32;
+        let result = encode_admitted(admission, move || encode_tiles(&image), current).await;
         action(Action::ImageCopied(intent, result))
     })
 }
@@ -132,7 +107,14 @@ fn copy_whole(item: Arc<chat::Item>, origin: Origin) -> Task<Message> {
                 Viewed::Unreadable(unreadable) => Err(unreadable.preview()),
                 Viewed::Loaded(loaded) => match loaded {
                     Loaded::Ready(_) if !current.is_current() => Ok(None),
-                    Loaded::Ready(handle) => encode_admitted(handle, current).await,
+                    Loaded::Ready(handle) => {
+                        encode_admitted(
+                            encode_admission(&handle),
+                            move || encode_handle(&handle),
+                            current,
+                        )
+                        .await
+                    }
                     Loaded::Failed(error) => Err(error),
                     Loaded::Deferred(_) => Err(
                         "Image memory is busy. Close other images and copy this one again.".into(),
@@ -146,10 +128,11 @@ fn copy_whole(item: Arc<chat::Item>, origin: Origin) -> Task<Message> {
     })
 }
 
-/// `handle` as PNG, once memory for encoding it is admitted, unless a newer
-/// copy has superseded this one by then.
+/// What `encode` makes, once `admission` bytes of memory for it are
+/// admitted, unless a newer copy has superseded this one by then.
 async fn encode_admitted(
-    handle: Handle,
+    admission: u32,
+    encode: impl FnOnce() -> Result<Png, String> + Send + 'static,
     current: text_copy::Intent,
 ) -> Result<Option<Png>, String> {
     run_worker(move || {
@@ -157,9 +140,9 @@ async fn encode_admitted(
             return Ok(None);
         }
         let _memory = budget()
-            .admit_transient(encode_admission(&handle))
+            .admit_transient(admission)
             .map_err(|_| "Image memory admission is closed.".to_owned())?;
-        current.is_current().then(|| encode(&handle)).transpose()
+        current.is_current().then(encode).transpose()
     })
     .await?
 }
@@ -301,6 +284,27 @@ pub(in crate::app) fn resolve(runtime: &Runtime, image: Id) -> Option<Resolved> 
 }
 
 impl Cagents {
+    /// Copy image in the file pane `card`, from the image's controls, its
+    /// context menu or Ctrl+C.
+    pub(in crate::app) fn copy_pane_image(&mut self, card: CardId) -> Task<Message> {
+        let image = match self.cards.get(&card) {
+            Some(CardRuntime::Repository(runtime)) => runtime.shown_image(),
+            Some(CardRuntime::PullRequests(pane)) => pane.runtime.shown_image(),
+            _ => None,
+        };
+        let Some(image) = image.cloned() else {
+            self.status = Some(TransientNotice::warning(
+                "That image is no longer shown. Open it again to copy it.",
+            ));
+            return Task::none();
+        };
+        if !supported() {
+            self.status = Some(TransientNotice::warning(UNSUPPORTED));
+            return Task::none();
+        }
+        copy_tiles(image)
+    }
+
     pub(in crate::app) fn image_command(
         &mut self,
         image: ImageRef,
@@ -362,31 +366,90 @@ mod tests {
     use super::*;
 
     fn decode(png: &Png) -> image::RgbaImage {
-        assert_eq!(png.available().as_ref(), [PNG]);
-        let bytes = png.as_bytes(PNG).unwrap();
-        assert!(png.as_bytes("text/plain").is_none());
-        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        image::load_from_memory_with_format(png.bytes(), image::ImageFormat::Png)
             .unwrap()
             .into_rgba8()
     }
 
+    /// Ctrl+C over a file pane's image, and Copy image from its menus, copy
+    /// the pixels the pane decoded; other chords stay the pane's.
     #[test]
-    fn copy_encodes_the_displayed_pixels_losslessly_as_png() {
-        let pixels = vec![
-            255, 0, 0, 255, 0, 255, 0, 128, //
-            0, 0, 255, 0, 10, 20, 30, 255, //
-            1, 2, 3, 4, 250, 251, 252, 253,
-        ];
-        let handle = Handle::from_rgba(2, 3, pixels.clone());
-        let decoded = decode(&encode(&handle).unwrap());
-        assert_eq!(decoded.dimensions(), (2, 3));
-        assert_eq!(decoded.into_raw(), pixels, "alpha and colour survive");
-    }
+    fn a_file_panes_image_is_copied_from_its_decoded_pixels() {
+        use cagents_ui_kit::editor::{FileContent, ImageTile, LoadedFile};
+        use iced::keyboard::{Event, Key, Location, Modifiers, key};
+        let _context = text_copy::isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+        let pixels = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity,
+            result: Ok(LoadedFile {
+                source: "chart.png".into(),
+                content: FileContent::Image {
+                    width: 2,
+                    height: 1,
+                    file_bytes: 70,
+                    has_transparency: true,
+                    tiles: vec![ImageTile {
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 1,
+                        rgba: pixels.clone().into(),
+                    }],
+                },
+            }),
+        }));
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        let press = |key: Key, modifiers: Modifiers, repeat: bool| Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(key::Code::KeyC),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        };
+        let copied = |task: Task<Message>| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use iced::futures::StreamExt;
+                    let mut stream = iced::runtime::task::into_stream(task).unwrap();
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            Message::ChatUi(Action::ImageCopied(_, Ok(Some(png)))),
+                        )) = action
+                        {
+                            return png;
+                        }
+                    }
+                    panic!("the copy reports PNG data");
+                })
+        };
 
-    #[test]
-    fn a_handle_without_decoded_pixels_is_refused() {
-        let error = encode(&Handle::from_path("/no/pixels.png")).err().unwrap();
-        assert!(error.contains("no decoded pixels"), "{error}");
+        let ctrl_c = press(Key::Character("c".into()), Modifiers::CTRL, false);
+        let (task, _) = app
+            .pane_image_key(&ctrl_c, false)
+            .expect("Ctrl+C over the image is the pane's copy");
+        assert_eq!(decode(&copied(task)).into_raw(), pixels);
+        let held = press(Key::Character("c".into()), Modifiers::CTRL, true);
+        let (task, _) = app.pane_image_key(&held, false).unwrap();
+        assert!(iced::runtime::task::into_stream(task).is_none(), "once");
+        let plain = press(Key::Character("c".into()), Modifiers::empty(), false);
+        assert!(app.pane_image_key(&plain, false).is_none());
+        assert!(
+            app.pane_image_key(&ctrl_c, true).is_none(),
+            "a control took it"
+        );
+
+        let task = app.update(Message::Repository(RepositoryAction::CopyImage { card }));
+        assert_eq!(decode(&copied(task)).into_raw(), pixels);
     }
 
     #[test]
@@ -502,7 +565,7 @@ mod tests {
         use iced::runtime::{Action, clipboard};
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
-        let task: Task<Message> = intent.write_data(Png(vec![1, 2, 3].into()));
+        let task: Task<Message> = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
         let effect = iced::futures::executor::block_on(
             iced::runtime::task::into_stream(task).unwrap().next(),
         );

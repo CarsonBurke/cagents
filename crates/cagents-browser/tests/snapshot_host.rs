@@ -1,9 +1,10 @@
 //! The snapshot host, run for real: it draws pages at their content's
 //! height, in the color scheme asked for, inside Chromium's sandbox, and a
-//! page that tries every way out it has reaches nothing.
+//! page that tries every way out it has reaches nothing. And the pane host's
+//! pages run in the same sandbox wherever it can run, as its greeting says.
 //!
-//! It needs the CEF runtime the build linked, and no display: the snapshot
-//! host is headless.
+//! It needs the CEF runtime the build linked. The snapshot host is
+//! headless; the pane host needs the Wayland display it is given.
 
 use std::{
     io::Read,
@@ -22,7 +23,7 @@ use std::{
 };
 
 use cagents_browser::{
-    protocol::{self as wire, Event, Request, SnapshotOutcome, SnapshotView},
+    protocol::{self as wire, Event, PaneId, Request, Sandbox, SnapshotOutcome, SnapshotView},
     snapshot::png_size,
     transport::{self, Channel},
 };
@@ -31,6 +32,9 @@ struct Host {
     channel: Channel,
     child: Child,
     profile: PathBuf,
+    /// Whether dropping it removes the profile.
+    owns_profile: bool,
+    sandbox: Sandbox,
 }
 
 impl Host {
@@ -40,17 +44,43 @@ impl Host {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
+        Self::start_with(&profile, true, |command| {
+            command.env(wire::ROLE_ENV, wire::SNAPSHOT_ROLE);
+        })
+    }
+
+    /// A pane host on `profile`, which the caller removes.
+    fn panes(profile: &std::path::Path, display: &Compositor, sandbox_off: bool) -> Self {
+        Self::start_with(profile, false, |command| {
+            command
+                .env_remove(wire::ROLE_ENV)
+                .env("WAYLAND_DISPLAY", &display.socket)
+                .env(wire::FRAMES_ENV, wire::SOFTWARE_FRAMES);
+            if sandbox_off {
+                command.env(wire::SANDBOX_ENV, wire::SANDBOX_OFF);
+            } else {
+                command.env_remove(wire::SANDBOX_ENV);
+            }
+        })
+    }
+
+    fn start_with(
+        profile: &std::path::Path,
+        owns_profile: bool,
+        role: impl FnOnce(&mut Command),
+    ) -> Self {
+        let profile = profile.to_path_buf();
         let (ours, theirs) = Channel::pair().unwrap();
-        let theirs: std::os::fd::OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
         command
             .env(wire::SOCKET_ENV, number.to_string())
             .env("CAGENTS_BROWSER_PROFILE", &profile)
-            .env(wire::ROLE_ENV, wire::SNAPSHOT_ROLE)
             .env_remove(wire::DEVTOOLS_ENV)
             .stdin(Stdio::null())
             .process_group(0);
+        role(&mut command);
         // SAFETY: only clears close-on-exec on the inherited socket.
         unsafe {
             command.pre_exec(move || {
@@ -61,25 +91,29 @@ impl Host {
         }
         let child = command.spawn().expect("start the snapshot host");
         drop(theirs);
-        let host = Self {
+        let mut host = Self {
             channel: ours,
             child,
             profile,
+            owns_profile,
+            sandbox: Sandbox::On,
         };
         host.channel
             .send(
                 &Request::Hello {
                     protocol: wire::PROTOCOL_VERSION,
-                    display: wire::Display {
-                        main_device: 0,
-                        formats: Vec::new(),
-                    },
+                    display: None,
                 },
                 &[],
             )
             .unwrap();
         match host.next(Duration::from_secs(30)).0 {
-            Event::Ready { protocol, .. } => assert_eq!(protocol, wire::PROTOCOL_VERSION),
+            Event::Ready {
+                protocol, sandbox, ..
+            } => {
+                assert_eq!(protocol, wire::PROTOCOL_VERSION);
+                host.sandbox = sandbox;
+            }
             other => panic!("expected Ready, got {other:?}"),
         }
         host
@@ -131,6 +165,80 @@ impl Host {
         }
     }
 
+    /// Opens a pane on a page and waits for its first frame, by which time
+    /// its renderer runs.
+    fn open_pane(&self) {
+        self.channel
+            .send(
+                &Request::Open {
+                    pane: PaneId(1),
+                    url: "data:text/html,<p>sandboxed?</p>".into(),
+                    size: wire::Size::new(320, 240),
+                    scale: 1.0,
+                    hidden: false,
+                    focused: true,
+                    profile: None,
+                    driven: false,
+                    software: true,
+                    scroll: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.next(remaining).0 {
+                Event::Frame { .. } => return,
+                Event::Failed { message, .. } => panic!("the pane failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// How many processes run in Chromium's sandbox, the sandboxed zygote
+    /// and the renderers forked from it, which keep its command line, if
+    /// all of them are in a user namespace of their own and no process was
+    /// told to run without it; `None` otherwise.
+    fn sandboxed(&self) -> Option<usize> {
+        let ours = std::fs::read_link("/proc/self/ns/user").unwrap();
+        let apart = |pid: &u32| {
+            std::fs::read_link(format!("/proc/{pid}/ns/user")).is_ok_and(|theirs| theirs != ours)
+        };
+        let unsandboxed = |pid: &u32| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&line).contains("--no-zygote-sandbox")
+        };
+        let zygotes: Vec<u32> = self
+            .processes("--type=zygote")
+            .into_iter()
+            .filter(|pid| !unsandboxed(pid))
+            .chain(self.processes("--type=renderer"))
+            .collect();
+        (self.processes("--no-sandbox").is_empty()
+            && !zygotes.is_empty()
+            && zygotes.iter().all(apart))
+        .then_some(zygotes.len())
+    }
+
+    /// Each process of the host, with its user namespace and command line,
+    /// for a failure to show.
+    fn describe(&self) -> String {
+        self.processes("")
+            .into_iter()
+            .map(|pid| {
+                let ns = std::fs::read_link(format!("/proc/{pid}/ns/user")).unwrap_or_default();
+                let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let line = String::from_utf8_lossy(&line).replace('\0', " ");
+                format!(
+                    "\n{pid} {} {}",
+                    ns.display(),
+                    line.chars().take(300).collect::<String>()
+                )
+            })
+            .collect()
+    }
+
     /// The Chromium processes of this host whose command line has `kind`.
     fn processes(&self, kind: &str) -> Vec<u32> {
         let group = self.child.id();
@@ -164,7 +272,9 @@ impl Drop for Host {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        if self.owns_profile {
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
     }
 }
 
@@ -191,18 +301,115 @@ fn pages_are_drawn_at_their_height_in_the_scheme_asked_for_and_sandboxed() {
     let dark = SnapshotView { dark: true, ..VIEW };
     assert_eq!(host.draw(4, schemed, dark), Ok((800, 400)));
 
-    // Chromium's sandbox is on: no process of the host runs without it,
-    // and the zygote every renderer is forked from is in a user namespace
-    // of its own.
+    assert_eq!(host.sandbox, Sandbox::On);
+    // Its renderers have gone with their pages.
     assert!(
-        host.processes("--no-sandbox").is_empty(),
-        "nothing runs unsandboxed"
+        host.sandboxed().is_some(),
+        "the host's processes run sandboxed: {}",
+        host.describe()
     );
-    let ours = std::fs::read_link("/proc/self/ns/user").unwrap();
-    let sandboxed = host.processes("--type=zygote").into_iter().any(|zygote| {
-        std::fs::read_link(format!("/proc/{zygote}/ns/user")).is_ok_and(|theirs| theirs != ours)
-    });
-    assert!(sandboxed, "a zygote runs in a namespace of its own");
+}
+
+/// A Wayland compositor for the pane host, which needs one even for panes
+/// it draws offscreen: the session's, or else a headless KWin of the
+/// test's own.
+struct Compositor {
+    socket: std::ffi::OsString,
+    child: Option<Child>,
+}
+
+impl Compositor {
+    fn start() -> Option<Self> {
+        if let Some(socket) = std::env::var_os("WAYLAND_DISPLAY") {
+            return Some(Self {
+                socket,
+                child: None,
+            });
+        }
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        let socket = format!("cagents-cef-sandbox-test-{}", std::process::id());
+        let child = Command::new("kwin_wayland")
+            .args([
+                "--virtual",
+                "--no-lockscreen",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ])
+            .arg("--socket")
+            .arg(&socket)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        let compositor = Self {
+            socket: socket.clone().into(),
+            child: Some(child),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !runtime.join(&socket).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the headless compositor didn't start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(compositor)
+    }
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn panes_run_sandboxed_where_they_can_and_say_once_when_they_dont() {
+    let Some(display) = Compositor::start() else {
+        eprintln!("skipped: no Wayland display, and no kwin_wayland to start one");
+        return;
+    };
+    let profile = tempfile::tempdir().unwrap();
+    let host = Host::panes(profile.path(), &display, false);
+    let before = host.sandboxed();
+    host.open_pane();
+    // The host's word holds: Chromium's sandbox is on where it said so,
+    // as it is on every machine these tests run on that allows it, and the
+    // pane's renderer joins it.
+    match cagents_browser::sandbox::unavailable() {
+        None => {
+            assert_eq!(host.sandbox, Sandbox::On);
+            let (Some(before), Some(after)) = (before, host.sandboxed()) else {
+                panic!("the pane's pages run sandboxed: {}", host.describe());
+            };
+            assert!(after > before, "a sandboxed renderer: {}", host.describe());
+        }
+        Some(why) => {
+            assert_eq!(host.sandbox, Sandbox::Off { why, notify: true });
+            assert!(!host.processes("--no-sandbox").is_empty());
+        }
+    }
+    drop(host);
+
+    // Turned off, the pages run outside it, and the person is told once.
+    let host = Host::panes(profile.path(), &display, true);
+    let why = wire::Unsandboxed::TurnedOff;
+    assert_eq!(host.sandbox, Sandbox::Off { why, notify: true });
+    host.open_pane();
+    assert!(!host.processes("--no-sandbox").is_empty());
+    assert_eq!(host.sandboxed(), None, "{}", host.describe());
+    drop(host);
+    let host = Host::panes(profile.path(), &display, true);
+    assert_eq!(host.sandbox, Sandbox::Off { why, notify: false });
 }
 
 #[test]

@@ -205,8 +205,8 @@ impl Registry {
                 requested_by,
             )?;
             ProposalState::Approved {
-                automation: automation.id,
-                execution_revision: automation.execution_revision,
+                target: automation.id,
+                revision: automation.execution_revision,
             }
         } else {
             ProposalState::Declined
@@ -398,14 +398,16 @@ mod tests {
                 reasoning_effort: Some("low".into()),
                 permission_mode: Some("on-request".into()),
             },
-            schedule: Schedule {
+            when: crate::automations::When::Schedule(Schedule {
                 timezone: "America/Vancouver".into(),
                 pattern: SchedulePattern::Cron {
                     expression: "30 9 * * 1,3,5".into(),
                 },
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: None,
         };
         let proposal = registry
@@ -502,8 +504,8 @@ mod tests {
             .resolve_automation_proposal(&proposal, approval(&proposal), 200)
             .unwrap();
         let ProposalState::Approved {
-            automation,
-            execution_revision,
+            target: automation,
+            revision: execution_revision,
         } = receipt.state
         else {
             panic!("approval receipt")
@@ -523,6 +525,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()

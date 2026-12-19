@@ -38,7 +38,7 @@ evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 # Never create a provider directory except inside an existing evidence fixture.
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'reasoning-row-scene: start native-evidence first' >&2
     exit 2
 }
@@ -114,8 +114,8 @@ click_row() {
     sleep 1
 }
 
-# A coordination row's detail opens and closes from its context menu, since
-# pressing the row opens its agent.
+# A coordination row's detail opens and closes from its context menu, as it
+# does from the row itself.
 row_detail() {
     local point
     point=$(find_row "$1")
@@ -227,10 +227,10 @@ outcome_details() {
 # depending on a long-running core actor closing before the next view opens.
 spawn_scene() {
     local provider=$1 model=$2 prompt=$3 receipt=$4 title=$5 channel_json channel
-    channel_json=$(evidence cli --json channel spawn --repository "$fixture/project" --title "$title")
+    channel_json=$(evidence cli --json channel spawn --repository "$fixture/home/project" --title "$title")
     channel=$(printf '%s' "$channel_json" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
     evidence cli --json agent spawn --provider "$provider" --model "$model" --surface chat \
-        --repository "$fixture/project" --channel "$channel" --prompt "$prompt" >"$receipt"
+        --repository "$fixture/home/project" --channel "$channel" --prompt "$prompt" >"$receipt"
     # A session that has only just started can miss the first shortcut.
     local opened=false
     for _ in 1 2 3; do
@@ -266,7 +266,7 @@ print("Verified private clipboard contains "+sys.argv[1])
 if [ "$scene" = refresh-core ]; then
     cp "$here/reasoning-row-scene/frames.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: retry the permission probe and verify cleanup.' \
         "$initial_spawn" 'Reasoning refresh'
     ready=false
@@ -295,7 +295,7 @@ fi
 if [ "$scene" = activity ]; then
     cp "$here/reasoning-row-scene/activity.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: wait for the receipt and confirm the worktree.' \
         "$fixture/state/reasoning-activity-spawn.json" 'Turn activity'
     ready=false
@@ -337,7 +337,7 @@ fi
 if [ "$scene" = contentless ]; then
     cp "$here/reasoning-row-scene/contentless.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: run the probe and confirm the cleanup.' \
         "$fixture/state/reasoning-contentless-spawn.json" 'Contentless thoughts'
     ready=false
@@ -388,7 +388,7 @@ if [ "$scene" = lone-thinking ]; then
     rm -f "$config/fixture-release.lone-think" "$config/fixture-release.lone-answer"
     cp "$here/reasoning-row-scene/lone-thinking.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: verify the fixture.' \
         "$fixture/state/reasoning-lone-thinking-spawn.json" 'Lone step thinking'
     seen() { rg -q "\"uuid\":\"$1\"" "$config/projects"; }
@@ -432,7 +432,7 @@ fi
 if [ "$scene" = settled-notices ]; then
     cp "$here/reasoning-row-scene/settled-notices.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: test the device crate.' \
         "$fixture/state/reasoning-settled-notices-spawn.json" 'Settled notices'
     evidence drive wait 'crate is clean' --timeout 90 >/dev/null || {
@@ -457,7 +457,7 @@ fi
 if [ "$scene" = hidden-subagent ]; then
     cp "$here/reasoning-row-scene/hidden-subagent.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: map the worktree with a scout.' \
         "$fixture/state/reasoning-hidden-subagent-spawn.json" 'Thinking scout'
     ready=false
@@ -480,7 +480,7 @@ fi
 if [ "$scene" = agents ]; then
     cp "$here/reasoning-row-scene/agents.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: start the reviewers and wait for the receipt.' \
         "$fixture/state/reasoning-agents-spawn.json" 'Agents at work'
     ready=false
@@ -504,7 +504,7 @@ fi
 if [ "$scene" = tool-cards ]; then
     cp "$here/reasoning-row-scene/tool-cards.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: reply to the lead.' \
         "$fixture/state/reasoning-tool-cards-spawn.json" 'Tool cards'
     ready=false
@@ -552,7 +552,7 @@ fi
 if [ "$scene" = narration ]; then
     cp "$here/reasoning-row-scene/narration.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: find where the startup warning comes from.' \
         "$fixture/state/reasoning-narration-spawn.json" 'Startup warning'
     finished=false
@@ -575,7 +575,7 @@ if [ "$scene" = plan ]; then
         printf '%s\n' 'reasoning-row-scene: start with --codex tool-rows for plan' >&2
         exit 2
     }
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     printf '40\n' >"$fixture/home/.codex/fixture-plan"
     spawn_scene codex fixture-mini 'Plan fixture: work through the recorded rows.' \
         "$fixture/state/reasoning-plan-spawn.json" 'Plan at work'
@@ -598,7 +598,7 @@ fi
 if [ "$scene" = refresh-notices ]; then
     cp "$here/reasoning-row-scene/notices.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     spawn_scene claude haiku 'Fixture: inspect the recorded background notices.' \
         "$fixture/state/reasoning-refresh-notices-spawn.json" 'Notice refresh'
     evidence drive wait prepared --timeout 10 >/dev/null
@@ -630,7 +630,7 @@ if [ "$scene" = refresh-notices ]; then
 fi
 
 if [ "$scene" = coordination ]; then
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     cp "$here/reasoning-row-scene/coordination.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
     spawn_scene claude haiku 'Coordination fixture: review the recorded transcript controls.' \
@@ -656,9 +656,9 @@ if [ "$scene" = coordination ]; then
         shot rows-coordination-message-expanded
         click_row '^Show less\b'
     else
-        # Each step is one row, which opens its agent when pressed; its
-        # detail - the prompt or message in full, then the tool call -
-        # opens from the row's menu. OCR may read a fold's toggle as two
+        # Each step is one row, whose detail - how it went and the way into
+        # its agent, the prompt or message in full, then the tool call -
+        # opens from the row or its menu, here the menu. OCR may read a fold's toggle as two
         # overlapping runs ("Show", "w full prompt"), so match its tail.
         # OCR can clip a row's leading verb into its own short run ("> Mes"),
         # so each row is also known by the part of its line only it shows.
@@ -707,7 +707,7 @@ if [ "$scene" = coordination ]; then
 fi
 
 if [ "$scene" = diagnostics ]; then
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     touch "$fixture/home/.codex/fixture-row-diagnostics"
     spawn_scene codex fixture-mini 'Diagnostic fixture: inspect the original synthetic failure.' \
         "$fixture/state/reasoning-row-scene-diagnostics-spawn.json" 'Diagnostic fixture rows'
@@ -728,7 +728,7 @@ if [ "$scene" = web ]; then
         printf '%s\n' 'reasoning-row-scene: start with --codex tool-rows for web' >&2
         exit 2
     }
-    evidence cli project open "$fixture/project" >/dev/null
+    evidence cli project open "$fixture/home/project" >/dev/null
     touch "$fixture/home/.codex/fixture-web-rows"
     spawn_scene codex fixture-mini 'Web references: inspect synthetic search results.' \
         "$fixture/state/reasoning-row-scene-web-spawn.json" 'Web fixture rows'
@@ -763,9 +763,9 @@ fi
 
 cp "$here/reasoning-row-scene/frames.jsonl" "$config/fixture-frames.jsonl.next"
 mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-evidence cli project open "$fixture/project" >/dev/null
+evidence cli project open "$fixture/home/project" >/dev/null
 evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Fixture: retry the permission probe and verify cleanup.' >"$initial_spawn"
+    --repository "$fixture/home/project" --prompt 'Fixture: retry the permission probe and verify cleanup.' >"$initial_spawn"
 
 # Open the new channel after the provider starts. Its sidebar label may
 # already contain the prompt, depending on when title preparation finishes.

@@ -7,7 +7,8 @@ name: Release
 # published only once its update is rehearsed:
 #   scripts/release rehearse VERSION --from-draft
 #   scripts/release publish VERSION --actions
-# Run by hand on main, it builds and smoke-tests that exact commit for later use.
+# Run on main (automatically by fw16's sentinel after a passing test pass, or
+# by hand), it builds and smoke-tests that exact commit for later reuse.
 # See docs/releasing.md#signing-in-github-actions.
 on:
   push:
@@ -23,12 +24,13 @@ on:
 permissions:
   contents: read
 
-# A tag runs once at a time. Releases are not serialized with one another: a
-# shared group would cancel a waiting run when a third arrives. Publication
-# refuses a release when a newer one is out.
+# A tag runs once at a time and is never cancelled by another tag. Releases are
+# not serialized with one another: a shared group would cancel a waiting run
+# when a third arrives. Manual or sentinel-dispatched qualification runs on main
+# cancel superseded in-progress main qualifications when main moves on.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
 jobs:
   admit:
@@ -37,12 +39,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       statuses: read
     outputs:
       version: ${{ steps.admit.outputs.version }}
       commit: ${{ steps.admit.outputs.commit }}
       sign: ${{ steps.admit.outputs.sign }}
+      prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}
+      prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}
     steps:
       - name: Check out the tagged commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -67,14 +72,235 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.admit.outputs.commit }}
         run: scripts/release-actions require-tests "$COMMIT"
+      - name: Check for a prepared Linux bundle
+        id: prepared-linux
+        if: steps.admit.outputs.sign == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT"
+      - name: Check for a prepared Apple Silicon bundle
+        id: prepared-macos
+        if: steps.admit.outputs.sign == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT" macos
+
+  build-linux-shard:
+    name: Build Linux shard (${{ matrix.shard }})
+    needs: admit
+    if: >-
+      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
+      && needs.admit.outputs.prepared_linux == '')
+      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'))
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - shard: full-ui
+            sccache_size: 4G
+          - shard: core
+            sccache_size: 2G
+          - shard: editor
+            sccache_size: 3G
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tagged commit with its history and tags
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep the tag annotated, as it is on origin
+        if: github.ref_type == 'tag'
+        run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
+      - name: Prepare the runner for rootless release builds
+        run: .github/release-runner-setup
+      - name: Restore the Linux release rootfs cache
+        id: rootfs-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/ubuntu-base.tar.gz
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
+          key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Restore the Linux shard compilation cache
+        id: sccache-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/sccache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
+          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          restore-keys: |
+            release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-
+            release-linux-sccache-v2-${{ matrix.shard }}-
+      - name: Restore the Linux Ghostty VT cache
+        id: ghostty-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
+          key: release-linux-ghostty-vt-v1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'packaging/release-build') }}
+      - name: Restore the prepared CEF distribution
+        id: cef-cache
+        # The shard that builds the CEF browser host links the distribution.
+        if: matrix.shard == 'editor'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
+      - name: Restore the Linux sherpa-onnx cache
+        id: sherpa-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
+          key: release-linux-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Prepare cached release directories and sccache
+        env:
+          ROOTFS_CACHE_OUTCOME: ${{ steps.rootfs-cache.outcome }}
+          ROOTFS_CACHE_HIT: ${{ steps.rootfs-cache.outputs.cache-hit }}
+          SCCACHE_CACHE_OUTCOME: ${{ steps.sccache-cache.outcome }}
+          GHOSTTY_CACHE_OUTCOME: ${{ steps.ghostty-cache.outcome }}
+          SHERPA_CACHE_OUTCOME: ${{ steps.sherpa-cache.outcome }}
+          CEF_CACHE_OUTCOME: ${{ steps.cef-cache.outcome }}
+        run: |
+          work="$CAGENTS_WORK_ROOT"
+          if [[ $ROOTFS_CACHE_OUTCOME != success || $ROOTFS_CACHE_HIT != true \
+              || ! -s $work/release-cache/.cagents-release-cache \
+              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
+            rm -rf -- "$work/release-cache"
+          fi
+          if [[ $SCCACHE_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/sccache" "$work/release-cache/cargo"
+          fi
+          if [[ $GHOSTTY_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/ghostty-vt"
+          fi
+          if [[ $SHERPA_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/sherpa-onnx"
+          fi
+          # scripts/cef-dist prepares again a copy that lost or changed a
+          # file, and the packager verifies every file it ships.
+          if [[ $CEF_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/cef"
+          fi
+          mkdir -p "$work/cef"
+          chmod 700 "$work/cef"
+          for dir in "$work/release-cache" "$work/sccache" "$work/ghostty-vt" "$work/sherpa-onnx"; do
+            if [[ -d $dir ]]; then chmod 700 "$dir"; fi
+          done
+          mkdir -p "$work/sccache" "$work/ghostty-vt" "$work/sherpa-onnx"
+          chmod 700 "$work/sccache" "$work/ghostty-vt" "$work/sherpa-onnx"
+          sccache_name=sccache-v0.21.0-x86_64-unknown-linux-musl
+          archive="$work/tmp/$sccache_name.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --fail --location \
+            "https://github.com/mozilla/sccache/releases/download/v0.21.0/$sccache_name.tar.gz" --output "$archive"
+          printf '%s  %s\n' 178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 "$archive" \
+            | sha256sum --check --strict
+          mkdir -p "$work/sccache-bin"
+          tar -xzf "$archive" -C "$work/sccache-bin" --strip-components=1 "$sccache_name/sccache"
+          chmod 0755 "$work/sccache-bin/sccache"
+          rm -f -- "$archive"
+      - name: Build Linux release shard
+        env:
+          CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
+          CAGENTS_RELEASE_GHOSTTY_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
+          CAGENTS_RELEASE_CEF_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          CAGENTS_RELEASE_SHERPA_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
+          CAGENTS_RELEASE_SCCACHE_BIN: ${{ env.CAGENTS_WORK_ROOT }}/sccache-bin/sccache
+          CAGENTS_RELEASE_SCCACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/sccache
+          CAGENTS_RELEASE_SCCACHE_SIZE: ${{ matrix.sccache_size }}
+          TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
+          DIST: ${{ env.CAGENTS_WORK_ROOT }}/shard-dist
+          TIMINGS_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
+          REF: ${{ needs.admit.outputs.commit || github.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: scripts/build-release-linux --ref "$REF" --output "$DIST" --build-shard "$SHARD" --timings-dir "$TIMINGS_DIR"
+      - name: Save the Linux release rootfs cache
+        if: steps.rootfs-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/ubuntu-base.tar.gz
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
+          key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Save the Linux shard compilation cache
+        if: steps.sccache-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/sccache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
+          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+      - name: Save the Linux Ghostty VT cache
+        if: matrix.shard == 'core' && steps.ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
+          key: release-linux-ghostty-vt-v1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'packaging/release-build') }}
+      - name: Save the Linux sherpa-onnx cache
+        if: matrix.shard == 'core' && steps.sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
+          key: release-linux-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Save the prepared CEF distribution
+        if: matrix.shard == 'editor' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
+      - name: Keep the Linux build shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-shard-${{ matrix.shard }}
+          path: ${{ env.CAGENTS_WORK_ROOT }}/shard-dist
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+      - name: Keep Linux Cargo build timings
+        if: always() && !cancelled() && env.CAGENTS_WORK_ROOT != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-cargo-timings-${{ matrix.shard }}
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   build:
     name: Qualify the Linux bundle
-    needs: admit
+    needs: [admit, build-linux-shard]
     # A rehearsal, run by hand, has no admission and is never signed.
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
       || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'))
+      && (needs.build-linux-shard.result == 'success' || needs.build-linux-shard.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -133,37 +359,339 @@ jobs:
       - name: Prepare the runner for rootless release builds
         if: steps.reuse.outputs.valid != 'true'
         run: .github/release-runner-setup
+      - name: Take the Linux full-ui shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-shard-full-ui
+          path: ${{ runner.temp }}/linux-shards
+      - name: Take the Linux core shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-shard-core
+          path: ${{ runner.temp }}/linux-shards
+      - name: Take the Linux editor shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-shard-editor
+          path: ${{ runner.temp }}/linux-shards
+      - name: Restore the smoke runtime cache
+        id: smoke-cache
+        if: steps.reuse.outputs.valid != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
+      - name: Restore the Linux release rootfs cache
+        id: rootfs-cache
+        if: steps.reuse.outputs.valid != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/ubuntu-base.tar.gz
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
+          key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Restore the prepared CEF distribution
+        id: cef-cache
+        if: steps.reuse.outputs.valid != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
+      - name: Restore the Linux compilation cache
+        id: sccache-cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/sccache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
+          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          restore-keys: |
+            release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-
+            release-linux-sccache-v1-
+      - name: Prepare cached release directories and sccache
+        if: steps.reuse.outputs.valid != 'true'
+        env:
+          SMOKE_CACHE_OUTCOME: ${{ steps.smoke-cache.outcome }}
+          SMOKE_CACHE_HIT: ${{ steps.smoke-cache.outputs.cache-hit }}
+          ROOTFS_CACHE_OUTCOME: ${{ steps.rootfs-cache.outcome }}
+          ROOTFS_CACHE_HIT: ${{ steps.rootfs-cache.outputs.cache-hit }}
+          SCCACHE_CACHE_OUTCOME: ${{ steps.sccache-cache.outcome }}
+          SHARDS_BUILT: ${{ needs.build-linux-shard.result == 'success' && 'true' || 'false' }}
+          CEF_CACHE_OUTCOME: ${{ steps.cef-cache.outcome }}
+        run: |
+          work="$CAGENTS_WORK_ROOT"
+          # Discard any cache directory whose restore failed or lacks its
+          # expected identity/provisioned markers (including when sccache-cache
+          # restored release-cache/cargo/ after a rootfs-cache miss).
+          if [[ $SMOKE_CACHE_OUTCOME != success || $SMOKE_CACHE_HIT != true \
+              || ! -s $work/smoke-cache/.cagents-release-smoke-cache \
+              || ! -f $work/smoke-cache/rootfs/opt/.cagents-release-smoke-provisioned-v6 ]]; then
+            rm -rf -- "$work/smoke-cache"
+          fi
+          if [[ $ROOTFS_CACHE_OUTCOME != success || $ROOTFS_CACHE_HIT != true \
+              || ! -s $work/release-cache/.cagents-release-cache \
+              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
+            rm -rf -- "$work/release-cache"
+          fi
+          if [[ $SHARDS_BUILT != true ]]; then
+            if [[ $SCCACHE_CACHE_OUTCOME != success ]]; then
+              rm -rf -- "$work/sccache" "$work/release-cache/cargo"
+            fi
+            for dir in "$work/release-cache" "$work/smoke-cache" "$work/sccache"; do
+              if [[ -d $dir ]]; then chmod 700 "$dir"; fi
+            done
+            mkdir -p "$work/sccache"
+            chmod 700 "$work/sccache"
+            sccache_name=sccache-v0.21.0-x86_64-unknown-linux-musl
+            archive="$work/tmp/$sccache_name.tar.gz"
+            curl --disable --proto '=https' --tlsv1.2 --fail --location \
+              "https://github.com/mozilla/sccache/releases/download/v0.21.0/$sccache_name.tar.gz" --output "$archive"
+            printf '%s  %s\n' 178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 "$archive" \
+              | sha256sum --check --strict
+            mkdir -p "$work/sccache-bin"
+            tar -xzf "$archive" -C "$work/sccache-bin" --strip-components=1 "$sccache_name/sccache"
+            chmod 0755 "$work/sccache-bin/sccache"
+            rm -f -- "$archive"
+          else
+            for dir in "$work/release-cache" "$work/smoke-cache"; do
+              if [[ -d $dir ]]; then chmod 700 "$dir"; fi
+            done
+          fi
+          # scripts/cef-dist prepares again a copy that lost or changed a
+          # file, and the packager verifies every file it ships.
+          if [[ $CEF_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/cef"
+          fi
+          mkdir -p "$work/cef"
+          chmod 700 "$work/cef"
       - name: Build, package and smoke-test the release source
         if: steps.reuse.outputs.valid != 'true'
         env:
-          CAGENTS_RELEASE_CACHE: /mnt/cagents/release-cache
-          CAGENTS_RELEASE_SMOKE_CACHE: /mnt/cagents/smoke-cache
-          TMPDIR: /mnt/cagents/tmp
-          DIST: /mnt/cagents/dist
+          CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
+          CAGENTS_RELEASE_CEF_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
+          CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}
+          CAGENTS_RELEASE_SCCACHE_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache', env.CAGENTS_WORK_ROOT) || '' }}
+          CAGENTS_RELEASE_SCCACHE_SIZE: 2G
+          TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
+          DIST: ${{ env.CAGENTS_WORK_ROOT }}/dist
+          TIMINGS_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/cargo-timings', env.CAGENTS_WORK_ROOT) || '' }}
           REF: ${{ needs.admit.outputs.commit || github.sha }}
           VERSION: ${{ needs.admit.outputs.version }}
+          SHARDS_DIR: ${{ needs.build-linux-shard.result == 'success' && format('{0}/linux-shards', runner.temp) || '' }}
         run: |
-          scripts/build-release-linux --ref "$REF" --output "$DIST"
+          if [[ -n $SHARDS_DIR ]]; then
+            scripts/build-release-linux --ref "$REF" --output "$DIST" --assemble-shards "$SHARDS_DIR"
+          elif [[ -n ${TIMINGS_DIR:-} ]]; then
+            scripts/build-release-linux --ref "$REF" --output "$DIST" --timings-dir "$TIMINGS_DIR"
+          else
+            scripts/build-release-linux --ref "$REF" --output "$DIST"
+          fi
           scripts/release-metadata check --dir "$DIST" ${VERSION:+--version "$VERSION"} \
             --source-commit "$REF" --require-assets linux
+      - name: Save the smoke runtime cache
+        if: steps.reuse.outputs.valid != 'true' && steps.smoke-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
+      - name: Save the Linux release rootfs cache
+        if: steps.reuse.outputs.valid != 'true' && steps.rootfs-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/ubuntu-base.tar.gz
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
+          key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Save the prepared CEF distribution
+        if: steps.reuse.outputs.valid != 'true' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
+      - name: Save the Linux compilation cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && steps.sccache-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CAGENTS_WORK_ROOT }}/sccache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
+            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
+          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
       - name: Keep the verified Linux bundle
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-linux-{0}', github.run_attempt) || format('linux-{0}', github.run_attempt) }}
-          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-dist', runner.temp) || '/mnt/cagents/dist/' }}
+          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-dist', runner.temp) || format('{0}/dist/', env.CAGENTS_WORK_ROOT) }}
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+      - name: Keep Linux Cargo build timings
+        if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-cargo-timings-monolithic
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  build-macos-shard:
+    name: Build Apple Silicon shard (${{ matrix.shard }})
+    needs: admit
+    if: >-
+      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
+      && needs.admit.outputs.prepared_macos == '')
+      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - shard: ui
+            sccache_size: 3G
+          - shard: core
+            sccache_size: 2G
+    runs-on: macos-15
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Restore the Apple Silicon shard compilation cache
+        id: macos-sccache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            release-macos-sccache-v2-${{ matrix.shard }}-
+      - name: Restore the Apple Silicon Ghostty VT cache
+        id: macos-ghostty-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Restore the Apple Silicon sherpa-onnx cache
+        id: macos-sherpa-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Install the release build toolchains
+        shell: bash
+        env:
+          INSTALL_ZIG: ${{ matrix.shard == 'core' && 'true' || 'false' }}
+          SCCACHE_SIZE: ${{ matrix.sccache_size }}
+          MACOS_SCCACHE_OUTCOME: ${{ steps.macos-sccache.outcome }}
+          MACOS_GHOSTTY_OUTCOME: ${{ steps.macos-ghostty-cache.outcome }}
+          MACOS_SHERPA_OUTCOME: ${{ steps.macos-sherpa-cache.outcome }}
+        run: .github/release-macos-steps install-toolchains
+      - name: Build Apple Silicon release shard
+        shell: bash
+        env:
+          ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          SHARD: ${{ matrix.shard }}
+          GHOSTTY_VT_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
+          CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
+          CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ runner.temp }}/cargo-timings
+        run: .github/release-macos-steps build-shard
+      - name: Show Apple Silicon compilation cache statistics
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/sccache-bin/sccache" --show-stats || :
+          "$RUNNER_TEMP/sccache-bin/sccache" --stop-server >/dev/null 2>&1 || :
+      - name: Save the Apple Silicon shard compilation cache
+        if: steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+      - name: Save the Apple Silicon Ghostty VT cache
+        if: matrix.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Save the Apple Silicon sherpa-onnx cache
+        if: matrix.shard == 'core' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Keep the Apple Silicon build shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/macos-shard
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+      - name: Keep Apple Silicon Cargo build timings
+        if: always() && !cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cargo-timings-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cargo-timings
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   build-macos:
     name: Qualify the Apple Silicon bundle
-    needs: admit
+    needs: [admit, build-macos-shard]
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
       || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      && (needs.build-macos-shard.result == 'success' || needs.build-macos-shard.result == 'skipped'))
     runs-on: macos-15
     timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -172,76 +700,335 @@ jobs:
         with:
           ref: ${{ needs.admit.outputs.commit || github.sha }}
           persist-credentials: false
-      - name: Install the release build toolchains
+      - name: Find the tagged commit's prepared Apple Silicon bundle
+        id: prepared
+        if: github.event_name == 'push'
         shell: bash
-        run: |
-          test "$(uname -m)" = arm64
-          cargo --version  # rustup reads the pinned rust-toolchain.toml
-          zig=zig-aarch64-macos-0.17.1
-          archive="$RUNNER_TEMP/$zig.tar.xz"
-          curl --disable --proto '=https' --tlsv1.2 --fail --location \
-            "https://ziglang.org/download/0.17.1/$zig.tar.xz" --output "$archive"
-          printf '%s  %s\n' 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d "$archive" \
-            | shasum -a 256 --check --strict
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          printf '%s\n' "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT" macos
+      - name: Take the prepared Apple Silicon artifact by ID
+        id: download-prepared
+        if: steps.prepared.outputs.artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.prepared.outputs.run_id }}
+          artifact-ids: ${{ steps.prepared.outputs.artifact_id }}
+          path: ${{ runner.temp }}/prepared-macos-dist
+      - name: Verify the prepared Apple Silicon bundle
+        id: reuse
+        if: steps.download-prepared.outcome == 'success'
+        shell: bash
+        env:
+          VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: .github/release-macos-steps verify-prepared
+      - name: Take the Apple Silicon ui shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-ui
+          path: ${{ runner.temp }}/macos-prebuilt
+      - name: Take the Apple Silicon core shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-core
+          path: ${{ runner.temp }}/macos-prebuilt
+      - name: Restore the Apple Silicon compilation cache
+        id: macos-sccache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            release-macos-sccache-v1-
+      - name: Restore the Apple Silicon Ghostty VT cache
+        id: macos-ghostty-cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Restore the Apple Silicon sherpa-onnx cache
+        id: macos-sherpa-cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Install the release build toolchains
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        shell: bash
+        env:
+          INSTALL_ZIG: 'true'
+          SCCACHE_SIZE: 1500M
+          MACOS_SCCACHE_OUTCOME: ${{ steps.macos-sccache.outcome }}
+          MACOS_GHOSTTY_OUTCOME: ${{ steps.macos-ghostty-cache.outcome }}
+          MACOS_SHERPA_OUTCOME: ${{ steps.macos-sherpa-cache.outcome }}
+        run: .github/release-macos-steps install-toolchains
       - name: Build and inspect the Apple Silicon package and disk image
         id: package
+        if: steps.reuse.outputs.valid != 'true'
         shell: bash
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
           COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$COMMIT"
-          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
-          test -n "$version"
-          test "$version" = "${ADMITTED_VERSION:-$version}"
-          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$COMMIT")
-          export SOURCE_DATE_EPOCH
-          source="$RUNNER_TEMP/macos-source"
-          mkdir "$source"
-          git archive "$COMMIT" | tar -xf - -C "$source"
-          cd "$source"
-          VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          PREBUILT_DIR: ${{ needs.build-macos-shard.result == 'success' && format('{0}/macos-prebuilt', runner.temp) || '' }}
+          GHOSTTY_VT_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
+          CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
+          CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/cargo-timings', runner.temp) || '' }}
+        run: .github/release-macos-steps package
       - name: Verify the mounted disk image
+        if: steps.reuse.outputs.valid != 'true'
         shell: bash
         env:
           VERSION: ${{ steps.package.outputs.version }}
+        run: .github/release-macos-steps verify-dmg
+      - name: Show Apple Silicon compilation cache statistics
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        shell: bash
         run: |
-          dist="$RUNNER_TEMP/macos-dist"
-          (cd "$dist" && shasum -a 256 --check --strict SHA256SUMS-macos)
-          cmp "$dist/Cagents-$VERSION-arm64.dmg" "$dist/Cagents-arm64.dmg"
-          mount=$(mktemp -d "$RUNNER_TEMP/cagents-disk-image.XXXXXX")
-          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dist/Cagents-$VERSION-arm64.dmg"
-          trap 'hdiutil detach "$mount"' EXIT
-          app="$mount/Cagents.app"
-          resources="$app/Contents/Resources"
-          codesign --verify --strict "$app"
-          test -x "$app/Contents/MacOS/Cagents"
-          test "$(readlink "$mount/Applications")" = /Applications
-          test "$(cat "$resources/release-version")" = "$VERSION"
-          cmp "$resources/first-launch" packaging/macos/first-launch
-          archive="cagents-$VERSION-aarch64-apple-darwin.tar.gz"
-          cmp "$resources/$archive" "$dist/$archive"
-          cmp "$resources/install-macos.sh" "$dist/install-macos.sh"
-          (cd "$resources" && shasum -a 256 "$archive" install-macos.sh) | cmp - "$resources/SHA256SUMS-macos"
+          "$RUNNER_TEMP/sccache-bin/sccache" --show-stats || :
+          "$RUNNER_TEMP/sccache-bin/sccache" --stop-server >/dev/null 2>&1 || :
+      - name: Save the Apple Silicon compilation cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+      - name: Save the Apple Silicon Ghostty VT cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Save the Apple Silicon sherpa-onnx cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
       - name: Keep the verified Apple Silicon assets
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/macos-dist
+          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-{0}', github.run_attempt) }}
+          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp) || format('{0}/macos-dist', runner.temp) }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          overwrite: true
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+      - name: Keep Apple Silicon Cargo build timings
+        if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cargo-timings-monolithic
+          path: ${{ runner.temp }}/cargo-timings
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  build-macos-fallback:
+    name: Qualify the Apple Silicon bundle (fallback)
+    needs: [admit, build-macos-shard, build-macos]
+    # Run on macos-14 (Apple Silicon) only when macos-15 runner acquisition was
+    # cancelled by capacity constraints, never when the workflow itself was
+    # cancelled or when a build/verification step failed (#8118).
+    if: >-
+      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      && (needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled'))
+    runs-on: macos-14
+    timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Find the tagged commit's prepared Apple Silicon bundle
+        id: prepared
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT" macos
+      - name: Take the prepared Apple Silicon artifact by ID
+        id: download-prepared
+        if: steps.prepared.outputs.artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.prepared.outputs.run_id }}
+          artifact-ids: ${{ steps.prepared.outputs.artifact_id }}
+          path: ${{ runner.temp }}/prepared-macos-dist
+      - name: Verify the prepared Apple Silicon bundle
+        id: reuse
+        if: steps.download-prepared.outcome == 'success'
+        shell: bash
+        env:
+          VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: .github/release-macos-steps verify-prepared
+      - name: Take the Apple Silicon ui shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-ui
+          path: ${{ runner.temp }}/macos-prebuilt
+      - name: Take the Apple Silicon core shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-core
+          path: ${{ runner.temp }}/macos-prebuilt
+      - name: Restore the Apple Silicon compilation cache
+        id: macos-sccache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            release-macos-sccache-v1-
+      - name: Restore the Apple Silicon Ghostty VT cache
+        id: macos-ghostty-cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Restore the Apple Silicon sherpa-onnx cache
+        id: macos-sherpa-cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Install the release build toolchains
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        shell: bash
+        env:
+          INSTALL_ZIG: 'true'
+          SCCACHE_SIZE: 1500M
+          MACOS_SCCACHE_OUTCOME: ${{ steps.macos-sccache.outcome }}
+          MACOS_GHOSTTY_OUTCOME: ${{ steps.macos-ghostty-cache.outcome }}
+          MACOS_SHERPA_OUTCOME: ${{ steps.macos-sherpa-cache.outcome }}
+        run: .github/release-macos-steps install-toolchains
+      - name: Build and inspect the Apple Silicon package and disk image
+        id: package
+        if: steps.reuse.outputs.valid != 'true'
+        shell: bash
+        env:
+          ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          PREBUILT_DIR: ${{ needs.build-macos-shard.result == 'success' && format('{0}/macos-prebuilt', runner.temp) || '' }}
+          GHOSTTY_VT_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
+          CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
+          CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/cargo-timings', runner.temp) || '' }}
+        run: .github/release-macos-steps package
+      - name: Verify the mounted disk image
+        if: steps.reuse.outputs.valid != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: .github/release-macos-steps verify-dmg
+      - name: Show Apple Silicon compilation cache statistics
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/sccache-bin/sccache" --show-stats || :
+          "$RUNNER_TEMP/sccache-bin/sccache" --stop-server >/dev/null 2>&1 || :
+      - name: Save the Apple Silicon compilation cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+      - name: Save the Apple Silicon Ghostty VT cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Save the Apple Silicon sherpa-onnx cache
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Keep the verified Apple Silicon assets
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-{0}', github.run_attempt) }}
+          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp) || format('{0}/macos-dist', runner.temp) }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+      - name: Keep Apple Silicon Cargo build timings
+        if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cargo-timings-fallback
+          path: ${{ runner.temp }}/cargo-timings
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   sign:
     name: Sign the metadata
-    needs: [admit, build, build-macos]
+    needs: [admit, build, build-macos, build-macos-fallback]
     if: >-
-      github.event_name == 'push' && needs.admit.result == 'success'
-      && needs.admit.outputs.sign == 'true'
+      !cancelled() && github.event_name == 'push'
+      && needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
+      && needs.build.result == 'success'
+      && (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Only this job can read the signing key, and only for a tag that the
@@ -264,7 +1051,7 @@ jobs:
       - name: Take the verified Apple Silicon assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-macos.outputs.artifact_id }}
+          artifact-ids: ${{ needs.build-macos.result == 'success' && needs.build-macos.outputs.artifact_id || needs.build-macos-fallback.outputs.artifact_id }}
           path: ${{ runner.temp }}/macos-dist
       - name: Assemble the release inventory
         env:
@@ -294,6 +1081,11 @@ jobs:
   publish:
     name: Leave the release as a draft
     needs: [admit, sign]
+    # Without an explicit if:, GitHub Actions' implicit success() skips publish
+    # when an upstream branch of sign (such as build-macos-fallback) was skipped
+    # or cancelled in an earlier attempt even though both admit and sign succeeded.
+    if: >-
+      !cancelled() && needs.admit.result == 'success' && needs.sign.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -311,19 +1103,36 @@ jobs:
         if: github.ref_type == 'tag'
         run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
       - name: Prepare the runner for the offline smoke install
-        run: .github/release-runner-setup
+        run: .github/release-runner-setup --smoke-only
+      - name: Restore the smoke runtime cache
+        id: smoke-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
       - name: Take the signed release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
-          path: /mnt/cagents/dist
+          path: ${{ env.CAGENTS_WORK_ROOT }}/dist
       - name: Verify everything again, then upload it as a draft
         env:
           GH_TOKEN: ${{ github.token }}
-          CAGENTS_RELEASE_SMOKE_CACHE: /mnt/cagents/smoke-cache
-          TMPDIR: /mnt/cagents/tmp
+          CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
+          SMOKE_CACHE_OUTCOME: ${{ steps.smoke-cache.outcome }}
+          SMOKE_CACHE_HIT: ${{ steps.smoke-cache.outputs.cache-hit }}
+          TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
+          DIST: ${{ env.CAGENTS_WORK_ROOT }}/dist
           VERSION: ${{ needs.admit.outputs.version }}
           METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}
         run: |
+          if [[ $SMOKE_CACHE_OUTCOME != success || $SMOKE_CACHE_HIT != true \
+              || ! -s $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache \
+              || ! -f $CAGENTS_RELEASE_SMOKE_CACHE/rootfs/opt/.cagents-release-smoke-provisioned-v6 ]]; then
+            rm -rf -- "$CAGENTS_RELEASE_SMOKE_CACHE"
+          fi
+          if [[ -d $CAGENTS_RELEASE_SMOKE_CACHE ]]; then chmod 700 "$CAGENTS_RELEASE_SMOKE_CACHE"; fi
           scripts/prepare-release-smoke-rootfs >/dev/null
-          scripts/publish-release --version "$VERSION" --dist /mnt/cagents/dist --draft --expect-metadata "$METADATA_SHA256"
+          scripts/publish-release --version "$VERSION" --dist "$DIST" --draft --expect-metadata "$METADATA_SHA256"

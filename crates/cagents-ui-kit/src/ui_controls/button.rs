@@ -30,6 +30,9 @@ enum Weight {
     Destructive,
     /// A command that should stay out of the way until it is wanted.
     Quiet,
+    /// A command on a raised surface, such as the composer's, lifted off it
+    /// by [`design::soft_lift`] without an edge.
+    Soft,
 }
 
 pub struct Button<'a, Message> {
@@ -69,6 +72,13 @@ pub fn destructive<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Me
 /// A command without a surface of its own until it is hovered.
 pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Quiet)
+}
+
+/// A command on a [`design::raised`] surface, such as the composer's: a
+/// borderless [`design::soft_lift`], shared with the controls and chips
+/// beside it.
+pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
+    Button::new(label, Weight::Soft)
 }
 
 /// A quiet control that shows or hides the section below it: led by a
@@ -303,7 +313,12 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
     let lift = |amount| design::mix(surface, on, amount);
     if matches!(status, Status::Disabled) {
         return Paint {
-            fill: (weight != Weight::Quiet).then(|| lift(0.05)),
+            fill: match weight {
+                Weight::Quiet => None,
+                // Its surface stays, as the controls beside it keep theirs.
+                Weight::Soft => Some(design::soft_lift(theme)),
+                _ => Some(disabled_fill(theme)),
+            },
             edge: None,
             ink: design::disabled_color(theme),
         };
@@ -324,12 +339,21 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
         Weight::Primary => filled(&cosmic.accent_button),
         Weight::Destructive => filled(&cosmic.destructive_button),
         Weight::Secondary => Paint {
-            fill: Some(lift(match status {
-                Status::Hovered => 0.11,
-                Status::Pressed => 0.15,
-                Status::Active | Status::Disabled => 0.07,
-            })),
-            edge: Some(design::hairline(theme)),
+            fill: Some(secondary_fill(
+                theme,
+                matches!(status, Status::Hovered),
+                matches!(status, Status::Pressed),
+            )),
+            edge: None,
+            ink: on,
+        },
+        Weight::Soft => Paint {
+            fill: Some(match status {
+                Status::Hovered => design::soft_lift_hovered(theme),
+                Status::Pressed => design::soft_lift_pressed(theme),
+                Status::Active | Status::Disabled => design::soft_lift(theme),
+            }),
+            edge: None,
             ink: on,
         },
         Weight::Quiet => Paint {
@@ -342,6 +366,32 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
             ink: on,
         },
     }
+}
+
+/// The surface of an ordinary command, and of the select beside it, in each
+/// state: a soft fill without an edge, so a select and a button in one
+/// toolbar read as one family of controls. Keyboard focus is the shared ring
+/// outside the control, never a border of its own.
+pub(crate) fn secondary_fill(theme: &cosmic::Theme, hovered: bool, pressed: bool) -> iced::Color {
+    let container = theme.current_container();
+    design::mix(
+        container.base.into(),
+        container.on.into(),
+        if pressed {
+            0.15
+        } else if hovered {
+            0.11
+        } else {
+            0.07
+        },
+    )
+}
+
+/// The surface of a disabled control: still there, as the controls beside it
+/// keep theirs, but flatter.
+pub(crate) fn disabled_fill(theme: &cosmic::Theme) -> iced::Color {
+    let container = theme.current_container();
+    design::mix(container.base.into(), container.on.into(), 0.05)
 }
 
 /// COSMIC's stock text button, showing `label`, that keeps the room of each
@@ -404,6 +454,13 @@ pub fn quiet_class() -> cosmic::theme::Button {
     style(Weight::Quiet)
 }
 
+/// The soft weight's look for a control with content of its own, such as
+/// a way back that carries a status mark and a key cap beside its label:
+/// [`design::soft_lift`] without an edge, deepening under the pointer.
+pub fn soft_class() -> cosmic::theme::Button {
+    style(Weight::Soft)
+}
+
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);
@@ -424,7 +481,7 @@ fn style(weight: Weight) -> cosmic::theme::Button {
             outline_width: match (focused, weight) {
                 (false, _) => 0.0,
                 (true, Weight::Primary | Weight::Destructive) => 2.0 * design::BORDER_WIDTH,
-                (true, Weight::Secondary | Weight::Quiet) => design::BORDER_WIDTH,
+                (true, Weight::Secondary | Weight::Quiet | Weight::Soft) => design::BORDER_WIDTH,
             },
             outline_color: if focused {
                 design::accent_color(theme)
@@ -983,5 +1040,84 @@ mod tests {
             Some(ids[1].clone()),
             "and on the way back to it"
         );
+    }
+
+    /// A button taller than its content draws it on its middle, between its
+    /// padding, so a label in a fixed-height row, tab or chip is centred
+    /// without each caller stretching its content to the button (#7894). A
+    /// button that shrinks to its content, and content clamped to the button's
+    /// height, keep it where they were.
+    #[test]
+    fn a_fixed_height_button_centres_its_content() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        // The button's bounds and its content's, laid out in a tall window.
+        let lay_out = |height: Length, padding: [f32; 2], content: f32| {
+            let mut button: Element<'_, ()> = widget::button::custom(
+                iced::widget::Space::new()
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(content)),
+            )
+            .padding(padding)
+            .height(height)
+            .on_press(())
+            .into();
+            let mut tree = Tree::new(button.as_widget());
+            let node = button.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            );
+            (node.bounds(), node.children()[0].bounds())
+        };
+
+        for (height, padding, content, top) in [
+            // A label's line box in a fixed row: the slack splits evenly.
+            (Length::Fixed(28.0), [0.0, 8.0], 17.0, 5.5),
+            (Length::Fixed(28.0), [4.0, 8.0], 16.0, 6.0),
+            // Shrinking to the content leaves nothing to share.
+            (Length::Shrink, [4.0, 8.0], 16.0, 4.0),
+            // Content clamped to the button's height fills it from its top.
+            (Length::Fixed(20.0), [0.0, 8.0], 30.0, 0.0),
+        ] {
+            let (button, content) = lay_out(height, padding, content);
+            assert_eq!(
+                content.y, top,
+                "{content:?} in {button:?} with {height:?} and padding {padding:?}"
+            );
+            assert_eq!(content.x, padding[1], "horizontal placement is unchanged");
+        }
+
+        // A caption and a row of them are not stretched to the button and
+        // drawn from its top, but keep their line and sit on its middle.
+        for content in [
+            Element::from(crate::design::caption("Load 200 more commits")),
+            widget::row::with_children(vec![
+                crate::design::caption("Load").into(),
+                crate::design::body("more").into(),
+            ])
+            .align_y(Alignment::Center)
+            .into(),
+        ] {
+            let mut button: Element<'_, ()> = widget::button::custom(content)
+                .padding([0.0, 8.0])
+                .height(Length::Fixed(32.0))
+                .on_press(())
+                .into();
+            let mut tree = Tree::new(button.as_widget());
+            let node = button.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            );
+            let content = node.children()[0].bounds();
+            assert!(content.height < 32.0, "{content:?} was stretched");
+            assert!(
+                (2.0 * content.y + content.height - 32.0).abs() < 0.5,
+                "{content:?} is off the middle of a 32px button"
+            );
+        }
     }
 }

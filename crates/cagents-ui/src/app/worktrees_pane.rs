@@ -41,7 +41,7 @@ impl Cagents {
                 starting: "Loading worktrees…",
                 unavailable: "Worktrees unavailable",
             },
-            Some(CardKind::Automations) if self.commands.shown() => CardLabels {
+            Some(CardKind::Automations) if self.automation_ui.shows_commands() => CardLabels {
                 type_label: "Commands",
                 icon: Icon::Command,
                 starting: "Loading commands…",
@@ -52,6 +52,12 @@ impl Cagents {
                 icon: Icon::DraftPullRequest,
                 starting: "Loading candidates…",
                 unavailable: "Candidates unavailable",
+            },
+            Some(CardKind::Work) if self.work_ui.shows_agents() => CardLabels {
+                type_label: "Agents",
+                icon: Icon::Agent,
+                starting: "Loading agents…",
+                unavailable: "Agents unavailable",
             },
             _ => card_kind_labels(kind),
         }
@@ -75,7 +81,7 @@ impl Cagents {
         if !self.worktrees_pane_open() {
             return;
         }
-        let revision = sidebar::Revisioned::revision(&self.sidebar_model.projects);
+        let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.worktrees_ui
             .refresh(revision, &self.sidebar_model.projects);
         let agents = self.worktree_agents();

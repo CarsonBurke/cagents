@@ -354,15 +354,8 @@ impl Cagents {
     }
 
     fn discard_shared_checkout_load(&mut self, id: ProjectId) {
-        self.repository_generations.remove(&id);
-        if let Some(cancel) = self.refresh_ui.projects.remove(&id) {
-            cancel.cancel();
-        }
-        if let Some(cancel) = self.repository_pr_cancellations.remove(&id) {
-            cancel.cancel();
-        }
-        self.github_availability.remove(&id);
-        self.refresh_ui.forget_project(id);
+        self.teardown_project_runtime(id);
+        self.sync_review_request_tracking();
     }
 
     fn project_unavailable_checkout(&mut self, repository: &Path) {
@@ -596,9 +589,13 @@ mod tests {
         );
         assert!(app.refresh_ui.projects[&project_id].is_cancelled());
         drop(app.update(message));
-        assert!(!app.repository_generations.contains_key(&project_id));
+        assert!(!app.repository_load.generations.contains_key(&project_id));
         assert!(!app.refresh_ui.projects.contains_key(&project_id));
-        assert!(!app.github_availability.contains_key(&project_id));
+        assert!(
+            !app.repository_load
+                .github_availability
+                .contains_key(&project_id)
+        );
         assert!(
             !app.shared_project_recovery
                 .loading_paths()
@@ -658,9 +655,9 @@ mod tests {
         );
 
         app.shared_project_recovery.make_retry_due(&path);
-        let attempts = app.repository_load_sequence;
+        let attempts = app.repository_load.sequence;
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
-        assert_eq!(app.repository_load_sequence, attempts);
+        assert_eq!(app.repository_load.sequence, attempts);
         assert!(app.shared_project_recovery.retry_deadline().unwrap() > Instant::now());
 
         first.release.send(()).unwrap();
@@ -669,7 +666,7 @@ mod tests {
         let loaded =
             repository_result(app.update(Message::RefreshUi(refresh_ui::Action::Tick))).await;
         drop(app.update(loaded));
-        assert_eq!(app.repository_load_sequence, attempts + 1);
+        assert_eq!(app.repository_load.sequence, attempts + 1);
         assert!(app.project_for_repository(&path).is_some());
 
         second.release.send(()).unwrap();

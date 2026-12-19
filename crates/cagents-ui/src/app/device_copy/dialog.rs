@@ -2,8 +2,8 @@
 //! with the choices its notice offers, which the window's notices behind the
 //! dialog can't, and the comparison of a conflict's two versions that the
 //! person may read before choosing which to keep.
+use super::patch::{self, Prepared};
 use super::*;
-use crate::app::device_ui::diff::{self, Prepared};
 use crate::diff_view::{DiffPalette, DiffRowKind};
 use chat_ui::patch_view;
 use std::sync::atomic::AtomicU64;
@@ -42,6 +42,7 @@ impl Cagents {
     /// it was closed.
     pub(super) fn compare_device_copy(&mut self, id: uuid::Uuid) -> Task<Message> {
         if !self
+            .external_opens
             .device_copies
             .get(&id)
             .is_some_and(|copy| matches!(copy.state, State::Conflict(_)))
@@ -61,7 +62,7 @@ impl Cagents {
             id,
             read: 0,
             prepared: None,
-            view: diff::opened_view(),
+            view: patch::opened_view(),
             opened_dialog,
         });
         // The control the keyboard was on went with the banner.
@@ -81,7 +82,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
         // A copy that isn't text says so in the comparison's place.
@@ -94,11 +95,11 @@ impl Cagents {
         let after = local.clone();
         let before_label = format!("{}'s version", copy.record.device);
         let path = copy.record.path.clone();
-        let theme = self.settings.editor_syntax_theme;
+        let theme = self.settings.syntax_theme();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    diff::prepare_texts(
+                    patch::prepare_texts(
                         before,
                         after,
                         before_label,
@@ -152,7 +153,7 @@ impl Cagents {
         }
         let comparison = self.device_ui.comparison.take().expect("just found");
         if !chose && !comparison.opened_dialog {
-            if let Some(copy) = self.device_copies.get(&id) {
+            if let Some(copy) = self.external_opens.device_copies.get(&id) {
                 self.device_ui.notice = Some(format!(
                     "{} now holds {}'s version, so there's nothing to choose.",
                     copy.name, copy.record.device
@@ -243,7 +244,8 @@ impl Cagents {
                 .comparison
                 .as_ref()
                 .is_some_and(|comparison| {
-                    self.device_copies
+                    self.external_opens
+                        .device_copies
                         .get(&comparison.id)
                         .is_some_and(|copy| matches!(copy.state, State::Conflict(_)))
                 })
@@ -268,7 +270,7 @@ impl Cagents {
         size: iced::Size,
     ) -> Option<Element<'_, Message>> {
         let comparison = self.device_ui.comparison.as_ref()?;
-        let copy = self.device_copies.get(&comparison.id)?;
+        let copy = self.external_opens.device_copies.get(&comparison.id)?;
         if !matches!(copy.state, State::Conflict(_)) {
             return None;
         }
@@ -312,13 +314,13 @@ impl Cagents {
              this computer's version loses the lines only in {device}'s version."
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-        let width = size.width.min(diff::MAX_WIDTH);
+        let width = size.width.min(patch::MAX_WIDTH);
         let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
         let body: Element<'_, Message> = match (&copy.local, &comparison.prepared) {
             (Change::Text(_), Some(prepared)) => prepared.view(
                 &comparison.view,
                 body_width,
-                self.settings.editor_syntax_theme,
+                self.settings.syntax_theme(),
                 patch_view::Sides::Versions,
                 |event| Message::DeviceCopy(Event::CompareView(event)),
             ),
@@ -393,6 +395,7 @@ impl Cagents {
     /// The copies waiting on the person, in the order their banners show.
     pub(super) fn device_copies_waiting(&self) -> Vec<uuid::Uuid> {
         let mut waiting: Vec<_> = self
+            .external_opens
             .device_copies
             .iter()
             .map(|(&id, copy)| (copy.name.as_str(), id))
@@ -410,7 +413,7 @@ impl Cagents {
             .into_iter()
             .filter(|&id| id != compared)
             .filter_map(|id| {
-                let copy = self.device_copies.get(&id)?;
+                let copy = self.external_opens.device_copies.get(&id)?;
                 let mut row = vec![
                     crate::ui_controls::passive_icon(
                         crate::ui_controls::Icon::Warning,
@@ -795,7 +798,11 @@ mod tests {
 
         // Nor onto a choice that throws edits away at a second Return.
         let (asked, _e) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
-        app.device_copies.get_mut(&asked).unwrap().state = State::Failed {
+        app.external_opens
+            .device_copies
+            .get_mut(&asked)
+            .unwrap()
+            .state = State::Failed {
             failure: Failure::Refused("refused".into()),
             discard: true,
         };

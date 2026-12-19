@@ -1,31 +1,31 @@
 //! A pull request link's hover card: what the window holds of the pull
 //! request, laid out to be read at a glance, and what can be done with it.
 //!
-//! The card reads top to bottom from what the link already said to what it
-//! could not: the state as a chip, which pull request and when it last
-//! changed, its whole title, who opened it from which branch into which,
-//! then whether its checks pass, whether anyone approved it and whether it
-//! merges, how large it is, and where in cagents it is checked out and who
-//! is working there. A fact the window does not hold is left out rather than
-//! guessed. Its actions open the pull request on GitHub, open a place it is
-//! worked on, and copy its link.
+//! The card leads with the pull request's bare state glyph (no tinted box, so
+//! it keeps full contrast on dark and light surfaces), its title, and compact
+//! icon actions to open it on GitHub or copy its link. Beneath the title sit
+//! its repository, number and last-updated time, who opened it and its
+//! branches, then whether its checks pass, whether anyone approved it, whether
+//! it merges cleanly, its diff size and file count, and where in cagents it is
+//! checked out and who is working there. A fact the window does not hold is
+//! left out rather than guessed.
 //!
 //! A reference to an issue opens the same card with what an issue has: its
-//! state, number, title and author, and the same actions.
+//! state, title, number and author, and the same compact icon actions.
 
 use super::*;
 use crate::sidebar::{AttentionState, SidebarAction, attention_mark};
 use crate::ui_controls::{
-    ChecksSummary, Icon, ReferenceKind, ReferenceState, check_state_look, review_label, review_look,
+    ChecksSummary, Icon, ReferenceState, check_state_look, review_label, review_look,
 };
 use crate::work::{CheckOutcome, CheckState, IssueState, Relation};
 use cosmic::theme;
-use pull_request_links::{Card, Checks, Place};
+use pull_request_links::{Card, Checks, Place, Size};
 
 /// The card's width wherever the window has room for it: wide enough for a
-/// title of a line or two and a status row, narrow enough to stay beside
-/// what it explains.
-const CARD_WIDTH: f32 = 360.0;
+/// title of a line or two beside its compact icon actions and a status row,
+/// narrow enough to stay beside what it explains.
+const CARD_WIDTH: f32 = 380.0;
 /// The places listed before the rest are counted.
 const PLACE_ROWS: usize = 4;
 const GLYPH: u16 = design::LEADING_ICON_SIZE;
@@ -40,8 +40,6 @@ pub(super) fn view(card: &Card, now_ms: u64) -> Element<'static, Message> {
         sections.push(design::horizontal_rule());
         sections.push(places);
     }
-    sections.push(design::horizontal_rule());
-    sections.push(actions(card, now_ms));
     let content = widget::column::with_children(sections).spacing(space::S);
     widget::container(content)
         .padding(space::M)
@@ -51,128 +49,122 @@ pub(super) fn view(card: &Card, now_ms: u64) -> Element<'static, Message> {
         .into()
 }
 
-/// The chip, which pull request and when it changed, the title, and who
-/// opened it from where.
+fn card_title(card: &Card) -> Option<&str> {
+    card.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
+/// Title-first header with bare state glyph and compact icon actions, followed
+/// by muted repository/number/updated metadata and author/branches byline.
 fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
-    let mut heading = vec![
-        state_chip(card.kind, card.state),
-        design::caption(format!("{} #{}", card.repository, card.number))
-            .class(theme::Text::Custom(design::muted_text))
-            .wrapping(iced::widget::text::Wrapping::Glyph)
-            .ellipsize(iced::widget::text::Ellipsize::End(
-                iced::advanced::text::EllipsizeHeightLimit::Lines(1),
-            ))
-            .width(Length::Fill)
-            .into(),
-    ];
-    if let Some(updated) = card.updated_at {
-        heading.push(
-            design::caption(format!("updated {}", crate::work_ui::ago(now_ms, updated)))
-                .class(theme::Text::Custom(design::faint_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    let mut column = vec![
-        widget::row::with_children(heading)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into(),
-    ];
-    if let Some(title) = &card.title {
+    let reference = format!("{} #{}", card.repository, card.number);
+    let heading_text = card_title(card)
+        .map(str::to_owned)
+        .unwrap_or_else(|| reference.clone());
+
+    let state_icon = widget::container(crate::ui_controls::named_reference_state_glyph(
+        card.kind,
+        card.state,
+        design::ROW_ICON_SIZE,
+    ))
+    .padding(iced::Padding {
+        top: 2.0,
+        ..Default::default()
+    });
+
+    let title = design::body(heading_text)
+        .font(design::title_font())
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+
+    let header = widget::row::with_children(vec![state_icon.into(), title.into(), actions(card)])
+        .spacing(space::S)
+        .align_y(Alignment::Start);
+
+    let mut column: Vec<Element<'static, Message>> = vec![header.into()];
+
+    if let Some(meta) = meta_line(card, now_ms) {
         column.push(
-            design::body(title.clone())
-                .font(design::title_font())
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .into(),
-        );
-    }
-    let branches = match (&card.head, &card.base) {
-        (Some(head), Some(base)) => Some(format!("{head} \u{2192} {base}")),
-        (Some(head), None) => Some(head.clone()),
-        _ => None,
-    };
-    let byline = [card.author.clone(), branches]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if !byline.is_empty() {
-        column.push(
-            design::caption(byline.join(" \u{b7} "))
+            design::caption(meta)
                 .class(theme::Text::Custom(design::muted_text))
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .into(),
         );
     }
+
+    if let Some(byline) = byline_text(card) {
+        column.push(
+            design::caption(byline)
+                .class(theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+        );
+    }
+
     widget::column::with_children(column)
         .spacing(space::XS)
         .into()
 }
 
-/// The word a state chip shows beside its glyph: only for the states that
-/// share one, which the glyph alone cannot tell apart.
-fn chip_word(state: ReferenceState) -> Option<&'static str> {
-    matches!(
-        state,
-        ReferenceState::Issue(IssueState::NotPlanned | IssueState::Duplicate)
-    )
-    .then(|| state.label())
+/// Muted line beneath the title: `owner/repo #123 · updated 7 hours ago`,
+/// plus a disambiguating word only for issue states that share a glyph.
+fn meta_line(card: &Card, now_ms: u64) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if card_title(card).is_some() {
+        parts.push(format!("{} #{}", card.repository, card.number));
+    }
+    if let Some(state @ ReferenceState::Issue(IssueState::NotPlanned | IssueState::Duplicate)) =
+        card.state
+    {
+        parts.push(state.label().to_owned());
+    }
+    if let Some(updated) = card.updated_at {
+        parts.push(format!("updated {}", crate::work_ui::ago(now_ms, updated)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 
-/// The state's glyph on a tint of its tone. The glyph says the state, as it
-/// does on every list, and says it in words on hover and to assistive
-/// technology; the chip shows a word only where two states share one glyph.
-/// A link whose state the window does not hold shows only whether it is a
-/// pull request or an issue, which its glyph says too.
-fn state_chip(kind: ReferenceKind, state: Option<ReferenceState>) -> Element<'static, Message> {
-    let tone = state.map_or(
-        design::muted_icon_color as fn(&cosmic::Theme) -> iced::Color,
-        ReferenceState::tone,
-    );
-    let word = state.and_then(chip_word);
-    // A worded chip's caption says the state; naming its glyph too would
-    // read it twice.
-    let glyph = if word.is_some() {
-        crate::ui_controls::reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE)
-    } else {
-        crate::ui_controls::named_reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE)
+/// Author and branch pair beneath the metadata line, when known.
+fn byline_text(card: &Card) -> Option<String> {
+    let branches = match (&card.head, &card.base) {
+        (Some(head), Some(base)) => Some(format!("{head} \u{2192} {base}")),
+        (Some(head), None) => Some(head.clone()),
+        _ => None,
     };
-    let mut children = vec![glyph];
-    if let Some(word) = word {
-        // Inked by the chip, in its state's tone.
-        children.push(
-            design::caption(word)
-                .font(design::heading_font())
-                .class(theme::Text::Default)
-                .wrapping(iced::widget::text::Wrapping::None)
+    let parts = [card.author.clone(), branches]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+}
+
+/// Compact icon actions for opening on GitHub and copying the link.
+fn actions(card: &Card) -> Element<'static, Message> {
+    let mut buttons: Vec<Element<'static, Message>> = Vec::with_capacity(2);
+    if let Ok(url) = Url::parse(&card.address) {
+        buttons.push(
+            crate::ui_controls::icon_button(Icon::PopOut, "Open on GitHub")
+                .compact()
+                .on_press(Message::PullRequestUi(
+                    pull_request_ui::Action::OpenInBrowser(url),
+                ))
                 .into(),
         );
     }
-    // A lone glyph sits in a square with room around it; a word widens the
-    // chip around it.
-    let (block, inline) = if children.len() > 1 {
-        (space::XXS, space::S)
-    } else {
-        (space::XS, space::XS)
-    };
-    let chip = widget::row::with_children(children)
-        .spacing(space::XS)
-        .align_y(Alignment::Center);
-    widget::container(chip)
-        .padding([block, inline])
-        .class(theme::Container::custom(move |theme| {
-            let ink = tone(theme);
-            widget::container::Style {
-                text_color: Some(ink),
-                background: Some(iced::Background::Color(iced::Color { a: 0.14, ..ink })),
-                border: iced::Border {
-                    radius: design::RADIUS_S.into(),
-                    width: design::BORDER_WIDTH,
-                    color: iced::Color { a: 0.32, ..ink },
-                },
-                ..Default::default()
-            }
-        }))
+    buttons.push(
+        crate::ui_controls::icon_button(Icon::Copy, "Copy link")
+            .compact()
+            .on_press(Message::PullRequestUi(pull_request_ui::Action::Copy {
+                text: card.address.clone(),
+                notice: "Copied link".to_owned(),
+            }))
+            .into(),
+    );
+    widget::row::with_children(buttons)
+        .spacing(space::XXS)
+        .align_y(Alignment::Center)
         .into()
 }
 
@@ -214,7 +206,36 @@ fn check_state(outcome: CheckOutcome) -> CheckState {
     }
 }
 
-/// Checks, review, mergeability and size, each only where the window holds
+fn grouped_count(count: u64) -> String {
+    let digits = count.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn diff_files_label(files: u64) -> String {
+    format!(
+        "\u{b7} {} {}",
+        grouped_count(files),
+        if files == 1 { "file" } else { "files" }
+    )
+}
+
+fn diff_stat_parts(size: Size) -> (String, String, Option<String>) {
+    (
+        format!("+{}", grouped_count(size.additions)),
+        format!("\u{2212}{}", grouped_count(size.deletions)),
+        size.files.map(diff_files_label),
+    )
+}
+
+/// Checks, review, mergeability and diff stat, each only where the window holds
 /// it.
 fn status(card: &Card) -> Option<Element<'static, Message>> {
     let mut rows = Vec::new();
@@ -276,37 +297,38 @@ fn status(card: &Card) -> Option<Element<'static, Message>> {
             status_row(
                 Icon::Check,
                 design::success_color,
-                words("No conflicts with the base branch"),
+                words("No merge conflicts"),
             )
         } else {
             status_row(
                 Icon::Warning,
                 design::destructive_color,
-                words("Conflicts with the base branch"),
+                words("Merge conflicts"),
             )
         });
     }
     if let Some(size) = card.size {
+        let (added, removed, files) = diff_stat_parts(size);
         let mut parts = vec![
-            design::caption(format!("+{}", size.additions))
+            design::caption(added)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .class(theme::Text::Custom(design::added_text))
                 .into(),
-            design::caption(format!("\u{2212}{}", size.deletions))
+            design::caption(removed)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .class(theme::Text::Custom(design::removed_text))
                 .into(),
         ];
-        if let Some(files) = size.files {
+        if let Some(files) = files {
             parts.push(
-                design::caption(format!(
-                    "\u{b7} {files} {}",
-                    if files == 1 { "file" } else { "files" }
-                ))
-                .class(theme::Text::Custom(design::muted_text))
-                .into(),
+                design::caption(files)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .class(theme::Text::Custom(design::muted_text))
+                    .into(),
             );
         }
         rows.push(status_row(
-            Icon::Diff,
+            Icon::Changes,
             design::muted_icon_color,
             widget::row::with_children(parts)
                 .spacing(space::XS)
@@ -468,75 +490,234 @@ fn place_row(
     .into()
 }
 
-/// Open on GitHub, copy its link, and when what the card says was read.
-fn actions(card: &Card, now_ms: u64) -> Element<'static, Message> {
-    let mut row = Vec::new();
-    if let Ok(url) = Url::parse(&card.address) {
-        row.push(
-            crate::ui_controls::button::primary("Open on GitHub")
-                .icon(Icon::Open.handle())
-                .on_press(Message::PullRequestUi(
-                    pull_request_ui::Action::OpenInBrowser(url),
-                ))
-                .into(),
-        );
-    }
-    row.push(
-        crate::ui_controls::button::secondary("Copy link")
-            .icon(Icon::Copy.handle())
-            .on_press(Message::PullRequestUi(pull_request_ui::Action::Copy {
-                text: card.address.clone(),
-                notice: "Copied link".to_owned(),
-            }))
-            .into(),
-    );
-    row.push(
-        iced::widget::Space::new()
-            .width(Length::Fill)
-            .height(0)
-            .into(),
-    );
-    if let Some(read_at) = card.read_at {
-        row.push(
-            design::caption(format!("read {}", crate::work_ui::ago(now_ms, read_at)))
-                .class(theme::Text::Custom(design::faint_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    widget::row::with_children(row)
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_controls::WorktreePullRequestState;
+    use crate::model::{CardId, ChannelId, ProjectId, WorktreeId};
+    use crate::sidebar::AttentionSummary;
+    use crate::ui_controls::accessibility_probe::headless_renderer;
+    use crate::ui_controls::{ReferenceKind, WorktreePullRequestState};
+    use crate::work::Review;
+    use iced::advanced::layout::{Layout, Limits};
+    use iced::advanced::mouse;
+    use iced::advanced::widget::Tree;
+    use pull_request_links::{PlaceChannel, PlacePane, Status};
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-    /// The glyph says the state; the chip repeats it in a word only where two
-    /// states draw the same glyph.
+    fn sample_card() -> Card {
+        Card {
+            kind: ReferenceKind::PullRequest,
+            repository: "acme/widgets".into(),
+            number: 17539,
+            address: "https://github.com/acme/widgets/pull/17539".into(),
+            title: Some("feat(b2b): list Instagram accounts under the same sign-in".into()),
+            state: Some(ReferenceState::PullRequest(WorktreePullRequestState::Open)),
+            author: Some("alice".into()),
+            head: Some("feat/b2b-accounts".into()),
+            base: Some("main".into()),
+            updated_at: Some(1_000),
+            status: Status {
+                checks: Some(Checks::Counted {
+                    counts: crate::work::Checks {
+                        passed: 4,
+                        ..Default::default()
+                    },
+                    failing: None,
+                }),
+                review: Some(Review::Approved),
+                merges_cleanly: Some(true),
+            },
+            size: Some(Size {
+                additions: 1133,
+                deletions: 140,
+                files: Some(12),
+            }),
+            read_at: Some(1_000),
+            relation: Some(Relation::Pushed),
+            places: Arc::from([Place {
+                project: ProjectId::new(),
+                worktree: WorktreeId::new(),
+                path: PathBuf::from("/w/widgets/b2b"),
+                name: "feat/b2b-accounts".into(),
+                channels: vec![PlaceChannel {
+                    id: ChannelId::new(),
+                    title: "B2B sync".into(),
+                    attention: AttentionSummary {
+                        working: 1,
+                        ..Default::default()
+                    },
+                    chats: 1,
+                }],
+                panes: vec![PlacePane {
+                    card: CardId::new(),
+                    title: "Claude review".into(),
+                    attention: AttentionSummary::default(),
+                    terminal: false,
+                }],
+            }]),
+        }
+    }
+
+    fn accessible_texts(card: &Card, now_ms: u64) -> Vec<String> {
+        let mut element = view(card, now_ms);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &headless_renderer(),
+            &Limits::new(iced::Size::ZERO, iced::Size::new(CARD_WIDTH, 800.0)),
+        );
+        let a11y =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        a11y.root()
+            .iter()
+            .chain(a11y.children())
+            .filter_map(|entry| {
+                entry
+                    .node()
+                    .label()
+                    .or_else(|| entry.node().value())
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_chip_words_only_states_that_share_a_glyph() {
-        for state in [
-            WorktreePullRequestState::Open,
-            WorktreePullRequestState::Draft,
-            WorktreePullRequestState::Merged,
-            WorktreePullRequestState::Closed,
-        ] {
-            assert_eq!(chip_word(ReferenceState::PullRequest(state)), None);
-        }
-        for state in [IssueState::Open, IssueState::Completed] {
-            assert_eq!(chip_word(ReferenceState::Issue(state)), None);
-        }
+    fn title_first_header_drops_read_timestamp_and_keeps_icon_only_state() {
+        let now_ms = 1_000 + 7 * 60 * 60 * 1_000;
+        let card = sample_card();
+        let texts = accessible_texts(&card, now_ms);
+
+        // Title leads the card; repo/number and updated sit in the muted metadata.
+        let title_pos = texts
+            .iter()
+            .position(|text| text.contains("list Instagram accounts"))
+            .expect("title is rendered");
+        let meta_pos = texts
+            .iter()
+            .position(|text| text.contains("acme/widgets #17539"))
+            .expect("metadata line is rendered");
+        assert!(title_pos < meta_pos, "title precedes repository metadata");
+
+        // No "read ... ago" timestamp anywhere on the card.
+        assert!(
+            texts.iter().all(|text| !text.contains("read ")),
+            "card must not show a read timestamp: {texts:?}"
+        );
+
+        // Bare PR state glyph carries its accessible state without adding a
+        // separate visible text state label pill.
+        assert!(texts.iter().any(|text| text == "Open pull request"));
+        assert!(texts.iter().all(|text| text != "Open"));
+
+        // Compact icon actions remain reachable by accessible name.
+        assert!(texts.iter().any(|text| text == "Open on GitHub"));
+        assert!(texts.iter().any(|text| text == "Copy link"));
+
+        // Status rows, author/branches, diff stat with file count, and cagents
+        // places all render.
+        assert!(texts.iter().any(|text| text == "Checks: 4 passed"));
+        assert!(texts.iter().any(|text| text == "Approved"));
+        assert!(texts.iter().any(|text| text == "No merge conflicts"));
+        assert!(texts.iter().any(|text| text == "+1,133"));
+        assert!(texts.iter().any(|text| text == "\u{2212}140"));
+        assert!(texts.iter().any(|text| text == "\u{b7} 12 files"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "alice \u{b7} feat/b2b-accounts \u{2192} main")
+        );
+        assert!(texts.iter().any(|text| text == "In cagents"));
+        assert!(texts.iter().any(|text| text == "Open the channel B2B sync"));
+        assert!(texts.iter().any(|text| text == "Open Claude review"));
+    }
+
+    #[test]
+    fn bare_card_without_title_leads_with_reference_once() {
+        let mut card = sample_card();
+        card.title = None;
+        card.updated_at = None;
+        card.author = None;
+        card.head = None;
+        card.base = None;
+        card.status = Status::default();
+        card.size = None;
+        card.relation = None;
+        card.places = Arc::from([]);
+
+        assert_eq!(meta_line(&card, 10_000), None);
+        let texts = accessible_texts(&card, 10_000);
+        let ref_count = texts
+            .iter()
+            .filter(|text| *text == "acme/widgets #17539")
+            .count();
+        assert_eq!(ref_count, 1);
+
+        // Blank/whitespace titles also fall back cleanly to the reference.
+        card.title = Some("   ".into());
+        assert_eq!(meta_line(&card, 10_000), None);
+        let texts = accessible_texts(&card, 10_000);
+        let ref_count = texts
+            .iter()
+            .filter(|text| *text == "acme/widgets #17539")
+            .count();
+        assert_eq!(ref_count, 1);
+    }
+
+    #[test]
+    fn issue_states_sharing_a_glyph_are_named_in_metadata_without_a_chip() {
+        let mut card = sample_card();
+        card.kind = ReferenceKind::Issue;
+        card.state = Some(ReferenceState::Issue(IssueState::NotPlanned));
+        assert!(
+            meta_line(&card, 1_000 + 60_000)
+                .unwrap()
+                .contains("Not planned")
+        );
+
+        card.state = Some(ReferenceState::Issue(IssueState::Duplicate));
+        assert!(
+            meta_line(&card, 1_000 + 60_000)
+                .unwrap()
+                .contains("Duplicate")
+        );
+    }
+
+    #[test]
+    fn diff_stat_formats_grouped_counts_and_singular_or_plural_files() {
         assert_eq!(
-            chip_word(ReferenceState::Issue(IssueState::NotPlanned)),
-            Some("Not planned")
+            diff_stat_parts(Size {
+                additions: 1133,
+                deletions: 140,
+                files: Some(12),
+            }),
+            (
+                "+1,133".to_owned(),
+                "\u{2212}140".to_owned(),
+                Some("\u{b7} 12 files".to_owned()),
+            )
         );
         assert_eq!(
-            chip_word(ReferenceState::Issue(IssueState::Duplicate)),
-            Some("Duplicate")
+            diff_stat_parts(Size {
+                additions: 3,
+                deletions: 1,
+                files: Some(1),
+            }),
+            (
+                "+3".to_owned(),
+                "\u{2212}1".to_owned(),
+                Some("\u{b7} 1 file".to_owned()),
+            )
+        );
+        assert_eq!(
+            diff_stat_parts(Size {
+                additions: 10,
+                deletions: 0,
+                files: None,
+            }),
+            ("+10".to_owned(), "\u{2212}0".to_owned(), None)
         );
     }
 }

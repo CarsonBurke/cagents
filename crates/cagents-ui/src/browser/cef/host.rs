@@ -16,7 +16,7 @@ use std::{
 use cagents::companion::Product;
 use cagents_browser::{
     protocol::{self as wire, Event, Request},
-    transport::{Channel, Received},
+    transport::{Channel, Received, above_stdio},
 };
 
 /// How long the host may take to close its browsers once asked to stop,
@@ -74,24 +74,12 @@ fn devtools_pipe() -> io::Result<(DevtoolsPipe, HostEnds)> {
     ))
 }
 
-/// `fd`, moved to a number of 10 or more, still close-on-exec.
-fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
-    // SAFETY: duplicating a descriptor this owns; the original closes when
-    // `fd` drops.
-    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if moved == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fcntl just returned a new descriptor nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
-}
-
 impl Host {
     /// Starts the host and greets it. Its answer arrives as an event.
     /// The DevTools pipe is given only when agents may drive the host's
     /// panes; without it the browser serves no DevTools at all.
     pub(super) fn spawn(
-        display: wire::Display,
+        display: Option<wire::Display>,
         devtools: bool,
     ) -> Result<(Self, Option<DevtoolsPipe>), String> {
         let program = Product::Browser
@@ -252,7 +240,7 @@ impl Host {
 }
 
 /// Where the host keeps its profile: cookies, storage and caches, one per
-/// cagents instance, apart from the Servo browser's.
+/// cagents instance.
 fn profile() -> Result<PathBuf, String> {
     let directory = crate::instance::project_dirs()
         .ok_or("no data directory for the browser profile")?

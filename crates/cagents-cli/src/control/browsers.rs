@@ -15,17 +15,7 @@ pub(super) fn execute(
     let agent = context.authority.token().is_some();
     match command {
         BrowserCommand::Open { url } => {
-            let url = url
-                .as_deref()
-                .map(|input| {
-                    cagents::location::navigation_url(input).map_err(|error| {
-                        AppError::new(
-                            "invalid_url",
-                            format!("{input:?} is not an address: {error}"),
-                        )
-                    })
-                })
-                .transpose()?;
+            let url = url.as_deref().map(address).transpose()?;
             let pane = match client
                 .browser(Request::Open {
                     url,
@@ -88,6 +78,51 @@ pub(super) fn execute(
             })
         }
     }
+}
+
+/// The address `input` names for a new pane: a local file's, when it is a
+/// path, as `./report.html` or `/tmp/report.html`, or the name of a file in
+/// the current directory; otherwise what the address bar makes of it.
+fn address(input: &str) -> Result<url::Url, AppError> {
+    let here = std::env::current_dir().map_err(|error| {
+        AppError::new(
+            "invalid_url",
+            format!("Could not read the current directory: {error}"),
+        )
+    })?;
+    address_from(input, &here)
+}
+
+/// [`address`], with relative paths taken from `here`.
+fn address_from(input: &str, here: &Path) -> Result<url::Url, AppError> {
+    let input = input.trim();
+    let written = input.starts_with('/')
+        || input.starts_with("./")
+        || input.starts_with("../")
+        || matches!(input, "." | "..");
+    let path = here.join(input);
+    if written || (!input.contains(':') && path.is_file()) {
+        if !path.exists() {
+            return Err(AppError::new(
+                "not_found",
+                format!("No file or directory at {}", path.display()),
+            ));
+        }
+        // Chromium resolves `..` in a file address as a path would, so the
+        // address names the same file.
+        return url::Url::from_file_path(&path).map_err(|()| {
+            AppError::new(
+                "invalid_url",
+                format!("{} has no file: address", path.display()),
+            )
+        });
+    }
+    cagents::location::navigation_url(input).map_err(|error| {
+        AppError::new(
+            "invalid_url",
+            format!("{input:?} is not an address: {error}"),
+        )
+    })
 }
 
 fn list(client: &mut ControlClient) -> Result<Vec<BrowserPane>, AppError> {
@@ -215,6 +250,40 @@ mod tests {
             owner: "scout".into(),
             lineage: Lineage(TerminalId::new()),
         }
+    }
+
+    #[test]
+    fn a_pane_opens_a_local_file_by_its_path() {
+        let here = tempfile::tempdir().unwrap();
+        let here = here.path();
+        std::fs::create_dir(here.join("out")).unwrap();
+        std::fs::write(here.join("report.html"), "<h1>Report</h1>").unwrap();
+        std::fs::write(here.join("out/chart.html"), "<h1>Chart</h1>").unwrap();
+        let file = |path: &str| url::Url::from_file_path(here.join(path)).unwrap();
+        let opened = |input: &str| address_from(input, here).unwrap();
+
+        assert_eq!(opened("report.html"), file("report.html"));
+        assert_eq!(opened("./out/chart.html"), file("./out/chart.html"));
+        assert_eq!(opened(" out/chart.html "), file("out/chart.html"));
+        assert_eq!(opened("./out"), file("./out"));
+        let absolute = here.join("report.html");
+        assert_eq!(
+            opened(absolute.to_str().unwrap()),
+            url::Url::from_file_path(&absolute).unwrap()
+        );
+        // A name that is no file here is an address, and a written path
+        // must exist.
+        assert_eq!(opened("docs.rs").as_str(), "https://docs.rs/");
+        assert_eq!(opened("out").as_str(), "https://duckduckgo.com/?q=out");
+        assert_eq!(opened("localhost:3000").as_str(), "http://localhost:3000/");
+        assert_eq!(
+            opened("file:///tmp/report.html").as_str(),
+            "file:///tmp/report.html"
+        );
+        assert_eq!(
+            address_from("./missing.html", here).unwrap_err().kind,
+            "not_found"
+        );
     }
 
     #[test]

@@ -3,11 +3,11 @@
 use super::*;
 use crate::{agent::Provider, terminal::ipc::StartupState};
 
-/// Every saved pane's own attach is bounded: a native chat's attach gives up
-/// on a reply after 70 s (two 30 s holder startup exchanges plus slack), and a
-/// terminal's control requests far sooner. While the daemon is not restoring,
-/// no pane settling for longer than that means nothing is still working.
-const NO_PROGRESS: Duration = Duration::from_secs(90);
+/// While the daemon is ready, no visible pane settling for longer than this
+/// means waiting further only delays window readiness; the gate emits
+/// `ready-with-pane-notes` so the window opens cleanly while slow panes keep
+/// reconnecting in the background.
+const NO_PROGRESS: Duration = Duration::from_secs(15);
 /// How often the gate asks the daemon about its startup recovery.
 const INSPECT_EVERY: Duration = Duration::from_secs(1);
 /// How long a window whose panes have all settled waits for the answer to its
@@ -151,7 +151,7 @@ struct Scan {
     /// stay as saved: no wait settles them.
     fenced: Vec<CardId>,
     reasons: Vec<(CardId, String)>,
-    views_stalled: Option<&'static str>,
+    views_stalled: Option<String>,
     registry_unavailable: bool,
 }
 
@@ -268,6 +268,12 @@ impl State {
         self.opened.is_some()
     }
 
+    pub(super) fn reset_views_unready(&mut self) {
+        self.views_unready = None;
+        self.progressed = None;
+        self.retries.restart_windows();
+    }
+
     /// Ends the window for a view that has not been admitted.
     #[cfg(test)]
     pub(super) fn expire_views_unready(&mut self) {
@@ -321,12 +327,67 @@ impl State {
 }
 
 impl Cagents {
+    /// Cards belonging to this window's active/visible scope.
+    ///
+    /// Offscreen and historical panes reconnect asynchronously in the
+    /// background and must not hold `ready` or trigger `recovery-incomplete:`.
+    /// Returns `None` only for an unscoped workspace with no channels,
+    /// projects, or active workspace selection.
+    fn startup_visible_cards(&self) -> Option<HashSet<CardId>> {
+        if let Some(active_channel) = self.durable.active_channel
+            && !self.channel_ui.was_deleted(active_channel)
+            && !self.channel_ui.is_deleting(active_channel)
+            && let Some(channel) = self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == active_channel)
+            && !self.project_ui.channel_is_parked(channel)
+        {
+            let mut visible = self.workspace.order().collect::<HashSet<_>>();
+            visible.extend(channel.cards.iter().copied());
+            return Some(visible);
+        }
+        if let Some(active_path) = self.active_workspace.as_deref() {
+            let mut visible = self.workspace.order().collect::<HashSet<_>>();
+            let channeled = self
+                .durable
+                .channels
+                .iter()
+                .flat_map(|channel| channel.cards.iter().copied())
+                .collect::<HashSet<_>>();
+            for card in self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open() && !channeled.contains(&card.id))
+            {
+                if self.card_worktree(card) == Some(active_path) {
+                    visible.insert(card.id);
+                }
+            }
+            return Some(visible);
+        }
+        if self.durable.channels.is_empty() && self.sidebar_model.projects.is_empty() {
+            // Unscoped workspace (no channels or projects): every open card
+            // belongs to the window's single workspace.
+            return None;
+        }
+        // Home view with no active channel or worktree: only cards explicitly
+        // mounted in the strip (typically none) hold ready.
+        Some(self.workspace.order().collect())
+    }
+
     fn startup_conversation_count(&self) -> usize {
+        let visible = self.startup_visible_cards();
         self.durable
             .cards
             .iter()
             .filter(|card| {
                 card.existence.is_open()
+                    && visible
+                        .as_ref()
+                        .is_none_or(|visible| visible.contains(&card.id))
                     && match &card.kind {
                         CardKind::Chat(session) => {
                             !session.is_unstarted() && !self.retained_startup_draft(card.id)
@@ -386,7 +447,7 @@ impl Cagents {
                 },
             );
         }
-        if let Some(hold) = scan.views_stalled {
+        if let Some(hold) = &scan.views_stalled {
             return Err(StartupReport::Incomplete(views_incomplete(hold)));
         }
         if scan.registry_unavailable {
@@ -400,33 +461,40 @@ impl Cagents {
 
     fn startup_scan(&self) -> Scan {
         // A native window opens independently of the observer/SeedView task.
-        // Wait for that actual admission boundary before judging saved chats
-        // or declaring a formerly shared workspace recovered.
+        // Wait only for the active/visible scope's admission boundary before
+        // judging visible panes; background and historical scopes admit and
+        // reconnect asynchronously without holding `ready`.
         // A daemon whose registry cannot open never admits them; the panes
         // are still qualified from their own records, and the shared
         // workspace is then reported as not restored.
-        let views_hold = self.shared_views_startup_hold();
+        let views_hold = self.shared_views_active_scope_hold_detail();
         let registry_unavailable = self.shared_views.registry_unavailable && views_hold.is_some();
         let views_hold = views_hold.filter(|_| !registry_unavailable);
-        // A view that is never admitted is reported, with each pane it holds.
-        let views_stalled = views_hold.filter(|_| {
-            self.startup_gate
-                .views_unready
-                .is_some_and(|since| since.elapsed() >= retries::RETRY_WINDOW)
-        });
+        // Pause stall expiration while ConnectedReopening holds workspace writes.
+        let views_stalled = views_hold
+            .as_ref()
+            .filter(|_| {
+                !self.workspace_write_held()
+                    && self
+                        .startup_gate
+                        .views_unready
+                        .is_some_and(|since| since.elapsed() >= retries::RETRY_WINDOW)
+            })
+            .map(|(scope, reason)| self.scope_hold_diagnostic(scope.as_ref(), reason));
         let views_pending = views_hold.is_some();
         let admission = views_pending && views_stalled.is_none();
+        let visible = self.startup_visible_cards();
         let mut panes = Vec::new();
         let mut failures = Vec::new();
         let mut out_of_step = Vec::new();
         let mut fenced = Vec::new();
         let mut reasons = Vec::new();
-        for card in self
-            .durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open())
-        {
+        for card in self.durable.cards.iter().filter(|card| {
+            card.existence.is_open()
+                && visible
+                    .as_ref()
+                    .is_none_or(|visible| visible.contains(&card.id))
+        }) {
             if self.shared_views.quarantined.contains(&card.id) {
                 fenced.push(card.id);
                 continue;
@@ -501,9 +569,9 @@ impl Cagents {
                 continue;
             }
             if self.chat_awaiting_admission(card.id) && (views_pending || !panes.is_empty()) {
-                if let Some(hold) = views_stalled {
+                if let Some(hold) = &views_stalled {
                     failures.push(card.id);
-                    reasons.push((card.id, hold.to_owned()));
+                    reasons.push((card.id, hold.clone()));
                 }
                 continue;
             }
@@ -697,12 +765,12 @@ impl Cagents {
     }
 
     /// Why the gate was still waiting when its time ran out, as a report's
-    /// last sentence: what holds the view, or else the first pane's reason.
+    /// last sentence: what holds the active view, or else the first pane's reason.
     fn startup_waiting_details(&self, pending: &Pending) -> String {
         let hold = self
-            .shared_views_startup_hold()
+            .shared_views_active_scope_hold_detail()
             .filter(|_| !self.shared_views.registry_unavailable)
-            .map(str::to_owned);
+            .map(|(scope, reason)| self.scope_hold_diagnostic(scope.as_ref(), reason));
         let reason = hold.or_else(|| {
             pending
                 .panes
@@ -758,9 +826,13 @@ impl Cagents {
     /// record names. Each is reported once that has lasted its window.
     fn observe_unsettled_terminals(&mut self) {
         let views_hold = self
-            .shared_views_startup_hold()
+            .shared_views_active_scope_hold()
             .filter(|_| !self.shared_views.registry_unavailable);
-        if views_hold.is_none() {
+        // Pause and reset timers while ConnectedReopening holds workspace writes,
+        // or once the active scope is admitted.
+        if self.workspace_write_held() {
+            self.startup_gate.reset_views_unready();
+        } else if views_hold.is_none() {
             self.startup_gate.views_unready = None;
         } else {
             self.startup_gate
@@ -818,7 +890,8 @@ impl Cagents {
                 Some(CardRuntime::Loading)
                     if !self.startup_terminal_is_absent(card.id, session) =>
                 {
-                    if let Some(hold) = views_hold
+                    if let Some(hold) = self
+                        .shared_terminal_attach_hold(card.id, session, &mut views_ready)
                         .or_else(|| self.restored_attach_hold(card.id, session, &mut views_ready))
                     {
                         settled.pop();
@@ -843,18 +916,15 @@ impl Cagents {
     /// Qualification attaches retained owners without waking their offscreen
     /// rendering surface or replaying a terminal launch recipe.
     ///
-    /// It runs on every check until the gate settles: a shared view projects
-    /// its panes only once the registry admits it, and can replace a pane's
-    /// session afterwards. An attempt that ends detached, or a saved pane
-    /// whose inspection could not verify its owner, is tried again until its
-    /// refusal stops changing; the check then reports it.
+    /// Uses per-scope admission so healthy scopes qualify and attach
+    /// immediately (prioritizing visible panes first) without waiting on an
+    /// unrelated background scope.
     pub(super) fn qualify_startup_terminals(&mut self) -> Task<Message> {
-        // Until then a shared pane's descriptor is a cache that opening the
-        // card would not attach either.
-        if !self.shared_views_ready_for_startup() && !self.shared_views.registry_unavailable {
-            return Task::none();
-        }
+        let visible = self.startup_visible_cards();
+        let mut all_views_admitted = None;
         let mut inspections = Vec::new();
+        let mut visible_attaches = Vec::new();
+        let mut background_attaches = Vec::new();
         for card in &self.durable.cards {
             let CardKind::Terminal(session) = &card.kind else {
                 continue;
@@ -867,15 +937,35 @@ impl Cagents {
             {
                 continue;
             }
+            // Until its own scope is admitted, a shared pane's descriptor is a
+            // cache that opening the card would not attach either.
+            if self.shared_views.attached.contains(&card.id)
+                && !self.card_scope_admitted(card.id, &mut all_views_admitted)
+            {
+                continue;
+            }
             // A saved pane is checked again the way Reconnect checks it.
             if self.saved_terminal_unavailable(card.id) {
                 inspections.push(card.id);
             } else if matches!(self.cards.get(&card.id), Some(CardRuntime::Loading))
                 && self.saved_terminal_current(card.id).is_none()
-                && !self.restored_agent_attaches.contains(&card.id)
+                && !self
+                    .terminal_adoption
+                    .restored_agent_attaches
+                    .contains(&card.id)
             {
-                self.restored_agent_attaches.push_back(card.id);
+                let is_visible = visible
+                    .as_ref()
+                    .is_none_or(|visible| visible.contains(&card.id));
+                if is_visible {
+                    visible_attaches.push(card.id);
+                } else {
+                    background_attaches.push(card.id);
+                }
             }
+        }
+        for id in visible_attaches.into_iter().chain(background_attaches) {
+            self.terminal_adoption.restored_agent_attaches.push_back(id);
         }
         let mut tasks = inspections
             .into_iter()
@@ -924,14 +1014,17 @@ impl Cagents {
             Ok(Some(pending)) => {
                 let now = Instant::now();
                 self.retire_stale_observation(Some(&pending));
+                let write_held = self.workspace_write_held();
                 let gate = &mut self.startup_gate;
                 let resumed = gate.settled.take().is_some();
                 if resumed || gate.pending.as_ref() != Some(&pending) {
-                    gate.progressed = Some(now);
+                    gate.progressed = (!write_held).then_some(now);
                     // An answer to another set, even one this set returns to,
                     // describes owners and refusals that have since changed.
                     gate.inspecting = None;
                     gate.pending = Some(pending);
+                } else if !write_held {
+                    gate.progressed.get_or_insert(now);
                 }
                 // The inventory budget remains an absolute cap, even while the
                 // daemon reports that it is still restoring.
@@ -941,13 +1034,26 @@ impl Cagents {
                     return self.finish_startup_at_deadline(reason);
                 }
                 let gate = &self.startup_gate;
-                if gate
-                    .daemon
+                // Do not let the 15s pane-stall fast path preempt the 30s
+                // active-scope admission window when waiting solely on view
+                // admission, and never fire while ConnectedReopening holds writes.
+                let stall_bound = if gate
+                    .pending
                     .as_ref()
-                    .is_some_and(|observed| observed.daemon.state == StartupState::Ready)
+                    .is_some_and(|pending| pending.panes.is_empty())
+                {
+                    NO_PROGRESS.max(retries::RETRY_WINDOW)
+                } else {
+                    NO_PROGRESS
+                };
+                if !self.workspace_write_held()
+                    && gate
+                        .daemon
+                        .as_ref()
+                        .is_some_and(|observed| observed.daemon.state == StartupState::Ready)
                     && gate
                         .progressed
-                        .is_some_and(|progressed| now.duration_since(progressed) >= NO_PROGRESS)
+                        .is_some_and(|progressed| now.duration_since(progressed) >= stall_bound)
                 {
                     let reason = self.stalled_report(gate.pending.as_ref().unwrap());
                     return self.finish_startup_with_notice(reason);
@@ -956,22 +1062,33 @@ impl Cagents {
                 Task::batch([attach, poll(), self.inspect_daemon_startup()])
             }
             Ok(None) => {
+                // Kick off asynchronous background qualification for admitted
+                // offscreen terminals even when the visible scope is ready.
+                let attach = self.qualify_startup_terminals();
                 let now = Instant::now();
                 match self.settled_verdict(now) {
                     Settled::Save => {}
-                    Settled::Wait => return Task::batch([poll(), self.inspect_daemon_startup()]),
+                    Settled::Wait => {
+                        return Task::batch([attach, poll(), self.inspect_daemon_startup()]);
+                    }
                     Settled::Report(reason) => {
-                        return self.finish_startup_at_deadline(StartupReport::Incomplete(reason));
+                        return Task::batch([
+                            attach,
+                            self.finish_startup_at_deadline(StartupReport::Incomplete(reason)),
+                        ]);
                     }
                 }
                 self.startup_gate.retire_inspections();
                 self.startup_gate.saving = true;
                 self.persist();
                 let save = self.capture_workspace_save();
-                cosmic::task::future(async move {
-                    let (settings, workspace) = flush_workspace(save).await;
-                    Message::StartupPanesSaved(settings, workspace)
-                })
+                Task::batch([
+                    attach,
+                    cosmic::task::future(async move {
+                        let (settings, workspace) = flush_workspace(save).await;
+                        Message::StartupPanesSaved(settings, workspace)
+                    }),
+                ])
             }
         }
     }
@@ -1107,19 +1224,21 @@ impl Cagents {
     }
 
     fn pane_timeout_report(&self, notes: String, scan: &Scan) -> StartupReport {
-        if let Some(hold) = self.shared_views_startup_hold() {
+        if let Some((scope, reason)) = self.shared_views_active_scope_hold_detail() {
             if self.shared_views.registry_unavailable {
                 return StartupReport::Incomplete(format!(
                     "recovery-incomplete: the shared workspace could not be restored because {}. {notes}",
                     crate::workspace_model::REGISTRY_UNAVAILABLE
                 ));
             }
-            if self
-                .startup_gate
-                .views_unready
-                .is_some_and(|since| since.elapsed() >= retries::RETRY_WINDOW)
+            if !self.workspace_write_held()
+                && self
+                    .startup_gate
+                    .views_unready
+                    .is_some_and(|since| since.elapsed() >= retries::RETRY_WINDOW)
             {
-                return StartupReport::Incomplete(format!("{} {notes}", views_incomplete(hold)));
+                let hold = self.scope_hold_diagnostic(scope.as_ref(), reason);
+                return StartupReport::Incomplete(format!("{} {notes}", views_incomplete(&hold)));
             }
         }
         self.reported_startup_panes(notes, scan)
@@ -1454,7 +1573,10 @@ impl Cagents {
             return Task::none();
         }
         self.startup_gate.late_restore = None;
-        if self.update_prepared || self.exit.is_some() || !self.restore_owner_current(&restore) {
+        if self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || !self.restore_owner_current(&restore)
+        {
             return Task::none();
         }
         match inspection.outcome {
@@ -1714,7 +1836,10 @@ impl Cagents {
 
     #[cfg(target_os = "linux")]
     fn current_startup_verdict(&self) -> Result<Option<PaneNotes>, String> {
-        if self.update_prepared || self.exit.is_some() || !self.startup_gate.reported {
+        if self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || !self.startup_gate.reported
+        {
             return Err("the window is still changing its update state".into());
         }
         match self.inspect_startup_panes() {
@@ -1756,7 +1881,9 @@ impl Cagents {
         self.startup_gate.reported = true;
         instance::finish_window_restore();
         self.allow_empty_channel_sweep();
-        report(Ok(None))
+        // Let offscreen/background terminals continue reconnecting asynchronously
+        // after the window emits `ready`.
+        Task::batch([report(Ok(None)), self.qualify_startup_terminals()])
     }
 }
 
@@ -1915,7 +2042,7 @@ fn inspect_late_restore(restore: LateRestore) -> Task<Message> {
             .await
             .map_err(|error| error.to_string())
             .and_then(|state| state);
-        Message::LateStartupStateInspected(LateInspection { restore, outcome })
+        Message::LateStartupStateInspected(Box::new(LateInspection { restore, outcome }))
     })
 }
 

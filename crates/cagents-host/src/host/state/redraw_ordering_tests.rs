@@ -114,8 +114,8 @@ impl Fixture {
     /// The generation of the frame last recorded as sent to `client`.
     fn last_sent(&self, client: ClientId) -> u64 {
         self.shared
+            .presentation()
             .lock()
-            .unwrap()
             .subscriptions
             .last_sent(client, self.id)
             .unwrap()
@@ -157,7 +157,7 @@ impl Fixture {
     }
 
     fn acknowledged_source(&self) -> u64 {
-        self.shared.lock().unwrap().subscriptions.viewports[&(1, self.id)].acknowledged_source
+        self.shared.presentation().lock().subscriptions.viewports[&(1, self.id)].acknowledged_source
     }
 
     /// Answers a `ClientRequest::Snapshot` as the daemon does: the reply is
@@ -187,7 +187,7 @@ impl Fixture {
         assert_ne!(source, 0, "acknowledging frame {shown} releases nothing");
         assert_eq!(
             source,
-            state.subscriptions.viewports[&(1, self.id)].acknowledged_source
+            state.presentation.lock().subscriptions.viewports[&(1, self.id)].acknowledged_source
         );
     }
 }
@@ -345,8 +345,8 @@ fn concurrent_broadcasts_never_queue_a_delta_against_a_frame_the_client_lacks() 
         assert_eq!(
             fixture
                 .shared
+                .presentation()
                 .lock()
-                .unwrap()
                 .subscriptions
                 .last_sent(1, fixture.id)
                 .unwrap()
@@ -413,7 +413,14 @@ fn a_sizeless_observer_does_not_own_an_unfocused_terminal() {
     state
         .set_visibility(1, id, TerminalVisibility::Visible)
         .unwrap();
-    assert!(!state.subscriptions.size_owners.contains_key(&id));
+    assert!(
+        !state
+            .presentation
+            .lock()
+            .subscriptions
+            .size_owners
+            .contains_key(&id)
+    );
 
     state.register_client(2);
     state.attach(2, id).unwrap();
@@ -433,7 +440,10 @@ fn a_sizeless_observer_does_not_own_an_unfocused_terminal() {
         )
         .unwrap();
 
-    assert_eq!(state.subscriptions.size_owners.get(&id), Some(&2));
+    assert_eq!(
+        state.presentation.lock().subscriptions.size_owners.get(&id),
+        Some(&2)
+    );
 }
 
 #[test]
@@ -456,7 +466,7 @@ fn a_frame_planned_before_a_resize_is_replaced_by_a_redraw() {
                 },
             )
             .unwrap();
-        state.subscriptions.viewports[&(1, fixture.id)].revision
+        state.presentation.lock().subscriptions.viewports[&(1, fixture.id)].revision
     };
     let before = fixture.acknowledged_source();
     fixture.commit(planned);
@@ -509,7 +519,8 @@ fn a_frame_planned_for_a_recreated_viewport_is_replaced_by_a_redraw() {
         state
             .set_visibility(1, id, TerminalVisibility::Visible)
             .unwrap();
-        let view = &state.subscriptions.viewports[&(1, id)];
+        let pres = state.presentation.lock();
+        let view = &pres.subscriptions.viewports[&(1, id)];
         assert_eq!(view.revision, planned[0].revision);
     }
 
@@ -666,8 +677,8 @@ fn a_frame_encoded_for_a_retired_worker_never_reaches_a_same_id_successor() {
     let successor_frame = Arc::clone(
         fixture
             .shared
+            .presentation()
             .lock()
-            .unwrap()
             .subscriptions
             .last_sent(1, fixture.id)
             .unwrap(),
@@ -678,7 +689,12 @@ fn a_frame_encoded_for_a_retired_worker_never_reaches_a_same_id_successor() {
     let proof = {
         let state = fixture.shared.lock().unwrap();
         assert!(Arc::ptr_eq(
-            state.subscriptions.last_sent(1, fixture.id).unwrap(),
+            state
+                .presentation
+                .lock()
+                .subscriptions
+                .last_sent(1, fixture.id)
+                .unwrap(),
             &successor_frame
         ));
         state.proof_handle()
@@ -793,6 +809,7 @@ fn publishing_a_spawn_reveals_a_worker_hidden_while_it_started() {
                     super::redraw_identity_tests::session(id),
                     stream.handle.clone(),
                     false,
+                    None,
                     None,
                     None,
                 )
@@ -1040,8 +1057,8 @@ fn a_frame_for_a_connection_closed_after_planning_is_refused() {
         Arc::clone(
             fixture
                 .shared
+                .presentation()
                 .lock()
-                .unwrap()
                 .subscriptions
                 .last_sent(1, fixture.id)
                 .unwrap(),
@@ -1218,6 +1235,8 @@ fn a_floor_outlasts_a_mark_that_another_subscriber_numbered_past() {
     let (delivery, id) = {
         let mut state = fixture.shared.lock().unwrap();
         state
+            .presentation
+            .lock()
             .subscriptions
             .viewports
             .get_mut(&(1, fixture.id))
@@ -1229,7 +1248,9 @@ fn a_floor_outlasts_a_mark_that_another_subscriber_numbered_past() {
         state
             .set_visibility(2, fixture.id, TerminalVisibility::Visible)
             .unwrap();
-        assert!(state.subscriptions.viewports[&(2, fixture.id)].revision > mark);
+        assert!(
+            state.presentation.lock().subscriptions.viewports[&(2, fixture.id)].revision > mark
+        );
         (delivery, fixture.id)
     };
     while delivery.queued() > 0 {

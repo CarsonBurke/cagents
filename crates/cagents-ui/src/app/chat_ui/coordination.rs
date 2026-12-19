@@ -1,13 +1,16 @@
 //! Drawing what an agent did to work with other agents, or with the person.
 //!
 //! A message one agent sends another, and an agent one starts, is routine
-//! activity, so each is one row of the step list: "Message to Relocate the
-//! repo", the start of what it said, and how it went. The row opens the
-//! agent; its tooltip gives the start of the whole message, and its context
-//! menu copies it and opens the row's detail: the message in full, what came
-//! back, and the command or tool call behind it. What the agent did is in its
-//! transcript. Every other coordinating step stays one line of the
-//! step strip, but says what it did - "Waited for reviewer" - rather than
+//! activity, so each is one row of the step list, drawn as every other
+//! step's row is: "Message to Relocate the repo: The repo is now at…", how
+//! it went beside its time, and the disclosure arrow. Pressed, it opens
+//! under itself to how it went, the message in full and what came back, with
+//! the way into the agent it reached; the command or tool call behind it,
+//! which repeats the message and names what it reached by IDs, stays folded
+//! beneath until asked for. Its context menu copies the message and opens
+//! the agent too. What the agent did is in its
+//! transcript. Every other coordinating step stays one line of the step
+//! strip, but says what it did - "Waited for reviewer" - rather than
 //! reprinting the command that did it.
 //!
 //! A plan Claude proposed is a row too: its title and how the person
@@ -19,7 +22,7 @@ use crate::agent_execution::State;
 use crate::chat::ToolStatus;
 use crate::chat::coordination::{
     Act, Arrival, Artifact, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer,
-    Run, Spawn, Text,
+    Progress, Run, Spawn, Text,
 };
 
 #[cfg(test)]
@@ -31,53 +34,36 @@ pub(super) fn preparations() -> usize {
 /// Send payload formed by the admitted parser worker, including every rich
 /// part and its immutable publication graph. UI owners transfer it intact on
 /// eviction, so canonical parser and recognition metadata also retire off UI.
+///
+/// An item's coordination is one step for each thing it did: one for a tool
+/// call, and one for each `cagents` invocation of a shell command that ran
+/// several, in the order they ran.
 pub(super) struct Prepared {
-    pub(super) reading: Coordination,
-    prompts: Vec<Option<markdown::Content>>,
-    brief: Option<markdown::Content>,
-    answers: Vec<markdown::Content>,
+    steps: Vec<Step>,
     documents: Vec<prose_document::Data>,
-    /// What a step drawn as one row says, read once here rather than on
-    /// every view.
-    pub(super) plain: Plain,
     #[cfg(test)]
     pub(super) created_on: std::thread::ThreadId,
     #[cfg(test)]
     disposed: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
 }
-impl Prepared {
-    /// The pull requests the texts this card parses link to or mention.
-    pub(super) fn links(&self) -> Vec<super::pull_request_links::Named> {
-        let reading = &self.reading;
-        let prompts: Vec<&str> = match &reading.kind {
-            Kind::Message(message) => message.body.inline().into_iter().collect(),
-            Kind::Spawn(spawn) => std::iter::once(spawn.brief.as_str())
-                .chain(
-                    spawn
-                        .agents
-                        .iter()
-                        .filter_map(|agent| agent.prompt.inline()),
-                )
-                .collect(),
-            Kind::Plan(plan) => vec![plan.text.as_str()],
-            Kind::Artifact(_) | Kind::Act(_) => Vec::new(),
-        };
-        prompts
-            .into_iter()
-            .chain(
-                reading
-                    .outcome
-                    .messages
-                    .iter()
-                    .map(|message| message.body.as_str()),
-            )
-            .chain(reading.outcome.run.iter().map(|run| run.result.as_str()))
-            .flat_map(super::pull_request_links::named)
-            .collect()
-    }
 
-    pub(super) fn prepare(
+/// One coordinating step of an item, with the Markdown it carries parsed.
+pub(super) struct Step {
+    pub(super) reading: Coordination,
+    prompts: Vec<Option<markdown::Content>>,
+    brief: Option<markdown::Content>,
+    answers: Vec<markdown::Content>,
+    /// What a step drawn as one row says, read once here rather than on
+    /// every view.
+    pub(super) plain: Plain,
+    /// Its place among its item's steps, where there are several.
+    pub(super) place: Option<usize>,
+}
+
+impl Step {
+    fn prepare(
         reading: Coordination,
+        place: Option<usize>,
         labels: &Arc<super::pull_request_links::Labels>,
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
@@ -89,8 +75,6 @@ impl Prepared {
             }
         };
         check()?;
-        #[cfg(test)]
-        PREPARATIONS.with(|count| count.set(count.get() + 1));
         let parse = |text: &str| {
             check()?;
             Ok(markdown::Content::parse_labelled(text, labels.clone()))
@@ -138,104 +122,57 @@ impl Prepared {
             // Written in a box several lines tall, so each line stays one.
             answers.push(parse(&feedback.replace('\n', "  \n"))?);
         }
-        let mut prepared = Self {
+        let mut step = Self {
             reading,
             prompts,
             brief,
             answers,
-            documents: vec![],
             plain,
-            #[cfg(test)]
-            created_on: std::thread::current().id(),
-            #[cfg(test)]
-            disposed: None,
+            place,
         };
-        for content in prepared
+        for content in step
             .prompts
             .iter_mut()
             .flatten()
-            .chain(&mut prepared.brief)
-            .chain(&mut prepared.answers)
+            .chain(&mut step.brief)
+            .chain(&mut step.answers)
         {
             content.discard_continuation();
             preparation::prime_plain(content.iter(), cancelled)?;
         }
-        prepared.documents = prepared
-            .contents()
-            .map(|content| {
-                check()?;
-                Ok(prose_document::Data::snapshot(content))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(prepared)
+        Ok(step)
     }
-    #[cfg(test)]
-    pub(super) fn new(reading: Coordination) -> Self {
-        Self::prepare(reading, &Arc::default(), &AtomicBool::new(false)).unwrap()
-    }
-    pub(super) fn contents(&self) -> impl Iterator<Item = &markdown::Content> {
-        self.prompts
-            .iter()
-            .flatten()
-            .chain(&self.brief)
-            .chain(&self.answers)
-    }
-    #[cfg(test)]
-    pub(super) fn watch_disposal(
-        &mut self,
-        sender: std::sync::mpsc::Sender<std::thread::ThreadId>,
-    ) {
-        self.disposed = Some(sender);
-    }
-}
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        // Raw Send graphs drop inside one existing reclaimer batch. UI owners
-        // transfer this complete payload; no recursive retirement is queued.
-        drop(std::mem::take(&mut self.prompts));
-        drop(self.brief.take());
-        drop(std::mem::take(&mut self.answers));
-        drop(std::mem::take(&mut self.documents));
-        #[cfg(test)]
-        if let Some(disposed) = self.disposed.take() {
-            let _ = disposed.send(std::thread::current().id());
-        }
-    }
-}
-pub(super) struct Coordinated {
-    prepared: Option<Prepared>,
-    documents: Vec<prose_document::Document>,
-}
-impl std::ops::Deref for Coordinated {
-    type Target = Prepared;
-    fn deref(&self) -> &Prepared {
-        self.prepared.as_ref().expect("live coordination")
-    }
-}
-impl Drop for Coordinated {
-    fn drop(&mut self) {
-        if let Some(prepared) = self.prepared.take() {
-            preparation::retire_coordination(prepared);
-        }
-    }
-}
-impl Coordinated {
-    pub(super) fn from_prepared(mut prepared: Prepared) -> Self {
-        let documents = std::mem::take(&mut prepared.documents)
+
+    /// The pull requests the texts this step parses link to or mention.
+    fn links(&self) -> impl Iterator<Item = super::pull_request_links::Named> + '_ {
+        let reading = &self.reading;
+        let prompts: Vec<&str> = match &reading.kind {
+            Kind::Message(message) => message.body.inline().into_iter().collect(),
+            Kind::Spawn(spawn) => std::iter::once(spawn.brief.as_str())
+                .chain(
+                    spawn
+                        .agents
+                        .iter()
+                        .filter_map(|agent| agent.prompt.inline()),
+                )
+                .collect(),
+            Kind::Plan(plan) => vec![plan.text.as_str()],
+            Kind::Artifact(_) | Kind::Act(_) => Vec::new(),
+        };
+        prompts
             .into_iter()
-            .map(|data| prose_document::Document::new(data, preparation::retire_document))
-            .collect();
-        Self {
-            prepared: Some(prepared),
-            documents,
-        }
-    }
-    #[cfg(test)]
-    pub(super) fn new(reading: Coordination) -> Self {
-        Self::from_prepared(Prepared::new(reading))
+            .chain(
+                reading
+                    .outcome
+                    .messages
+                    .iter()
+                    .map(|message| message.body.as_str()),
+            )
+            .chain(reading.outcome.run.iter().map(|run| run.result.as_str()))
+            .flat_map(super::pull_request_links::named)
     }
 
-    /// Every piece of Markdown the card draws, for highlighting its fences.
+    /// Every piece of Markdown the step draws.
     pub(super) fn contents(&self) -> impl Iterator<Item = &markdown::Content> {
         self.prompts
             .iter()
@@ -244,29 +181,14 @@ impl Coordinated {
             .chain(&self.answers)
     }
 
-    #[cfg(test)]
-    pub(super) fn address(&self) -> usize {
-        self.prepared.as_ref().expect("live coordination") as *const Prepared as usize
-    }
-    pub(super) fn document(
-        &self,
-        content: &markdown::Content,
-    ) -> Option<&prose_document::Document> {
-        self.contents()
-            .position(|candidate| std::ptr::eq(candidate, content))
-            .and_then(|index| self.documents.get(index))
+    /// The name that keeps one of the step's folds, such as `body`, apart
+    /// from its item's other steps'.
+    pub(super) fn part(&self, name: &str) -> String {
+        step_part(self.place, name)
     }
 
     pub(super) fn is_card(&self) -> bool {
         self.reading.is_card()
-    }
-
-    /// The saved page whose preview this card draws.
-    pub(super) fn shown_page(&self) -> Option<&crate::artifact::Shown> {
-        match (&self.reading.kind, &self.reading.outcome.artifact) {
-            (Kind::Artifact(_), Some(shown)) => Some(shown),
-            _ => None,
-        }
     }
 
     /// Whether the step is a message to another agent, which folds with the
@@ -275,7 +197,15 @@ impl Coordinated {
         matches!(self.reading.kind, Kind::Message(_))
     }
 
-    /// What copying the card takes: the message, or the prompt.
+    /// The saved page whose preview this step's card draws.
+    pub(super) fn shown_page(&self) -> Option<&crate::artifact::Shown> {
+        match (&self.reading.kind, &self.reading.outcome.artifact) {
+            (Kind::Artifact(_), Some(shown)) => Some(shown),
+            _ => None,
+        }
+    }
+
+    /// What copying the step's row takes: the message, or the prompt.
     pub(super) fn copy_text(&self) -> Option<String> {
         match &self.reading.kind {
             Kind::Message(message) => message.body.inline().map(str::to_owned),
@@ -383,13 +313,331 @@ impl Coordinated {
         (verb.to_owned(), label)
     }
 
-    /// The step's line where the conversation's subagents are not to hand,
+    /// The step's line as one string, `listed` naming the agents this
+    /// conversation lists.
+    pub(super) fn summary_naming(&self, listed: &dyn Fn(&str) -> Option<String>) -> String {
+        let (verb, label) = self.line(listed);
+        if label.is_empty() {
+            verb
+        } else {
+            format!("{verb} {label}")
+        }
+    }
+}
+
+/// The name that keeps the fold `name` of the step at `place` among its
+/// item's steps apart from theirs, as `2/body`; an item's only step keeps
+/// the plain name.
+pub(super) fn step_part(place: Option<usize>, name: &str) -> String {
+    match place {
+        Some(place) => format!("{place}/{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// The part of an item that took several steps which one step's open
+/// detail is, as `1/open`: each of them opens on its own.
+pub(super) const OPEN_PART: &str = "open";
+
+/// Whether `part` names an individual step's open detail on a multi-step card
+/// (`"{place}/open"`).
+pub(super) fn is_step_open_part(part: &str) -> bool {
+    part.strip_suffix(OPEN_PART)
+        .and_then(|prefix| prefix.strip_suffix('/'))
+        .is_some_and(|place| !place.is_empty() && place.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The part of a card that its tool call or command, folded beneath its
+/// steps' details, is.
+pub(super) const CALL_PART: &str = "call";
+
+/// What opens or closes the detail of the step at `place` of the item
+/// `row`: the item, where it is its only step, and otherwise that step's.
+fn step_toggle(target: Target, row: RowTarget, place: Option<usize>) -> Action {
+    match place {
+        None => Action::Toggle(target, row),
+        Some(_) => Action::Unfold(target, row, step_part(place, OPEN_PART)),
+    }
+}
+
+impl Prepared {
+    /// The pull requests the texts this card parses link to or mention.
+    pub(super) fn links(&self) -> Vec<super::pull_request_links::Named> {
+        self.steps.iter().flat_map(Step::links).collect()
+    }
+
+    /// `readings`, an item's steps in order, with their Markdown parsed.
+    /// `None` for an item that did nothing to coordinate.
+    pub(super) fn prepare(
+        readings: Vec<Coordination>,
+        labels: &Arc<super::pull_request_links::Labels>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        if readings.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        PREPARATIONS.with(|count| count.set(count.get() + 1));
+        let several = readings.len() > 1;
+        let steps = readings
+            .into_iter()
+            .enumerate()
+            .map(|(place, reading)| {
+                Step::prepare(reading, several.then_some(place), labels, cancelled)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut prepared = Self {
+            steps,
+            documents: vec![],
+            #[cfg(test)]
+            created_on: std::thread::current().id(),
+            #[cfg(test)]
+            disposed: None,
+        };
+        prepared.documents = prepared
+            .contents()
+            .map(|content| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("Message loading was cancelled.".to_owned());
+                }
+                Ok(prose_document::Data::snapshot(content))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Some(prepared))
+    }
+    #[cfg(test)]
+    pub(super) fn new(reading: Coordination) -> Self {
+        Self::of(vec![reading])
+    }
+    #[cfg(test)]
+    pub(super) fn of(readings: Vec<Coordination>) -> Self {
+        Self::prepare(readings, &Arc::default(), &AtomicBool::new(false))
+            .unwrap()
+            .expect("a step")
+    }
+    /// The item's steps, in the order it took them.
+    pub(super) fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+    /// Every piece of Markdown the item's steps draw, in order.
+    pub(super) fn contents(&self) -> impl Iterator<Item = &markdown::Content> {
+        self.steps.iter().flat_map(Step::contents)
+    }
+    #[cfg(test)]
+    pub(super) fn watch_disposal(
+        &mut self,
+        sender: std::sync::mpsc::Sender<std::thread::ThreadId>,
+    ) {
+        self.disposed = Some(sender);
+    }
+}
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // Raw Send graphs drop inside one existing reclaimer batch. UI owners
+        // transfer this complete payload; no recursive retirement is queued.
+        drop(std::mem::take(&mut self.steps));
+        drop(std::mem::take(&mut self.documents));
+        #[cfg(test)]
+        if let Some(disposed) = self.disposed.take() {
+            let _ = disposed.send(std::thread::current().id());
+        }
+    }
+}
+pub(super) struct Coordinated {
+    prepared: Option<Prepared>,
+    documents: Vec<prose_document::Document>,
+}
+impl std::ops::Deref for Coordinated {
+    type Target = Prepared;
+    fn deref(&self) -> &Prepared {
+        self.prepared.as_ref().expect("live coordination")
+    }
+}
+impl Drop for Coordinated {
+    fn drop(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            preparation::retire_coordination(prepared);
+        }
+    }
+}
+impl Coordinated {
+    pub(super) fn from_prepared(mut prepared: Prepared) -> Self {
+        let documents = std::mem::take(&mut prepared.documents)
+            .into_iter()
+            .map(|data| prose_document::Document::new(data, preparation::retire_document))
+            .collect();
+        Self {
+            prepared: Some(prepared),
+            documents,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn new(reading: Coordination) -> Self {
+        Self::from_prepared(Prepared::new(reading))
+    }
+    #[cfg(test)]
+    pub(super) fn of(readings: Vec<Coordination>) -> Self {
+        Self::from_prepared(Prepared::of(readings))
+    }
+
+    #[cfg(test)]
+    pub(super) fn address(&self) -> usize {
+        self.prepared.as_ref().expect("live coordination") as *const Prepared as usize
+    }
+    pub(super) fn document(
+        &self,
+        content: &markdown::Content,
+    ) -> Option<&prose_document::Document> {
+        self.contents()
+            .position(|candidate| std::ptr::eq(candidate, content))
+            .and_then(|index| self.documents.get(index))
+    }
+
+    /// The step of an item that took only one, which a test knows it did.
+    #[cfg(test)]
+    pub(super) fn step(&self) -> &Step {
+        self.only().expect("one step")
+    }
+
+    /// The step of an item that took only one.
+    pub(super) fn only(&self) -> Option<&Step> {
+        match self.steps() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Whether the item is drawn as cards, a row for each of its steps,
+    /// rather than as one line among the others.
+    pub(super) fn is_card(&self) -> bool {
+        self.steps().iter().any(Step::is_card)
+    }
+
+    /// Whether every step of the item is a message to another agent, so it
+    /// folds with the messages beside it.
+    pub(super) fn is_message(&self) -> bool {
+        self.steps().iter().all(Step::is_message)
+    }
+
+    /// How many rows the item's card draws: one for each step.
+    pub(super) fn rows(&self) -> usize {
+        self.steps().len()
+    }
+
+    /// The saved pages whose previews the card draws, a step's at most.
+    pub(super) fn shown_pages(&self) -> impl Iterator<Item = &crate::artifact::Shown> {
+        self.steps().iter().filter_map(Step::shown_page)
+    }
+
+    /// What copying the card takes: each step's message or prompt, in
+    /// the order it took them.
+    pub(super) fn copy_text(&self) -> Option<String> {
+        let words: Vec<String> = self.steps().iter().filter_map(Step::copy_text).collect();
+        (!words.is_empty()).then(|| words.join("\n\n"))
+    }
+
+    /// What copying the row of the step at `place` takes.
+    pub(super) fn copy_step_text(&self, place: usize) -> Option<String> {
+        self.steps().get(place).and_then(Step::copy_text)
+    }
+
+    /// The item's glyph, where it is not the one its kind has: its first
+    /// step's, which names what it set out to do.
+    pub(super) fn glyph(&self) -> Option<Icon> {
+        self.steps().first().and_then(Step::glyph)
+    }
+
+    /// How the item went, given how it `reported` it went: as the step that
+    /// needs the reader first stands, so one message not sent among several
+    /// sent is not lost.
+    pub(super) fn status(&self, reported: ToolStatus) -> ToolStatus {
+        let rank = |status: &ToolStatus| match status {
+            ToolStatus::Running => 0,
+            ToolStatus::Failed => 1,
+            ToolStatus::Waiting => 2,
+            ToolStatus::Stopped => 3,
+            ToolStatus::Denied => 4,
+            ToolStatus::Ended => 5,
+            ToolStatus::Succeeded => 6,
+        };
+        self.steps()
+            .iter()
+            .map(|step| step.reading.status(reported))
+            .min_by_key(rank)
+            .unwrap_or(reported)
+    }
+
+    /// Whether any of the item's steps reached another agent.
+    pub(super) fn involves_agents(&self) -> bool {
+        self.steps()
+            .iter()
+            .any(|step| step.reading.involves_agents())
+    }
+
+    /// Whether the item's output is the provider's record of the agents it
+    /// addressed rather than text for a reader.
+    pub(super) fn output_is_agent_states(&self) -> bool {
+        self.only()
+            .is_some_and(|step| step.reading.output_is_agent_states())
+    }
+
+    /// The item's verb and what it acted on. Several steps are told in
+    /// order, a step said again counted: "Looked up this session, then
+    /// checked the inbox".
+    pub(super) fn line(&self, listed: &dyn Fn(&str) -> Option<String>) -> (String, String) {
+        let Some((first, rest)) = self.steps().split_first() else {
+            return Default::default();
+        };
+        if rest.is_empty() {
+            return first.line(listed);
+        }
+        // A step said again, the same thing to the same agent, is counted;
+        // two agents this conversation names alike are not one.
+        let mut said: Vec<(String, &Step, usize)> = Vec::new();
+        for step in self.steps() {
+            let line = step.summary_naming(listed);
+            match said.last_mut() {
+                Some((last, previous, count))
+                    if *last == line && previous.reading.kind == step.reading.kind =>
+                {
+                    *count += 1
+                }
+                _ => said.push((line, step, 1)),
+            }
+        }
+        let told: Vec<String> = said
+            .into_iter()
+            .map(|(line, _, count)| match count {
+                1 => line,
+                2 => format!("{line} twice"),
+                count => format!("{line} {count} times"),
+            })
+            .collect();
+        let (verb, label) = first.line(listed);
+        let then = told[1..]
+            .iter()
+            .map(|line| {
+                let mut letters = line.chars();
+                letters.next().map_or_else(String::new, |first| {
+                    format!(", then {}{}", first.to_lowercase(), letters.as_str())
+                })
+            })
+            .collect::<String>();
+        // The first step's own words, as its count reads them.
+        let first_told = &told[0];
+        let label = first_told
+            .strip_prefix(verb.as_str())
+            .map_or_else(|| label.clone(), |rest| rest.trim_start().to_owned());
+        (verb, format!("{label}{then}"))
+    }
+
+    /// The item's line where the conversation's subagents are not to hand,
     /// for a summary formed without them.
     pub(super) fn summary(&self) -> String {
         self.summary_naming(&|_| None)
     }
 
-    /// The step's line as one string, `listed` naming the agents this
+    /// The item's line as one string, `listed` naming the agents this
     /// conversation lists.
     pub(super) fn summary_naming(&self, listed: &dyn Fn(&str) -> Option<String>) -> String {
         let (verb, label) = self.line(listed);
@@ -412,14 +660,15 @@ fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
     use disclosure::Mark;
     match (&plan.answer, status) {
         (Some(PlanAnswer::Approved(Some(how))), _) => {
-            RowStatus::plain(format!("Approved, {how}")).marked(Mark::Finished)
+            RowStatus::plain(format!("Approved, {how}"), Mark::Finished)
         }
         // A call answered before its result was settled reads as Claude
         // reported it: it ran, so the plan was approved.
         (Some(PlanAnswer::Approved(None)), _) | (None, ToolStatus::Succeeded) => {
-            RowStatus::plain("Approved").marked(Mark::Finished)
+            RowStatus::plain("Approved", Mark::Finished)
         }
-        (Some(PlanAnswer::KeptPlanning(_)), _) => RowStatus::plain("Kept planning"),
+        // Answered, but not approved: it ended without going ahead.
+        (Some(PlanAnswer::KeptPlanning(_)), _) => RowStatus::plain("Kept planning", Mark::Stopped),
         (None, ToolStatus::Running) => {
             let plan = crate::sidebar::AttentionState::Plan;
             RowStatus::warning(plan.look().label).marked(Mark::Waiting(plan))
@@ -431,9 +680,9 @@ fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
         // Refused permission to propose it: the person's answer, not a fault.
         (None, ToolStatus::Denied) => RowStatus {
             detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
-            ..RowStatus::plain("Denied").marked(Mark::Denied)
+            ..RowStatus::plain("Denied", Mark::Denied)
         },
-        (None, _) => RowStatus::plain("Not answered").marked(Mark::Stopped),
+        (None, _) => RowStatus::plain("Not answered", Mark::Stopped),
     }
 }
 
@@ -506,12 +755,14 @@ struct Recipient {
 }
 
 impl Recipient {
-    /// The recipient by name. A session's ID is the CLI's address for it,
-    /// not a name the reader knows, so a session without a title is only
-    /// another session.
+    /// The recipient by name. A session without a title goes by the
+    /// short ID the CLI was given or reported, the one thing that tells it
+    /// apart from another, and that the reader can look it up by.
     fn plain(&self) -> String {
         match (&self.session, self.name.is_empty()) {
-            (Some(_), true) => "another session".into(),
+            (Some(session), true) => {
+                format!("session {}", session.get(..8).unwrap_or(session))
+            }
             _ => self.name.clone(),
         }
     }
@@ -582,14 +833,21 @@ fn is_identifier(word: &str) -> bool {
     word.len() >= 4 && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-/// How `item`'s step went, as its reading reports it, and what it printed.
-fn reported<'a>(item: &'a chat::Item, coordinated: &Coordinated) -> (ToolStatus, &'a str) {
+/// How `step` of `item` went, as its reading reports it, and what it
+/// printed: the step's own part of the output where the item took several.
+fn reported<'a>(item: &'a chat::Item, step: &Step) -> (ToolStatus, &'a str) {
     let reported = item.content.status().unwrap_or(ToolStatus::Succeeded);
     let output = match &item.content {
         ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } => output.as_str(),
         _ => "",
     };
-    (coordinated.reading.status(reported), output)
+    let output = match &step.reading.sequence {
+        // The output the step was read from; it only grows while the
+        // command runs, so a range past its end reads as nothing yet.
+        Some(sequence) => output.get(sequence.output.clone()).unwrap_or_default(),
+        None => output,
+    };
+    (step.reading.status(reported), output)
 }
 
 /// Messages to other agents one after another, as the one row they fold
@@ -605,7 +863,15 @@ pub(super) struct MessageRun {
     preview: String,
     /// Whether the preview is the words each agent was sent.
     shared: bool,
+    /// How the messages stand that the verb does not already count: a
+    /// message not sent is counted by "Sent 2 of 3", and marked by the
+    /// row's leading glyph.
     state: RowStatus,
+    /// The leading glyph's state: whether every message failed, or some.
+    status: Option<disclosure::Status>,
+    /// How every message stands, counted whole, for the row's accessible
+    /// name.
+    told: String,
     /// Whom each message went to and how it stands, for the tooltip.
     each: Vec<(String, RowStatus)>,
     /// The whole of the words they share, for the tooltip and to copy.
@@ -614,6 +880,7 @@ pub(super) struct MessageRun {
 
 /// One agent a run of messages went to: every name a send to it went by,
 /// and the one the reader knows it by.
+#[derive(Clone)]
 struct Agent {
     names: Vec<String>,
     shown: String,
@@ -678,23 +945,31 @@ impl MessageRun {
     /// The row `sent` folds into, `listed` naming the agents this
     /// conversation lists; `None` unless every step is a message.
     pub(super) fn of<'a>(
-        sent: impl IntoIterator<Item = (&'a chat::Item, &'a Coordinated)>,
+        sent: impl IntoIterator<Item = (&'a chat::Item, &'a Step)>,
         listed: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
         let mut bodies = Vec::new();
         let mut agents: Vec<Agent> = Vec::new();
         let mut states = Vec::new();
         let mut each = Vec::new();
+        // How many messages did not go and how many agents they were for.
+        let (mut unsent, mut missed) = (0, 0);
         // How many agents the messages reached between them, and whether
         // one went to every teammate, which is more than this can count.
         let (mut reached, mut everyone) = (0, false);
-        for (item, coordinated) in sent {
-            let reading = &coordinated.reading;
+        // Whether a message before this one in its command is still going.
+        let mut going: Option<(&str, bool)> = None;
+        for (item, step) in sent {
+            let reading = &step.reading;
             let Kind::Message(message) = &reading.kind else {
                 return None;
             };
-            let (status, output) = reported(item, coordinated);
-            let state = message_state(reading, message, status, output);
+            let (status, output) = reported(item, step);
+            let behind = going.is_some_and(|(id, going)| id == item.id && going);
+            let state = unreached(step, status, output, behind)
+                .unwrap_or_else(|| message_state(reading, message, status, output));
+            going = Some((&item.id, behind || status == ToolStatus::Running));
+            let gone = went(&state);
             each.push((recipient(message, reading, listed).plain(), state.clone()));
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
@@ -703,7 +978,7 @@ impl MessageRun {
                 message
                     .body
                     .inline()
-                    .map(|body| (body, coordinated.plain.said.first())),
+                    .map(|body| (body, step.plain.said.first())),
             );
             everyone |= message.to == "*" && reading.subagents.is_empty();
             let sends: Vec<Agent> = match reading.subagents.as_slice() {
@@ -720,6 +995,10 @@ impl MessageRun {
                 _ => vec![Agent::sent(message, reading, listed)],
             };
             reached += sends.len();
+            if !gone {
+                unsent += 1;
+                missed += sends.len();
+            }
             for mut agent in sends {
                 // The latest send to an agent names it best: it reached it.
                 agents.retain_mut(|known| {
@@ -759,24 +1038,72 @@ impl MessageRun {
         } else {
             format!("to {}", recipients.join(", "))
         };
+        // Only the messages that went were sent; the rest are counted out
+        // of all of them.
+        let gone = count - unsent;
+        let (verb, of) = match gone {
+            0 => ("Did not send", String::new()),
+            _ if gone == count => ("Sent", String::new()),
+            gone => ("Sent", format!("{gone} of ")),
+        };
         let (verb, count, preview, shares) = match shared {
-            Some(said) if distinct => ("Messaged", format!("{} agents", agents.len()), said, true),
+            // One message to each of them, where any got it.
+            Some(said) if distinct && gone > 0 => (
+                "Messaged",
+                match missed {
+                    0 => format!("{} agents", agents.len()),
+                    missed => format!("{} of {} agents", agents.len() - missed, agents.len()),
+                },
+                said,
+                true,
+            ),
             // The same words sent again, as a retry is, or to every
             // teammate, still say whom to.
             Some(said) => (
-                "Sent",
-                format!("{count} messages"),
+                verb,
+                format!("{of}{count} messages"),
                 format!("{to}: {said}"),
                 false,
             ),
-            None => ("Sent", format!("{count} messages"), to, false),
+            None => (verb, format!("{of}{count} messages"), to, false),
+        };
+        let failed = states
+            .iter()
+            .filter(|state| state.tone == Tone::Error)
+            .count();
+        let status = match failed {
+            0 => None,
+            _ if failed == states.len() => Some(ToolStatus::Failed.into()),
+            _ => Some(disclosure::Status::PartlyFailed),
+        };
+        // The accessible name counts every way they stand, or says the one
+        // way all of them do.
+        let every = counted(states.clone());
+        let told = match every.as_slice() {
+            [(only, _)] => only.text.to_string(),
+            _ => count_terms(&every).collect::<Vec<_>>().join(" · "),
+        };
+        // The verb counts the messages not sent, and the leading glyph marks
+        // them, so the state's words go to how the rest stand; the tooltip
+        // says which went to whom.
+        let state = if status == Some(disclosure::Status::PartlyFailed) {
+            rollup(
+                states
+                    .into_iter()
+                    .filter(|state| state.tone != Tone::Error)
+                    .collect(),
+            )
+        } else {
+            rollup(states)
         };
         Some(Self {
             verb,
             count,
             preview,
             shared: shares,
-            state: rollup(states),
+            state,
+            status,
+            told,
             each,
             full,
         })
@@ -802,21 +1129,77 @@ impl MessageRun {
         tip
     }
 
+    /// What the row says, as a single message's row says it: the verb and
+    /// how many, which a state's words give way to, then the words they
+    /// share or whom they went to.
+    fn headline(&self) -> disclosure::Headline {
+        let kept = format!("{} {}", self.verb, self.count);
+        let text = match (self.preview.is_empty(), self.shared) {
+            (true, _) => kept.clone(),
+            (false, true) => format!("{kept}: {}", self.preview),
+            (false, false) => format!("{kept} {}", self.preview),
+        };
+        disclosure::Headline::Line { text, kept }
+    }
+
     /// The row as one line of plain text.
     pub(super) fn line(&self) -> String {
         let joint = if self.shared { ":" } else { "" };
         format!(
             "{} {}{joint} {} · {}",
-            self.verb, self.count, self.preview, self.state.text
+            self.verb, self.count, self.preview, self.told
         )
     }
+}
+
+/// Whether a message in `state` went to its recipient, or may have: not
+/// one refused, denied or never run.
+fn went(state: &RowStatus) -> bool {
+    state.tone != Tone::Error && !matches!(state.text.as_ref(), "Denied" | "Not run")
 }
 
 /// How several messages stand together. Where they all stand alike that is
 /// the one word their rows say; otherwise each state is counted, those that
 /// need the reader first - a message not sent, then one not confirmed, then
-/// one still under way - so a row too narrow for all of them keeps those.
+/// one still under way - and as many whole counts as a row's state shows,
+/// the tooltip listing every message. Its mark is the first count's that
+/// has one, which a row too narrow for the words keeps.
 fn rollup(states: Vec<RowStatus>) -> RowStatus {
+    let counted = counted(states);
+    let tone = counted.first().map_or(Tone::Plain, |(state, _)| state.tone);
+    let live = counted.iter().any(|(state, _)| state.live);
+    if let [(only, _)] = counted.as_slice() {
+        return RowStatus {
+            detail: None,
+            ..only.clone()
+        };
+    }
+    let mut text = String::new();
+    for term in count_terms(&counted) {
+        let joined = if text.is_empty() {
+            term
+        } else {
+            format!("{text} · {term}")
+        };
+        if !text.is_empty() && joined.chars().count() > disclosure::STATUS_CHARS {
+            break;
+        }
+        text = joined;
+    }
+    // A failure is the leading glyph's to mark.
+    let mark = counted
+        .iter()
+        .filter(|(state, _)| state.tone != Tone::Error)
+        .find_map(|(state, _)| state.trailing(None).mark);
+    RowStatus {
+        mark,
+        ..RowStatus::with(text, tone, live)
+    }
+}
+
+/// Each state among `states` with how many stand so, those that need the
+/// reader first.
+fn counted(states: Vec<RowStatus>) -> Vec<(RowStatus, usize)> {
     let rank = |state: &RowStatus| match (state.tone, state.live) {
         (Tone::Error, _) => 0,
         (Tone::Warning, _) => 1,
@@ -832,24 +1215,16 @@ fn rollup(states: Vec<RowStatus>) -> RowStatus {
     }
     // A stable sort keeps states of one rank in the order they first came.
     counted.sort_by_key(|(state, _)| rank(state));
-    let tone = counted.first().map_or(Tone::Plain, |(state, _)| state.tone);
-    let live = counted.iter().any(|(state, _)| state.live);
-    if let [(only, _)] = counted.as_slice() {
-        return RowStatus {
-            detail: None,
-            ..only.clone()
-        };
-    }
-    let text = counted
-        .iter()
-        .map(|(state, count)| {
-            let mut words = state.text.chars();
-            let first = words.next().map(|first| first.to_lowercase().to_string());
-            format!("{count} {}{}", first.unwrap_or_default(), words.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(" · ");
-    RowStatus::with(text, tone, live)
+    counted
+}
+
+/// Each count as words that read on from a row's name: "2 queued".
+fn count_terms(counted: &[(RowStatus, usize)]) -> impl Iterator<Item = String> + '_ {
+    counted.iter().map(|(state, count)| {
+        let mut words = state.text.chars();
+        let first = words.next().map(|first| first.to_lowercase().to_string());
+        format!("{count} {}{}", first.unwrap_or_default(), words.as_str())
+    })
 }
 
 /// How a message stands, as its row's status: sending, waiting for an
@@ -883,13 +1258,15 @@ fn message_state(
         // The person refused to let it go: their answer, not a fault.
         (ToolStatus::Denied, _) => RowStatus {
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-            ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+            ..RowStatus::plain("Denied", disclosure::Mark::Denied)
         },
         (ToolStatus::Failed | ToolStatus::Stopped, _) => RowStatus {
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
             ..RowStatus::error("Not sent")
         },
-        _ if answered => RowStatus::plain("Answered").marked(disclosure::Mark::Finished),
+        // It went, and there is an answer to read: the word says so beside
+        // the finish, as "delivered" would not.
+        _ if answered => RowStatus::plain("Answered", disclosure::Mark::Finished),
         (_, Some(receipt)) => received(receipt.arrival),
         _ => match (reading.outcome.delivery, reading.outcome.run.as_ref()) {
             (Some(delivery), _) => RowStatus {
@@ -897,18 +1274,18 @@ fn message_state(
                 detail: (!matches!(delivery, Delivery::Sent))
                     .then(|| delivered(delivery).to_owned()),
                 ..match delivery {
-                    Delivery::Queued => RowStatus::plain("Queued"),
-                    Delivery::Resumed => {
-                        RowStatus::plain("Resumed").marked(disclosure::Mark::Finished)
-                    }
+                    Delivery::Queued => RowStatus::plain("Queued", disclosure::Mark::Pending),
+                    // It went, and woke an agent that had stopped, which
+                    // now works again: the word says so beside the finish.
+                    Delivery::Resumed => RowStatus::plain("Resumed", disclosure::Mark::Finished),
                     Delivery::Inbox | Delivery::Sent => {
-                        RowStatus::plain("Delivered").marked(disclosure::Mark::Finished)
+                        RowStatus::plain("Delivered", disclosure::Mark::Finished).quiet()
                     }
                 }
             },
             // A prompt to an agent starts a run of it.
             (None, Some(run)) => run_status(run),
-            (None, None) => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
+            (None, None) => RowStatus::plain("Delivered", disclosure::Mark::Finished).quiet(),
         },
     }
 }
@@ -949,19 +1326,21 @@ fn received(arrival_of: Arrival) -> RowStatus {
             // A provider in a terminal that runs cagents' hook takes it
             // into its agent's turn by itself.
             | Arrival::Hooked
-            | Arrival::HookedWhenWorking => RowStatus::plain("Queued"),
+            | Arrival::HookedWhenWorking => RowStatus::plain("Queued", disclosure::Mark::Pending),
             // Any other provider in a terminal is never prompted: the message waits
             // until its agent reads its inbox, which nothing tells it to do.
-            Arrival::Inbox => RowStatus::plain("In inbox"),
+            Arrival::Inbox => RowStatus::plain("In inbox", disclosure::Mark::Pending),
             // Their agent has it, and takes it at once or soon.
-            Arrival::NextStep | Arrival::Handed => RowStatus::plain("Handed over"),
+            Arrival::NextStep | Arrival::Handed => {
+                RowStatus::plain("Handed over", disclosure::Mark::Pending)
+            }
             // A run that ended had the message all the same.
             Arrival::Steered
             | Arrival::Prompted
             | Arrival::User
             | Arrival::Started
             | Arrival::Ended
-            | Arrival::Read => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
+            | Arrival::Read => RowStatus::plain("Delivered", disclosure::Mark::Finished).quiet(),
             Arrival::Unknown => RowStatus::warning("Not confirmed"),
         }
     }
@@ -994,13 +1373,60 @@ pub(super) fn state_phrase(state: State) -> &'static str {
     }
 }
 
-/// Why a step failed: what the CLI said, or else the last thing it printed.
+/// Why a step failed: what the CLI said, or else the last thing it printed,
+/// or that the command it was one of ended before reaching it.
 fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
-    reading
-        .outcome
-        .error
-        .as_deref()
-        .unwrap_or_else(|| last_line(output))
+    if let Some(error) = reading.outcome.error.as_deref() {
+        return error;
+    }
+    match last_line(output) {
+        "" if reading
+            .sequence
+            .as_ref()
+            .is_some_and(|sequence| sequence.progress == Progress::Ahead) =>
+        {
+            NOT_REACHED
+        }
+        line => line,
+    }
+}
+
+/// Why a step whose output went elsewhere is not known to have worked.
+const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went through.";
+
+/// Why a later invocation of a command that stopped early did nothing.
+const NOT_REACHED: &str = "The command ended before it ran this.";
+
+/// How a step stands that its command has not reached, where that is not
+/// how the command stands: waiting behind a step still running, where
+/// `behind` says one before it in its command is, or never run because the
+/// command ended early; or one whose output went elsewhere, which then
+/// shows nothing either way. `None` for a step the command reached and
+/// shows.
+fn unreached(step: &Step, status: ToolStatus, output: &str, behind: bool) -> Option<RowStatus> {
+    let sequence = step.reading.sequence.as_ref()?;
+    if !output.trim().is_empty() {
+        return None;
+    }
+    if sequence.hidden && !behind && status != ToolStatus::Running {
+        return Some(RowStatus {
+            detail: Some(HIDDEN.to_owned()),
+            ..RowStatus::warning("Not confirmed")
+        });
+    }
+    if sequence.progress != Progress::Ahead {
+        return None;
+    }
+    match status {
+        ToolStatus::Running if behind => {
+            Some(RowStatus::plain("Pending", disclosure::Mark::Pending))
+        }
+        ToolStatus::Failed | ToolStatus::Stopped => Some(RowStatus {
+            detail: Some(NOT_REACHED.to_owned()),
+            ..RowStatus::plain("Not run", disclosure::Mark::Stopped)
+        }),
+        _ => None,
+    }
 }
 
 /// The last thing a command printed.
@@ -1064,7 +1490,7 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
 /// few enough that, in the narrowest chat pane, the status after it keeps
 /// its place, and enough for "the conversation that started it". A listed
 /// agent's name is bounded by [`ROW_NAME_CHARS`] instead.
-const LABEL_CHARS: usize = 32;
+pub(super) const LABEL_CHARS: usize = 32;
 
 /// The part of a launch's row that holds what its agent reported, which find
 /// unfolds where it matches.
@@ -1074,10 +1500,8 @@ pub(super) const REPORT_PART: &str = "report";
 /// where it runs short; this bounds only the text shaped for it.
 const ROW_NAME_CHARS: usize = 80;
 
-/// The room a row keeps at its trailing edge for the open arrow: the glyph
-/// and the gap before it, as a step row keeps for its chevron, so statuses
-/// end in line with step durations.
-const ARROW_ROOM: f32 = design::COMPACT_ICON_SIZE as f32 + step::GAP_S;
+/// How much of an agent's name the way into it, in a row's detail, shows.
+pub(super) const OPEN_LABEL_CHARS: usize = 40;
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -1096,6 +1520,27 @@ fn one_line_of(text: &str) -> String {
         line.push_str(word);
     }
     line
+}
+
+/// The start of a message's markdown as one plain line, as a message row
+/// shows what was said after whom it is from or to.
+pub(super) fn message_preview(markdown: &str) -> String {
+    one_line_of(&plain(markdown))
+}
+
+/// What an incoming message's row previews of it, prepared with the item
+/// rather than in each frame: the start of its body, or `None` for any
+/// other item and for a message with nothing to show.
+pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
+    let chat::ItemContent::Delivery {
+        kind: chat::DeliveryKind::Message,
+        body,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    Some(message_preview(body)).filter(|preview| !preview.is_empty())
 }
 
 /// Markdown as the plain text a reader sees in it: its words, list markers
@@ -1268,7 +1713,7 @@ impl Plain {
 /// What one coordination row draws.
 struct Row {
     glyph: Icon,
-    verb: &'static str,
+    verb: Cow<'static, str>,
     /// Whom the step reached, whole.
     label: String,
     /// The same as the row draws it: an agent's name, any other name cut to
@@ -1280,6 +1725,9 @@ struct Row {
     /// The start of what was said or the task a CLI agent was given, after
     /// any destination, or the agents a step started.
     preview: String,
+    /// Whether the preview is what was said, which follows the name after a
+    /// colon rather than as another of the row's terms.
+    quoted: bool,
     /// A single started agent's type, where its name is not already it.
     agent_type: Option<AgentType>,
     /// The whole of it, for the tooltip.
@@ -1288,13 +1736,16 @@ struct Row {
     /// How long the work it started took, where that is not the step's own
     /// time: an agent's, which runs on after the step that started it, and
     /// is none where its transcript carries no times. `None` for the step's.
-    elapsed: Option<Option<u64>>,
-    /// What opening the row does, where this conversation can open the agent.
-    open: Option<Action>,
+    elapsed: Option<Option<disclosure::Elapsed>>,
+    /// The agent the step reached, where this conversation can open it:
+    /// from the row's detail and its context menu.
+    open: Option<Opens>,
     /// Where it cannot, why: there is none, or there are several.
     several: bool,
     /// The menu's name for copying what the step said.
     copy: &'static str,
+    /// The step's place among its item's steps, where it took several.
+    place: Option<usize>,
 }
 
 /// The type of agent a row started. Drawn, it follows the name as
@@ -1326,18 +1777,70 @@ impl AgentType {
     }
 }
 
-/// What a row that opens no agent does when pressed, said where the
-/// tooltip and a screen reader can tell it apart from one that does.
-const OPENS_DETAIL: &str = "No agent to open; pressing shows it in full with its tool call.";
-/// The same, for a step that reached several agents, each with its own row
-/// in the inspector's Agents section.
-const OPENS_DETAIL_OF_SEVERAL: &str = "Open each agent from the inspector's Agents section; \
-                                       pressing shows this in full with its tool call.";
+/// Where a step reached several agents, where each of them opens.
+const OPENS_SEVERAL: &str = "Open each agent from the inspector's Agents section.";
+
+/// The agent or session a row's step reached, which this conversation can
+/// open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Opens {
+    /// A subagent this conversation lists, by its ID.
+    Subagent(String),
+    /// Another session, by its ID.
+    Session(String),
+    /// An agent the CLI started, by its ID.
+    Agent(String),
+}
+
+impl Opens {
+    fn action(&self, target: Target) -> Action {
+        match self {
+            Self::Subagent(id) => Action::SelectSubagent(target, Some(id.clone())),
+            Self::Session(id) => Action::OpenSession(id.clone()),
+            Self::Agent(id) => Action::OpenAgent(id.clone()),
+        }
+    }
+
+    /// The control's words, beside the row that names what it opens.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Subagent(_) | Self::Agent(_) => "Open agent",
+            Self::Session(_) => "Open session",
+        }
+    }
+}
 
 impl Row {
+    /// What the row says, as every step's row says it, in one run of the
+    /// row's words: the verb and whom, then any agent type, then the start
+    /// of what was said or done. The verb and the name, with the tag that
+    /// tells it apart, are what a state's words give way to.
+    fn headline(&self) -> disclosure::Headline {
+        let join = |verb: &str, name: &str| {
+            [verb, name]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let kept = join(
+            &self.verb,
+            &(Runtime::short_description(&self.shown, LABEL_CHARS) + &self.tag),
+        );
+        let mut text = join(&self.verb, &(self.shown.clone() + &self.tag));
+        if let Some(kind) = self.agent_type.as_ref().and_then(AgentType::drawn) {
+            text = join(&text, &kind);
+        }
+        if !self.preview.is_empty() {
+            text.push_str(if self.quoted { ": " } else { " · " });
+            text.push_str(&self.preview);
+        }
+        disclosure::Headline::Line { text, kept }
+    }
+
     /// What the tooltip and a screen reader give whole: the agent's whole
-    /// name where the row cut it, the outcome's reason, what pressing does
-    /// where it opens no agent, and then the message or prompt.
+    /// name where the row cut it, the outcome's reason, where a step that
+    /// reached several agents opens them, and then the message or prompt.
     fn described(&self) -> (crate::interaction::RichTip<'static>, String) {
         // A warning or a failure names itself, as a narrow row keeps only
         // its mark; a plain state is either drawn or the working dot.
@@ -1350,24 +1853,14 @@ impl Row {
             (_, None) => Some(self.state.text.to_string()),
         }
         .filter(|reason| !reason.trim().is_empty());
-        let pressing = match (&self.open, self.several) {
-            (Some(_), _) => "Opens the agent",
-            (None, false) => OPENS_DETAIL,
-            (None, true) => OPENS_DETAIL_OF_SEVERAL,
-        };
         // The row fades its name where the pane runs short, so the tooltip
         // names it whole.
-        let mut tip =
-            crate::interaction::RichTip::new(if matches!(&self.open, Some(Action::OpenAgent(_))) {
-                format!("Open {}", self.label)
-            } else {
-                format!("{} {}", self.verb, self.label)
-            });
+        let mut tip = crate::interaction::RichTip::new(format!("{} {}", self.verb, self.label));
         if let Some(reason) = reason {
             tip = tip.note_in(reason, self.state.tip_tone());
         }
-        if self.open.is_none() {
-            tip = tip.note(pressing);
+        if self.several {
+            tip = tip.note(OPENS_SEVERAL);
         }
         if !self.full.is_empty() {
             tip = tip.note_in(bounded(&self.full), crate::interaction::TipTone::Primary);
@@ -1376,11 +1869,6 @@ impl Row {
             format!("{} {}", self.verb, self.label),
             self.state.text.to_string(),
             self.state.detail.clone().unwrap_or_default(),
-            if matches!(&self.open, Some(Action::OpenAgent(_))) {
-                format!("Open {}", self.label)
-            } else {
-                pressing.to_owned()
-            },
             self.preview.clone(),
             self.agent_type
                 .as_ref()
@@ -1438,7 +1926,7 @@ impl RowStatus {
         }
     }
     /// What the row's trailing column draws of this state, beside `elapsed`.
-    fn trailing(&self, elapsed: Option<String>) -> disclosure::Trailing {
+    fn trailing(&self, elapsed: Option<disclosure::Elapsed>) -> disclosure::Trailing {
         use disclosure::Mark;
         let mark = self.mark.or(match (self.tone, self.live) {
             (Tone::Plain, true) => Some(Mark::Working),
@@ -1459,8 +1947,11 @@ impl RowStatus {
             elapsed,
         }
     }
-    fn plain(text: impl Into<Cow<'static, str>>) -> Self {
-        Self::with(text, Tone::Plain, false)
+    /// A settled state, which a still mark tells where a narrow row has no
+    /// room for its words: every such state names one, so none leaves the
+    /// row's trailing slot empty.
+    fn plain(text: impl Into<Cow<'static, str>>, mark: disclosure::Mark) -> Self {
+        Self::with(text, Tone::Plain, false).marked(mark)
     }
     fn live(text: impl Into<Cow<'static, str>>) -> Self {
         Self::with(text, Tone::Plain, true)
@@ -1495,6 +1986,24 @@ impl RowStatus {
         }
     }
 
+    /// The state in a sentence, as the row's open detail says it: its
+    /// reason, which goes on from its words, as "Queued for its next step"
+    /// does from "Queued", or else the words and the reason after them.
+    fn told(&self) -> String {
+        let detail = self
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty());
+        match detail {
+            Some(detail) if self.text.is_empty() || detail.starts_with(&*self.text) => {
+                detail.to_owned()
+            }
+            Some(detail) => format!("{}: {detail}", self.text),
+            None => self.text.to_string(),
+        }
+    }
+
     /// The state's tone in a tooltip's note.
     fn tip_tone(&self) -> crate::interaction::TipTone {
         match self.tone {
@@ -1509,7 +2018,7 @@ impl RowStatus {
 /// here only by its ID, an address rather than a name, so it is not said.
 fn run_status(run: &Run) -> RowStatus {
     let Some(state) = run.state else {
-        return RowStatus::plain("Launch accepted");
+        return RowStatus::plain("Launch accepted", disclosure::Mark::Pending);
     };
     let mut status = match state {
         State::Failed => RowStatus::error(state_phrase(state)).quiet(),
@@ -1517,30 +2026,43 @@ fn run_status(run: &Run) -> RowStatus {
         State::Cancelled => RowStatus::warning(state_phrase(state)),
         State::Running => RowStatus::live(state_phrase(state)).quiet(),
         State::Accepted | State::Waiting => RowStatus::live(state_phrase(state)),
-        State::Succeeded => RowStatus::plain(state_phrase(state))
-            .marked(disclosure::Mark::Finished)
-            .quiet(),
+        State::Succeeded => {
+            RowStatus::plain(state_phrase(state), disclosure::Mark::Finished).quiet()
+        }
     };
     status.detail = run.timed_out.then(|| "The wait timed out".to_owned());
     status
 }
 
-/// A coordination row's context menu entry, for the item `id`.
+/// A coordination row's context menu entry, for the item `row`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowCommand<'a> {
     target: Target,
     row: &'a RowTarget,
-    copy: bool,
+    /// The row's place among its item's steps, where it took several.
+    place: Option<usize>,
+    entry: RowEntry<'a>,
+}
+
+/// What a coordination row's context menu entry does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowEntry<'a> {
+    Copy,
+    Toggle,
+    Open(&'a Opens),
 }
 
 impl widget::menu::Action for RowCommand<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        action(if self.copy {
-            Action::Copy(self.target, self.row.clone(), CopyPart::Text)
-        } else {
-            Action::Toggle(self.target, self.row.clone())
+        action(match self.entry {
+            RowEntry::Copy => {
+                let part = self.place.map_or(CopyPart::Text, CopyPart::Step);
+                Action::Copy(self.target, self.row.clone(), part)
+            }
+            RowEntry::Toggle => step_toggle(self.target, self.row.clone(), self.place),
+            RowEntry::Open(opens) => opens.action(self.target),
         })
     }
 }
@@ -1588,96 +2110,6 @@ enum Tone {
     Warning,
     /// It did not go.
     Error,
-}
-
-/// A row's words after its glyph, and what of them its state gives way to.
-///
-/// The words are the verb, the name with the `tag` that tells it apart kept
-/// whole after it, and the preview. The name takes its room before the
-/// preview has any, and a preview that is one term, an agent's type, is left
-/// out whole rather than cut, so the name fades only once nothing follows it.
-/// `term` is that type as drawn, in place of the preview.
-/// What must not be cut for the state's sake, the second element, is the
-/// verb, as much of the name as [`LABEL_CHARS`] allows and the tag, measured
-/// and never drawn: past that, a long name fades rather than hide the state.
-fn row_words(
-    verb: &'static str,
-    name: String,
-    tag: String,
-    preview: String,
-    term: Option<String>,
-) -> (Element<'static, Message>, Element<'static, Message>) {
-    let measured = Runtime::short_description(&name, LABEL_CHARS);
-    let title = crate::ui_controls::FadeText::transcript(name).font(design::transcript_name_font());
-    let tagged =
-        |tag: String| design::transcript_name(tag).wrapping(iced::widget::text::Wrapping::None);
-    let title: Element<'static, Message> = if tag.is_empty() {
-        title.into()
-    } else {
-        crate::ui_controls::trailing(title, tagged(tag.clone()), 0.0)
-    };
-    let whole = term.is_some();
-    let preview = crate::ui_controls::FadeText::transcript(term.unwrap_or(preview))
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .width(Length::Fill);
-    let words = widget::row::with_children(vec![
-        design::transcript(verb)
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        title,
-        if whole { preview.whole() } else { preview }.into(),
-    ])
-    .spacing(step::GAP_S)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-    let kept = widget::row::with_children(vec![
-        design::transcript(verb)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        widget::row::with_children(vec![
-            design::transcript_name(measured)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            tagged(tag).into(),
-        ])
-        .into(),
-    ])
-    .spacing(step::GAP_S);
-    (words.into(), kept.into())
-}
-
-/// A row's glyph, its words and its status, on the step list's grid: the
-/// glyph in the error colour where it failed, and after the words, as every
-/// transcript row has, the state's mark and the time, with any words the
-/// state still needs before them, muted, so they never outweigh the row's.
-/// The trailing column stays whole while the words fade, down to what of
-/// them must stay, and then keeps only its mark.
-fn row_content(
-    glyph: Icon,
-    (words, kept): (Element<'static, Message>, Element<'static, Message>),
-    state: &RowStatus,
-    elapsed: Option<String>,
-) -> Element<'static, Message> {
-    let lead: Element<'static, Message> = if state.tone == Tone::Error {
-        widget::icon(Icon::Error.handle())
-            .size(design::LEADING_ICON_SIZE)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                cosmic::iced::widget::svg::Style {
-                    color: Some(design::destructive_color(theme)),
-                }
-            })))
-            .into()
-    } else {
-        muted_glyph(glyph, design::LEADING_ICON_SIZE)
-    };
-    let (column, compact) = state.trailing(elapsed).view();
-    let content = crate::ui_controls::yielding(words, kept, column, compact, step::GAP_S);
-    widget::row::with_children(vec![lead, content])
-        .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
 }
 
 /// A tracked task's state is independent of the tool that launched it.
@@ -1730,12 +2162,12 @@ impl BackgroundState<'_> {
             Self::Failed => RowStatus::error(caption).quiet(),
             Self::OnBackgroundWork(work) => RowStatus {
                 quiet: work.is_none(),
-                ..RowStatus::plain(caption).marked(Mark::WaitingOnBackgroundWork)
+                ..RowStatus::plain(caption, Mark::WaitingOnBackgroundWork)
             },
-            Self::Stopped | Self::Ended => RowStatus::plain(caption).marked(Mark::Stopped).quiet(),
-            Self::Denied => RowStatus::plain(caption).marked(Mark::Denied).quiet(),
-            Self::Finished => RowStatus::plain(caption).marked(Mark::Finished).quiet(),
-            Self::Unloaded(_) => RowStatus::plain(caption),
+            Self::Stopped | Self::Ended => RowStatus::plain(caption, Mark::Stopped).quiet(),
+            Self::Denied => RowStatus::plain(caption, Mark::Denied).quiet(),
+            Self::Finished => RowStatus::plain(caption, Mark::Finished).quiet(),
+            Self::Unloaded(_) => RowStatus::plain(caption, Mark::NotLoaded),
         }
     }
 }
@@ -1786,13 +2218,9 @@ impl Runtime {
     }
 
     /// The agents a step names that this conversation lists, each once.
-    fn listed_subagents<'a>(
-        &'a self,
-        coordinated: &'a Coordinated,
-    ) -> impl Iterator<Item = &'a chat::Subagent> {
+    fn listed_subagents<'a>(&'a self, step: &'a Step) -> impl Iterator<Item = &'a chat::Subagent> {
         let mut seen = Vec::new();
-        coordinated
-            .reading
+        step.reading
             .subagents
             .iter()
             .filter_map(|address| self.subagent(address))
@@ -1805,78 +2233,319 @@ impl Runtime {
             })
     }
 
-    /// A message or a started agent, drawn as one row of the step list: what
-    /// was done and to whom, the start of what was said, and how it went.
-    /// The row opens the agent; its context menu copies the message and
-    /// opens the detail, which `raw` then draws beneath it.
+    /// The card `item`'s coordination draws: a row for each of its steps,
+    /// each opening to its own detail beneath it.
     pub(super) fn coordination_card<'a>(
         &self,
         item: &chat::Item,
+        cached: &CachedItem,
         coordinated: &Coordinated,
-        raw: Option<Element<'a, Message>>,
+        settings: markdown::Settings,
     ) -> Element<'a, Message> {
-        self.coordination_card_with_page_head(item, coordinated, raw, None)
+        self.coordination_card_with_page_head(item, cached, coordinated, settings, Vec::new())
     }
 
+    /// The card, its page previews `page_heads`, one for each step in
+    /// order where it has one kept, drawn as they are rather than again.
+    ///
+    /// An item's only step opens with the item, as any step's row does. Of
+    /// several, as one command's `cagents` invocations are, each row opens
+    /// its own step beneath it, and the command they share is folded once,
+    /// at the card's foot, while any of them is open.
     pub(super) fn coordination_card_with_page_head<'a>(
         &self,
         item: &chat::Item,
+        cached: &CachedItem,
         coordinated: &Coordinated,
-        raw: Option<Element<'a, Message>>,
-        page_head: Option<Element<'a, Message>>,
+        settings: markdown::Settings,
+        page_heads: Vec<Option<Element<'a, Message>>>,
     ) -> Element<'a, Message> {
-        let (status, output) = reported(item, coordinated);
-        let head = match (
-            &coordinated.reading.kind,
-            &coordinated.reading.outcome.artifact,
-        ) {
-            (Kind::Artifact(_), Some(shown)) => {
-                page_head.unwrap_or_else(|| self.artifact_view(item, shown))
-            }
-            (kind, _) => {
-                let row = match kind {
-                    Kind::Message(message) => {
-                        self.message_row(coordinated, message, status, output)
+        let mut page_heads = page_heads
+            .into_iter()
+            .chain(std::iter::repeat_with(|| None));
+        let several = coordinated.steps().len() > 1;
+        // A row for each step, in the order the item took them; one that only
+        // looked something up is a line among them where it ran beside
+        // others, and nothing of its own where it is the item's one step.
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+        let mut only: Option<Row> = None;
+        let mut opened = false;
+        let step_entries: Vec<_> = self
+            .step_rows(item, coordinated)
+            .zip(page_heads.by_ref())
+            .filter(|((step, row), _)| row.is_some() || step.shown_page().is_some())
+            .collect();
+        let entry_count = step_entries.len();
+        for (entry_index, ((step, row), page_head)) in step_entries.into_iter().enumerate() {
+            let has_following = entry_index + 1 < entry_count;
+            match (row, step.shown_page()) {
+                (Some(row), _) => {
+                    let open = self.step_open(item, row.place);
+                    opened |= open;
+                    if !several {
+                        rows.push(self.row_view(item, &row, open));
+                        only = Some(row);
+                        continue;
                     }
-                    Kind::Spawn(spawn) => self.spawn_row(coordinated, spawn, status, output),
-                    Kind::Plan(plan) => Self::plan_row(coordinated, plan, status, output),
-                    Kind::Artifact(artifact) => {
-                        Self::artifact_row(coordinated, artifact, status, output)
-                    }
-                    Kind::Act(_) => return widget::Space::new().into(),
-                };
-                self.row_view(item, row)
+                    // The row keeps its place in the widget tree whether or
+                    // not its detail shows, so the row pressed to open it
+                    // keeps keyboard focus.
+                    let detail: Element<'a, Message> = if open {
+                        let mut parts = vec![
+                            step::hairline_divider(),
+                            self.detail_with_actions(
+                                item,
+                                self.step_detail_rows(item, cached, step, Some(&row), settings),
+                                row.place,
+                            ),
+                        ];
+                        if has_following {
+                            parts.push(step::hairline_divider());
+                        }
+                        widget::column::with_children(parts)
+                            .width(Length::Fill)
+                            .into()
+                    } else {
+                        widget::Space::new().into()
+                    };
+                    rows.push(
+                        widget::column::with_children(vec![
+                            self.row_view(item, &row, open),
+                            detail,
+                        ])
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+                (None, Some(shown)) => rows.push(match page_head {
+                    Some(head) => head,
+                    None => self.artifact_view(item, shown, step.place),
+                }),
+                (None, None) => {}
             }
+        }
+        if rows.is_empty() {
+            return widget::Space::new().into();
+        }
+        let mut children: Vec<Element<'a, Message>> = vec![
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
+                .width(Length::Fill)
+                .into(),
+        ];
+        // Open, the card is framed and set out as a step's row is.
+        if opened {
+            match (several, coordinated.only(), only.as_ref()) {
+                (false, Some(step), Some(row)) => {
+                    let mut detail = self.step_detail_rows(item, cached, step, Some(row), settings);
+                    detail.extend(self.call_fold(item, cached, settings, false));
+                    children.push(step::hairline_divider());
+                    children.push(self.detail_with_actions(item, detail, None));
+                }
+                _ => {
+                    if let Some(call) = self.call_fold(item, cached, settings, true) {
+                        children.push(step::hairline_divider());
+                        children.push(
+                            widget::container(call)
+                                .padding(
+                                    iced::Padding::from([step::GAP_S, step::GAP_M])
+                                        .bottom(step::GAP_S),
+                                )
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        step::expanded_row_container(
+            widget::column::with_children(children).width(Length::Fill),
+            opened,
+        )
+    }
+
+    /// An open step's detail `rows`, set out as a step's is, with the
+    /// actions that copy it: the item's message, or where it took several
+    /// steps, the message of the step at `place`.
+    fn detail_with_actions<'a>(
+        &self,
+        item: &chat::Item,
+        rows: Vec<Element<'static, Message>>,
+        place: Option<usize>,
+    ) -> Element<'a, Message> {
+        let part = place.map(CopyPart::Step);
+        widget::container(view::message_actions(
+            widget::column::with_children(rows)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+            match &part {
+                Some(part) => self.step_copy(item, part),
+                None => self.message_copy(item),
+            },
+            Alignment::Start,
+            self.row_copy_state(item, part.as_ref()).is_telling(),
+        ))
+        .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::GAP_M))
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// Copying one step's message, the step `part` names, with what the
+    /// copy did beside it.
+    fn step_copy(&self, item: &chat::Item, part: &CopyPart) -> Element<'static, Message> {
+        let state = self.row_copy_state(item, Some(part));
+        let mut controls = vec![small_icon(
+            state.icon(),
+            state.label("Copy this message"),
+            Action::Copy(self.target, self.row_target(item), part.clone()),
+        )];
+        controls.extend(state.said());
+        widget::row::with_children(controls)
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// Whether the detail of `item`'s step at `place` is open: an item's
+    /// only step opens with the item, and each of several on its own.
+    pub(super) fn step_open(&self, item: &chat::Item, place: Option<usize>) -> bool {
+        match place {
+            None => self.row_expanded(item),
+            Some(_) => self.row_part_unfolded(item, &step_part(place, OPEN_PART)),
+        }
+    }
+
+    /// What opens or closes the detail of `item`'s step at `place`.
+    fn step_toggle(&self, item: &chat::Item, place: Option<usize>) -> Action {
+        step_toggle(self.target, self.row_target(item), place)
+    }
+
+    /// Which of the card's details show: each step's, then the call they
+    /// share. Whatever draws the card keeps it apart by these.
+    pub(super) fn card_disclosure(
+        &self,
+        item: &chat::Item,
+        coordinated: &Coordinated,
+    ) -> Vec<bool> {
+        let mut open: Vec<bool> = coordinated
+            .steps()
+            .iter()
+            .map(|step| self.step_open(item, step.place))
+            .collect();
+        let call = open.contains(&true) && self.row_part_unfolded(item, CALL_PART);
+        open.push(call);
+        open
+    }
+
+    /// The tool call or command behind the card's steps, folded beneath
+    /// what they said: its input repeats the message, and its output how
+    /// it went and the IDs it went by, which are no reader's words. `None`
+    /// where the call leaves nothing of its own to show.
+    fn call_fold(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        settings: markdown::Settings,
+        shared: bool,
+    ) -> Option<Element<'static, Message>> {
+        let label = match (&item.content, shared) {
+            (ItemContent::Command { .. }, true) => "Shared command",
+            (ItemContent::Command { .. }, false) => "Command",
+            (ItemContent::Tool { .. }, true) => "Shared tool call",
+            (ItemContent::Tool { .. }, false) => "Tool call",
+            _ => return None,
         };
-        // The row keeps its place in the widget tree whether or not its tool
-        // call is open, so the row pressed to open it keeps keyboard focus.
-        let mut children = vec![head];
-        children.extend(raw.map(|raw| {
-            widget::container(raw)
-                .padding(iced::Padding::from([0.0, step::GAP_S]).bottom(step::GAP_S))
+        let open = self.row_part_unfolded(item, CALL_PART);
+        // Only build `raw_detail` widgets when the fold is actually open; while
+        // folded, check emptiness cheaply without allocating view elements.
+        let body: Element<'static, Message> = if open {
+            let rows = self.raw_detail(item, cached, settings);
+            if rows.is_empty() {
+                return None;
+            }
+            widget::column::with_children(rows)
+                .spacing(space::S)
                 .width(Length::Fill)
                 .into()
-        }));
-        widget::column::with_children(children)
-            .spacing(step::GAP_XS)
-            .width(Length::Fill)
-            .into()
+        } else if self.has_raw_detail(item, cached) {
+            widget::Space::new().into()
+        } else {
+            return None;
+        };
+        let toggle = disclosure::row(
+            label.to_owned(),
+            label.to_owned(),
+            step::kind_glyph(&item.content),
+            None,
+            None,
+            Some(open),
+            Some(Action::Unfold(
+                self.target,
+                self.row_target(item),
+                CALL_PART.to_owned(),
+            )),
+        );
+        // The toggle keeps its place whether or not the call shows.
+        Some(
+            widget::column::with_children(vec![toggle, body])
+                .spacing(if open { space::S } else { 0.0 })
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Each step of `item`'s coordination with the row it draws, in the
+    /// order it took them: `None` for a page the daemon kept, which draws
+    /// its own card, and for the lone step of an item that only looked
+    /// something up, which draws nothing of its own.
+    fn step_rows<'c>(
+        &self,
+        item: &chat::Item,
+        coordinated: &'c Coordinated,
+    ) -> impl Iterator<Item = (&'c Step, Option<Row>)> {
+        let several = coordinated.steps().len() > 1;
+        // Whether a step before this one is still going.
+        let mut behind = false;
+        coordinated.steps().iter().map(move |step| {
+            let (status, output) = reported(item, step);
+            let unreached = unreached(step, status, output, behind);
+            behind |= status == ToolStatus::Running;
+            let row = match (&step.reading.kind, &step.reading.outcome.artifact) {
+                (Kind::Artifact(_), Some(_)) => None,
+                (Kind::Message(message), _) => {
+                    Some(self.message_row(step, message, status, output))
+                }
+                (Kind::Spawn(spawn), _) => Some(self.spawn_row(step, spawn, status, output)),
+                (Kind::Plan(plan), _) => Some(Self::plan_row(step, plan, status, output)),
+                (Kind::Artifact(artifact), None) => {
+                    Some(Self::artifact_row(step, artifact, status, output))
+                }
+                (Kind::Act(_), _) if several => Some(self.act_row(step, status, output)),
+                (Kind::Act(_), _) => None,
+            };
+            let row = row.map(|row| match unreached {
+                Some(state) => Row { state, ..row },
+                None => row,
+            });
+            (step, row)
+        })
     }
 
     fn message_row(
         &self,
-        coordinated: &Coordinated,
+        step: &Step,
         message: &Outbound,
         status: ToolStatus,
         output: &str,
     ) -> Row {
-        let reading = &coordinated.reading;
+        let reading = &step.reading;
         let whole = |id: &str| {
             self.subagent(id)
                 .map(|agent| self.child_label(agent, usize::MAX).into_owned())
         };
         let recipient_whole = recipient(message, reading, &whole);
-        let listed: Vec<&chat::Subagent> = self.listed_subagents(coordinated).collect();
+        let listed: Vec<&chat::Subagent> = self.listed_subagents(step).collect();
         let joined = |agent: &chat::Subagent| {
             let (name, tag) = self.row_agent_name(agent);
             name + &tag
@@ -1890,16 +2559,20 @@ impl Runtime {
             }
             _ => (drawn.shown(), String::new()),
         };
+        // A session the CLI refused to send to may not exist, so there is
+        // no way into it; the row's detail gives the reason and the command.
+        let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
-            ([agent], _) => Some(Action::SelectSubagent(self.target, Some(agent.id.clone()))),
-            (_, Some(session)) if recipient_whole.live => {
-                Some(Action::OpenSession(session.clone()))
+            ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
+            (_, Some(session)) if recipient_whole.live && !refused => {
+                Some(Opens::Session(session.clone()))
             }
             _ => None,
         };
+        let quoted = matches!(message.body, Text::Inline(_));
         let (preview, full) = match &message.body {
             Text::Inline(_) => {
-                let body = coordinated.plain.said.first().cloned().unwrap_or_default();
+                let body = step.plain.said.first().cloned().unwrap_or_default();
                 (one_line_of(&body), body)
             }
             Text::File(path) => {
@@ -1913,18 +2586,21 @@ impl Runtime {
         };
         let state = message_state(reading, message, status, output);
         // What it answered is in the open detail, and in the agent's
-        // transcript; where the row cannot open one, the tooltip gives it too.
+        // transcript; where there is no agent to open, the tooltip gives it
+        // too.
         let mut full = vec![full];
         if open.is_none() {
-            full.extend(coordinated.plain.collected(reading));
+            full.extend(step.plain.collected(reading));
         }
         Row {
+            place: step.place,
             glyph: Icon::Send,
-            verb: message_verb(message.kind),
+            verb: message_verb(message.kind).into(),
             label: recipient_whole.plain(),
             shown,
             tag,
             preview,
+            quoted,
             agent_type: None,
             full: full.join("\n\n").trim().to_owned(),
             state,
@@ -1943,8 +2619,8 @@ impl Runtime {
     /// person kept it planning. A plan with no title is named by the start
     /// of what it says; beside a title, that start is cut to a letter or two
     /// by how the plan was answered, and says nothing the title doesn't.
-    fn plan_row(coordinated: &Coordinated, plan: &Plan, status: ToolStatus, output: &str) -> Row {
-        let said = coordinated.plain.said.first().cloned().unwrap_or_default();
+    fn plan_row(step: &Step, plan: &Plan, status: ToolStatus, output: &str) -> Row {
+        let said = step.plain.said.first().cloned().unwrap_or_default();
         let preview = match &plan.answer {
             Some(PlanAnswer::KeptPlanning(feedback)) if !feedback.is_empty() => {
                 one_line_of(&plain(feedback))
@@ -1953,12 +2629,14 @@ impl Runtime {
             _ => String::new(),
         };
         Row {
+            place: step.place,
             glyph: Icon::List,
-            verb: PLAN_VERB,
+            verb: PLAN_VERB.into(),
             label: plan.title.clone(),
             shown: Self::short_description(&plan.title, LABEL_CHARS),
             tag: String::new(),
             preview,
+            quoted: false,
             agent_type: None,
             full: said.trim().to_owned(),
             state: plan_state(plan, status, output),
@@ -1973,23 +2651,55 @@ impl Runtime {
         }
     }
 
+    /// A step that only looked something up or acted on its own, drawn as
+    /// a row where it ran among others that are: what it did, and how it
+    /// went.
+    fn act_row(&self, step: &Step, status: ToolStatus, output: &str) -> Row {
+        let (verb, label) = step.line(&|id| self.listed_agent_name(id));
+        let state = match status {
+            ToolStatus::Running => RowStatus::live("Running"),
+            ToolStatus::Failed | ToolStatus::Stopped => RowStatus {
+                detail: Some(failure(&step.reading, output).to_owned())
+                    .filter(|why| !why.is_empty()),
+                ..RowStatus::error(if status == ToolStatus::Failed {
+                    "Failed"
+                } else {
+                    "Stopped"
+                })
+            },
+            ToolStatus::Denied => RowStatus {
+                detail: Some(failure(&step.reading, output).to_owned())
+                    .filter(|why| !why.is_empty()),
+                ..RowStatus::plain("Denied", disclosure::Mark::Denied)
+            },
+            // As any step's row says it, by the mark alone.
+            _ => RowStatus::plain("Done", disclosure::Mark::Finished).quiet(),
+        };
+        Row {
+            place: step.place,
+            glyph: step.glyph().unwrap_or(Icon::Terminal),
+            verb: verb.into(),
+            shown: Self::short_description(&label, LABEL_CHARS),
+            full: String::new(),
+            label,
+            tag: String::new(),
+            preview: String::new(),
+            quoted: false,
+            agent_type: None,
+            state,
+            elapsed: None,
+            open: None,
+            several: false,
+            copy: "Copy tool call",
+        }
+    }
+
     /// A page before the daemon kept it, or where it didn't: what the agent
     /// called it, and how the step went.
-    fn artifact_row(
-        coordinated: &Coordinated,
-        artifact: &Artifact,
-        status: ToolStatus,
-        output: &str,
-    ) -> Row {
+    fn artifact_row(step: &Step, artifact: &Artifact, status: ToolStatus, output: &str) -> Row {
         let title = artifact.given_title();
         let failed = |text| RowStatus {
-            detail: coordinated
-                .reading
-                .outcome
-                .error
-                .clone()
-                .or_else(|| Some(last_line(output).to_owned()))
-                .filter(|line| !line.is_empty()),
+            detail: Some(failure(&step.reading, output).to_owned()).filter(|line| !line.is_empty()),
             ..RowStatus::error(text)
         };
         // A refused page was never shared, so the row doesn't say it was.
@@ -2000,17 +2710,20 @@ impl Runtime {
                 ARTIFACT_REFUSED_VERB,
                 RowStatus {
                     detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
-                    ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+                    ..RowStatus::plain("Denied", disclosure::Mark::Denied)
                 },
             ),
-            ToolStatus::Stopped => (ARTIFACT_REFUSED_VERB, RowStatus::plain("Stopped")),
+            ToolStatus::Stopped => (
+                ARTIFACT_REFUSED_VERB,
+                RowStatus::plain("Stopped", disclosure::Mark::Stopped),
+            ),
             // It ran, and likely kept the page, but what it printed doesn't
             // name the copy, as when its output was cut or piped elsewhere.
             _ => (
                 ARTIFACT_VERB,
                 RowStatus {
                     detail: Some("The command's output didn't name the saved copy.".to_owned()),
-                    ..RowStatus::plain("Can't open from here")
+                    ..RowStatus::plain("Can't open from here", disclosure::Mark::Finished)
                 },
             ),
         };
@@ -2025,12 +2738,14 @@ impl Runtime {
             _ => String::new(),
         };
         Row {
+            place: step.place,
             glyph: Icon::Browser,
-            verb,
+            verb: verb.into(),
             shown: Self::short_description(&title, LABEL_CHARS),
             label: title.clone(),
             tag: String::new(),
             preview,
+            quoted: false,
             agent_type: None,
             full: title,
             state,
@@ -2048,6 +2763,7 @@ impl Runtime {
         &self,
         item: &chat::Item,
         shown: &crate::artifact::Shown,
+        place: Option<usize>,
     ) -> Element<'static, Message> {
         #[cfg(test)]
         super::view::PAGE_CARD_VIEWS.with(|built| built.set(built.get() + 1));
@@ -2180,30 +2896,25 @@ impl Runtime {
         };
         let (target, menu_owner) = (self.target, owner.clone());
         let menu = move || {
-            let command = |copy| RowCommand {
+            let command = |entry| RowCommand {
                 target,
                 row: &menu_owner,
-                copy,
+                place,
+                entry,
             };
             widget::menu::items(
                 &HashMap::new(),
                 vec![
-                    widget::menu::Item::Button("Copy title", None, command(true)),
-                    widget::menu::Item::Button(source, None, command(false)),
+                    widget::menu::Item::Button("Copy title", None, command(RowEntry::Copy)),
+                    widget::menu::Item::Button(source, None, command(RowEntry::Toggle)),
                 ],
             )
         };
         crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(card, menu))
     }
 
-    fn spawn_row(
-        &self,
-        coordinated: &Coordinated,
-        spawn: &Spawn,
-        status: ToolStatus,
-        output: &str,
-    ) -> Row {
-        let reading = &coordinated.reading;
+    fn spawn_row(&self, step: &Step, spawn: &Spawn, status: ToolStatus, output: &str) -> Row {
+        let reading = &step.reading;
         let listed = match reading.subagents.as_slice() {
             [id] => self.subagent(id),
             _ => None,
@@ -2319,7 +3030,7 @@ impl Runtime {
         let observed_model = listed
             .filter(|_| !reading.cli)
             .and_then(|agent| agent.model.as_deref());
-        let mut full: Vec<String> = coordinated
+        let mut full: Vec<String> = step
             .plain
             .said
             .iter()
@@ -2333,11 +3044,11 @@ impl Runtime {
         if !details.is_empty() {
             full.push(details);
         }
-        let background = self.background_state(coordinated);
+        let background = self.background_state(step);
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
         // the provider's limit of agents at once: there is no agent to open,
-        // so pressing the row shows why in its tool call. The CLI names the
+        // and the row's detail shows why in its tool call. The CLI names the
         // agent it started; a native agent that started has a transcript.
         // One the person denied never ran, whether or not it is listed.
         let unstarted = match status {
@@ -2360,9 +3071,9 @@ impl Runtime {
             None => match status {
                 ToolStatus::Running if spawn.waits => RowStatus::live("Working").quiet(),
                 ToolStatus::Running => RowStatus::live("Starting"),
-                ToolStatus::Stopped => RowStatus::plain("Stopped")
-                    .marked(disclosure::Mark::Stopped)
-                    .quiet(),
+                ToolStatus::Stopped => {
+                    RowStatus::plain("Stopped", disclosure::Mark::Stopped).quiet()
+                }
                 // The person refused it: a settled answer, marked as its
                 // tab marks it, rather than a failure. The row says so in
                 // words too, as nothing else in it says why it didn't start.
@@ -2385,51 +3096,51 @@ impl Runtime {
                 // was accepted.
                 _ if reading.cli && !spawn.waits => match run {
                     Some(run) => run_status(run),
-                    None => RowStatus::plain("Launch accepted"),
+                    None => RowStatus::plain("Launch accepted", disclosure::Mark::Pending),
                 },
                 _ => run.map_or_else(
-                    || {
-                        RowStatus::plain("Finished")
-                            .marked(disclosure::Mark::Finished)
-                            .quiet()
-                    },
+                    || RowStatus::plain("Finished", disclosure::Mark::Finished).quiet(),
                     run_status,
                 ),
             },
         };
         let open = if reading.cli {
             run.filter(|run| !run.agent.is_empty())
-                .map(|run| Action::OpenAgent(run.agent.clone()))
+                .map(|run| Opens::Agent(run.agent.clone()))
         } else {
             listed
                 .filter(|_| !unstarted)
-                .map(|agent| Action::SelectSubagent(self.target, Some(agent.id.clone())))
+                .map(|agent| Opens::Subagent(agent.id.clone()))
         };
         // What it reported is in the open detail, and in the agent's
-        // transcript; where the row cannot open one, the tooltip gives it too.
+        // transcript; where there is no agent to open, the tooltip gives it
+        // too.
         // A refused launch's report is only the reason it already gives.
         if open.is_none() && !unstarted {
-            full.extend(coordinated.plain.collected(reading));
+            full.extend(step.plain.collected(reading));
         }
         Row {
+            place: step.place,
             glyph,
             verb: match status {
                 _ if !unstarted => "Started",
                 ToolStatus::Denied => "Didn't start",
                 _ => "Couldn't start",
-            },
+            }
+            .into(),
             label,
             shown,
             tag,
             preview,
+            quoted: false,
             agent_type,
             full: full.join("\n\n"),
             state,
             // A started agent's time, not its launch's, or none at all.
             elapsed: listed
                 .filter(|_| !unstarted)
-                .map(|agent| view::agent_elapsed_ms(agent, self.source_now_ms())),
-            several: open.is_none() && self.listed_subagents(coordinated).nth(1).is_some(),
+                .map(|agent| view::agent_elapsed(agent, &self.shared_source_clock)),
+            several: open.is_none() && self.listed_subagents(step).nth(1).is_some(),
             open,
             copy: if spawn
                 .agents
@@ -2443,91 +3154,111 @@ impl Runtime {
         }
     }
 
-    /// One coordination row, on the step list's grid.
-    fn row_view<'a>(&self, item: &chat::Item, row: Row) -> Element<'a, Message> {
+    /// One coordination row, drawn as a step's row is: its glyph, its
+    /// words, how it stands beside its time, and the disclosure arrow.
+    fn row_view<'a>(&self, item: &chat::Item, row: &Row, expanded: bool) -> Element<'a, Message> {
         let (tip, name) = row.described();
-        let words = row_words(
-            row.verb,
-            row.shown.clone(),
-            row.tag.clone(),
-            row.preview.clone(),
-            row.agent_type.as_ref().and_then(AgentType::drawn),
-        );
         let elapsed = row
             .elapsed
-            .unwrap_or_else(|| disclosure::item_duration_ms(item, self.source_now_ms()))
-            .and_then(disclosure::shown_duration);
-        let content = row_content(row.glyph, words, &row.state, elapsed);
-        let open_tool = self.row_expanded(item);
-        // The detail holds what was said and reported in full, then the
-        // command or tool call that carried it.
-        let source = if open_tool {
+            .clone()
+            .unwrap_or_else(|| disclosure::item_elapsed(item, &self.shared_source_clock));
+        let trailing = row.state.trailing(elapsed);
+        // The time, as a step's accessible name ends with it.
+        let name = match trailing
+            .elapsed
+            .as_ref()
+            .and_then(disclosure::Elapsed::static_text)
+        {
+            Some(elapsed) => format!("{name} · {elapsed}"),
+            None => name,
+        };
+        let owner = self.row_target(item);
+        let line = disclosure::row_named(
+            row.headline(),
+            name,
+            row.glyph,
+            (row.state.tone == Tone::Error).then_some(ToolStatus::Failed.into()),
+            trailing,
+            Some(expanded),
+            Some(self.step_toggle(item, row.place)),
+        );
+        let line = crate::interaction::tooltip(line, tip);
+        let source = if expanded {
             "Hide details"
         } else {
             "Show details"
         };
-        let owner = self.row_target(item);
-        let (target, menu_owner, copy) = (self.target, owner.clone(), row.copy);
+        let (target, menu_owner, copy, place, opens) = (
+            self.target,
+            owner.clone(),
+            row.copy,
+            row.place,
+            row.open.clone(),
+        );
         let menu = move || {
-            let command = |copy| RowCommand {
+            let command = |entry| RowCommand {
                 target,
                 row: &menu_owner,
-                copy,
+                place,
+                entry,
             };
-            widget::menu::items(
-                &HashMap::new(),
-                vec![
-                    widget::menu::Item::Button(copy, None, command(true)),
-                    widget::menu::Item::Button(source, None, command(false)),
-                ],
-            )
+            let mut entries = vec![
+                widget::menu::Item::Button(copy, None, command(RowEntry::Copy)),
+                widget::menu::Item::Button(source, None, command(RowEntry::Toggle)),
+            ];
+            if let Some(opens) = &opens {
+                entries.push(widget::menu::Item::Button(
+                    opens.label(),
+                    None,
+                    command(RowEntry::Open(opens)),
+                ));
+            }
+            widget::menu::items(&HashMap::new(), entries)
         };
-        let tipped =
-            |content: Element<'static, Message>| crate::interaction::tooltip(content, tip.clone());
-        // Every row keeps room for the open arrow at its trailing edge, so
-        // the statuses end in line whether or not a row opens.
-        let padding = iced::Padding {
-            top: step::GAP_XS,
-            bottom: step::GAP_XS,
-            left: step::GAP_S,
-            right: step::GAP_S + ARROW_ROOM,
-        };
-        // A row that cannot open an agent opens its tool call instead, so the
-        // keyboard reaches it, its menu and its outcome all the same.
-        let opens = row.open.is_some();
-        let pressed = row
-            .open
-            .unwrap_or_else(|| Action::Toggle(self.target, self.row_target(item)));
-        let mut button = widget::button::custom(content)
-            .name(name)
-            .class(crate::ui_controls::control_style(false, None))
-            .padding(padding)
-            .width(Length::Fill)
-            .on_press(action(pressed));
-        if !opens {
-            // As a step row says whether pressing it shows or hides its detail.
-            button = button.description(if open_tool {
-                "Collapse details"
-            } else {
-                "Expand details"
-            });
+        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(line, menu))
+    }
+
+    /// What a row's open detail says first: how its step went, in a
+    /// sentence, and the way into the agent or session it reached.
+    fn outcome_view(&self, row: &Row) -> Option<Element<'static, Message>> {
+        let told = row.state.told();
+        if told.is_empty() && row.open.is_none() {
+            return None;
         }
-        let button = crate::interaction::a11y_target(button);
-        let row: Element<'static, Message> = if opens {
-            // The way in, drawn inside the row's highlight while the pointer
-            // or keyboard focus is on it.
-            super::agents::opens_elsewhere(tipped(button))
+        let mut cells: Vec<Element<'static, Message>> = Vec::new();
+        cells.push(if told.is_empty() {
+            widget::Space::new().width(Length::Fill).into()
         } else {
-            tipped(button)
-        };
-        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(row, menu))
+            design::caption(told)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .width(Length::Fill)
+                .into()
+        });
+        // Named, as the detail of a command that reached several agents
+        // holds a way into each.
+        if let Some(opens) = &row.open {
+            cells.push(
+                widget::button::link(format!(
+                    "Open {}",
+                    Self::short_description(&row.label, OPEN_LABEL_CHARS)
+                ))
+                .on_press(action(opens.action(self.target)))
+                .into(),
+            );
+        }
+        Some(
+            widget::row::with_children(cells)
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+        )
     }
 
     /// The row a group of messages folds into: how many went to whom, the
     /// words they share or whom they went to, and how they stand, drawn as
-    /// each message's own row is with the group's disclosure arrow in place
-    /// of the way into an agent. `None` while a step is not yet read as a
-    /// message.
+    /// each message's own row is, its disclosure arrow showing or hiding
+    /// the messages. `None` while a step is not yet read as a message.
     pub(super) fn message_run_row(
         &self,
         turn: &turn::Turn,
@@ -2547,44 +3278,25 @@ impl Runtime {
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
+        let sent = sent.iter().flat_map(|&(item, coordinated)| {
+            coordinated.steps().iter().map(move |step| (item, step))
+        });
         let run = MessageRun::of(sent, &|id| self.listed_agent_name(id))?;
-        let words = row_words(
-            run.verb,
-            run.count.clone(),
-            String::new(),
-            run.preview.clone(),
-            None,
-        );
         // The messages' time together, as a strip of steps counts its own.
-        let elapsed = self
-            .source_now_ms()
-            .and_then(|now| turn.working_for(now))
-            .and_then(disclosure::shown_duration);
-        let content = row_content(Icon::Send, words, &run.state, elapsed);
-        let arrow = crate::ui_controls::passive_icon(
-            if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            },
-            design::COMPACT_ICON_SIZE,
-        );
-        let line = widget::row::with_children(vec![content, arrow])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-        let button = crate::interaction::a11y_target(
-            widget::button::custom(line)
-                .name(run.line())
-                .description(if open {
-                    "Collapse details"
-                } else {
-                    "Expand details"
-                })
-                .class(crate::ui_controls::control_style(false, None))
-                .width(Length::Fill)
-                .padding([step::GAP_XS as u16, step::GAP_S as u16])
-                .on_press(action(toggle)),
+        let elapsed = if turn.running {
+            turn.started_at()
+                .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
+        } else {
+            turn.duration_label(0).map(disclosure::Elapsed::Static)
+        };
+        let button = disclosure::row_named(
+            run.headline(),
+            run.line(),
+            Icon::Send,
+            run.status,
+            run.state.trailing(elapsed),
+            Some(open),
+            Some(toggle),
         );
         let row = crate::interaction::tooltip(button, run.tip());
         // As each message's row does: copy the words they share, and show
@@ -2619,15 +3331,15 @@ impl Runtime {
 
     /// How the agents a step left running in the background are doing now,
     /// for as long as this conversation tracks them.
-    fn background_state(&self, coordinated: &Coordinated) -> Option<BackgroundState<'_>> {
-        let Kind::Spawn(spawn) = &coordinated.reading.kind else {
+    fn background_state(&self, step: &Step) -> Option<BackgroundState<'_>> {
+        let Kind::Spawn(spawn) = &step.reading.kind else {
             return None;
         };
-        if spawn.waits || coordinated.reading.cli {
+        if spawn.waits || step.reading.cli {
             return None;
         }
         let (agents, unloaded): (Vec<&chat::Subagent>, Vec<_>) = self
-            .listed_subagents(coordinated)
+            .listed_subagents(step)
             .partition(|agent| agent.unloaded().is_none());
         let unloaded = unloaded.first().and_then(|agent| agent.unloaded());
         let any = |wanted: ToolStatus| agents.iter().any(|agent| agent.status == wanted);
@@ -2666,34 +3378,68 @@ impl Runtime {
         }
     }
 
-    /// What a one-row step's open detail draws above its tool call: the
-    /// message or prompts in full, formatted, and what came back. A refused
-    /// message has no transcript to read it in, and an answer to a question
-    /// is its outcome, so neither is left to the tool call's raw text.
-    pub(super) fn row_detail(
+    /// What a step's open detail draws: how it went and the way into the
+    /// agent it reached, as `row` says them, then the message or prompts in
+    /// full, formatted, and what came back. A refused message has no
+    /// transcript to read it in, and an answer to a question is its
+    /// outcome, so neither is left to the tool call's raw text.
+    fn step_detail_rows(
         &self,
         item: &chat::Item,
         cached: &CachedItem,
-        coordinated: &Coordinated,
+        step: &Step,
+        row: Option<&Row>,
+        settings: markdown::Settings,
+    ) -> Vec<Element<'static, Message>> {
+        let mut rows: Vec<_> = row
+            .and_then(|row| self.outcome_view(row))
+            .into_iter()
+            .collect();
+        let detail = self.coordination_step_detail(item, cached, step, settings);
+        if detail.is_empty() && rows.is_empty() {
+            // Why it failed, where nothing else says.
+            let (status, output) = reported(item, step);
+            let said = match status {
+                ToolStatus::Failed | ToolStatus::Stopped | ToolStatus::Denied => {
+                    failure(&step.reading, output)
+                }
+                _ => "",
+            };
+            if !said.is_empty() {
+                rows.push(design::caption(said.to_owned()).into());
+            }
+        }
+        rows.extend(detail);
+        rows.extend(self.folded_report_block(item, step, settings));
+        rows
+    }
+
+    /// What one step draws in its item's open detail: the message or
+    /// prompts in full, formatted, and what came back.
+    fn coordination_step_detail(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        step: &Step,
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
         let mut rows = Vec::new();
-        match &coordinated.reading.kind {
+        match &step.reading.kind {
             Kind::Message(message) => rows.extend(self.text_block(
                 item,
                 cached,
-                "body",
+                &step.part("body"),
                 &message.body,
-                coordinated.prompts.first().and_then(Option::as_ref),
+                step.prompts.first().and_then(Option::as_ref),
                 "Show full message",
                 settings,
             )),
             Kind::Spawn(spawn) => {
-                if let Some(brief) = &coordinated.brief {
+                if let Some(brief) = &step.brief {
                     rows.push(self.folded_markdown(
                         item,
                         cached,
-                        "brief",
+                        &step.part("brief"),
                         brief,
                         "Show shared brief",
                         settings,
@@ -2701,9 +3447,7 @@ impl Runtime {
                     ));
                 }
                 let several = spawn.agents.len() > 1;
-                for (index, (agent, prompt)) in
-                    spawn.agents.iter().zip(&coordinated.prompts).enumerate()
-                {
+                for (index, (agent, prompt)) in spawn.agents.iter().zip(&step.prompts).enumerate() {
                     if several {
                         let title = [&agent.name, &agent.description, &agent.kind]
                             .into_iter()
@@ -2719,7 +3463,7 @@ impl Runtime {
                     rows.extend(self.text_block(
                         item,
                         cached,
-                        &format!("prompt-{index}"),
+                        &step.part(&format!("prompt-{index}")),
                         &agent.prompt,
                         prompt.as_ref(),
                         "Show full prompt",
@@ -2728,11 +3472,11 @@ impl Runtime {
                 }
             }
             Kind::Plan(plan) => {
-                match coordinated.prompts.first().and_then(Option::as_ref) {
+                match step.prompts.first().and_then(Option::as_ref) {
                     Some(content) => rows.push(self.folded_markdown(
                         item,
                         cached,
-                        "plan",
+                        &step.part("plan"),
                         content,
                         "Show full plan",
                         settings,
@@ -2750,12 +3494,12 @@ impl Runtime {
                 }
                 if let Some(PlanAnswer::KeptPlanning(feedback)) = &plan.answer
                     && !feedback.is_empty()
-                    && let Some(feedback) = coordinated.answers.last()
+                    && let Some(feedback) = step.answers.last()
                 {
                     rows.push(self.answer_block(
                         item,
                         cached,
-                        "feedback",
+                        &step.part("feedback"),
                         "What should change".to_owned(),
                         feedback,
                         settings,
@@ -2764,20 +3508,45 @@ impl Runtime {
             }
             Kind::Artifact(_) | Kind::Act(_) => {}
         }
-        rows.extend(self.arrived(item, cached, coordinated, "From", settings));
-        if let Some(run) = &coordinated.reading.outcome.run
+        rows.extend(self.arrived(item, cached, step, "From", settings));
+        if let Some(run) = &step.reading.outcome.run
             && !run.result.is_empty()
-            && let Some(result) = coordinated.answers.last()
+            && let Some(result) = step.answers.last()
         {
             rows.push(self.answer_block(
                 item,
                 cached,
-                "result",
+                &step.part("result"),
                 "Result".to_owned(),
                 result,
                 settings,
             ));
-        } else if let Some((report, reported)) = self.folded_report(item)
+        }
+        rows
+    }
+
+    /// What the agent `item` started reported when it ended, which came
+    /// back as a message of its own and folds into the launch's detail,
+    /// where `step` gave no result of its own.
+    fn folded_report_block(
+        &self,
+        item: &chat::Item,
+        step: &Step,
+        settings: markdown::Settings,
+    ) -> Option<Element<'static, Message>> {
+        if !matches!(step.reading.kind, Kind::Spawn(_)) {
+            return None;
+        }
+        if step
+            .reading
+            .outcome
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.result.is_empty())
+        {
+            return None;
+        }
+        if let Some((report, reported)) = self.folded_report(item)
             && let ItemContent::Delivery {
                 kind: chat::DeliveryKind::Report,
                 body,
@@ -2794,12 +3563,13 @@ impl Runtime {
             } else {
                 prose::view(reported, settings, self.target, self.find.as_deref())
             };
-            rows.push(self.captioned_block(
+            let report_part = step.part(REPORT_PART);
+            return Some(self.captioned_block(
                 "Result".to_owned(),
-                self.folded(item, REPORT_PART, body, "Show more", design::sunken),
+                self.folded(item, &report_part, body, "Show more", design::sunken),
             ));
         }
-        rows
+        None
     }
 
     /// A message's or a prompt's text, folded to its opening when long.
@@ -2889,23 +3659,27 @@ impl Runtime {
         &self,
         item: &chat::Item,
         cached: &CachedItem,
-        coordinated: &Coordinated,
+        step: &Step,
         heading: &str,
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
-        coordinated
-            .reading
+        step.reading
             .outcome
             .messages
             .iter()
-            .zip(&coordinated.answers)
+            .zip(&step.answers)
             .enumerate()
             .map(|(index, (message, content))| {
+                // An agent this conversation lists, as Codex addresses a
+                // wait's answers, goes by its own name.
+                let from = self
+                    .listed_agent_name(&message.from)
+                    .unwrap_or_else(|| message.from.clone());
                 self.answer_block(
                     item,
                     cached,
-                    &format!("answer-{index}"),
-                    format!("{heading} {}", message.from),
+                    &step.part(&format!("answer-{index}")),
+                    format!("{heading} {from}"),
                     content,
                     settings,
                 )
@@ -2969,1198 +3743,4 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod identity_tests {
-    use super::*;
-
-    /// A type someone chose follows the agent's name after the row's
-    /// separator, so it does not read as part of the name; the default type
-    /// is left off, and a type that is the agent's only name is not repeated.
-    #[test]
-    fn an_agent_row_sets_a_chosen_type_apart_from_its_name() {
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let row = |runtime: &mut Runtime, input: serde_json::Value, status: ToolStatus| {
-            let step = claude_step("Agent", input, "");
-            let Kind::Spawn(spawn) = step.reading.kind.clone() else {
-                panic!("an Agent call starts an agent");
-            };
-            std::sync::Arc::make_mut(&mut runtime.snapshot)
-                .subagents
-                .clear();
-            runtime.spawn_row(&step, &spawn, status, "")
-        };
-        let chosen = row(
-            &mut runtime,
-            serde_json::json!({"description": "Find callers", "prompt": "Find them.", "subagent_type": "**Explore**"}),
-            ToolStatus::Running,
-        );
-        assert_eq!(
-            (chosen.verb, chosen.shown.as_str()),
-            ("Started", "Find callers")
-        );
-        assert_eq!(chosen.preview, "");
-        let kind = chosen.agent_type.as_ref().unwrap();
-        assert_eq!(kind.drawn().as_deref(), Some("· Explore"));
-        assert!(chosen.described().1.ends_with(" · Explore"));
-
-        // Refused, the row reads "Couldn't start Review the change", with
-        // nothing run on after the name.
-        for (status, verb) in [
-            (ToolStatus::Running, "Started"),
-            (ToolStatus::Failed, "Couldn't start"),
-        ] {
-            let step = claude_step(
-                "Agent",
-                serde_json::json!({"description": "Review the change", "prompt": "Review it.", "subagent_type": "general-purpose"}),
-                "",
-            );
-            let Kind::Spawn(spawn) = step.reading.kind.clone() else {
-                panic!("an Agent call starts an agent");
-            };
-            std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-                id: "toolu_step".into(),
-                kind: String::new(),
-                description: "Review the change".into(),
-                status,
-                model: None,
-                waiting: false,
-                detail: String::new(),
-                background: true,
-                items: Vec::new(),
-            }];
-            let default = runtime.spawn_row(&step, &spawn, status, "");
-            assert_eq!(
-                (default.verb, default.shown.as_str()),
-                (verb, "Review the change")
-            );
-            assert_eq!(default.preview, "");
-            assert_eq!(default.agent_type.as_ref().unwrap().drawn(), None);
-            let (tip, name) = default.described();
-            let tip = tip.plain();
-            assert!(tip.contains("general-purpose"), "{tip}");
-            assert!(name.contains("general-purpose"), "{name}");
-        }
-
-        let unnamed = row(
-            &mut runtime,
-            serde_json::json!({"prompt": "", "subagent_type": "Explore"}),
-            ToolStatus::Running,
-        );
-        assert_eq!(unnamed.label, "Explore");
-        assert_eq!(unnamed.agent_type, None);
-    }
-
-    #[test]
-    fn cli_spawn_preview_names_the_destination_without_repeating_the_task() {
-        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let name = "cross-project-reviewer-with-a-distinctive-name";
-        // Longer than the task preview, within the channel title's limit.
-        let long_task = "Review the deployment carefully. ".repeat(7);
-        let long_destination = format!("in channel “{}”", long_task.trim());
-        let oversized_task = "x".repeat(TIP_CHARS + 100);
-        // A task is previewed as a conversation title would be.
-        let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(79));
-        for (name, placed, title, task, expected) in [
-            (
-                name,
-                true,
-                Some("Release"),
-                "Review deployment",
-                "in channel “Release” · Review deployment",
-            ),
-            (
-                name,
-                true,
-                Some("Review the cards"),
-                "Review the cards",
-                "in channel “Review the cards”",
-            ),
-            (
-                name,
-                true,
-                Some("Review the cards"),
-                "Review  the cards",
-                "in channel “Review the cards”",
-            ),
-            (
-                name,
-                true,
-                Some("Review the cards"),
-                "\n Review the cards \nKeep the details",
-                "in channel “Review the cards”",
-            ),
-            (name, true, Some("Release"), "", "in channel “Release”"),
-            (
-                name,
-                true,
-                None,
-                "Review deployment",
-                "in another channel · Review deployment",
-            ),
-            (name, false, None, "Review deployment", "Review deployment"),
-            (
-                name,
-                true,
-                Some(long_task.trim()),
-                long_task.as_str(),
-                long_destination.as_str(),
-            ),
-            (
-                name,
-                true,
-                Some("Release"),
-                oversized_task.as_str(),
-                oversized_preview.as_str(),
-            ),
-            // An agent started without a name goes by its task, so a
-            // channel titled for that task is only another channel.
-            (
-                "",
-                true,
-                Some("Review the cards"),
-                "Review the cards\nKeep the details",
-                "in another channel",
-            ),
-            (
-                "",
-                true,
-                Some("Release"),
-                "Review deployment",
-                "in channel “Release”",
-            ),
-            ("", true, None, "Review deployment", "in another channel"),
-            // A long task is cut as the name, so the destination still shows.
-            (
-                "",
-                true,
-                Some("Release"),
-                long_task.as_str(),
-                "in channel “Release”",
-            ),
-            ("", false, None, "Review deployment", ""),
-        ] {
-            let spawn = Spawn {
-                agents: vec![crate::chat::coordination::Delegate {
-                    name: name.into(),
-                    kind: String::new(),
-                    description: String::new(),
-                    prompt: Text::Inline(task.into()),
-                }],
-                ..Default::default()
-            };
-            let reading = Coordinated::new(Coordination {
-                kind: Kind::Spawn(spawn.clone()),
-                outcome: crate::chat::coordination::Outcome {
-                    run: Some(Run {
-                        agent: "1a2b3c4d".into(),
-                        placed_in: placed.then(|| crate::control::PlacedIn {
-                            channel: crate::model::ChannelId::new(),
-                            title: title.map(str::to_owned),
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                subagents: Vec::new(),
-                cli: true,
-            });
-            let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
-            assert_eq!(row.verb, "Started");
-            if name.is_empty() {
-                let task = crate::agent_execution::task_line(task).unwrap();
-                assert_eq!(row.shown, Runtime::short_description(&task, LABEL_CHARS));
-            } else {
-                assert_eq!(row.shown, name, "the name stays whole in either layout");
-            }
-            assert_eq!(row.preview, expected);
-            assert_eq!(row.state.text, "Launch accepted");
-            let (tip, accessible) = row.described();
-            let tip = tip.plain();
-            assert!(accessible.contains(expected));
-            if placed {
-                let destination = expected.split(" · ").next().unwrap();
-                assert!(tip.contains(destination), "{tip}");
-            }
-        }
-    }
-
-    fn running_command(id: &str, command: &str) -> chat::Item {
-        chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Command {
-                label: "Run the check".into(),
-                command: command.into(),
-                working_directory: String::new(),
-                action: chat::CommandAction::Run,
-                status: ToolStatus::Running,
-                exit_code: None,
-                duration_ms: None,
-                output: String::new(),
-            },
-            started_at: None,
-            at: None,
-        }
-    }
-
-    /// A background agent's row says what it waits on in the words its tab
-    /// uses, and leaves off the type it was started as by default.
-    #[test]
-    fn a_waiting_agents_row_names_what_it_waits_on_and_leaves_off_the_default_type() {
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let reading = claude_step(
-            "Agent",
-            serde_json::json!({
-                "description": "Review restart safety",
-                "subagent_type": "general-purpose",
-                "prompt": "Review restart safety.",
-                "run_in_background": true
-            }),
-            "Async agent launched successfully.",
-        );
-        let Kind::Spawn(spawn) = reading.reading.kind.clone() else {
-            panic!("an Agent call starts an agent");
-        };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-            id: "toolu_step".into(),
-            kind: String::new(),
-            description: "Review restart safety".into(),
-            status: ToolStatus::Waiting,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: vec![running_command("check", "scripts/restart-check\n--verbose").into()],
-        }];
-        // Each change arrives as a publication, which names what each agent
-        // waits on once; drawing only looks it up.
-        let observe = |runtime: &mut Runtime| {
-            let mut snapshot = (*runtime.snapshot).clone();
-            snapshot.generation += 1;
-            runtime.install_snapshot(std::sync::Arc::new(snapshot), None);
-        };
-        observe(&mut runtime);
-        let row =
-            |runtime: &Runtime| runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
-        let started = row(&runtime);
-        assert_eq!(started.shown, "Review restart safety");
-        // Claude Code's default type says nothing on the row, but the
-        // tooltip and the accessible name still give it.
-        assert_eq!(started.preview, "");
-        let kind = started.agent_type.as_ref().expect("the agent has a type");
-        assert_eq!(kind.name, "general-purpose");
-        assert_eq!(kind.drawn(), None);
-        let (tip, name) = started.described();
-        let tip = tip.plain();
-        assert!(tip.contains("general-purpose"), "{tip}");
-        assert!(name.ends_with(" · general-purpose"), "{name}");
-        assert_eq!(started.state.text, "Waiting on scripts/restart-check");
-        let agent = &runtime.snapshot.subagents[0];
-        assert_eq!(
-            runtime.native_child_status(agent),
-            started.state.text,
-            "the row and the agent's tab say the same"
-        );
-        // The same publication installed again is not scanned again, though
-        // what is shown of it is its prose joined, not the publication.
-        let mut again = (*runtime.snapshot).clone();
-        again.generation += 1;
-        let message = "joined ".repeat(chat::TRANSCRIPT_PART_BYTES / 3);
-        let cut = super::super::logical_prose::parts("answer", &message, 0..usize::MAX);
-        assert!(cut.len() > 1, "the message is held in parts");
-        let source = chat::TextCopySource {
-            cache: uuid::Uuid::from_u128(7),
-            scope: chat::TextCopyScope::Conversation,
-            token: 3,
-            revision: 1,
-            bytes: message.len() as u64,
-        };
-        again.text_copy_sources.conversation = vec![Some(source); cut.len()];
-        again.items = cut;
-        let again = std::sync::Arc::new(again);
-        runtime.install_snapshot(again.clone(), None);
-        assert!(
-            !std::sync::Arc::ptr_eq(&runtime.snapshot, &again),
-            "the shown publication is the joined one"
-        );
-        runtime.agent_work = Default::default();
-        runtime.install_snapshot(again, None);
-        assert_eq!(runtime.agent_work.get("toolu_step"), None);
-        // Several commands are counted, and work it never showed is unnamed.
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
-            .items
-            .push(running_command("soak", "scripts/soak").into());
-        observe(&mut runtime);
-        assert_eq!(row(&runtime).state.text, "Waiting on 2 commands");
-        // Drawn muted after the agent's name, beside the mark of waiting on
-        // its own work, reading on from the name.
-        assert_eq!(
-            row(&runtime).state.trailing(None),
-            disclosure::Trailing {
-                detail: Some("waiting on 2 commands".into()),
-                mark: Some(disclosure::Mark::WaitingOnBackgroundWork),
-                elapsed: None,
-            }
-        );
-        // A long command is cut once, where the tab cuts it, and the row's
-        // bound leaves that cut whole.
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].items =
-            vec![running_command("long", "scripts/restart-check-every-release-path").into()];
-        observe(&mut runtime);
-        let long = row(&runtime).state.text;
-        assert_eq!(long, "Waiting on scripts/restart-check-ev…");
-        assert_eq!(long.chars().count(), disclosure::STATUS_CHARS);
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
-            .items
-            .clear();
-        observe(&mut runtime);
-        assert_eq!(row(&runtime).state.text, "Waiting on background work");
-        // Work it does not name is told by the mark alone.
-        assert_eq!(row(&runtime).state.trailing(None).detail, None);
-        // Known only from a listing, it is neither working nor finished.
-        for (status, detail) in [
-            (ToolStatus::Running, chat::UNLOADED_CHILD_RUNNING),
-            (ToolStatus::Succeeded, chat::UNLOADED_CHILD),
-        ] {
-            let agent = &mut std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0];
-            agent.status = status;
-            agent.detail = detail.into();
-            observe(&mut runtime);
-            assert_eq!(row(&runtime).state.text, detail);
-            assert_eq!(row(&runtime).state.trailing(None).mark, None);
-        }
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
-            .detail
-            .clear();
-        // Settled, it names no work.
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].status = ToolStatus::Succeeded;
-        observe(&mut runtime);
-        assert_eq!(row(&runtime).state.text, "Finished");
-        assert_eq!(
-            row(&runtime).state.trailing(Some("4m 2s".into())),
-            disclosure::Trailing {
-                detail: None,
-                mark: Some(disclosure::Mark::Finished),
-                elapsed: Some("4m 2s".into()),
-            }
-        );
-    }
-
-    /// A row for several agents names what one waits on only when it is the
-    /// one waiting; the work of several is theirs to say on their own tabs.
-    #[test]
-    fn a_row_for_several_agents_names_work_only_when_one_waits() {
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let agent = |id: &str, status: ToolStatus, command: &str| chat::Subagent {
-            id: id.into(),
-            kind: id.into(),
-            description: String::new(),
-            status,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: vec![running_command(&format!("{id}-check"), command).into()],
-        };
-        let delegate = |name: &str| crate::chat::coordination::Delegate {
-            name: name.into(),
-            kind: String::new(),
-            description: String::new(),
-            prompt: Text::Inline(String::new()),
-        };
-        let reading = Coordinated::new(Coordination {
-            kind: Kind::Spawn(Spawn {
-                agents: vec![delegate("docs"), delegate("tests")],
-                ..Default::default()
-            }),
-            outcome: Default::default(),
-            subagents: vec!["docs".into(), "tests".into()],
-            cli: false,
-        });
-        let mut state = |docs: ToolStatus, tests: ToolStatus| {
-            std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![
-                agent("docs", docs, "scripts/build-docs"),
-                agent("tests", tests, "scripts/test"),
-            ];
-            runtime.agent_work.observe(&runtime.snapshot.subagents);
-            runtime
-                .background_state(&reading)
-                .map(|state| state.caption().into_owned())
-        };
-        assert_eq!(
-            state(ToolStatus::Waiting, ToolStatus::Succeeded).as_deref(),
-            Some("Waiting on scripts/build-docs")
-        );
-        assert_eq!(
-            state(ToolStatus::Waiting, ToolStatus::Waiting).as_deref(),
-            Some("Waiting on background work")
-        );
-        // A refused agent reads as its tab says, not as a stopped one.
-        assert_eq!(
-            state(ToolStatus::Denied, ToolStatus::Succeeded).as_deref(),
-            Some("Denied")
-        );
-        assert_eq!(
-            state(ToolStatus::Denied, ToolStatus::Stopped).as_deref(),
-            Some("Stopped")
-        );
-    }
-
-    fn claude_step(name: &str, input: serde_json::Value, output: &str) -> Coordinated {
-        let item = chat::Item {
-            id: "toolu_step".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Tool {
-                name: name.into(),
-                input: input.to_string(),
-                output: output.into(),
-                status: ToolStatus::Succeeded,
-            },
-            started_at: None,
-            at: None,
-        };
-        Coordinated::new(chat::coordination::recognize(&item, Provider::Claude).unwrap())
-    }
-
-    /// An answered plan is one row named by its title, saying how it was
-    /// answered, which opens to the plan and what was asked to change rather
-    /// than the call: keeping it planning is no failure.
-    #[test]
-    fn an_answered_plan_reads_as_its_title_and_answer() {
-        let plan = "# Retry failed uploads\n\nThe worker gives up after one error.\n\n1. Retry";
-        let row = |output: &str, status: ToolStatus| {
-            let step = claude_step("ExitPlanMode", serde_json::json!({ "plan": plan }), output);
-            let Kind::Plan(reading) = &step.reading.kind else {
-                panic!("{:?}", step.reading.kind);
-            };
-            assert!(step.is_card() && !step.reading.involves_agents());
-            assert_eq!(step.glyph(), Some(Icon::List));
-            assert_eq!(step.summary(), "Proposed a plan");
-            assert_eq!(step.copy_text().as_deref(), Some(plan));
-            Runtime::plan_row(&step, reading, status, output)
-        };
-        let approved = row("Approved · auto-accept edits", ToolStatus::Succeeded);
-        assert_eq!(
-            (
-                approved.verb,
-                approved.label.as_str(),
-                approved.preview.as_str()
-            ),
-            ("Proposed a plan", "Retry failed uploads", "")
-        );
-        assert!(
-            approved
-                .full
-                .starts_with("The worker gives up after one error."),
-            "the tooltip gives what it says: {}",
-            approved.full
-        );
-        assert_eq!(approved.state.text, "Approved, auto-accept edits");
-        assert_eq!(approved.state.tone, Tone::Plain);
-        assert!(approved.open.is_none(), "pressing it shows the plan");
-        assert_eq!(approved.copy, "Copy plan");
-
-        let kept = row("Kept planning\n\nSmaller steps", ToolStatus::Succeeded);
-        assert_eq!(kept.state.text, "Kept planning");
-        assert_eq!(kept.state.tone, Tone::Plain, "no failure");
-        assert_eq!(kept.preview, "Smaller steps", "what was asked to change");
-
-        let waiting = row("", ToolStatus::Running);
-        assert_eq!(waiting.state.text, "Waiting for you to review a plan");
-        assert_eq!(
-            row("[Request interrupted by user]", ToolStatus::Stopped)
-                .state
-                .text,
-            "Not answered"
-        );
-        let failed = row("You are not in plan mode.", ToolStatus::Failed);
-        assert_eq!(failed.state.tone, Tone::Error);
-        assert_eq!(
-            failed.state.detail.as_deref(),
-            Some("You are not in plan mode.")
-        );
-        // Refused by the person: their answer, said plainly, not a failure.
-        let denied = row("The user doesn't want to proceed.", ToolStatus::Denied);
-        assert_eq!(
-            (denied.state.text.as_ref(), denied.state.tone),
-            ("Denied", Tone::Plain)
-        );
-        assert_eq!(denied.state.mark, Some(disclosure::Mark::Denied));
-
-        // The plan and what was asked are prepared to draw, folded.
-        let step = claude_step(
-            "ExitPlanMode",
-            serde_json::json!({ "plan": plan }),
-            "Kept planning\n\nSmaller steps",
-        );
-        assert_eq!(step.contents().count(), 2);
-    }
-
-    /// An agent Claude refused to start, past its limit of agents at once,
-    /// says so where it was asked for, and pressing it shows why; one that
-    /// worked before it failed is still an agent to open.
-    #[test]
-    fn a_refused_launch_reads_as_one_that_never_started() {
-        let refusal =
-            "Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry.";
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let step = claude_step(
-            "Agent",
-            serde_json::json!({"description": "Review the change", "prompt": "Review the change on this branch.", "subagent_type": "general-purpose"}),
-            refusal,
-        );
-        let Kind::Spawn(spawn) = &step.reading.kind else {
-            panic!("an Agent call starts an agent");
-        };
-        for worked in [false, true] {
-            let items = if worked {
-                vec![std::sync::Arc::new(chat::Item {
-                    id: "child".into(),
-                    role: chat::Role::Assistant,
-                    content: ItemContent::Text {
-                        text: "Reading the diff.".into(),
-                        thinking: false,
-                        phase: chat::Phase::Final,
-                    },
-                    started_at: None,
-                    at: None,
-                })]
-            } else {
-                Vec::new()
-            };
-            std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-                id: "toolu_step".into(),
-                kind: "general-purpose".into(),
-                description: "Review the change".into(),
-                status: ToolStatus::Failed,
-                model: None,
-                waiting: false,
-                detail: refusal.into(),
-                background: false,
-                items,
-            }];
-            let row = runtime.spawn_row(&step, spawn, ToolStatus::Failed, refusal);
-            let (tip, accessible) = row.described();
-            let tip = tip.plain();
-            assert!(tip.contains(refusal), "{worked}: {tip}");
-            assert!(accessible.contains(refusal), "{worked}: {accessible}");
-            if worked {
-                assert_eq!(row.verb, "Started");
-                assert_eq!(row.state.text, "Failed");
-                // Its failure is marked once, by the row's leading glyph.
-                assert_eq!(row.state.trailing(None), disclosure::Trailing::default());
-                // The tooltip names the agent whole, then how it stands.
-                assert!(
-                    tip.starts_with(&format!("Started {}\nFailed: {refusal}", row.label)),
-                    "{tip}"
-                );
-                assert!(row.open.is_some(), "its transcript opens");
-            } else {
-                assert_eq!(row.verb, "Couldn't start");
-                assert_eq!(row.state.text, "", "the verb says it failed");
-                assert!(row.open.is_none(), "there is no agent to open");
-                assert!(accessible.starts_with("Couldn't start "), "{accessible}");
-                assert!(tip.contains(OPENS_DETAIL), "{tip}");
-                assert_eq!(tip.matches(refusal).count(), 1, "the reason once: {tip}");
-                // A state with no words gives its bare reason, not ": reason",
-                // after what could not start.
-                assert!(
-                    tip.starts_with(&format!("Couldn't start {}\n{refusal}", row.label)),
-                    "{tip}"
-                );
-            }
-        }
-    }
-
-    /// #3818: an agent the person refused to start is their settled answer.
-    /// Its row says "Denied" in plain words with the mark its tab carries,
-    /// never "Failed" in the error tone, whether or not its provider listed
-    /// it.
-    #[test]
-    fn a_denied_launch_reads_as_the_persons_answer_not_a_failure() {
-        let reason = "The user doesn't want to proceed with this tool use.";
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let step = claude_step(
-            "Agent",
-            serde_json::json!({"description": "Review the change", "prompt": "Review the change on this branch.", "subagent_type": "general-purpose"}),
-            reason,
-        );
-        let Kind::Spawn(spawn) = &step.reading.kind else {
-            panic!("an Agent call starts an agent");
-        };
-        let denied_child = || chat::Subagent {
-            id: "toolu_step".into(),
-            kind: "general-purpose".into(),
-            description: "Review the change".into(),
-            status: ToolStatus::Denied,
-            model: None,
-            waiting: false,
-            detail: reason.into(),
-            background: false,
-            items: Vec::new(),
-        };
-        for listed in [false, true] {
-            std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = if listed {
-                vec![denied_child()]
-            } else {
-                Vec::new()
-            };
-            let row = runtime.spawn_row(&step, spawn, ToolStatus::Denied, reason);
-            assert_eq!(row.verb, "Didn't start", "listed: {listed}");
-            assert_eq!(row.state.text, "Denied");
-            assert_eq!(row.state.tone, Tone::Plain, "no error tone");
-            assert_eq!(row.state.mark, Some(disclosure::Mark::Denied));
-            assert_eq!(
-                row.state.trailing(None).detail.as_deref(),
-                Some("denied"),
-                "the row says it in words beside its mark"
-            );
-            assert!(row.open.is_none(), "there is no agent to open");
-            let (tip, accessible) = row.described();
-            let tip = tip.plain();
-            assert!(!tip.contains("Failed") && !accessible.contains("Failed"));
-            // A plain state's tooltip gives the person's answer as it came.
-            assert!(
-                tip.starts_with(&format!("Didn't start {}\n{reason}", row.label)),
-                "{tip}"
-            );
-        }
-    }
-
-    /// However long an agent's name or a step's text, its row stays one line
-    /// in a narrow pane, as tall as a row with short ones. The row's
-    /// accessible name keeps the agent whole, and drawing the row leaves the
-    /// transcript item as it was.
-    #[test]
-    fn a_narrow_row_stays_one_line_and_names_its_agent_whole() {
-        use iced::advanced::{Layout, layout, widget::Tree};
-        use iced_accessibility::accesskit::Role;
-
-        let rows = |name: &str, task: &str, message: &str| {
-            let items = [
-                (
-                    "spawn",
-                    "Agent",
-                    serde_json::json!({
-                        "subagent_type": name,
-                        "description": task,
-                        "prompt": message
-                    }),
-                ),
-                (
-                    "message",
-                    "SendMessage",
-                    serde_json::json!({
-                        "to": "spawn",
-                        "message": message,
-                        "summary": "Review request"
-                    }),
-                ),
-            ]
-            .map(|(id, tool, input)| chat::Item {
-                id: id.into(),
-                role: chat::Role::Assistant,
-                content: ItemContent::Tool {
-                    name: tool.into(),
-                    input: input.to_string(),
-                    output: String::new(),
-                    status: ToolStatus::Succeeded,
-                },
-                started_at: None,
-                at: None,
-            });
-            let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
-            Arc::make_mut(&mut runtime.snapshot)
-                .subagents
-                .push(chat::Subagent {
-                    id: "spawn".into(),
-                    kind: name.into(),
-                    description: task.into(),
-                    status: ToolStatus::Succeeded,
-                    model: None,
-                    waiting: false,
-                    detail: String::new(),
-                    background: false,
-                    items: Vec::new(),
-                });
-            let renderer = crate::app::tests::headless_renderer();
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let cached = &runtime.cache[&item.id];
-                    let coordinated = cached.coordination.as_deref().unwrap();
-                    let mut element = runtime.coordination_card(item, coordinated, None);
-                    let mut tree = Tree::new(element.as_widget());
-                    let node = element.as_widget_mut().layout(
-                        &mut tree,
-                        &renderer,
-                        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(200.0, 800.0)),
-                    );
-                    let accessible = element.as_widget().a11y_nodes(
-                        Layout::new(&node),
-                        &tree,
-                        iced::mouse::Cursor::Unavailable,
-                    );
-                    let named = accessible
-                        .root()
-                        .iter()
-                        .chain(accessible.children())
-                        .filter(|node| node.node().role() == Role::Button)
-                        .filter_map(|node| node.node().label().map(str::to_owned))
-                        .collect::<Vec<_>>();
-                    assert_eq!(runtime.snapshot.items[index].as_ref(), item);
-                    (node.size(), named)
-                })
-                .collect::<Vec<_>>()
-        };
-        let name = format!("Reviewer {}", "界".repeat(300));
-        let task = format!("Verify {}\nRetain the full task", "permissions ".repeat(80));
-        let long = rows(&name, &task, &"Review the fixture ".repeat(200));
-        let short = rows("Reviewer", "Verify", "Review the fixture");
-        for ((long_size, named), (short_size, _)) in long.iter().zip(&short) {
-            assert_eq!(long_size.width, 200.0);
-            assert_eq!(
-                long_size.height, short_size.height,
-                "a long name or text must not wrap the row"
-            );
-            assert!(
-                matches!(named.as_slice(), [label] if label.contains(&name)),
-                "the row is one control named with its agent whole: {named:?}"
-            );
-        }
-    }
-
-    /// Where a row runs short, its agent's type goes first, whole. The name
-    /// keeps its width until nothing follows it, then fades, and the number
-    /// that tells two agents of one name apart stays whole after it. What the
-    /// row's state gives way to is the verb, the name and the number, whole.
-    #[test]
-    fn a_rows_name_has_room_before_its_agents_type() {
-        use iced::advanced::{layout, widget::Tree};
-
-        let renderer = crate::app::tests::headless_renderer();
-        let lay = |element: Element<'static, Message>, width: f32| {
-            let mut element = element;
-            let mut tree = Tree::new(element.as_widget());
-            element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 100.0)),
-            )
-        };
-        let words = |tag: &str, width: f32| {
-            let (words, _) = row_words(
-                "Started",
-                "Review restart safety".into(),
-                tag.into(),
-                String::new(),
-                Some("· Explore".into()),
-            );
-            lay(words, width)
-        };
-        let parts = |node: &layout::Node| {
-            node.children()
-                .iter()
-                .map(|child| child.size().width)
-                .collect::<Vec<_>>()
-        };
-        let gap = step::GAP_S;
-        // With room to spare, each part is laid out at its own width.
-        let wide = parts(&words("", 4000.0));
-        let (verb, name, kind) = (wide[0], wide[1], wide[2]);
-        assert!(verb > 0.0 && name > 0.0 && kind > 0.0, "{wide:?}");
-        // Room for the name but not the type: the type has only what is
-        // left, which is too little to draw it whole.
-        let short = parts(&words("", verb + name + 2.0 * gap + 20.0));
-        assert_eq!((short[0], short[1]), (verb, name), "{short:?}");
-        assert!(short[2] <= 20.0, "{short:?}");
-        // Less room: the type is gone and the name fades.
-        let room = verb + gap + name / 2.0;
-        let narrow = parts(&words("", room));
-        assert_eq!(narrow[0], verb, "{narrow:?}");
-        assert!(narrow[1] < name, "the name fades: {narrow:?}");
-        // The number stays whole where the name fades before it.
-        let number = |width: f32| parts(&words(" 2", width).children()[1]);
-        let whole = number(4000.0);
-        let cut = number(room);
-        assert!(whole[1] > 0.0, "{whole:?}");
-        assert_eq!(cut[1], whole[1], "the number keeps its room: {cut:?}");
-        assert!(cut[0] < whole[0], "the name fades before it: {cut:?}");
-        // The state gives way to the verb, the name and the number whole,
-        // however long the type that follows them.
-        let (_, kept) = row_words(
-            "Started",
-            "Review restart safety".into(),
-            " 2".into(),
-            "general-purpose ".repeat(40),
-            None,
-        );
-        let kept = lay(kept, 4000.0).size().width;
-        assert_eq!(kept, verb + gap + whole[0] + whole[1]);
-        // A long name is kept only as far as a recipient's would be: past
-        // that it fades, and the state keeps its place beside it.
-        let long = "Confirm every supported upgrade path still migrates from the oldest release";
-        let kept = |name: &str| {
-            let (_, kept) = row_words("Started", name.into(), String::new(), String::new(), None);
-            lay(kept, 4000.0).size().width
-        };
-        assert_eq!(
-            kept(long),
-            kept(&Runtime::short_description(long, LABEL_CHARS))
-        );
-    }
-
-    /// Claude addresses an agent by the agent ID it gave it, never by the
-    /// call that started it: the card names the agent as its tab does, and
-    /// one the conversation does not list without showing its ID.
-    #[test]
-    fn a_message_names_its_recipient_as_the_agent_tab_does() {
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-            id: "toolu_relocate".into(),
-            kind: "general-purpose".into(),
-            description: "Relocate the repo".into(),
-            status: ToolStatus::Running,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: Vec::new(),
-        }];
-        // As the daemon says the provider addresses it.
-        runtime.agent_addresses =
-            std::sync::Arc::new([("a1892b93e88999a7d".into(), "toolu_relocate".into())].into());
-        let listed = |id: &str| runtime.listed_agent_name(id);
-        let send = |to: &str, output: &str| {
-            claude_step(
-                "SendMessage",
-                serde_json::json!({"to": to, "message": "The repo moved", "summary": "repo moved"}),
-                output,
-            )
-        };
-        let line = |coordinated: &Coordinated| {
-            let (verb, label) = coordinated.line(&listed);
-            format!("{verb} {label}")
-        };
-        let matched = send("a1892b93e88999a7d", "");
-        assert_eq!(line(&matched), "Message to general-purpose");
-        assert_eq!(
-            runtime
-                .listed_subagents(&matched)
-                .map(|agent| agent.id.as_str())
-                .collect::<Vec<_>>(),
-            ["toolu_relocate"],
-            "the card links the transcript of the agent it reached"
-        );
-        // An agent from an earlier transcript, or one this conversation does
-        // not list, is not named by its ID.
-        let unmatched = send("a77f00d1e2b3c4d5a", "");
-        assert_eq!(line(&unmatched), "Message to an agent");
-        assert_eq!(runtime.listed_subagents(&unmatched).count(), 0);
-        // A name is the agent's own word for it, until the result pins it.
-        assert_eq!(line(&send("release-notes", "")), "Message to release-notes");
-        let pinned = send(
-            "relocate",
-            r#"{"success":true,"message":"Message queued for delivery to relocate at its next tool round.","pin":{"id":"a1892b93e88999a7d","name":"relocate"}}"#,
-        );
-        assert_eq!(line(&pinned), "Message to general-purpose");
-        assert_eq!(line(&send("*", "")), "Message to every teammate");
-        assert_eq!(
-            line(&send("uds:/run/user/1000/cc-socks/1.sock", "")),
-            "Message to another session"
-        );
-        // A background agent's task is its agent ID; a shell's says nothing.
-        let stop = |task: &str| {
-            line(&claude_step(
-                "TaskStop",
-                serde_json::json!({"task_id": task}),
-                "",
-            ))
-        };
-        assert_eq!(stop("a1892b93e88999a7d"), "Stopped general-purpose");
-        assert_eq!(stop("bq3x9k2f1"), "Stopped a background task");
-    }
-
-    #[test]
-    fn agents_a_step_cannot_name_are_counted() {
-        let listed = |id: &str| (id == "thread-a").then(|| "reviewer".to_owned());
-        let agents = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        let phrase = |ids: &[&str]| agents_phrase(&agents(ids), &listed);
-        assert_eq!(phrase(&["thread-a"]), "reviewer");
-        assert_eq!(
-            phrase(&["thread-a", "019a4c2e-7f10-7c3e-9b1d-2f5e8a6c4d01"]),
-            "reviewer and another agent"
-        );
-        assert_eq!(
-            phrase(&["019a4c2e-7f10", "019a4c2e-7f11", "thread-a"]),
-            "reviewer and 2 other agents"
-        );
-        assert_eq!(phrase(&["019a4c2e-7f10", "019a4c2e-7f11"]), "2 agents");
-        // A `cagents` agent the conversation does not list is known only by
-        // its ID, an address rather than a name, so it is counted too.
-        assert_eq!(phrase(&["95fcd1b9e0aa"]), "an agent");
-    }
-
-    #[test]
-    fn a_message_taken_as_a_run_reads_as_queued_or_delivered_and_an_unknown_end_is_unconfirmed() {
-        let word = |arrival| {
-            let status = received(arrival);
-            (status.text.into_owned(), status.tone == Tone::Warning)
-        };
-        for waiting in [Arrival::Queued, Arrival::Behind, Arrival::NoSlot] {
-            assert_eq!(word(waiting), ("Queued".to_owned(), false));
-        }
-        for given in [Arrival::Started, Arrival::Ended, Arrival::Read] {
-            assert_eq!(word(given), ("Delivered".to_owned(), false));
-        }
-        assert_eq!(word(Arrival::Unknown), ("Not confirmed".to_owned(), true));
-        assert_eq!(
-            received(Arrival::Unknown).detail.as_deref(),
-            Some(arrival(Arrival::Unknown))
-        );
-    }
-
-    #[test]
-    fn a_message_a_conversation_already_received_reads_as_delivered_with_how() {
-        for given in [Arrival::Steered, Arrival::Prompted] {
-            let status = received(given);
-            assert_eq!(status.text, "Delivered");
-            assert_eq!(status.detail.as_deref(), Some(arrival(given)));
-        }
-        assert_eq!(received(Arrival::WhenIdle).text, "Queued");
-    }
-
-    #[test]
-    fn a_message_left_in_a_terminal_sessions_inbox_does_not_read_as_delivered() {
-        let status = received(Arrival::Inbox);
-        assert_eq!(status.text, "In inbox");
-        assert_eq!(status.mark, None);
-        assert_eq!(status.detail.as_deref(), Some(arrival(Arrival::Inbox)));
-    }
-
-    #[test]
-    fn a_message_a_terminal_agents_hook_takes_reads_as_queued() {
-        for hooked in [Arrival::Hooked, Arrival::HookedWhenWorking] {
-            let status = received(hooked);
-            assert_eq!(status.text, "Queued");
-            assert_eq!(status.mark, None);
-            assert_eq!(status.detail.as_deref(), Some(arrival(hooked)));
-        }
-    }
-
-    #[test]
-    fn a_rows_text_reads_as_the_message_without_its_markdown() {
-        let message = "The checkout moved, so **a few things** need to follow it:\n\n\
-            1. The repository is now at `/srv/repos/t3code`.\n\
-            2. Re-run `pnpm install` [there](https://example.com).\n\n\
-            - keep `.env.local`\n\n\
-            ```sh\ncd /srv/repos/t3code\n```\n\nThen report back.";
-        assert_eq!(
-            plain(message),
-            "The checkout moved, so a few things need to follow it:\n\n\
-             1. The repository is now at /srv/repos/t3code.\n\
-             2. Re-run pnpm install there.\n\n\
-             • keep .env.local\n\n\
-             cd /srv/repos/t3code\n\n\
-             Then report back."
-        );
-        assert_eq!(
-            one_line_of(&plain(message)),
-            "The checkout moved, so a few things need to follow it: 1. The repository is \
-             now at /srv/repos/t3code. 2. Re-run pnpm install there. • keep .env.local cd \
-             /srv/repos/t3code Then report back."
-        );
-        // Only what a tooltip can show is read.
-        assert!(plain(&"word ".repeat(10_000)).len() <= 4 * TIP_CHARS);
-    }
-
-    #[test]
-    fn launches_describe_only_what_was_reported() {
-        let mut spawn = Spawn::default();
-        let mut reading = Coordination {
-            kind: Kind::Spawn(spawn.clone()),
-            outcome: Default::default(),
-            subagents: Vec::new(),
-            cli: false,
-        };
-        assert_eq!(spawn_details(&reading, &spawn, None), "");
-        assert_eq!(
-            spawn_details(&reading, &spawn, Some("gpt-child-reported")),
-            "gpt-child-reported"
-        );
-        spawn.agents.push(crate::chat::coordination::Delegate {
-            name: String::new(),
-            kind: "general-purpose".into(),
-            description: "Relocate the repo".into(),
-            prompt: Text::Inline("Move it".into()),
-        });
-        assert_eq!(spawn_details(&reading, &spawn, None), "general-purpose");
-        spawn.agents.clear();
-        reading.cli = true;
-        assert_eq!(spawn_details(&reading, &spawn, None), "cagents agent");
-        spawn.provider = "codex".into();
-        spawn.model = "gpt-reported".into();
-        spawn.effort = "low".into();
-        let channel = crate::model::ChannelId::new();
-        spawn.channel = Some(channel);
-        assert_eq!(
-            spawn_details(&reading, &spawn, None),
-            "cagents agent · codex · gpt-reported · low",
-            "a channel's ID is no name to show"
-        );
-        spawn.placement = Some(crate::agent_execution::Placement::Worktree {
-            repository: "/repo".into(),
-            path: "/repo/tree".into(),
-        });
-        spawn.directory = "/repo".into();
-        assert_eq!(
-            spawn_details(&reading, &spawn, None),
-            "cagents agent · codex · gpt-reported · low · Worktree view /repo/tree · in /repo"
-        );
-    }
-
-    #[test]
-    fn a_rows_tooltip_names_a_cut_agent_whole_and_says_what_a_row_without_one_does() {
-        let row = |label: &str, shown: &str, open: Option<Action>, state: RowStatus| Row {
-            glyph: Icon::Send,
-            verb: "Message to",
-            label: label.to_owned(),
-            shown: shown.to_owned(),
-            tag: String::new(),
-            preview: "The repo is now at /srv".to_owned(),
-            agent_type: None,
-            full: "The repo is now at /srv/repos/t3code.".to_owned(),
-            state,
-            elapsed: None,
-            open,
-            several: false,
-            copy: "Copy message",
-        };
-        let long = "Relocate the t3code checkout and every worktree";
-        let shown = Runtime::short_description(long, super::super::agents::NAMESAKE_CHARS);
-        let opens = row(
-            long,
-            &shown,
-            Some(Action::OpenSession("95fcd1b9".into())),
-            RowStatus::plain("Queued"),
-        );
-        let (tip, name) = opens.described();
-        let tip = tip.plain();
-        assert_eq!(
-            tip,
-            format!("Message to {long}\nThe repo is now at /srv/repos/t3code.")
-        );
-        assert_eq!(
-            name,
-            format!("Message to {long} · Queued · Opens the agent · The repo is now at /srv")
-        );
-        // A short name is named whole too: the row may still fade it where
-        // the pane runs short.
-        let (tip, _) = row(
-            "reviewer",
-            "reviewer",
-            opens.open.clone(),
-            RowStatus::plain("Queued"),
-        )
-        .described();
-        let tip = tip.plain();
-        assert_eq!(
-            tip,
-            "Message to reviewer\nThe repo is now at /srv/repos/t3code."
-        );
-
-        // A row with no agent to open says so, after the outcome's reason.
-        let refused = || RowStatus {
-            detail: Some("No agent named 'release-notes' is reachable.".into()),
-            ..RowStatus::error("Not sent")
-        };
-        let (tip, name) = row("release-notes", "release-notes", None, refused()).described();
-        let tip = tip.plain();
-        assert_eq!(
-            tip,
-            format!(
-                "Message to release-notes\n\
-                 Not sent: No agent named 'release-notes' is reachable.\n{OPENS_DETAIL}\n\
-                 The repo is now at /srv/repos/t3code."
-            )
-        );
-        assert_eq!(
-            name,
-            format!(
-                "Message to release-notes · Not sent · No agent named 'release-notes' is \
-                 reachable. · {OPENS_DETAIL} · The repo is now at /srv"
-            )
-        );
-        // One that reached several agents does not claim there is none.
-        let several = Row {
-            several: true,
-            ..row(
-                "Docs, Tests",
-                "Docs, Tests",
-                None,
-                RowStatus::plain("Delivered"),
-            )
-        };
-        assert!(
-            several
-                .described()
-                .0
-                .plain()
-                .contains(OPENS_DETAIL_OF_SEVERAL)
-        );
-    }
-
-    /// A row names an agent as its tab does, so two whose tasks a tab cuts
-    /// to one text keep the number that tells them apart; a session it
-    /// messaged keeps the ID that tells it apart, however long its title.
-    #[test]
-    fn a_rows_name_keeps_what_tells_its_agent_apart() {
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let task = "Investigate the flaky test in the parser module";
-        let agent = |id: &str| chat::Subagent {
-            id: id.into(),
-            kind: task.into(),
-            description: task.into(),
-            status: ToolStatus::Running,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: Vec::new(),
-        };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
-            vec![agent("toolu_first"), agent("toolu_second")];
-        let second = &runtime.snapshot.subagents[1];
-        let tab = runtime.child_label(second, super::super::agents::NAMESAKE_CHARS);
-        assert!(tab.ends_with(" 2"), "{tab}");
-        // The row has room for more of the name than the tab, and keeps the
-        // number apart from it, whole where the name fades.
-        assert_eq!(
-            runtime.row_agent_name(second),
-            (task.to_owned(), " 2".to_owned())
-        );
-
-        let titled = Recipient {
-            name: "A session whose title runs on well past a row".into(),
-            session: Some("95fcd1b9e3a4".into()),
-            live: true,
-        };
-        // The session's ID is its address, not a name: the row shows the
-        // title alone, and a session with none as another session.
-        let shown = titled.shown();
-        assert!(!shown.contains("95fcd1b9"), "{shown}");
-        assert!(shown.chars().count() <= LABEL_CHARS + 1, "{shown}");
-        let untitled = Recipient {
-            name: String::new(),
-            ..titled
-        };
-        assert_eq!(untitled.shown(), "another session");
-        // A phrase the row draws whole.
-        let report = Recipient {
-            name: "the conversation that started it".into(),
-            session: None,
-            live: false,
-        };
-        assert_eq!(report.shown(), report.name);
-    }
-}
+mod identity_tests;

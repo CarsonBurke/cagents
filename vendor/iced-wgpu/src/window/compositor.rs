@@ -20,6 +20,8 @@ pub struct Compositor {
     adapter: wgpu::Adapter,
     format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
+    /// Whether surfaces may be presented as opaque; see [`Surface`].
+    opaque_supported: bool,
     engine: Engine,
     settings: Settings,
 }
@@ -201,7 +203,7 @@ impl Compositor {
         };
         log::info!("Selected: {:#?}", adapter.get_info());
 
-        let (format, alpha_mode) = compatible_surface
+        let (format, (alpha_mode, opaque_supported)) = compatible_surface
             .as_ref()
             .and_then(|surface: &wgpu::Surface<'_>| {
                 let capabilities = surface.get_capabilities(&adapter);
@@ -247,8 +249,10 @@ impl Compositor {
                 } else {
                     wgpu::CompositeAlphaMode::Auto
                 };
+                let opaque_supported =
+                    alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque);
 
-                format.zip(Some(preferred_alpha))
+                format.zip(Some((preferred_alpha, opaque_supported)))
             })
             .ok_or(Error::IncompatibleSurface)?;
 
@@ -311,6 +315,7 @@ impl Compositor {
                         adapter,
                         format,
                         alpha_mode,
+                        opaque_supported,
                         engine,
                         settings,
                     });
@@ -332,6 +337,52 @@ pub async fn new<W: compositor::Window + Clone>(
     shell: Shell,
 ) -> Result<Compositor, Error> {
     Compositor::request(settings, Some(compatible_window), shell).await
+}
+
+/// A window's surface and how it is composited with what lies beneath it.
+///
+/// cagents: a window that draws no transparency presents an opaque surface.
+/// On macOS a non-opaque `CAMetalLayer` makes WindowServer blend the whole
+/// window with whatever is behind it on every frame; an opaque one is copied.
+/// Elsewhere every surface keeps the compositor's alpha mode, which leaves
+/// Wayland and X11 windows free to draw rounded corners and shadows.
+pub struct Surface {
+    raw: wgpu::Surface<'static>,
+    alpha_mode: wgpu::CompositeAlphaMode,
+}
+
+/// Whether the platform will show none of what lies beneath `window`.
+///
+/// AppKit windows are opaque unless they were created transparent: winit
+/// calls `setOpaque(false)` only then. Elsewhere this is unknown, so `false`.
+#[cfg(target_os = "macos")]
+fn window_is_opaque(window: &impl compositor::Window) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSView;
+    use wgpu::rwh::RawWindowHandle;
+
+    // AppKit may only be asked from the main thread, where iced-winit
+    // creates its windows' surfaces.
+    if MainThreadMarker::new().is_none() {
+        log::debug!("keeping the compositor alpha mode: surface created off the main thread");
+        return false;
+    }
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    // SAFETY: the handle names the window's live content view, which the
+    // borrowed `window` keeps alive for this call, on the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+
+    view.window().is_some_and(|window| window.isOpaque())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_is_opaque(_window: &impl compositor::Window) -> bool {
+    false
 }
 
 /// Presents the given primitives with the given [`Compositor`].
@@ -394,7 +445,7 @@ pub fn present(
 
 impl graphics::Compositor for Compositor {
     type Renderer = Renderer;
-    type Surface = wgpu::Surface<'static>;
+    type Surface = Surface;
 
     async fn with_backend(
         settings: graphics::Settings,
@@ -440,10 +491,19 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) -> Self::Surface {
-        let mut surface = self
-            .instance
-            .create_surface(window)
-            .expect("Create surface");
+        let alpha_mode = if self.opaque_supported && window_is_opaque(&window)
+        {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            self.alpha_mode
+        };
+        let mut surface = Surface {
+            raw: self
+                .instance
+                .create_surface(window)
+                .expect("Create surface"),
+            alpha_mode,
+        };
 
         if width > 0 && height > 0 {
             self.configure_surface(&mut surface, width, height);
@@ -458,7 +518,7 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
-        surface.configure(
+        surface.raw.configure(
             &self.engine.device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -466,7 +526,7 @@ impl graphics::Compositor for Compositor {
                 present_mode: self.settings.present_mode,
                 width,
                 height,
-                alpha_mode: self.alpha_mode,
+                alpha_mode: surface.alpha_mode,
                 view_formats: vec![],
                 desired_maximum_frame_latency: 1,
             },
@@ -492,7 +552,7 @@ impl graphics::Compositor for Compositor {
     ) -> Result<(), compositor::SurfaceError> {
         present(
             renderer,
-            surface,
+            &mut surface.raw,
             viewport,
             background_color,
             on_pre_present,

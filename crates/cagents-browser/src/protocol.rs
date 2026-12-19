@@ -2,7 +2,8 @@
 //!
 //! Each message is one JSON document in one `SOCK_SEQPACKET` datagram, with
 //! the file descriptors it carries attached as `SCM_RIGHTS`. [`Event::Buffer`]
-//! carries one per plane, in plane order. Text too long for a message travels
+//! carries one per DMA-BUF plane, in plane order, or one sealed memfd for a
+//! buffer in shared memory. Text too long for a message travels
 //! in a sealed memfd, with the field that would hold it left empty: an
 //! address longer than [`MAX_URL`] in [`Request::Open`] and
 //! [`Request::Navigate`], and clipboard text longer than [`MAX_INLINE_TEXT`]
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -32,10 +33,33 @@ pub const ROLE_ENV: &str = "CAGENTS_BROWSER_ROLE";
 /// [`ROLE_ENV`]'s value for a snapshot host.
 pub const SNAPSHOT_ROLE: &str = "snapshots";
 
+/// Set to [`SOFTWARE_FRAMES`] to have the pane host draw every frame in
+/// software and share it in memory, as it does on its own where the GPU
+/// path is unavailable: for tests and native evidence of that path. The host
+/// inherits it from the UI.
+pub const FRAMES_ENV: &str = "CAGENTS_BROWSER_FRAMES";
+
+/// [`FRAMES_ENV`]'s value that forces software frames.
+pub const SOFTWARE_FRAMES: &str = "software";
+
+/// Set to [`SANDBOX_OFF`] to have the pane host run its pages outside
+/// Chromium's sandbox even where it could run them inside, as it does on its
+/// own where the sandbox can't run: for tests and native evidence of that
+/// state. The snapshot host never runs without it. The host inherits it
+/// from the UI.
+pub const SANDBOX_ENV: &str = "CAGENTS_BROWSER_SANDBOX";
+
+/// [`SANDBOX_ENV`]'s value that turns the pane host's sandbox off.
+pub const SANDBOX_OFF: &str = "off";
+
 /// Set to `pipe` when the UI started the host with a DevTools pipe on file
 /// descriptors 3 (the host reads) and 4 (the host writes), for agents to
 /// drive their panes through. See `cagents::browser_agent::devtools`.
 pub const DEVTOOLS_ENV: &str = "CAGENTS_BROWSER_DEVTOOLS";
+
+/// Set, for tests only, to run the pane host with no compositor and no GPU:
+/// its panes load pages and paint nothing.
+pub const HEADLESS_ENV: &str = "CAGENTS_BROWSER_HEADLESS";
 
 /// The longest DevTools target identifier [`Event::Target`] carries.
 pub const MAX_TARGET_ID: usize = 128;
@@ -87,6 +111,11 @@ pub const MAX_SNAPSHOT_PAGE: usize = 1024 * 1024;
 /// The most bytes of the PNG image [`Event::Snapshot`] returns.
 pub const MAX_SNAPSHOT_IMAGE: usize = 32 * 1024 * 1024;
 
+/// The most downloads the person's panes may have under way at once across the
+/// host (including retired panes finishing their downloads); starting more has
+/// them refused, with [`DownloadState::Refused`].
+pub const MAX_DOWNLOADS: usize = 16;
+
 /// DRM fourcc codes for the formats frames use. CEF paints BGRA in memory
 /// order, which DRM calls ARGB8888 (little-endian, alpha in the high byte).
 pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -104,6 +133,40 @@ pub struct Size {
 impl Size {
     pub fn new(width: u32, height: u32) -> Self {
         Self { width, height }
+    }
+}
+
+/// How far a page is scrolled, in CSS pixels from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Scroll {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Scroll {
+    /// The farthest offset either side takes: far past any page's length,
+    /// which Chromium caps much nearer.
+    pub const MAX: f64 = 1e8;
+
+    /// The offset, with anything that isn't a finite number as zero and
+    /// either coordinate kept within [`Scroll::MAX`].
+    pub fn bounded(self) -> Self {
+        let bound = |value: f64| {
+            if value.is_finite() {
+                value.clamp(-Self::MAX, Self::MAX)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            x: bound(self.x),
+            y: bound(self.y),
+        }
+    }
+
+    /// Whether the page is at its start, where every page opens anyway.
+    pub fn is_origin(self) -> bool {
+        self.x == 0.0 && self.y == 0.0
     }
 }
 
@@ -129,6 +192,17 @@ pub struct Format {
 pub struct Display {
     pub main_device: u64,
     pub formats: Vec<Format>,
+}
+
+/// Where an [`Event::Buffer`]'s pixels are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Memory {
+    /// A DMA-BUF of `modifier`'s layout, with a descriptor per plane.
+    Dmabuf { modifier: u64, planes: Vec<Plane> },
+    /// Shared memory: one memfd, sealed against shrinking, of rows
+    /// `stride` bytes apart from its start.
+    Shm { stride: u32 },
 }
 
 /// Where one plane of a DMA-BUF lies within its descriptor.
@@ -173,6 +247,18 @@ pub enum Pointer {
     Release {
         button: MouseButton,
     },
+}
+
+/// What one finger on a touchscreen did, at a request's position. A finger
+/// goes down once, may move, and ends lifted or cancelled, as when the
+/// compositor took the touch for a gesture of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Touch {
+    Press,
+    Move,
+    Release,
+    Cancel,
 }
 
 /// Which of a pair of keys, such as the left or right Shift, or the numeric
@@ -244,9 +330,11 @@ pub enum Cursor {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// The first message: the protocol version and where frames go.
+    /// Without a display, the compositor imports no DMA-BUF the host could
+    /// write, and every frame comes in shared memory.
     Hello {
         protocol: u32,
-        display: Display,
+        display: Option<Display>,
     },
     /// Opens a browser for a pane at `url`, `size` physical pixels at
     /// `scale` physical pixels per CSS pixel.
@@ -266,6 +354,17 @@ pub enum Request {
         /// profile is. Known before the browser exists, so its first page
         /// loads as the one who has it should see it.
         driven: bool,
+        /// Draw its frames in software and share them in memory, as the UI
+        /// asks once the desktop refused a pane's DMA-BUFs or the host said
+        /// with [`Event::SoftwareNeeded`] that its GPU frames failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        software: bool,
+        /// Where the person left `url` scrolled when its pane last showed
+        /// it, to scroll back to once it loads. The UI keeps the pane's
+        /// back and forward history itself: the browser starts on `url`
+        /// alone, and an entry it doesn't hold loads as a new page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll: Option<Scroll>,
     },
     Navigate {
         pane: PaneId,
@@ -306,6 +405,10 @@ pub enum Request {
         pane: PaneId,
         focused: bool,
     },
+    /// Whether the compositor imported the buffer of [`Event::FrameCheck`].
+    FrameChecked {
+        imported: bool,
+    },
     /// The compositor released a buffer, so the host may paint into it again.
     Released {
         pane: PaneId,
@@ -314,6 +417,16 @@ pub enum Request {
     },
     /// Closes a pane's browser; the host answers with [`Event::Closed`].
     Close {
+        pane: PaneId,
+    },
+    /// Retires a pane's browser when its card closes while downloads are under
+    /// way: hides and mutes it, drops its frame buffers, navigates to
+    /// `about:blank`, refuses new downloads/popups, and keeps routing
+    /// [`Event::Download`] and [`Request::DownloadDecision`] until its last
+    /// active download ends or is cancelled, at which point the host closes it
+    /// and sends [`Event::Closed`]. If the pane has no active downloads, it
+    /// closes immediately.
+    Retire {
         pane: PaneId,
     },
     /// The UI runs no browser in agent profile `profile` any more. A
@@ -335,6 +448,16 @@ pub enum Request {
         x: f32,
         y: f32,
         action: Pointer,
+    },
+    /// Finger `id` on a touchscreen at `x`, `y` physical pixels from the
+    /// pane's top left. `id` names the finger from its press to its release
+    /// or cancel, and may name another finger after that.
+    Touch {
+        pane: PaneId,
+        id: i32,
+        x: f32,
+        y: f32,
+        action: Touch,
     },
     /// A scroll of `dx`, `dy` physical pixels with the pointer at `x`, `y`.
     /// Positive values scroll up and to the left, the way the wheel turned.
@@ -381,8 +504,9 @@ pub enum Request {
         pane: PaneId,
         connected: bool,
     },
-    /// The system clipboard's text, answering [`Event::ClipboardRead`];
-    /// `None` when it holds none. Empty with a memfd attached when longer
+    /// The system clipboard's text, answering [`Event::ClipboardRead`] or,
+    /// once the person allows it, [`Event::ClipboardPermission`]; `None`
+    /// when it holds none or the person refused. Empty with a memfd attached when longer
     /// than [`MAX_INLINE_TEXT`].
     Paste {
         pane: PaneId,
@@ -408,6 +532,153 @@ pub enum Request {
         job: u64,
         view: SnapshotView,
     },
+    /// Sets the cookies attached, in a sealed memfd laid out as
+    /// [`crate::cookies`] describes, in the person's profile, never an
+    /// agent's, and answers with [`Event::CookiesImported`] for `job`. They
+    /// persist with the profile. One import runs at a time; another asked
+    /// for meanwhile fails.
+    ImportCookies {
+        job: u64,
+    },
+    /// Stops import `job` after the cookies already set. Its answer says it
+    /// was cancelled.
+    CancelImport {
+        job: u64,
+    },
+    /// The person was offered the import [`Event::OfferImport`] asked for,
+    /// so the profile doesn't ask again until its password store changes.
+    ImportOffered,
+    /// Where download `id` of the person's pane goes, answering its
+    /// [`DownloadState::Started`], or that it stops: one not yet answered is
+    /// cancelled before it writes anything, one under way is cancelled and
+    /// its partial file removed. A decision for a download the pane no
+    /// longer has does nothing.
+    DownloadDecision {
+        pane: PaneId,
+        id: u32,
+        decision: DownloadDecision,
+    },
+    /// Downloads `url` in the person's pane, as the person asked to try a
+    /// download again. It starts like any other, with
+    /// [`DownloadState::Started`], and counts as the person's own request.
+    StartDownload {
+        pane: PaneId,
+        url: String,
+    },
+    /// Fetches an agent pane's PDF at `url` inside the host, in that pane's
+    /// own request context so its cookies and redirects apply, writing it to
+    /// `path` (in a private directory the UI made for it). Answers with
+    /// [`Event::PdfFetch`] for `job`. Starting another for `pane` cancels
+    /// any previous one.
+    FetchPdf {
+        pane: PaneId,
+        job: u64,
+        url: String,
+        /// The navigation request's `User-Agent` header, when set.
+        user_agent: String,
+        /// Absolute path inside the UI's reserved private cache directory.
+        path: String,
+        /// Maximum bytes to write for preview; `None` when saving or opening.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// Cancels an active [`Request::FetchPdf`] `job` for `pane`.
+    CancelPdfFetch {
+        pane: PaneId,
+        job: u64,
+    },
+}
+
+/// How an agent pane's host-side PDF fetch is getting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PdfFetchState {
+    /// `received` bytes written so far, of `total` when the server said.
+    Progress { received: u64, total: Option<u64> },
+    /// The whole PDF is at `path`, `bytes` long.
+    Done { path: String, bytes: u64 },
+    /// Exceeded `max_bytes` for an in-pane preview.
+    TooLarge,
+    /// Stopped without a valid PDF. `reason` is for the person.
+    Failed { reason: String },
+}
+
+/// How an import went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ImportOutcome {
+    /// `accepted` cookies, for `sites` distinct hosts, were set; Chromium
+    /// refused `skipped`, as for a prefix or public-suffix rule. A
+    /// cancelled import set only some.
+    Imported {
+        accepted: u32,
+        skipped: u32,
+        sites: u32,
+        cancelled: bool,
+    },
+    /// Nothing was set; `reason` is for the person using the app.
+    Failed { reason: String },
+}
+
+/// Why the pane host asks the UI to offer the person an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportOffer {
+    /// The profile has never offered one.
+    New,
+    /// The profile's cookies were encrypted with the desktop keyring, which
+    /// can't be used now, so they can't be read until it can.
+    KeyringLost,
+}
+
+/// What the UI decides for a download of the person's pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DownloadDecision {
+    /// Write it at `path`, an absolute path in a private directory the UI
+    /// made for it alone, from which it moves the finished file.
+    Accept {
+        path: String,
+    },
+    /// Go on with one [`DownloadState::Interrupted`].
+    Resume,
+    Cancel,
+}
+
+/// How a download of the person's pane is getting on. Chromium makes it, in
+/// the person's own browser context, so it carries their cookies and
+/// follows redirects and form posts as the page's own requests do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DownloadState {
+    /// The page started a download, which waits for a
+    /// [`Request::DownloadDecision`].
+    Started {
+        /// The file's name, as Chromium suggests it from the server's
+        /// `Content-Disposition`, the address and the type.
+        name: String,
+        url: String,
+        mime: String,
+        /// Its size, when the server said.
+        total: Option<u64>,
+        /// The page started it without the person pressing anything in the
+        /// pane since its last download, so the person is asked first.
+        unasked: bool,
+    },
+    /// `received` bytes so far, of `total` when the server said. Sent at
+    /// most a few times a second, and at once when one interrupted goes on.
+    Progress { received: u64, total: Option<u64> },
+    /// It stopped part way and keeps what it has. Chromium may go on with
+    /// it by itself, which [`DownloadState::Progress`] then reports, and
+    /// [`DownloadDecision::Resume`] asks it to.
+    Interrupted { reason: String },
+    /// The whole file is at `path`, `bytes` long.
+    Done { path: String, bytes: u64 },
+    /// It stopped and left no file. `reason` is for the person.
+    Failed { reason: String },
+    /// The page started a download beyond [`MAX_DOWNLOADS`] under way at
+    /// once, which never began. It has no decision to wait for.
+    Refused { name: String },
 }
 
 /// How a snapshot lays its page out and how much of it the image holds.
@@ -502,6 +773,81 @@ pub enum Arrival {
     Other,
 }
 
+/// Whether the host's pages run inside Chromium's sandbox, where a page
+/// that exploits a flaw in Chromium is held in its renderer process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Sandbox {
+    #[default]
+    On,
+    /// The pages run as the person does, with their files in reach.
+    Off {
+        why: Unsandboxed,
+        /// The person hasn't been told yet: the profile has never run
+        /// without the sandbox for this reason, or it ran inside it since.
+        notify: bool,
+    },
+}
+
+/// Why the pane host runs its pages outside Chromium's sandbox. The sandbox
+/// needs to make unprivileged user namespaces, without a setuid helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsandboxed {
+    /// AppArmor lets only the programs its profiles allow make user
+    /// namespaces (`kernel.apparmor_restrict_unprivileged_userns`), as
+    /// Ubuntu 24.04 and later do, and none allows the host.
+    AppArmor,
+    /// `kernel.unprivileged_userns_clone` is 0.
+    UsernsCloneOff,
+    /// `user.max_user_namespaces` is 0.
+    NoUserNamespaces,
+    /// The system refused user namespaces for another reason, as a
+    /// container's or Flatpak's seccomp filter does.
+    Refused,
+    /// The host runs as root, where Chromium can't sandbox pages.
+    Root,
+    /// [`SANDBOX_ENV`] turned it off.
+    TurnedOff,
+}
+
+impl Unsandboxed {
+    /// What it is, for the host's log and its errors. The UI words its
+    /// own notice.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::AppArmor => {
+                "AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns)"
+            }
+            Self::UsernsCloneOff => "kernel.unprivileged_userns_clone is 0",
+            Self::NoUserNamespaces => "user.max_user_namespaces is 0",
+            Self::Refused => "the system refused unprivileged user namespaces",
+            Self::Root => "it runs as root",
+            Self::TurnedOff => "CAGENTS_BROWSER_SANDBOX=off turned it off",
+        }
+    }
+}
+
+/// How the pane host draws browser frames, for the UI's About/diagnostics
+/// surface (issue #8090).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FrameMode {
+    /// Frames are drawn on the GPU and copied into DMA-BUFs on `device`.
+    Gpu { device: String },
+    /// Frames are drawn in software and shared in memory, for `reason`.
+    Software { reason: String },
+}
+
+impl FrameMode {
+    fn bound(&mut self) {
+        match self {
+            Self::Gpu { device } => clip(device, MAX_TEXT),
+            Self::Software { reason } => clip(reason, MAX_TEXT),
+        }
+    }
+}
+
 /// What the host tells the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -511,8 +857,20 @@ pub enum Event {
         protocol: u32,
         /// The CEF and Chromium versions, for diagnostics.
         engine: String,
+        /// Whether the host's pages run inside Chromium's sandbox. Absent
+        /// from a host of another version, which the UI refuses anyway.
+        #[serde(default)]
+        sandbox: Sandbox,
+        /// How frames are drawn, if already decided at connect time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameMode>,
     },
-    /// One buffer of a pane's pool, with a descriptor per plane attached. The
+    /// How the pane host draws frames, sent once decided after the startup
+    /// GPU check or if Chromium switches to software frames in place.
+    FrameMode {
+        mode: FrameMode,
+    },
+    /// One buffer of a pane's pool, with its descriptors attached. The
     /// pool's buffers all precede its first [`Event::Frame`].
     Buffer {
         pane: PaneId,
@@ -520,8 +878,17 @@ pub enum Event {
         index: u32,
         size: Size,
         fourcc: u32,
-        modifier: u64,
-        planes: Vec<Plane>,
+        memory: Memory,
+    },
+    /// A frame Chromium drew on the GPU and the host copied, as it would a
+    /// pane's, with its descriptors attached, for the UI to import once and
+    /// answer with [`Request::FrameChecked`]. Until the host has its answer,
+    /// and knows whether Chromium draws such frames at all, it opens no
+    /// pane: each opens with the frames that work here.
+    FrameCheck {
+        size: Size,
+        fourcc: u32,
+        memory: Memory,
     },
     /// The pane no longer paints into this pool. The UI destroys its buffers
     /// as the compositor releases them.
@@ -557,10 +924,21 @@ pub enum Event {
         pane: PaneId,
         arrival: Arrival,
     },
+    /// The pane's session history. `first` is the index in the browser's
+    /// list of the first entry carried: a list too long for a message
+    /// leaves out its oldest entries.
     History {
         pane: PaneId,
         entries: Vec<String>,
         current: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        first: usize,
+    },
+    /// The page's main frame was scrolled to `scroll`, said once the
+    /// scrolling pauses.
+    Scrolled {
+        pane: PaneId,
+        scroll: Scroll,
     },
     /// The pointer's shape over the page changed.
     Cursor {
@@ -586,6 +964,18 @@ pub enum Event {
     ClipboardRead {
         pane: PaneId,
         id: u64,
+    },
+    /// The focused frame of the pane, just clicked or typed in, asks to
+    /// read the clipboard with `navigator.clipboard.read` or `readText`.
+    /// The UI asks the person whether `origin` may, and answers with
+    /// [`Request::Paste`]: the system clipboard's text if they allow it,
+    /// `None` if not. `embedder` is the page's own origin when the frame
+    /// asking is embedded from another.
+    ClipboardPermission {
+        pane: PaneId,
+        id: u64,
+        origin: String,
+        embedder: Option<String>,
     },
     /// The person asked for a context menu over the page, which the page
     /// did not cancel: the UI shows its own and answers with
@@ -646,6 +1036,14 @@ pub enum Event {
         pane: PaneId,
         reason: String,
     },
+    /// The pane's frames can't be shown through the GPU: no frame arrived
+    /// from Chromium's GPU process, or the host couldn't copy one. The UI
+    /// reopens the pane, and those it opens later, with
+    /// [`Request::Open`]'s `software`. `reason` is for the log.
+    SoftwareNeeded {
+        pane: PaneId,
+        reason: String,
+    },
     /// The pane's browser is gone, after [`Request::Close`] or by itself.
     Closed {
         pane: PaneId,
@@ -662,6 +1060,35 @@ pub enum Event {
     Snapshot {
         job: u64,
         outcome: SnapshotOutcome,
+    },
+    /// The answer to [`Request::ImportCookies`] `job`.
+    CookiesImported {
+        job: u64,
+        outcome: ImportOutcome,
+    },
+    /// Sent once after [`Event::Ready`] by a pane host whose profile should
+    /// offer the person an import of their sign-ins from another browser,
+    /// until the UI says it did with [`Request::ImportOffered`].
+    OfferImport {
+        reason: ImportOffer,
+    },
+    /// Sent once after [`Event::Ready`] by a pane host whose profile stores
+    /// cookies without the system keyring (`basic`) and has not yet told the
+    /// person. Never sent by the snapshot host or for agents' in-memory
+    /// profiles.
+    CookiesWithoutKeyring,
+    /// Download `id` of the person's pane, by Chromium's numbering, which no
+    /// other download of the host's life shares.
+    Download {
+        pane: PaneId,
+        id: u32,
+        state: DownloadState,
+    },
+    /// Progress or outcome of [`Request::FetchPdf`] `job` for an agent pane.
+    PdfFetch {
+        pane: PaneId,
+        job: u64,
+        state: PdfFetchState,
     },
 }
 
@@ -707,10 +1134,14 @@ pub fn clipped(text: &str, max: usize) -> bool {
     text.len() > max.saturating_sub('…'.len_utf8() + 4) && text.ends_with('…')
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Clips each entry to [`MAX_URL`] and leaves out the entries farthest from
 /// `current` until the rest fit [`MAX_HISTORY`], keeping `current` on the
-/// same entry.
-fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
+/// same entry and counting in `first` those left out before it.
+fn bound_history(entries: &mut Vec<String>, current: &mut usize, first: &mut usize) {
     for entry in entries.iter_mut() {
         clip(entry, MAX_URL);
     }
@@ -724,6 +1155,7 @@ fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
         let ahead = entries.len() - 1 - *current;
         let left_out = if behind >= ahead {
             *current -= 1;
+            *first += 1;
             entries.remove(0)
         } else {
             entries.pop().unwrap_or_default()
@@ -736,7 +1168,17 @@ impl Request {
     /// The request with its text cut to fit one message.
     pub fn bounded(mut self) -> Self {
         match &mut self {
-            Self::Open { url, .. } | Self::Navigate { url, .. } => clip(url, MAX_URL),
+            Self::Open { url, scroll, .. } => {
+                clip(url, MAX_URL);
+                *scroll = scroll.map(Scroll::bounded);
+            }
+            Self::Navigate { url, .. } | Self::StartDownload { url, .. } => clip(url, MAX_URL),
+            Self::FetchPdf {
+                url, user_agent, ..
+            } => {
+                clip(url, MAX_URL);
+                clip(user_agent, MAX_TEXT);
+            }
             Self::Key { key, code, .. } => {
                 // DOM key and code names are short; anything longer is no
                 // key the host knows.
@@ -762,14 +1204,29 @@ impl Event {
     /// The event with its text cut to fit one message.
     pub fn bounded(mut self) -> Self {
         match &mut self {
-            Self::Ready { engine: text, .. }
-            | Self::Title {
+            Self::Ready { engine, frames, .. } => {
+                clip(engine, MAX_TEXT);
+                if let Some(mode) = frames {
+                    mode.bound();
+                }
+            }
+            Self::FrameMode { mode } => mode.bound(),
+            Self::Title {
                 title: Some(text), ..
             }
             | Self::Terminated { reason: text, .. }
+            | Self::SoftwareNeeded { reason: text, .. }
             | Self::Failed { message: text, .. }
             | Self::Snapshot {
                 outcome: SnapshotOutcome::Failed { reason: text, .. },
+                ..
+            }
+            | Self::CookiesImported {
+                outcome: ImportOutcome::Failed { reason: text },
+                ..
+            }
+            | Self::PdfFetch {
+                state: PdfFetchState::Failed { reason: text },
                 ..
             } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
@@ -789,11 +1246,37 @@ impl Event {
                 clip(user_agent, MAX_TEXT);
             }
             Self::History {
-                entries, current, ..
-            } => bound_history(entries, current),
+                entries,
+                current,
+                first,
+                ..
+            } => bound_history(entries, current, first),
+            Self::Scrolled { scroll, .. } => *scroll = scroll.bounded(),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
+            Self::ClipboardPermission {
+                origin, embedder, ..
+            } => {
+                for text in std::iter::once(origin).chain(embedder) {
+                    clip(text, MAX_TEXT);
+                }
+            }
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
+            Self::Download { state, .. } => match state {
+                DownloadState::Started {
+                    name, url, mime, ..
+                } => {
+                    clip(name, MAX_TEXT);
+                    clip(url, MAX_URL);
+                    clip(mime, MAX_TEXT);
+                }
+                DownloadState::Failed { reason } | DownloadState::Interrupted { reason } => {
+                    clip(reason, MAX_TEXT);
+                }
+                DownloadState::Refused { name } => clip(name, MAX_TEXT),
+                // The UI chose the path and checks it is the one it gave.
+                DownloadState::Done { .. } | DownloadState::Progress { .. } => {}
+            },
             _ => {}
         }
         self
@@ -810,6 +1293,7 @@ impl Event {
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
             | Self::History { pane, .. }
+            | Self::Scrolled { pane, .. }
             | Self::Popup { pane, .. }
             | Self::ContextMenu { pane, .. }
             | Self::Refused { pane, .. }
@@ -818,11 +1302,22 @@ impl Event {
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
             | Self::ClipboardRead { pane, .. }
+            | Self::ClipboardPermission { pane, .. }
             | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
+            | Self::SoftwareNeeded { pane, .. }
+            | Self::Download { pane, .. }
+            | Self::PdfFetch { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
-            Self::Ready { .. } | Self::Pong { .. } | Self::Snapshot { .. } => None,
+            Self::Ready { .. }
+            | Self::FrameMode { .. }
+            | Self::FrameCheck { .. }
+            | Self::Pong { .. }
+            | Self::Snapshot { .. }
+            | Self::CookiesImported { .. }
+            | Self::OfferImport { .. }
+            | Self::CookiesWithoutKeyring => None,
         }
     }
 }
@@ -830,6 +1325,37 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_says_whether_pages_run_sandboxed() {
+        let ready = Event::Ready {
+            protocol: PROTOCOL_VERSION,
+            engine: "CEF".into(),
+            sandbox: Sandbox::Off {
+                why: Unsandboxed::AppArmor,
+                notify: true,
+            },
+            frames: None,
+        };
+        let text = serde_json::to_string(&ready).unwrap();
+        assert!(
+            text.contains(r#""sandbox":{"state":"off","why":"app_armor","notify":true}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), ready);
+        // A host of another version may not say, and is still read, so the
+        // UI can say which version it is.
+        let older = r#"{"type":"ready","protocol":3,"engine":"CEF"}"#;
+        assert_eq!(
+            serde_json::from_str::<Event>(older).unwrap(),
+            Event::Ready {
+                protocol: 3,
+                engine: "CEF".into(),
+                sandbox: Sandbox::On,
+                frames: None,
+            }
+        );
+    }
 
     #[test]
     fn messages_round_trip_through_json() {
@@ -844,10 +1370,64 @@ mod tests {
                 crate::agent::Profile::new("0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e").unwrap(),
             ),
             driven: false,
+            software: true,
+            scroll: Some(Scroll { x: 0.0, y: 1200.5 }),
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
+        assert!(text.contains(r#""software":true"#), "{text}");
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+
+        // A buffer in shared memory says so, where a DMA-BUF names its
+        // layout and planes.
+        let shm = Event::Buffer {
+            pane: PaneId(7),
+            pool: 1,
+            index: 2,
+            size: Size::new(1280, 768),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Shm { stride: 5120 },
+        };
+        let text = serde_json::to_string(&shm).unwrap();
+        assert!(
+            text.contains(r#""memory":{"kind":"shm","stride":5120}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), shm);
+        let dmabuf = Event::Buffer {
+            pane: PaneId(7),
+            pool: 1,
+            index: 2,
+            size: Size::new(1280, 768),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Dmabuf {
+                modifier: 7,
+                planes: vec![Plane {
+                    offset: 0,
+                    stride: 5120,
+                }],
+            },
+        };
+        let text = serde_json::to_string(&dmabuf).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), dmabuf);
+
+        let software = Event::SoftwareNeeded {
+            pane: PaneId(7),
+            reason: "x".repeat(MAX_TEXT * 2),
+        };
+        assert_eq!(software.pane(), Some(PaneId(7)));
+        let Event::SoftwareNeeded { reason, .. } = software.bounded() else {
+            unreachable!()
+        };
+        assert!(reason.len() <= MAX_TEXT);
+
+        // A compositor without DMA-BUFs sends no display.
+        let hello = Request::Hello {
+            protocol: PROTOCOL_VERSION,
+            display: None,
+        };
+        let text = serde_json::to_string(&hello).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), hello);
 
         let release = Request::ReleaseProfile {
             profile: crate::agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap(),
@@ -923,6 +1503,81 @@ mod tests {
     }
 
     #[test]
+    fn downloads_round_trip_through_json() {
+        let started = Event::Download {
+            pane: PaneId(7),
+            id: 3,
+            state: DownloadState::Started {
+                name: "report.zip".into(),
+                url: "https://example.test/export".into(),
+                mime: "application/zip".into(),
+                total: Some(4096),
+                unasked: false,
+            },
+        };
+        let text = serde_json::to_string(&started).unwrap();
+        assert!(
+            text.starts_with(r#"{"type":"download","pane":7,"id":3,"state":{"state":"started""#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), started);
+        assert_eq!(started.pane(), Some(PaneId(7)));
+        for state in [
+            DownloadState::Progress {
+                received: 10,
+                total: None,
+            },
+            DownloadState::Done {
+                path: "/cache/x/report.zip".into(),
+                bytes: 4096,
+            },
+            DownloadState::Failed {
+                reason: "The server refused it.".into(),
+            },
+            DownloadState::Interrupted {
+                reason: "The connection failed.".into(),
+            },
+            DownloadState::Refused {
+                name: "more.zip".into(),
+            },
+        ] {
+            let event = Event::Download {
+                pane: PaneId(7),
+                id: 3,
+                state,
+            };
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+        }
+        for decision in [
+            DownloadDecision::Accept {
+                path: "/cache/x/report.zip".into(),
+            },
+            DownloadDecision::Resume,
+            DownloadDecision::Cancel,
+        ] {
+            let request = Request::DownloadDecision {
+                pane: PaneId(7),
+                id: 3,
+                decision,
+            };
+            let text = serde_json::to_string(&request).unwrap();
+            assert!(text.starts_with(r#"{"type":"download_decision""#), "{text}");
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        }
+        let retry = Request::StartDownload {
+            pane: PaneId(7),
+            url: "https://example.test/export".into(),
+        };
+        let text = serde_json::to_string(&retry).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retry);
+        let retire = Request::Retire { pane: PaneId(7) };
+        let text = serde_json::to_string(&retire).unwrap();
+        assert!(text.starts_with(r#"{"type":"retire""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retire);
+    }
+
+    #[test]
     fn context_menus_round_trip_through_json() {
         let event = Event::ContextMenu {
             pane: PaneId(3),
@@ -963,6 +1618,49 @@ mod tests {
         let mut short = "short".to_owned();
         clip(&mut short, 5);
         assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn imports_are_asked_for_and_answered_outside_any_pane() {
+        for (request, text) in [
+            (
+                Request::ImportCookies { job: 3 },
+                r#"{"type":"import_cookies","job":3}"#,
+            ),
+            (
+                Request::CancelImport { job: 3 },
+                r#"{"type":"cancel_import","job":3}"#,
+            ),
+            (Request::ImportOffered, r#"{"type":"import_offered"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Request>(text).unwrap(), request);
+        }
+        let imported = Event::CookiesImported {
+            job: 3,
+            outcome: ImportOutcome::Imported {
+                accepted: 10,
+                skipped: 2,
+                sites: 4,
+                cancelled: false,
+            },
+        };
+        let offer = Event::OfferImport {
+            reason: ImportOffer::KeyringLost,
+        };
+        for event in [imported, offer] {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), None);
+        }
+        let failed = Event::CookiesImported {
+            job: 3,
+            outcome: ImportOutcome::Failed {
+                reason: "x".repeat(MAX_MESSAGE),
+            },
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&failed).unwrap().len() <= MAX_MESSAGE);
     }
 
     #[test]
@@ -1019,6 +1717,7 @@ mod tests {
                 pane: PaneId(1),
                 entries: vec![huge.clone(); 50],
                 current: 49,
+                first: 0,
             },
             Event::ContextMenu {
                 pane: PaneId(1),
@@ -1036,6 +1735,29 @@ mod tests {
                 url: huge.clone(),
                 content_type: huge.clone(),
                 user_agent: huge.clone(),
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Started {
+                    name: huge.clone(),
+                    url: huge.clone(),
+                    mime: huge.clone(),
+                    total: None,
+                    unasked: true,
+                },
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Failed {
+                    reason: huge.clone(),
+                },
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Refused { name: huge.clone() },
             },
         ];
         for event in events {
@@ -1061,6 +1783,13 @@ mod tests {
                 action: Pointer::Press {
                     button: MouseButton::Back,
                 },
+            },
+            Request::Touch {
+                pane: PaneId(3),
+                id: 4,
+                x: 12.25,
+                y: 30.0,
+                action: Touch::Cancel,
             },
             Request::Wheel {
                 pane: PaneId(3),
@@ -1119,6 +1848,12 @@ mod tests {
             Event::ClipboardRead {
                 pane: PaneId(3),
                 id: 9,
+            },
+            Event::ClipboardPermission {
+                pane: PaneId(3),
+                id: 10,
+                origin: "https://editor.example".into(),
+                embedder: Some("https://example.com".into()),
             },
         ];
         for event in events {
@@ -1204,6 +1939,54 @@ mod tests {
     }
 
     #[test]
+    fn scroll_offsets_are_finite_and_bounded_both_ways() {
+        let event = Event::Scrolled {
+            pane: PaneId(2),
+            scroll: Scroll {
+                x: f64::NAN,
+                y: 1e300,
+            },
+        }
+        .bounded();
+        let text = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&text).unwrap(),
+            Event::Scrolled {
+                pane: PaneId(2),
+                scroll: Scroll {
+                    x: 0.0,
+                    y: Scroll::MAX,
+                },
+            }
+        );
+        let Request::Open { scroll, .. } = (Request::Open {
+            pane: PaneId(2),
+            url: "https://example.test/".into(),
+            size: Size::new(10, 10),
+            scale: 1.0,
+            hidden: false,
+            focused: false,
+            profile: None,
+            driven: false,
+            software: false,
+            scroll: Some(Scroll {
+                x: -f64::INFINITY,
+                y: -2e9,
+            }),
+        })
+        .bounded() else {
+            unreachable!()
+        };
+        assert_eq!(
+            scroll,
+            Some(Scroll {
+                x: 0.0,
+                y: -Scroll::MAX,
+            })
+        );
+    }
+
+    #[test]
     fn bounded_history_keeps_the_current_entry_and_its_neighbours() {
         let entries: Vec<String> = (0..50)
             .map(|n| format!("https://example.test/{n}/{}", "p".repeat(4000)))
@@ -1211,11 +1994,13 @@ mod tests {
         let Event::History {
             entries: kept,
             current,
+            first: left_out,
             ..
         } = (Event::History {
             pane: PaneId(1),
             entries: entries.clone(),
             current: 40,
+            first: 0,
         })
         .bounded()
         else {
@@ -1235,6 +2020,7 @@ mod tests {
         // What is kept is one run around the current entry, about as far
         // back as forward.
         let first = 40 - current;
+        assert_eq!(left_out, first);
         assert_eq!(kept, entries[first..first + kept.len()]);
         let ahead = kept.len() - 1 - current;
         assert!(
@@ -1310,5 +2096,130 @@ mod tests {
                 page: false
             }
         );
+    }
+
+    #[test]
+    fn frame_check_is_asked_and_answered_outside_any_pane() {
+        let check = Event::FrameCheck {
+            size: Size::new(64, 64),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Dmabuf {
+                modifier: 0,
+                planes: vec![Plane {
+                    offset: 0,
+                    stride: 256,
+                }],
+            },
+        };
+        let text = serde_json::to_string(&check).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), check);
+        assert_eq!(check.pane(), None);
+
+        for imported in [true, false] {
+            let reply = Request::FrameChecked { imported };
+            let text = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), reply);
+        }
+    }
+    #[test]
+    fn frame_mode_round_trips_and_is_bounded() {
+        let gpu = Event::FrameMode {
+            mode: FrameMode::Gpu {
+                device: "AMD Radeon RX 7700S".into(),
+            },
+        };
+        let software = Event::FrameMode {
+            mode: FrameMode::Software {
+                reason: "Chromium drew no frame on the GPU".into(),
+            },
+        };
+        let ready = Event::Ready {
+            protocol: PROTOCOL_VERSION,
+            engine: "CEF 158".into(),
+            sandbox: Sandbox::On,
+            frames: Some(FrameMode::Software {
+                reason: "x".repeat(MAX_TEXT * 2),
+            }),
+        };
+        for event in [gpu, software] {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), None);
+        }
+        let Event::Ready {
+            frames: Some(FrameMode::Software { reason }),
+            ..
+        } = ready.bounded()
+        else {
+            unreachable!()
+        };
+        assert!(reason.len() <= MAX_TEXT);
+        let Event::FrameMode {
+            mode: FrameMode::Gpu { device },
+        } = (Event::FrameMode {
+            mode: FrameMode::Gpu {
+                device: "g".repeat(MAX_TEXT * 2),
+            },
+        })
+        .bounded()
+        else {
+            unreachable!()
+        };
+        assert!(device.len() <= MAX_TEXT);
+    }
+
+    #[test]
+    fn pdf_fetches_round_trip_and_stay_bounded() {
+        let fetch = Request::FetchPdf {
+            pane: PaneId(4),
+            job: 9,
+            url: "https://example.test/doc.pdf".into(),
+            user_agent: "Custom/1.0".into(),
+            path: "/cache/x/doc.pdf".into(),
+            max_bytes: Some(32 * 1024 * 1024),
+        };
+        let text = serde_json::to_string(&fetch).unwrap();
+        assert!(text.starts_with(r#"{"type":"fetch_pdf""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), fetch);
+
+        let cancel = Request::CancelPdfFetch {
+            pane: PaneId(4),
+            job: 9,
+        };
+        let text = serde_json::to_string(&cancel).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), cancel);
+
+        for state in [
+            PdfFetchState::Progress {
+                received: 512,
+                total: Some(1024),
+            },
+            PdfFetchState::Done {
+                path: "/cache/x/doc.pdf".into(),
+                bytes: 1024,
+            },
+            PdfFetchState::TooLarge,
+            PdfFetchState::Failed {
+                reason: "The site didn't send a PDF.".into(),
+            },
+        ] {
+            let event = Event::PdfFetch {
+                pane: PaneId(4),
+                job: 9,
+                state,
+            };
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), Some(PaneId(4)));
+        }
+
+        let huge = "x".repeat(MAX_MESSAGE);
+        let bounded = Event::PdfFetch {
+            pane: PaneId(4),
+            job: 9,
+            state: PdfFetchState::Failed { reason: huge },
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_MESSAGE);
     }
 }

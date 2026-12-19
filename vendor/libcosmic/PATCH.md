@@ -104,13 +104,30 @@ it to false, so they behave as before: they grab, or they don't take keys.
 The dropdown menu paints its popup with the background container's component
 fill, but took its hovered and selected row fills from the primary container,
 whose states are made for a different fill: too strong on a light menu and
-barely visible on a dark one. Both now come from the background container, as
-the menu bar's and context menus' rows do, and the selected row uses that
-container's `selected` state rather than its `hover`, so the chosen item and
-the item under the pointer differ. cagents sets `selected` a step past
-`hover` in every theme (`component_states_toward_ink` in `src/settings.rs`),
-whose `a_selected_component_stands_further_off_its_fill_than_a_hovered_one`
-regression covers it.
+barely visible on a dark one. Both now come from the background container's
+component fill, as the menu bar's and context menus' rows do. The row the
+pointer or keyboard highlights takes that container's hover state under the
+accent (see "Menu rows tint their current row with the accent" below). Both the
+single and multiple-choice menus fill only the highlighted row, taking the
+`selected` state (a step past hover, under the same accent) when the highlighted
+row is also the current choice, while chosen rows are marked by their check and
+accent text. cagents sets `selected` a step past `hover` in every theme
+(`component_states_toward_ink` in `src/settings.rs`).
+
+# Menu rows tint their current row with the accent
+
+A `MenuItem` or `MenuFolder` button, the rows of context menus, the menu bar's
+menus and the popover menus cagents draws with them, took COSMIC's neutral
+hover state for the row the pointer or keyboard is on. In a light theme that
+sat a shade from a plain row and from a hovered row elsewhere, so the row a
+click or Enter takes was hard to pick out. Hovered or pressed, such a row now
+takes the accent at 12% over that state (`MENU_CURRENT_ROW_ACCENT`), as
+cagents' own menus, pickers and command palette take it over their neutral
+selected fill (`design::CURRENT_ROW_ACCENT`, cagents #7979). Every other
+button keeps COSMIC's states.
+
+`ui_controls::popover::tests::cosmic_menus_tint_their_current_row_as_the_applications_do`
+in `crates/cagents-ui-kit` keeps the two in step.
 
 # Text inputs and buttons ignore repeats of keys pressed elsewhere
 
@@ -119,3 +136,47 @@ did not see while focused (`keyboard::Held`, see
 `vendor/iced-core/README.cagents.md`). A held Enter on a control that moves
 focus would otherwise submit the field, or press the button, it lands on
 (cagents #7283). A key held on the control itself still repeats there.
+
+# Buttons centre their content vertically
+
+`button::layout` gave its content the button's own minimum height and placed
+it at the top of the button, after the padding. In a `button::custom` given a
+fixed height, such as a row, tab, chip or separator, text and rows were
+stretched to that height and drew what they hold from their top, so a label
+sat high unless the caller filled the button and centred its content itself,
+as libcosmic's own text and icon buttons do (cagents #7894). The content now
+keeps its own height, as in iced's `Container`, and sits on the middle of the
+space the padding leaves; content taller than that space starts at its top,
+as before. Content that fills the button, and a button that shrinks to its
+content, lay out as they did. The minimum width still reaches the content, so
+horizontal placement is unchanged: a label centred across a fixed-width button
+stays centred, and a row's label stays at its leading edge.
+
+`ui_controls::button::tests::a_fixed_height_button_centres_its_content`
+covers it.
+
+# An open dropdown offers its state to operations
+
+`Dropdown::operate` reported its state only through `Operation::focusable`,
+so nothing outside the widget could close an open menu: the
+`operation::Dropdown` trait had no way in, since upstream's `close` and
+`open` operations are commented out. While its menu is open, and not already
+closing, it now also offers its `State` through `Operation::custom`, where an
+operation can downcast it and call `operation::Dropdown::close`. cagents
+closes a dropdown left open beneath the command palette this way (cagents
+#7972). A closed dropdown offers nothing, so an operation that closes every
+open popup it meets counts only the open ones. `operation::Dropdown::close`
+also retires the open menu's keyboard, as losing focus does, so a menu drawn
+as its own surface stops answering keys at once.
+
+`interaction::tests::a_front_taking_the_keyboard_closes_a_dropdown_beneath`
+in `crates/cagents-ui-kit/src/interaction.rs` covers it.
+
+# Window controls in the ink
+
+A focused `Container::HeaderBar` gave the icons inside it, the window's
+minimize, maximize and close controls among them, the accent text color, while
+its text took the surface's ink. In a light theme that drew the window
+controls blue beside the application's neutral toolbar icons. A focused header
+now gives its icons the same ink as its text; an unfocused one still mutes
+both, and the controls' own hover fill is unchanged.

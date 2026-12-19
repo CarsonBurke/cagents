@@ -78,7 +78,7 @@ shot() {
 }
 
 "$ne" env /usr/bin/python3 "$here/live-agent-status-seed.py" "$fixture"
-"$ne" cli project open "$fixture/project"
+"$ne" cli project open "$fixture/home/project"
 sleep 2
 # The command palette opens the same Resume action without depending on
 # the icon-only new-tab control's accessibility name.

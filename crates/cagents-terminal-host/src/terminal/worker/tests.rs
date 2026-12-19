@@ -463,12 +463,15 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     let exact_bytes = fs::read(&receipt).unwrap();
     let saved = receipt.with_extension("closed.saved");
     fs::rename(&receipt, &saved).unwrap();
+    // Once the exact pinned holder has exited, its discovery record is absent,
+    // and no receipt exists on disk, the dead holder can never publish one, so
+    // retirement settles instead of blocking shutdown/upgrade forever (#8135).
     assert!(
         matches!(
             handle.completed_retirement(&source, &proof),
-            TerminalRetirement::Retained(_)
+            TerminalRetirement::Released
         ),
-        "exit alone is not the registered receipt"
+        "dead pinned holder with absent discovery and missing receipt must settle"
     );
     assert_eq!(
         handle.close_with_receipt(&source, &proof),
@@ -769,6 +772,18 @@ fn a_recognized_agent_replaces_the_shells_title() {
     assert_eq!(worker.display_title, "Renew staging TLS");
     report(&mut worker, None);
     assert_eq!(worker.display_title, "claude · casmi");
+    report(&mut worker, None);
+    report(&mut worker, Some("Renew staging TLS"));
+    assert_eq!(
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["Renew staging TLS", "", "Renew staging TLS"]
+    );
 
     // An agent that exits under a shell that sets no title leaves its own
     // behind, which names the foreground command no longer.
@@ -1144,7 +1159,12 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
     );
     assert_eq!(handle.snapshot().rows, 5);
     let old_background = handle.snapshot().background;
-    handle.set_theme(TerminalTheme::Light).unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Light,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
     assert_ne!(handle.snapshot().background, old_background);
     handle.clear_scrollback().unwrap();
     handle.search(4, "row000".into(), true).unwrap();
@@ -1157,6 +1177,55 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
         Err(TerminalSendError::Closed)
     );
     assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+/// A program that asked to hear of the terminal's color scheme hears when
+/// its tone changes, and not when only its colors do, as they do when a
+/// terminal follows the app's pane and the desktop's colors change.
+#[test]
+fn the_color_scheme_is_reported_when_the_tone_changes_and_only_then() {
+    let handle = TerminalHandle::spawn(
+        shell_session(
+            "printf '\\033[?2031h'; stty -icanon -echo; echo ready; \
+             head -c 9 | tr -d '\\033'; echo ' first'; \
+             head -c 9 | tr -d '\\033'; echo ' second'; sleep 30",
+        ),
+        TerminalConfig::default(),
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&handle, "ready");
+    handle
+        .set_theme(
+            TerminalTheme::Light,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+    wait_for_text(&handle, "[?997;2n first");
+    let mut retinted = TerminalTheme::Light.palette();
+    retinted.background = crate::terminal::ThemeColor::from_rgb(0xd7, 0xd7, 0xd7);
+    handle
+        .set_theme(
+            TerminalTheme::Custom(retinted),
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+    // Changing only minimum contrast must not emit a spurious COLOR_SCHEME_REPORT.
+    handle
+        .set_theme(
+            TerminalTheme::Custom(retinted),
+            crate::terminal::TerminalMinimumContrast::Off,
+        )
+        .unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Dark,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+    let text = wait_for_text(&handle, " second");
+    assert!(text.contains("[?997;1n second"), "{text}");
+    handle.shutdown().unwrap();
 }
 
 /// The daemon resizes, searches and copies while holding the host mutex
@@ -2125,17 +2194,39 @@ fn changing_parser_theme_preserves_truecolor_and_osc_overrides_and_queries() {
         })
         .unwrap();
     apply_theme(&mut terminal, TerminalTheme::Dark).unwrap();
-    terminal.vt_write(b"\x1b[38;2;18;52;86mT\x1b[0mD\x1b[31mR\x1b[0m");
+    // A truecolor that reads at the minimum text contrast on both themes'
+    // backgrounds, so neither capture lifts it.
+    terminal.vt_write(b"\x1b[38;2;52;120;190mT\x1b[0mD\x1b[31mR\x1b[0m");
     let mut visual = VisualResources::new().unwrap();
-    let dark = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+    let dark = visual
+        .capture(
+            &terminal,
+            1,
+            true,
+            None,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
+        .unwrap();
     terminal.vt_write(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07");
     let dark_queries = std::mem::take(&mut *replies.borrow_mut());
     apply_theme(&mut terminal, TerminalTheme::Light).unwrap();
-    let light = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+    let light = visual
+        .capture(
+            &terminal,
+            2,
+            true,
+            None,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let truecolor = dark.lines[0].cells[0].foreground;
     assert_eq!(
-        dark.lines[0].cells[0].foreground,
-        light.lines[0].cells[0].foreground
+        (truecolor.red, truecolor.green, truecolor.blue),
+        (52, 120, 190)
     );
+    assert_eq!(truecolor, light.lines[0].cells[0].foreground);
     assert_ne!(
         dark.lines[0].cells[1].foreground,
         light.lines[0].cells[1].foreground
@@ -3579,14 +3670,28 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
             .all(|(before, after)| Arc::ptr_eq(before, after))
     );
     let base = worker.published.snapshot.load_full();
-    let independent = visual::capture_viewport(&worker.terminal, &base, Some(7), 16).unwrap();
+    let independent = visual::capture_viewport(
+        &worker.terminal,
+        &base,
+        Some(7),
+        16,
+        crate::terminal::TerminalMinimumContrast::default(),
+    )
+    .unwrap();
     assert_eq!(adjacent, independent);
 
     worker.published.acknowledge(worker.generation);
     assert!(!worker.handle_command(Command::ClearScrollback));
     let cleared = read_worker_viewport(&mut worker, Some(3), 18, true);
     let base = worker.published.snapshot.load_full();
-    let independent = visual::capture_viewport(&worker.terminal, &base, Some(3), 18).unwrap();
+    let independent = visual::capture_viewport(
+        &worker.terminal,
+        &base,
+        Some(3),
+        18,
+        crate::terminal::TerminalMinimumContrast::default(),
+    )
+    .unwrap();
     assert!(cleared.scroll.total < first.scroll.total);
     assert_eq!(cleared, independent);
     assert!(!Arc::ptr_eq(&first.lines[0], &cleared.lines[0]));
@@ -3637,7 +3742,14 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
     assert!(resized.generation > recolored.generation);
     assert_eq!(
         resized,
-        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+        visual::capture_viewport(
+            &worker.terminal,
+            &base,
+            offset,
+            20,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
     );
 
     // An in-band erase can replace every row at the same absolute offsets
@@ -3652,7 +3764,14 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
     assert_ne!(replaced.lines, resized.lines);
     assert_eq!(
         replaced,
-        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+        visual::capture_viewport(
+            &worker.terminal,
+            &base,
+            offset,
+            20,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
     );
     worker.run();
 }
@@ -4048,7 +4167,12 @@ fn completed_without_history_presentation_refresh_does_not_repeat_loss() {
                     cell_height_px: 16,
                 })
                 .unwrap();
-            handle.set_theme(TerminalTheme::Light).unwrap();
+            handle
+                .set_theme(
+                    TerminalTheme::Light,
+                    crate::terminal::TerminalMinimumContrast::default(),
+                )
+                .unwrap();
             handle.scroll_to_top().unwrap();
             handle.clear_scrollback().unwrap();
             assert!(
@@ -4274,8 +4398,8 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
         1,
         "owner timeout clears are pushed exactly once"
     );
-    worker.set_conversation_title("Same conversation".into());
-    worker.set_conversation_title("Same conversation".into());
+    worker.set_conversation_title(Some("Same conversation".into()));
+    worker.set_conversation_title(Some("Same conversation".into()));
     assert_eq!(
         events
             .try_iter()

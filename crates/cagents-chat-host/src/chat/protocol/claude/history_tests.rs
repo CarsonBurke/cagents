@@ -343,3 +343,301 @@ fn measure_trailing_record_damaged_line_recovery() {
         );
     }
 }
+
+#[test]
+fn a_reopened_conversation_works_to_the_last_to_do_list_it_wrote() {
+    let todos = |states: [&str; 2]| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":format!("todo-{}", states.join("-")),"name":"TodoWrite","input":{"todos":[
+                {"content":"Reproduce the race","status":states[0],"activeForm":"Reproducing the race"},
+                {"content":"Hold the lock","status":states[1],"activeForm":"Holding the lock"}
+            ]}}
+        ]}})
+    };
+    let taken = |states: [&str; 2]| {
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":format!("todo-{}", states.join("-")),"content":"Todos have been modified successfully."}
+        ]}})
+    };
+    let fixture = Fixture::of(5, |index| match index {
+        0 => json!({"type":"user","message":{"role":"user","content":"Fix the race"}}),
+        1 => todos(["in_progress", "pending"]),
+        2 => taken(["in_progress", "pending"]),
+        3 => todos(["completed", "in_progress"]),
+        _ => taken(["completed", "in_progress"]),
+    });
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    let initial = adapter.initialize().unwrap();
+    let plans: Vec<_> = initial
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [&vec![
+            chat::PlanStep {
+                text: "Reproduce the race".into(),
+                status: chat::PlanState::Done,
+            },
+            chat::PlanStep {
+                text: "Hold the lock".into(),
+                status: chat::PlanState::Active,
+            },
+        ]]
+    );
+}
+
+#[test]
+fn a_reopened_conversation_restores_tasks_created_before_the_newest_page() {
+    let task_create = |id: &str, subject: &str| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":"TaskCreate","input":{"subject":subject}}
+        ]}})
+    };
+    let task_created = |id: &str, task_id: &str, subject: &str| {
+        json!({
+            "type":"user",
+            "toolUseResult":{"task":{"id":task_id,"subject":subject}},
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":id,"content":format!("Task #{task_id} created successfully: {subject}")}
+            ]}
+        })
+    };
+    let task_update = |id: &str, task_id: &str, status: &str| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":"TaskUpdate","input":{"taskId":task_id,"status":status}}
+        ]}})
+    };
+    let task_updated = |id: &str, task_id: &str| {
+        json!({
+            "type":"user",
+            "toolUseResult":{"success":true,"taskId":task_id},
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":id,"content":format!("Updated task #{task_id}")}
+            ]}
+        })
+    };
+    // Put >100 filler messages between the TaskCreate calls (page 1) and the
+    // newest page (page 2) so page_for_start loads only the newest 100 links.
+    let filler_count = 110;
+    let total = 5 + filler_count + 2;
+    let fixture = Fixture::of(total, |index| match index {
+        0 => json!({"type":"user","message":{"role":"user","content":"Plan the work"}}),
+        1 => task_create("tc-1", "Inspect the index"),
+        2 => task_created("tc-1", "1", "Inspect the index"),
+        3 => task_create("tc-2", "Update tests"),
+        4 => task_created("tc-2", "2", "Update tests"),
+        i if i == total - 2 => task_update("tu-1", "1", "completed"),
+        i if i == total - 1 => task_updated("tu-1", "1"),
+        i if i % 2 == 1 => {
+            json!({"type":"assistant","message":{"role":"assistant","content":format!("Step {i}")}})
+        }
+        i => json!({"type":"user","message":{"role":"user","content":format!("Continue {i}")}}),
+    });
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    let initial = adapter.initialize().unwrap();
+    let plans: Vec<_> = initial
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [&vec![
+            chat::PlanStep {
+                text: "Inspect the index".into(),
+                status: chat::PlanState::Done,
+            },
+            chat::PlanStep {
+                text: "Update tests".into(),
+                status: chat::PlanState::Pending,
+            },
+        ]]
+    );
+    // A subsequent live TaskUpdate after reopen still knows task #2 from page 1.
+    let mut live_update = task_update("tu-2", "2", "in_progress");
+    live_update["uuid"] = json!("live-update-1");
+    let live_call = adapter.receive(live_update).unwrap();
+    assert!(
+        live_call
+            .events
+            .iter()
+            .all(|e| !matches!(e, Event::Plan { .. }))
+    );
+    let mut live_updated = task_updated("tu-2", "2");
+    live_updated["uuid"] = json!("live-updated-1");
+    let live_result = adapter.receive(live_updated).unwrap();
+    let live_plans: Vec<_> = live_result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        live_plans,
+        [&vec![
+            chat::PlanStep {
+                text: "Inspect the index".into(),
+                status: chat::PlanState::Done,
+            },
+            chat::PlanStep {
+                text: "Update tests".into(),
+                status: chat::PlanState::Active,
+            },
+        ]]
+    );
+}
+
+#[test]
+fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_none() {
+    let filler_count = 110;
+    let total = 3 + filler_count;
+    let fixture = Fixture::of(total, |index| match index {
+        0 => json!({"type":"user","message":{"role":"user","content":"Track tasks"}}),
+        1 => json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"todo-1","name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":"in_progress"}
+            ]}}
+        ]}}),
+        2 => json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"todo-1","content":"Todos have been modified successfully."}
+        ]}}),
+        i if i % 2 == 1 => {
+            json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
+        }
+        i => json!({"type":"user","message":{"role":"user","content":format!("Next {i}")}}),
+    });
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    let initial = adapter.initialize().unwrap();
+    let plans: Vec<_> = initial
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [&vec![chat::PlanStep {
+            text: "Land the fix".into(),
+            status: chat::PlanState::Active,
+        }]]
+    );
+}
+
+#[test]
+fn abandoned_branch_plan_calls_and_reused_tool_ids_do_not_leak_into_active_branch() {
+    let fixture = Fixture::of(
+        1,
+        |_| json!({"type":"user","message":{"role":"user","content":"placeholder"}}),
+    );
+    let mut lines = Vec::new();
+    let mut push = |uuid: &str, parent: Option<&str>, mut record: Value| {
+        record["uuid"] = json!(uuid);
+        record["parentUuid"] = match parent {
+            Some(parent) => json!(parent),
+            None => Value::Null,
+        };
+        record["sessionId"] = json!(SESSION);
+        lines.push(record.to_string());
+    };
+    push(
+        "root",
+        None,
+        json!({"type":"user","message":{"role":"user","content":"Start"}}),
+    );
+    // Abandoned branch with BOTH a settled TodoWrite and an unsettled TodoWrite
+    // reusing tool_use_id "t-reuse".
+    push(
+        "abandoned-1",
+        Some("root"),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"t-abandoned","name":"TodoWrite","input":{"todos":[
+                {"content":"Ghost task","status":"in_progress"}
+            ]}},
+            {"type":"tool_use","id":"t-reuse","name":"TodoWrite","input":{"todos":[
+                {"content":"Colliding ghost","status":"pending"}
+            ]}}
+        ]}}),
+    );
+    push(
+        "abandoned-2",
+        Some("abandoned-1"),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t-abandoned","content":"ok"}
+        ]}}),
+    );
+    // Active branch starts at root, creates real task on page 1, has >100
+    // filler turns, and reuses tool_use_id "t-reuse" for a Read tool on page 2.
+    push(
+        "active-1",
+        Some("root"),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"tc-real","name":"TaskCreate","input":{"subject":"Real task"}}
+        ]}}),
+    );
+    push(
+        "active-2",
+        Some("active-1"),
+        json!({
+            "type":"user",
+            "toolUseResult":{"task":{"id":"1","subject":"Real task"}},
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"tc-real","content":"Task #1 created successfully: Real task"}
+            ]}
+        }),
+    );
+    let mut prev = "active-2".to_owned();
+    for i in 0..110 {
+        let u = format!("fill-{i}");
+        let rec = if i % 2 == 0 {
+            json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
+        } else {
+            json!({"type":"user","message":{"role":"user","content":format!("Continue {i}")}})
+        };
+        push(&u, Some(&prev), rec);
+        prev = u;
+    }
+    push(
+        "active-read-call",
+        Some(&prev),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"t-reuse","name":"Read","input":{"file_path":"README.md"}}
+        ]}}),
+    );
+    push(
+        "active-read-result",
+        Some("active-read-call"),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t-reuse","content":"readme contents"}
+        ]}}),
+    );
+    std::fs::write(&fixture.path, lines.join("\n") + "\n").unwrap();
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    let initial = adapter.initialize().unwrap();
+    let plans: Vec<_> = initial
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [&vec![chat::PlanStep {
+            text: "Real task".into(),
+            status: chat::PlanState::Pending,
+        }]]
+    );
+}

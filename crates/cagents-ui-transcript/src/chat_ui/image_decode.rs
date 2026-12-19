@@ -11,14 +11,18 @@ mod decode;
 // Keep the pixel lease in the decoded buffer itself: cached turns, galleries,
 // detached widget trees and renderer host buffers all clone it. Counting cache
 // entries alone would release their budget while those clones still exist.
-const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_SIDE: u32 = 32_768;
 const ENCODED_BUDGET: usize = 64 * 1024 * 1024;
 // Retained RGBA buffers share this budget, including renderer host clones. GPU
 // atlas allocations follow iced's separate lifecycle. Decoder-internal scratch
 // obeys its best-effort limit; this does not cap total process/renderer memory.
-const PIXEL_BUDGET: usize = 128 * 1024 * 1024;
+// Sized to 256 MiB so a single full-size 64 MP RGBA8 image (256 MiB) can always
+// be admitted without deadlocking a waiting gallery read, while thumbnails still
+// reserve only their tiny downscaled footprint.
+const PIXEL_BUDGET: usize = 256 * 1024 * 1024;
 pub const DECODE_BUDGET: usize = 512 * 1024 * 1024;
-const MAX_DECODE_BYTES: u64 = MAX_PIXELS * 16;
+const MAX_DECODE_BYTES: u64 = DECODE_BUDGET as u64;
 
 /// Semaphores for encoded bytes, decoder working sets and retained pixels.
 pub struct Budget {
@@ -279,13 +283,17 @@ pub fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
     (bytes.len() <= chat::MAX_INLINE_IMAGE_BYTES).then_some(bytes)
 }
 
+/// Why [`validate_attachment`] turned down an image that is otherwise fine:
+/// decoding memory was taken, and trying again later may succeed.
+pub const IMAGE_MEMORY_BUSY: &str = "Image memory is busy. Try attaching the image again.";
+
 /// Fully decode before publishing durable bytes, with the existing global
 /// admission limits. Only a 1-pixel temporary preview is retained and dropped.
-pub fn validate_attachment(bytes: &[u8], max_bytes: u64) -> Result<image::ImageFormat, String> {
-    if bytes.is_empty()
-        || bytes.len() as u64 > max_bytes.min(chat::attachment_assets::MAX_IMAGE_BYTES)
-    {
-        return Err("Image exceeds this provider's image size limit.".into());
+/// The image store's own size bound is the only one: a provider is sent an
+/// image larger than it takes inline by its path.
+pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, String> {
+    if bytes.is_empty() || bytes.len() as u64 > chat::attachment_assets::MAX_IMAGE_BYTES {
+        return Err("Image exceeds the 32 MiB image size limit.".into());
     }
     let format = image::guess_format(bytes).map_err(|_| "The file is not a supported image.")?;
     if !matches!(
@@ -305,7 +313,7 @@ pub fn validate_attachment(bytes: &[u8], max_bytes: u64) -> Result<image::ImageF
         DecodeAdmission::Wait,
     ) {
         Loaded::Ready(_) => Ok(format),
-        Loaded::Deferred(_) => Err("Image memory is busy. Try attaching the image again.".into()),
+        Loaded::Deferred(_) => Err(IMAGE_MEMORY_BUSY.into()),
         Loaded::Unavailable | Loaded::Failed(_) => {
             Err("The image is damaged or exceeds the image dimensions limit.".into())
         }
@@ -679,16 +687,16 @@ mod tests {
     #[test]
     fn png_pixel_product_is_checked_before_metadata() {
         let mut bytes = png();
-        // 4096 × 4097 RGBA8 IHDR and its CRC. The pinned decoder can read
-        // the header without reading any of the existing pixel data.
+        // 8192 × 8193 RGBA8 IHDR (just over 64 MP) and its CRC. The pinned
+        // decoder can read the header without reading any of the pixel data.
         bytes[16..33].copy_from_slice(&[
-            0, 0, 16, 0, 0, 0, 16, 1, 8, 6, 0, 0, 0, 0x39, 0xff, 0xf7, 0xb2,
+            0, 0, 32, 0, 0, 0, 32, 1, 8, 6, 0, 0, 0, 0xb9, 0xf6, 0x19, 0xfc,
         ]);
         assert_eq!(
             image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
                 .into_dimensions()
                 .unwrap(),
-            (4096, 4097)
+            (8192, 8193)
         );
         assert!(decode::decoder(&bytes).is_none());
     }
@@ -733,5 +741,42 @@ mod tests {
             bounded_handle(vec![0; chat::MAX_INLINE_IMAGE_BYTES + 1], budget()),
             Loaded::Unavailable
         ));
+    }
+
+    #[test]
+    fn tall_full_page_screenshots_and_high_res_headers_decode_within_budget() {
+        // 1440 × 6000 full-page screenshot (8.64 MP -> 34.56 MiB RGBA8)
+        let mut bytes = Vec::new();
+        image::write_buffer_with_format(
+            &mut std::io::Cursor::new(&mut bytes),
+            &vec![42u8; 1440 * 6000 * 4],
+            1440,
+            6000,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let budget = Budget::new(ENCODED_BUDGET, PIXEL_BUDGET);
+        let Loaded::Ready(iced::widget::image::Handle::Rgba { width, height, .. }) =
+            bounded_handle(bytes.clone(), &budget)
+        else {
+            panic!("1440x6000 full-page screenshot must decode cleanly in chat pipeline")
+        };
+        assert_eq!((width, height), (1440, 6000));
+
+        // Thumbnail admission stays tiny even for a tall full-page screenshot.
+        let small_budget = Budget::new(bytes.len(), 128 * 128 * 4);
+        assert!(matches!(
+            bounded_handle_size(bytes, &small_budget, Some(128)),
+            Loaded::Ready(_)
+        ));
+
+        // Over-16MP (e.g. 24 MP 6000×4000) fits under the 64 MP ceiling, while
+        // >MAX_SIDE (32769×1) and >64 MP (8192×8193) are rejected.
+        assert!(decode::fits(6000, 4000));
+        assert!(decode::fits(1440, 12000));
+        assert!(!decode::fits(MAX_SIDE + 1, 1));
+        assert!(!decode::fits(1, MAX_SIDE + 1));
+        assert!(!decode::fits(8192, 8193));
     }
 }

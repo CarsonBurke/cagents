@@ -46,6 +46,49 @@ impl Channel {
         Self { socket }
     }
 
+    /// The host's end of the pair, inherited from the UI as descriptor
+    /// `number`. Anything but an open Unix `SOCK_SEQPACKET` socket above the
+    /// standard streams is refused and left as it is, not owned.
+    ///
+    /// # Safety
+    ///
+    /// If `number` is an open Unix `SOCK_SEQPACKET` socket, nothing else in
+    /// the process may own it. If it is open at all, it must stay open for
+    /// the call.
+    #[cfg(feature = "engine")]
+    pub unsafe fn inherited(number: std::os::fd::RawFd) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let refuse = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("descriptor {number} {why}"),
+            )
+        };
+        if (0..=2).contains(&number) {
+            return Err(refuse("is a standard stream"));
+        }
+        // SAFETY: F_GETFD only reads the descriptor table.
+        if unsafe { libc::fcntl(number, libc::F_GETFD) } == -1 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("descriptor {number}: {error}"),
+            ));
+        }
+        // SAFETY: open, as fcntl just showed, and borrowed only here.
+        let socket = unsafe { BorrowedFd::borrow_raw(number) };
+        let not_ours = || refuse("is not a Unix SOCK_SEQPACKET socket");
+        let kind = rustix::net::sockopt::socket_type(socket).map_err(|_| not_ours())?;
+        let domain = rustix::net::sockopt::socket_domain(socket).map_err(|_| not_ours())?;
+        if kind != SocketType::SEQPACKET || domain != AddressFamily::UNIX {
+            return Err(not_ours());
+        }
+        // SAFETY: an open socket that, as the caller promises, nothing else
+        // owns.
+        Ok(Self::from_fd(unsafe { OwnedFd::from_raw_fd(number) }))
+    }
+
     /// Sends one message, waiting while the socket's buffer is full.
     pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         self.send_with(message, fds, SendFlags::NOSIGNAL)
@@ -165,6 +208,12 @@ impl From<Channel> for OwnedFd {
     }
 }
 
+/// `fd`, moved to a descriptor number of 10 or more, still close-on-exec, so
+/// it stays clear of the standard streams and the DevTools pipe (3 and 4).
+pub fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    Ok(rustix::io::fcntl_dupfd_cloexec(&fd, 10)?)
+}
+
 /// Text too long for a message, in a memfd sealed against change, to attach
 /// to one.
 pub fn sealed_text(text: &str) -> io::Result<OwnedFd> {
@@ -185,6 +234,30 @@ pub fn sealed_bytes(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
         SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
     )?;
     Ok(fd)
+}
+
+/// A memfd of `len` zeroed bytes for a frame buffer in shared memory,
+/// sealed against resizing, so the compositor that maps it can rely on its
+/// length while the host keeps writing frames into it.
+pub fn frame_memory(len: u64) -> io::Result<OwnedFd> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    let fd = rustix::fs::memfd_create(
+        "cagents-browser-frame",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    rustix::fs::ftruncate(&fd, len)?;
+    rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+    Ok(fd)
+}
+
+/// Whether `fd` is memory of at least `len` bytes that can't shrink, as
+/// [`frame_memory`] makes: a compositor that maps it faults past its end,
+/// and ends the connection of whoever shared it.
+pub fn holds_frame(fd: &OwnedFd, len: u64) -> io::Result<bool> {
+    let seals = rustix::fs::fcntl_get_seals(fd)?;
+    let size = rustix::fs::fstat(fd)?.st_size;
+    Ok(seals.contains(rustix::fs::SealFlags::SHRINK)
+        && u64::try_from(size).is_ok_and(|size| size >= len))
 }
 
 /// The text of an attached memfd, refused when it is longer than `max`
@@ -214,12 +287,114 @@ pub fn attached_bytes(fd: &OwnedFd, max: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The bytes of an attached memfd that holds secrets, refused when there are
+/// more than `max` or it isn't sealed against change. Read into a buffer
+/// sized once from the sealed length, so no copy is left behind, and zeroed
+/// when dropped.
+pub fn attached_secret(fd: &OwnedFd, max: usize) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use rustix::fs::SealFlags;
+
+    let sealed = SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE;
+    if !rustix::fs::fcntl_get_seals(fd)?.contains(sealed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the attachment isn't sealed",
+        ));
+    }
+    let size = usize::try_from(rustix::fs::fstat(fd)?.st_size)
+        .ok()
+        .filter(|size| *size <= max)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the attachment is over {max} bytes"),
+            )
+        })?;
+    let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
+    let mut read = 0;
+    while read < size {
+        match rustix::io::pread(fd, &mut bytes[read..], read as u64)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            more => read += more,
+        }
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs::File, io::Read, io::Seek, io::Write};
 
     use super::*;
     use crate::protocol::{Event, PaneId, Request};
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn only_an_open_seqpacket_socket_is_inherited() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+
+        let (ui, host) = Channel::pair().unwrap();
+        let number = OwnedFd::from(host).into_raw_fd();
+        // SAFETY: the number was just released by its only owner.
+        let host = unsafe { Channel::inherited(number) }.unwrap();
+        ui.send(&Request::Ping { serial: 1 }, &[]).unwrap();
+        assert_eq!(
+            host.recv::<Request>().unwrap().unwrap().message,
+            Request::Ping { serial: 1 }
+        );
+
+        // Each refusal leaves the descriptor open for its owner to close.
+        let refused = |fd: &OwnedFd| {
+            // SAFETY: not a seqpacket socket, so never owned; `fd` keeps it
+            // open and owns it.
+            let error = unsafe { Channel::inherited(fd.as_raw_fd()) }.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(rustix::io::fcntl_getfd(fd).is_ok(), "still open");
+        };
+        let (reads, _writes) = std::io::pipe().unwrap();
+        refused(&OwnedFd::from(reads));
+        let (stream, _other) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        refused(&stream);
+
+        for stdio in 0..=2 {
+            // SAFETY: refused before anything is owned.
+            assert!(unsafe { Channel::inherited(stdio) }.is_err());
+        }
+        // SAFETY: a number above any descriptor limit is never open, so it
+        // is refused before anything is owned.
+        assert!(unsafe { Channel::inherited(i32::MAX) }.is_err());
+    }
+
+    #[test]
+    fn above_stdio_moves_descriptor_past_stdio_and_keeps_cloexec() {
+        use std::os::fd::AsRawFd;
+
+        let (ui, host) = Channel::pair().unwrap();
+        let moved = above_stdio(host.into()).unwrap();
+        assert!(
+            moved.as_raw_fd() >= 10,
+            "moved descriptor {} must be >= 10",
+            moved.as_raw_fd()
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&moved)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC),
+            "moved descriptor must remain close-on-exec"
+        );
+        let host = Channel::from_fd(moved);
+        ui.send(&Request::Ping { serial: 7 }, &[]).unwrap();
+        assert_eq!(
+            host.recv::<Request>().unwrap().unwrap().message,
+            Request::Ping { serial: 7 }
+        );
+    }
 
     #[test]
     fn long_text_travels_in_a_sealed_memfd() {
@@ -281,6 +456,22 @@ mod tests {
         drop(ui);
         assert!(host.recv::<Event>().unwrap().is_some());
         assert!(host.recv::<Event>().unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_memory_keeps_its_length_and_only_that_is_accepted() {
+        let fd = frame_memory(4096).unwrap();
+        assert!(holds_frame(&fd, 4096).unwrap());
+        assert!(!holds_frame(&fd, 4097).unwrap(), "longer than it is");
+        assert!(rustix::fs::ftruncate(&fd, 16).is_err(), "it can't shrink");
+        assert!(
+            rustix::io::pwrite(&fd, b"x", 0).is_ok(),
+            "frames are written into it"
+        );
+        // Memory that could shrink under the compositor is refused.
+        let loose = tempfile();
+        loose.set_len(4096).unwrap();
+        assert!(!holds_frame(&OwnedFd::from(loose), 4096).unwrap());
     }
 
     #[test]

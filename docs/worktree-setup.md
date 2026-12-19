@@ -1,9 +1,4 @@
-# Worktree setup core
-
-This backend foundation provides configuration, copy preparation, trust and durable
-intent APIs. UI and CLI integration, interactive setup terminals, row status and
-explicit resume controls are pending companion changes. The examples below define
-the shared backend contract; they do not enable setup automatically.
+# Worktree setup
 
 A project's primary checkout may contain `.cagents/worktree.toml`:
 
@@ -12,10 +7,48 @@ copy = [".env", ".env.*", "config/**/*.pem"]
 setup = ["pnpm install", "pnpm build"]
 ```
 
+## CLI commands
+
+Inspect, trust, and prepare a worktree's setup from the command line (add
+`--json` for structured output):
+
+```sh
+cagents work setup init                           # generate starter .cagents/worktree.toml from repo stack
+cagents work setup init --dry-run                 # preview generated .cagents/worktree.toml without writing
+cagents work setup show                           # inspect plan, SHA-256 fingerprint, and trust
+cagents work setup trust --fingerprint SHA256     # approve exact setup commands for this clone
+cagents work setup untrust                        # revoke recorded setup trust for this clone
+cagents work setup prepare .worktrees/my-feature  # copy approved files and print the setup command
+cagents work setup run .worktrees/my-feature      # copy approved files and run trusted setup commands
+cagents work setup prepare .worktrees/my-feature --skip
+```
+
+- `cagents work setup init` inspects the repository's primary checkout (dotenv
+  files, `mise.toml`, Node/pnpm/yarn/bun lockfiles, `uv.lock`) and writes a
+  commented starter `.cagents/worktree.toml`. Pass `--dry-run` to preview or
+  `--force` to overwrite an existing file.
+- `cagents work setup show` reads `.cagents/worktree.toml` from the repository's
+  primary checkout (whether run from the primary checkout or a linked worktree).
+- `cagents work setup trust` writes the approved SHA-256 fingerprint to local
+  Git config (`cagents.worktreeSetupTrust`). Pass `--fingerprint` from `show` to
+  guard against edits between review and approval. Hosted agent sessions are
+  refused so an agent cannot grant trust on your behalf.
+- `cagents work setup untrust` removes `cagents.worktreeSetupTrust` from local
+  Git config so future setup runs require explicit re-approval. Hosted agent
+  sessions are refused.
+- `cagents work setup prepare <WORKTREE>` copies approved untracked files safely
+  with permission and ACL preservation and outputs the prepared shell recipe
+  without running repository commands implicitly.
+- `cagents work setup run <WORKTREE>` performs the same trusted copy and
+  executes the prepared setup commands inside `<WORKTREE>` with inherited Git
+  override variables cleared, keeping the worktree and completed copies intact
+  if a command fails.
+
+UI integration (interactive setup terminals, row status, and explicit resume
+controls) remains a companion change.
+
 `setup` also accepts one string. Each entry is a shell command; entries run in
-order and stop after the first failure in the returned shell recipe. Planned UI
-and CLI consumers will use this preparation service, launch that recipe in an
-interactive terminal and display its running, succeeded or failed state.
+order and stop after the first failure in the returned shell recipe.
 
 The first command launch requires explicit trust for the project. Trust is saved
 in this clone's local Git configuration and applies to the exact contents of the

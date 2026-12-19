@@ -1,10 +1,6 @@
 // The browserless UI tests exercise the shared local Git implementation.
 // The contract runs beneath a private subreaper, which only Linux has.
-#![cfg(all(
-    target_os = "linux",
-    feature = "ui",
-    not(feature = "integrated-browser")
-))]
+#![cfg(all(target_os = "linux", feature = "ui"))]
 
 //! Large real-Git pathspec coverage, kept in `--all-targets` without making every
 //! library-suite run create and mutate a large checkout. Run this target explicitly

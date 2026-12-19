@@ -22,6 +22,7 @@ fn pane(title: &str, kind: CardKind) -> Pane {
         id: CardId::new(),
         title: title.into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         kind,
@@ -172,8 +173,8 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
             },
         }
     };
-    // Two sessions running with Full permission, and a plain shell, whose
-    // approvals are limited.
+    // Two sessions running with Full permission, and a plain shell, which
+    // may run in a sandbox.
     let full = || {
         terminal(
             root.join("bin/claude").to_string_lossy().into_owned(),
@@ -264,18 +265,23 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(published[0].name, "Scout");
     assert_eq!(list_as(&host, AGENT), vec![opened.browser]);
 
-    // Only web pages and the blank page.
-    let message = refusal(
-        open_as(&host, AGENT, "file:///etc/passwd"),
-        ProtocolErrorCode::InvalidRequest,
-    );
-    assert!(message.contains("not file: URLs"), "{message}");
-    // Not by a session whose approvals are limited, nor by the person.
+    // Web pages, files on this computer and the blank page, nothing else.
+    for (url, refused) in [
+        ("file://fileserver/share/report.html", "not on fileserver"),
+        ("chrome://settings", "not chrome: URLs"),
+    ] {
+        let message = refusal(
+            open_as(&host, AGENT, url),
+            ProtocolErrorCode::InvalidRequest,
+        );
+        assert!(message.contains(refused), "{message}");
+    }
+    // Not by a session that may run in a sandbox, nor by the person.
     let message = refusal(
         open_as(&host, LIMITED, "https://example.com/"),
         ProtocolErrorCode::PermissionDenied,
     );
-    assert!(message.contains("approvals are limited"), "{message}");
+    assert!(message.contains("may keep it in a sandbox"), "{message}");
     let message = refusal(
         open_as(&host, PERSON, "https://example.com/"),
         ProtocolErrorCode::InvalidRequest,

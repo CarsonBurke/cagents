@@ -17,9 +17,8 @@ The README's [Run from source](../README.md#run-from-source) section is the
 quick start; this page is the full reference. Repository tooling uses shell
 (POSIX `sh`, plus Bash for the release and benchmark scripts), Python 3, and
 Rust. Python supports build-gate orchestration, script contract tests, offline
-provider fixtures, and native validation tools. The full Servo dependency graph
-also requires Python during its build. Native accessibility probes additionally
-use the system's Python GObject/AT-SPI bindings.
+provider fixtures, and native validation tools. Native accessibility probes
+additionally use the system's Python GObject/AT-SPI bindings.
 
 The Python build tools share `scripts/cargo_artifacts.py` for Cargo JSON and
 binary executable selection. It preserves configured target/output paths,
@@ -49,19 +48,20 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | --- | --- |
 | `setup` | Install the pinned Zig (`mise install`) and Rust (`rust-toolchain.toml`), then run `doctor` |
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
-| `dev` | Run the browserless [development UI](#development-runner) |
-| `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
-| `check:editor` | Type-check and lint ceditor |
+| `dev` | Run the [development UI](#development-runner) (without building `cagents-browser`) |
+| `dev:browser` | Run the development UI and build the embedded CEF browser host beside it |
+| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:editor`, `test:editor` | Type-check and lint ceditor's binary, or test all of its targets |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
+| `check:browser-import`, `test:browser-import` | Type-check and lint, or test, the browser's profile import with its desktop keyring, without the browser |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
-| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser-cef.md) |
+| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
 | `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
-| `test:contracts` | Test the focused vendored-crate contract packages |
+| `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
@@ -96,7 +96,7 @@ and its admission apply exactly as they do to the commands below. No task
 combines the `host` and `ui` features, and none is cached by mise: Cargo decides
 what is stale, and a native run is never a build artifact.
 
-The lane tasks (`check:cli`, `check:host`, `check:ui`, `check:browser`,
+The lane tasks (`check:cli`, `check:host`, `check:ui`,
 `check:editor`, `check:dictate`, `check:cef`, the three `test:*` lanes, `test:dictate` and `test:cef`) run the gate through
 `scripts/cargo-lane`, which holds the workspace's crates to the rule [main's
 build check](#watching-main-after-merges) applies: a warning from one fails the
@@ -271,19 +271,16 @@ naming `Message`, and an `impl Cagents` block that glues it to the application
 stays behind in `chat_ui`. Start with the boundary that owns your change:
 
 ```sh
-# Control CLI: no UI, Ghostty, SQLite, or Servo graph.
+# Control CLI: no UI, Ghostty, SQLite, or CEF graph.
 mise run check:cli -- --bin cagents
 
-# Terminal daemon: Ghostty/PTY host, no UI or Servo graph.
+# Terminal daemon: Ghostty/PTY host, no UI or CEF graph.
 mise run check:host -- --bin cagentsd
 
-# Browserless UI client: libcosmic, no Ghostty or Servo graph.
+# UI client: libcosmic and embedded browser client, no Ghostty or CEF graph.
 mise run check:ui -- --bin cagents-ui
 
-# Integrated UI client: libcosmic and Servo, no Ghostty graph.
-mise run check:browser
-
-# Standalone editor: separate package using the browserless UI graph.
+# Standalone editor: separate package using the UI kit graph.
 mise run check:editor
 
 # Dictation helper: speech recognition and microphone capture, no UI graph.
@@ -296,7 +293,7 @@ mise run check:cef
 `mise run check:isolation` checks the rule these comments state without
 compiling anything: it resolves each lane's selection from `mise.toml` with
 `cargo tree` and fails, naming the dependency path, when a lane resolves
-another's graph, such as Ghostty in a UI lane or libcosmic or Servo in the
+another's graph, such as Ghostty in a UI lane or libcosmic or CEF in the
 daemon's, or the application in ceditor or in the transcript crate's lane
 (a dev-dependency back on `cagents-ui` would compile the application for the
 transcript's tests). It first fetches,
@@ -308,6 +305,16 @@ it before its lanes, so a leak fails before anything compiles, and the
 [main build sentinel](#watching-main-after-merges) after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
+
+Cargo lints and tests only the packages a command selects, so every workspace
+member belongs to a `check:*` task, a `test:*` task, and a check and a test
+lane of the main build sentinel; `tests/mise_tasks.py` fails when a member is
+missing from any of them. A leaf package goes in the lane whose graph links it,
+with the features it ships with: `cagents-mobile-api` in the CLI lane and
+`ghostty-vt-sys` in the host lane. The browser's profile import is in the UI
+lane and also has its own `check:browser-import` and `test:browser-import`.
+The vendored-crate contracts, which test the UI's iced and cosmic-text, are in
+the UI lane.
 
 The dictation helper, `crates/cagents-dictate`, is a separate executable the UI
 starts when someone dictates and stops when they have finished. Its `engine`
@@ -327,14 +334,15 @@ keeps models in its fixture's `data/cagents-speech-models`, empty until one is
 downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
-Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
-check all targets, tests included, and `check` runs the first three: what a
-change needs before review. A lane's test task, without arguments, does the
+Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
+tests included, and `check` runs all three: what a change needs before review. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
-whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+whose tests are ignored unless asked for. Every lane's test task passes
+`--no-fail-fast`, as the main test sentinel does, so one run reports every
+failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
 `test:ui` in place of the matching check, not after it: the check would compile
 everything again, after another wait for the build host. A narrowed test task
 still checks the lane's library, binaries and examples afterwards.
@@ -344,12 +352,10 @@ lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
 rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
-library as the daemon ships it. The integrated-browser lane compiles the
-application's tests too, so a test that uses a browserless-only fixture must be
-gated like that fixture.
+library as the daemon ships it.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features. `mise.toml` defines the package lists. The host, UI and integrated
-browser lanes include `cagents-git-watch`. The daemon's Work board and ADE
+features. `mise.toml` defines the package lists. The host and UI lanes include
+`cagents-git-watch`. The daemon's Work board and ADE
 Git view link that package, while native chat uses only the shared filesystem
 revision probe. Run the watcher's unit tests on their own with the shared
 repository API from the host lane.
@@ -358,7 +364,7 @@ repository API from the host lane.
 scripts/cargo-lane test --locked --no-default-features -p cagents-git-watch --features cagents/host --lib
 ```
 
-The browser lane selects the integrated browser with the Wayland registry test
+The UI lane includes the embedded browser client and the Wayland registry test
 server its tests use, as main's build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
 every workspace crate, and a lint warning fails the task like a compiler
@@ -404,7 +410,7 @@ tests and lint on a build host, with separate memory admission for each compile.
 The regular all-target check still covers test targets outside that focused
 run. The default `check:host` checks the opt-in `qualification` targets, and
 `check:ui` checks `measurements`. Ordinary test builds leave those targets out.
-The integrated browser has its own `check:browser` and sentinel test selection.
+The CEF browser host has its own `check:cef` and `test:cef` lane.
 
 `scripts/cargo-gate check -p cagents --features ui` checks only the shared
 library. `mise run check:ui` checks the shared library, the kit and the
@@ -418,15 +424,14 @@ makes. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
-The default `full` feature selects production identity only; `ui`, `host`, and
-`integrated-browser` select implementation graphs. Cargo features are
-package-wide, so combining `ui` and `host` in one `--bins` invocation would undo
-that isolation. Build a matched browserless release as three feature-disjoint
-targets:
+The default `full` feature selects production identity only; `ui` and `host`
+select implementation graphs. Cargo features are package-wide, so combining
+`ui` and `host` in one `--bins` invocation would undo that isolation. Build a
+matched release as separate feature-disjoint targets:
 
 ```sh
-scripts/cargo-gate build --locked --release --no-default-features -p cagents-cli --bin cagents
-scripts/cargo-gate build --locked --release --no-default-features -p cagents-host --bin cagentsd
+scripts/cargo-gate build --locked --release -p cagents-cli --bin cagents
+scripts/cargo-gate build --locked --release -p cagents-host --bin cagentsd
 scripts/cargo-gate build --locked --release -p cagents-ui --bin cagents-ui
 ```
 
@@ -449,8 +454,10 @@ For an isolated X11 launch, provide that session's `DISPLAY` and `XAUTHORITY`
 and unset `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` in the child environment.
 Continue to use the development runner so the CLI and daemon match the UI.
 
-Embedded browser surfaces currently require a Wayland parent. Browserless
-builds preserve saved browser descriptors and offer **Open in system browser**.
+Embedded browser surfaces currently require a Wayland parent and a `cagents-browser`
+host executable beside `cagents-ui`. When unavailable (macOS, non-Wayland, missing
+required protocols, or no browser host beside the UI), cagents preserves saved
+browser descriptors and offers **Open in system browser**.
 Enabling the X11 shell does not add an X11 browser renderer. Integrated X11
 capability handling is tracked in [#9](https://github.com/CarsonBurke/cagents/issues/9).
 
@@ -483,8 +490,8 @@ Launch the native UI with `mise run dev`, which runs `scripts/run-development`,
 not a direct `cargo run`:
 
 ```sh
-mise run dev                            # no Servo; saved browser URLs open externally
-mise run dev:browser                    # with the embedded browser
+mise run dev                            # skips building cagents-browser
+mise run dev:browser                    # also builds the embedded CEF browser host
 mise run dev -- --debug --fresh-daemon  # runner options after --
 ```
 
@@ -493,11 +500,9 @@ directly.
 
 | Option | Effect |
 | --- | --- |
-| `--browserless` | Build without Servo and open saved browser URLs in the system browser |
+| `--browser`, `--cef` | Build the [CEF browser host](browser.md) beside the UI and render browser panes with CEF. This is what `mise run dev:browser` passes; it prepares the pinned CEF distribution on this computer, where the host loads it from. Not with hot reload. |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
-| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with it instead of Servo. Prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
-| `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
-| `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
+| `--hot` | Experimental Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
 | `--fresh-daemon` | Stop the existing development daemon, its sessions and background subagents after all three builds succeed, before launching |
 | `--log-file PATH` | Append UI tracing and panic output to `PATH` (relative to the calling directory), including windows opened by the app. Build diagnostics stay in the terminal |
@@ -533,15 +538,16 @@ How the runner works:
   slot of the [build gate](#sharing-a-host-between-several-checkouts), then
   runs them from the target directory Cargo reports, so configured target
   directories are honored.
-  UI-only compilation never builds Ghostty; daemon-only compilation never
-  builds libcosmic or Servo.
+  UI-only compilation never builds Ghostty or CEF; daemon-only compilation never
+  builds libcosmic or CEF.
 - A launch with nothing to build skips the gate and starts at once, printing
   `The matched set is already built for this checkout; skipping the build.`
   See [Up-to-date launches](#up-to-date-launches).
-- The normal runner enables `integrated-browser` only for the UI. Both lanes
-  build the same CLI and daemon, without `full`: that feature selects the
-  shipped product's application ID, peer package and self-update, none of which
-  a development build uses, so switching lanes rebuilds only the UI.
+- All development launches build the same unified `cagents-ui`, CLI, and
+  daemon without `full` (that feature selects the shipped product's application
+  ID, peer package and self-update, none of which a development build uses).
+  Passing `--browser` / `--cef` (`mise run dev:browser`) also builds
+  `cagents-browser` beside `cagents-ui`.
 - It uses the `dev-runtime` profile, which keeps UI dependencies optimized for
   usable performance while the ordinary `dev` profile stays cheap for checks.
 - The development instance has its own application ID, configuration, session
@@ -553,18 +559,17 @@ How the runner works:
   or agent work, no scheduled automation and no terminal holders or cleanup
   left. `CAGENTS_DEVELOPMENT_IDLE_TIMEOUT_SECS` changes the 30 minutes. A
   production daemon never stops this way.
-- Browserless and integrated development sessions share that state; do not run
-  them at the same time. Use [parallel instances](#parallel-instances) instead.
+- Development sessions without `--instance` share that state; do not run two at
+  the same time. Use [parallel instances](#parallel-instances) instead.
 
 ### Up-to-date launches
 
 Waiting for a build slot only to learn that nothing needs building can take
 minutes on a busy host, so the runner decides first whether the matched set is
 already current. After each successful build it writes a record,
-`.run-development-ui` or `.run-development-integrated-browser` (with a
-`-dictation` and `-cef` suffixes when requested), beside the executables in
-`target/dev-runtime/`. The next launch skips the gate only if
-all of these still hold:
+`.run-development-ui` (with `-dictation` and `-cef` suffixes when requested),
+beside the executables in `target/dev-runtime/`. The next launch skips the gate
+only if all of these still hold:
 
 - The lane, `rustc -vV`, the checked-out commit and the Zig toolchain match the
   record.
@@ -589,7 +594,7 @@ Several people or agents can each validate a change in the native app at once
 by giving every run its own instance:
 
 ```sh
-scripts/run-development --browserless --instance pr2064
+scripts/run-development --instance pr2064
 niri-harness --session cagents-pr2064 observe
 scripts/run-development --instance pr2064 --fresh-daemon   # rebuild and replace it
 scripts/run-development --stop-instance pr2064
@@ -760,10 +765,9 @@ transcripts, lock files, and other files. An instance counts as active while
 its harness session is listed or a process for the instance is still alive.
 A sweep skips storage cleanup while a launch is starting a new session.
 
-Instances started from one checkout run that checkout's executables, so start
-them all in the same lane: all `--browserless` or all integrated. The two lanes
-write their UI to the same path, and launching the other lane rebuilds it under
-the running instances. Run the other lane from a second checkout.
+Instances started from one checkout run that checkout's executables, so keep
+them on the same build (don't rebuild under running instances). Run another
+build from a second checkout.
 
 An idle instance takes about 0.4 GiB: the UI, its daemon, a headless niri
 compositor and the session's portals. Memory rarely limits how many run at
@@ -771,8 +775,9 @@ once; building them does. Each checkout compiles its own matched set through
 `scripts/cargo-gate`. Once a checkout is built, its later launches skip the
 gate and start in seconds; see [Up-to-date launches](#up-to-date-launches).
 
-The browserless UI keeps saved browser descriptors and opens their URLs through
-the system browser instead of compiling Servo.
+Without `cagents-browser` beside `cagents-ui`, the UI keeps saved browser
+descriptors and opens their URLs through the system browser without building
+the CEF browser host.
 
 ### Experimental hot reload
 
@@ -802,8 +807,6 @@ or stopping the development daemon. Cargo-hot does not provide a version flag.
 cargo install --locked --git https://github.com/hecrj/cargo-hot.git \
   --rev 0d57d0664bf2e1c16ba30c34bcfe78cd3eed665f cargo-hot
 scripts/run-development --hot
-# Explicitly opt into the more expensive embedded-browser hot build:
-scripts/run-development --hot-integrated
 ```
 
 The helper builds the native Linux CLI and daemon separately using locked
@@ -840,7 +843,7 @@ failure leaves the existing daemon running. Help/invalid arguments/internal help
 consume restart intent. Valid named/device/new-window arguments remain supported.
 
 Qualification for this lane includes an actual view-only edit, unchanged UI PID
-and retained in-memory draft, plus ordinary browserless/integrated builds and
+and retained in-memory draft, plus ordinary builds and
 the real lock mount regression (`python3 tests/hot-development.py`). Source
 implementation alone does not establish native hotpatch acceptance.
 
@@ -1119,17 +1122,17 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity. The integrated application exercises the
-browser engine's thread guard through its integration contracts. The shared
-library, transcript and Git watcher test targets run in the browserless lane.
+artifacts' production identity. The UI lane runs the application, shared library, transcript, and Git watcher
+test targets.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Automatic passes start on the
 newest checked commit when it compiles and keep testing that revision across
 new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
-failing test with its output and each lane's command, and comments when a later
-commit passes. A lane that stops with a status other than Cargo's 101, such as
+failing test with its output and each lane's command. When a later commit
+passes, it rewrites the body to list no lanes, comments and closes the issue,
+keeping each step so a retry repeats none; `scripts/land-pr` reads the lanes. A lane that stops with a status other than Cargo's 101, such as
 the disk guard's refusal or a kill, says nothing about the code: it keeps no
 verdict, opens no issue, and the commit is tested again 30 minutes later.
 The sentinel also defers a verdict when every test failure is a fixture
@@ -1351,9 +1354,12 @@ ExecStart=/absolute/path/to/cagents/scripts/prebuild-release --repository /absol
 TimeoutStartSec=infinity
 ```
 
-Then run `systemctl --user daemon-reload`; it needs no timer. The service owns
-the detached `.worktrees/.prebuild` checkout. Its offline regression is
-`python3 -I -B tests/prebuild_release.py -v`.
+Then run `systemctl --user daemon-reload`; it needs no timer. Like the sentinel,
+`scripts/prebuild-release` keeps `.worktrees/prebuild-release-runner` at
+`origin/main` and hands each run over to the copy there so merged fixes take
+effect automatically (`CAGENTS_PREBUILD_HANDED_OVER=1` runs the checkout's own
+copy instead). The service also owns the detached `.worktrees/.prebuild`
+checkout. Its offline regression is `python3 -I -B tests/prebuild_release.py -v`.
 
 ### Building on another host
 
@@ -1799,8 +1805,8 @@ roots under `~/.local/state` all stay until something removes them.
 local build, removes them with `scripts/prune-build-dirs` in two ways:
 
 - **On a schedule.** While the file system has room, at most every `CAGENTS_BUILD_PRUNE_INTERVAL_HOURS` (default 6) per user and host, it starts the pruner in the background, in a session of its own at idle CPU and I/O priority, with none of the build's open files. The build doesn't wait for it. A run that is cut short or killed is started again by the next build; none starts while one is running.
-- **Running low.** When the file system has less than twice a floor free (5% of its size, at most 64 GiB), it starts the pruner in the background at once, and again each hour, at low rather than idle priority. Builds still don't wait. This run also removes, at once, the build directories of removed workspaces in the mirrored `/var/tmp/cargo-build` layout, and native-evidence builds unused for an hour; on the schedule they wait six and twelve hours.
-- **Below the floor.** The guard starts the same background run, unless one did within the hour. The build waits for the pruner, at most every ten minutes across the host, or for the run already pruning. After `CAGENTS_BUILD_PRUNE_BUDGET_SECONDS` (default 300) it starts no new search or removal, so the build waits about that long at most. If there is still too little room, the guard refuses the build and says why. With no pruner beside it and no `CAGENTS_BUILD_PRUNE`, it says it has nothing to reclaim with. A `CAGENTS_BUILD_PRUNE` command runs before the build whenever there is less than twice the floor free.
+- **Running low.** When the file system has less than twice a floor free (5% of its size, at most 64 GiB), it starts the pruner in the background at once, and again each hour, at low rather than idle priority. Builds still don't wait. This run also removes, at once, the build directories of removed workspaces in the mirrored `/var/tmp/cargo-build` layout, native-evidence builds unused for an hour, and all but the screenshots of native-evidence tasks unused for three days; on the schedule they wait six hours, twelve hours and seven days.
+- **Below the floor.** The guard starts the same background run, unless one did within the hour. The build waits for the pruner, at most every ten minutes across the host, or for the run already pruning. After `CAGENTS_BUILD_PRUNE_BUDGET_SECONDS` (default 300) it starts no new search or removal, so the build waits about that long at most. If there is still too little room, the guard refuses the build and says why: that a full disk says nothing about whether the sources compile, what takes the space, as `scripts/prune-build-dirs --usage DIR` measures it within 15 seconds at idle priority (a place it was still measuring shows a `+`; refusals within ten minutes share one report), and what the last background run reclaimed. With no pruner beside it and no `CAGENTS_BUILD_PRUNE`, it says it has nothing to reclaim with. A `CAGENTS_BUILD_PRUNE` command runs before the build whenever there is less than twice the floor free.
 - **Btrfs metadata.** On Btrfs with no unallocated space left on the device, metadata cannot grow, and once its headroom runs out writes fail with ENOSPC however much `df` reports free. The guard reads that headroom from `/sys/fs/btrfs` and treats less than three times `CAGENTS_BUILD_METADATA_FLOOR_GIB` (default 1) as running low and less than the floor itself as below it, as it does for free space, except that a pruned build directory may not give enough metadata back: after reclaiming it refuses with advice to remove worktrees or have the host owner run a filtered balance such as `btrfs balance start -dusage=10`. A file system that can still allocate metadata chunks, or whose counters it cannot read, is not limited. `0` disables this check alone.
 
 A build directory something still writes to, such as the main build sentinel's, is never idle as a whole, so the pruner bounds the incremental compilation state inside it as an offload slot's lease does. Rustc keeps a directory per crate, profile, feature set and dependency graph, and never removes one left behind when those change; the sentinel's, whose lanes give most crates new ones at nearly every `main` commit, grew by about 100 GiB a day to over 400 GiB. A crate's state goes once no build has compiled it within the same idle time, or, once none has for an hour (`--incremental-grace-hours`), when the crates compiled more recently fill 20 GiB (`--incremental-gib`). Each crate is checked and moved aside under Cargo's locks on its profile, so a build there waits for that rather than finding part of it gone, and state a rustc holds stays. A later build that needs what went compiles that crate in full. The guard keeps its own build's directory out of the run it starts, so the main build sentinel, which builds nearly all the time, also runs the pruner on its checkout and that checkout's mirrored build directory hourly, after a tick's builds and before the next can start, at idle priority within ten minutes and under a lock of its own, so the host's runs that builds wait for are not held up; its output is in `build-trim.log` in the sentinel's state directory. A profile no build has locked yet is left alone.
@@ -1815,11 +1821,25 @@ It recognizes build output by Cargo's own markers, not by name or place: a root 
 
 Under those locks it renames the directory aside, so a build that starts afterwards begins with an empty directory rather than a partly removed one. Still holding them, it puts the renamed copy back if a process opened it meanwhile, such as a build waiting for one of those locks; afterwards, if anything wrote to it. A directory holding a `.git` or `Cargo.toml` is a checkout and never counts as build output. A gated build marks its build directory as used before it waits for a slot, so another build's pruner doesn't take it meanwhile.
 
+A [native-evidence](#native-evidence) task holds much more than its builds: its fixture and seed, session state, logs and, from older versions of the script, installations and attempts of a gigabyte or more each. The [remote route](#native-evidence-from-a-cagents-session) also keeps three checkouts of the repository for each task, in the main checkout's `.worktrees` as `cev-NAME-before`, `-after` and `-tool`, about 130 MiB each, each detached at the commit `refs/native-evidence/NAME/ROLE` names. Agents rarely clean a task after its PR merges, so on fw16 these grew to about 140 GiB of tasks and 1,260 checkouts. The pruner reclaims all of a task but its screenshots once:
+
+- nothing in the task or its checkouts has been written or changed for `--evidence-task-days` (default 7, 3 while running low);
+- no process has anything inside them, and no `native-evidence` process names the task with `--task`;
+- nothing is mounted inside them;
+- neither the task's session locks nor the remote route's lock on it (`~/.local/state/cev-locks/NAME`, held while a remote command works on the task) are held.
+
+A worktree counts as one of those checkouts only while it is exactly what the route leaves: detached at the commit its ref names, unlocked, and holding no change, untracked or ignored file. Anything else with such a name, such as a worktree on a branch or with work in it, is somebody's and stays, and a write in it within the idle time keeps the task too.
+
+Under those locks it locks the checkouts' Git records, so a `git worktree prune` meanwhile keeps them, moves everything but `shots/` and the `.native-evidence` marker into one renamed directory beside the task, and renames the checkouts aside. Still under the locks, it checks again for a user, a write, or a checkout switched to another commit, and if it finds one puts everything back, merging into any directory a command made meanwhile and never replacing anything; what can't go back stays beside it as `.NAME.cagents-unrestored-PID`, and the run reports it; a checkout goes back whole or is set aside, never merged into a directory made at its path. Inside a task, such a copy is the task's, and goes with it after another idle time. Otherwise it removes the checkouts' Git records and the task's `refs/native-evidence/NAME/` refs, except those of checkouts that stay, each only if it still names the commit it did when the run first looked, and leaves a `reclaimed` note in the task that `native-evidence` shows once the next time the task is used; build both sides again to use it. Only then, with the locks released, does it delete the renamed copies; a run interrupted before that leaves them, and the next run removes them and their records, and unlocks any record it left locked. The remote route's checkouts whose task no longer exists go after the same idle time. A command that needs a task's lock while this holds it, briefly, says the task is in use; try again. A run whose budget ends while it surveys a task keeps the task for the next run.
+
+Who started a task doesn't matter here. The remote route records each task's owner so that one host's agents can't clobber another's active task; an idle task's bulk goes whoever owns it. Its owner record and `shots/` stay, so the owner can come back to the task and its `clean` still works. The screenshots stay because they are small, about 0.4 MiB a task, and an agent may still be about to publish them. They aren't the record, though: PR images live on their screenshot branches, so the shots left in a task are a convenience, removed with the task by `clean`.
+
 It never touches:
 - the build directory being guarded;
 - the build of this repository's main checkout, in its `target/` or the mirror;
 - `~/.local/share`;
 - the offload slots, which their leases manage;
+- a native-evidence task's `shots/`, its marker or its owner record;
 - other users' files;
 - anything reached through a symlink.
 
@@ -1937,8 +1957,7 @@ the reported test count before relying on a green run.
 The jobs setting is not a hard process or memory limit. In the pinned
 dependencies, parallel `cc` builds share Cargo's jobserver; CMake uses it for
 supported Makefile builds and otherwise may start a separate pool based on
-`NUM_JOBS`. SpiderMonkey's Make 4.4 compatibility path also starts a separate
-pool sized by `NUM_JOBS`, potentially approaching twice the Cargo job count.
+`NUM_JOBS`.
 Zig has no jobserver client, so `ghostty-vt-sys` bounds `zig build -j` by the
 jobserver tokens free when it starts; it builds once per cache key. A single compiler or
 linker can still need substantial RAM. The reduced dependency debug information
@@ -1947,7 +1966,7 @@ and optimized `dev-runtime` dependencies are intentional.
 Rust, C/C++, Zig, and linker allocations consume **system RAM**, not GPU VRAM.
 Lowering Cargo concurrency does not reclaim memory held by other workloads or
 guarantee a build fits when RAM and swap are already under pressure. Browserless
-lanes avoid the large Servo/SpiderMonkey graph when embedded-browser behavior is
+lanes skip building the CEF browser host when embedded-browser behavior is
 not being changed.
 
 ### Memory limits
@@ -1961,10 +1980,9 @@ command and its children in a systemd scope limited to 16 GiB of memory
 137. The swap limit matters as much as the memory one, because without it a
 runaway just moves into swap. For scale, the whole UI lib test binary peaks at
 about 3 GiB and the host one at about 1 GiB. A native evidence session with 8 busy
-chats and 6 long terminals peaked at about 800 MiB, and the integrated app at about
-8 GiB after ten loads of deliberately heavy pages, apparently because Servo kept
-pages it had navigated away from. A long integrated session on heavy sites can reach
-the limit. The notice names the app and how to raise it.
+chats and 6 long terminals peaked at about 800 MiB. A long integrated session
+with many heavy sites can still reach the limit. The notice names the app and
+how to raise it.
 
 `scripts/cargo-gate test` and `bench` run under it, inside a held slot too, as do
 `scripts/test-lib`, the app in `scripts/run-development`, `--instance` included,
@@ -2691,7 +2709,7 @@ built only with the host's `qualification` feature ([qualifying a Codex
 version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
-The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+The UI lane runs `repository_scale_contract` on Linux. It stages,
 unstages and discards a literal pathspec payload above 2 MiB through the local
 Git implementation shared with the host lane. When changing repository
 mutations or pathspec handling, run the contract directly.
@@ -2721,7 +2739,8 @@ inputs run the ordinary formatter instead.
 
 For UI changes, launch the real UI with
 the runner and exercise the changed path. For browser or feature-boundary
-changes, verify both the browserless and integrated lanes. Performance
+changes, verify `check:isolation`, `test:ui`, `test:cef`, and the
+unavailable-browser fallback path. Performance
 workloads are described in [Performance](performance.md).
 
 ## Output agents read
@@ -2880,8 +2899,9 @@ this choice once their two-minute interval has passed. `scripts/land-pr` reads t
 since it decides on CI alone.
 
 To clear bootstrap artifacts, first ensure no status command or builder is
-running. Remove only inactive `gh-pr-status-*` worktrees with `git worktree
-remove`, then remove the `gh-pr-status/` directory under the Git common dir.
+running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
+legacy `gh-pr-status-*` worktrees) with `git worktree remove`, then remove the
+`gh-pr-status/` directory under the Git common dir.
 This leaves the user-state status cache intact. Offline bootstrap/concurrency
 coverage runs with `/usr/bin/python3 -B tests/gh-pr-status.py -v` and builds no
 Rust or live GitHub requests. To include interoperability checks with an
@@ -3022,6 +3042,43 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
+Before waiting for CI, it checks the main test sentinel's issue (**Main test
+sentinel: test failure**), whose body lists the lanes failing on `main`. From
+the PR's diff against its merge base with `main`, without asking GitHub, it
+works out which of the sentinel's lanes build something the PR changes. It
+resolves each lane's packages and features through the manifests at the PR's
+head, following an optional dependency only when the lane's features enable it
+and skipping dependencies for other platforms. Below the first registry or Git
+crate it follows `Cargo.lock`'s resolved graph whole, which reaches the
+vendored crates patched in beneath them, such as `vendor/libsqlite3-sys` under
+rusqlite. The root `Cargo.toml`, `Cargo.lock`, the toolchain file and `.cargo/`
+touch every lane. Any other file outside a crate belongs to the root package,
+since tests run scripts and read packaging and root files, except `docs/`,
+`website/`, `mobile/`, `.github/` and the script suites directly in `tests/`.
+`EXTRA_READS` in the script adds what other packages' builds read outside their
+directories, such as `build/` and `scripts/cef-dist`; its tests check it
+against every `include!`, every `CARGO_MANIFEST_DIR` path with literal parts
+and the scripts build scripts run. A PR that touches no lane reads nothing.
+
+Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
+cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
+one read of the issue per two minutes, after a search that finds its number
+once. If a touched lane is failing, the landing is refused (exit 5), naming the
+lanes, the failing commit and the issue. The lanes, not the issue's state,
+decide: a fix that says "Fixes #N" closes the issue on merge while another lane
+may still fail, and the sentinel clears the list when every lane passes. Until
+that retest, a lane counts as fixed when a commit on `main` after the failing
+one, and in the PR's merge base, links the issue with a closing keyword and
+touches that lane; the landing goes ahead with a note.
+
+The landing also goes ahead when the PR description or one of its commits links
+the issue with a GitHub closing keyword outside code (`Fixes #3839`); a link
+only in the description is added to the squash message, so later landings see
+the fix. `--allow-red-main` lands a change that cannot make those failures
+worse. A sentinel that cannot be read, a report last read more than a day ago,
+or no merge base with `main` does not block the landing; the script says so. A
+snapshot kept from an earlier read still applies while a refresh fails.
+
 Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
 conflicts with `main` in Git, it stops and lists the conflicting files for you
@@ -3040,7 +3097,8 @@ head. `--timeout MINUTES` bounds the wait for CI (default 60). Exit status: 0
 merged (for a dry run, nothing in the way, though CI may still be running), 3
 conflicts with `main`, 4 the head moved, 5 refused, 6 CI failed, 7 CI did not
 finish in time, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
--v`, uses disposable Git history and stand-ins for `gh` and `gh-pr-status`.
+-v`, uses disposable Git history and stand-ins for `gh`, `gh-pr-status` and
+`gh-test-sentinel`.
 
 ## Native evidence
 
@@ -3058,10 +3116,12 @@ cropped image. This changes the capture viewport, not application layouts.
 `scripts/native-evidence` captures before/after screenshots of the actual native
 app, from a shell where the desktop session or `DISPLAY` is unavailable, such as
 plain SSH. It runs headless: KWin's virtual backend hosts a nested niri session,
-driven by `niri-harness`, running `scripts/run-development --browserless`.
+driven by `niri-harness`, running `scripts/run-development` (without
+`cagents-browser` by default; for older checkouts that still take `--browserless`,
+it passes that flag automatically).
 `build SIDE CHECKOUT --integrated` (or `pair --integrated`) builds that side's UI
-with the embedded browser instead, and its sessions run the runner without
-`--browserless`, for evidence of the integrated lane. The fixture records web
+with the CEF browser host (when present in the checkout), and its sessions run
+the runner with `--browser` / `--cef` (`--cef` passes `--cef` explicitly). The fixture records web
 links handed to the desktop portal or `xdg-open` in `state/opened-urls`.
 Add `start SIDE --instance NAME` to opt a new task into a named instance.
 It stays in the existing private compositor through the runner's `--in-session`
@@ -3084,7 +3144,7 @@ scripts/native-evidence build after .
 
 # Prepare data once, then keep it. Every later start restores this seed.
 scripts/native-evidence start before
-scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project"
+scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project"
 scripts/native-evidence stop
 scripts/native-evidence save-seed
 
@@ -3308,8 +3368,8 @@ harness, it provides:
   evidence drive wait Projects --timeout 60
   # The offline provider's first turn then finishes after 3 seconds.
   evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-first-turn-seconds"'
-  evidence cli project open '{fixture}/project'
-  evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
+  evidence cli project open '{fixture}/home/project'
+  evidence cli agent spawn --provider claude --name loader --project '{fixture}/home/project' 'Tidy the settings loader'
   evidence notification wait --timeout 60
   evidence shot loader-finished --notification
   ```
@@ -3347,16 +3407,25 @@ harness, it provides:
   still waiting for a native slot. A side whose
   target went says so; build it again, which in a shared slot recompiles only
   what changed since that slot's last build. Screenshots, logs and the fixture
-  stay. Tasks outside the pruner's roots, `~/.cache`, `~/.local/state` and
+  stay. Once nothing has used a task for 7 days, or 3 while the disk is low,
+  the pruner [reclaims all of it but its shots](#compilation-jobs-and-shared-build-directories),
+  with the remote route's checkouts for it, and the next command on the task
+  says so. Tasks outside the pruner's roots, `~/.cache`, `~/.local/state` and
   `/var/tmp`, are not searched. When it compiles on this host, `build` also
   runs `scripts/build-disk-guard`, as a gated build here does, so it starts
   the pruner on its schedule and is refused when the disk is below its floor.
 
 Like `fixture_env`, it exits 77 under inherited agent authority and never removes
 that authority, so a hosted agent shell cannot run it locally; it runs it on the
-build host instead, as the next section describes. When the PR merges, remove
-the task's host side with `scripts/native-evidence --remote fw16 --task DIR
-clean`, then the task directory here.
+build host instead, as the next section describes. When `scripts/land-pr` lands
+a PR, it cleans the host side of this machine's tasks for it: each task under
+`~/.local/state/cev` whose `sources.tsv` records a side built from one of the
+PR's commits and every other side from `main`, unless a session of it is still
+running. This covers every agent's tasks on this machine, not only the lander's, such as a reviewer's capture of the same PR that has no session running. Landing a PR stacked on another lands that one's commits too, and cleans its tasks with it. It reports each task it cleans or leaves, and a failure never fails the
+landing. A task compared against another branch, built under another name or
+landed from another machine stays, as does one built from uncommitted changes, whose snapshot commit never lands, and one made before this change, which doesn't record its host; clean it with `scripts/native-evidence
+--remote fw16 --task DIR clean`, then remove the task directory here, or let the
+pruner reclaim it after a week.
 
 ### Native evidence from a cagents session
 
@@ -3369,7 +3438,7 @@ command is the same, and the screenshots come back here:
 ```sh
 mkdir -p ~/.local/state/cev-steps
 cat >~/.local/state/cev-steps/pr1234-prs.sh <<'STEPS'
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence drive click 'Open repository'
 evidence shot channel-prs
 STEPS
@@ -3377,8 +3446,11 @@ git fetch origin main
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
     pair --before origin/main --after . --steps ~/.local/state/cev-steps/pr1234-prs.sh --width 1200
 ls ~/.local/state/cev/pr1234-prs/shots   # before-channel-prs.webp after-channel-prs.webp manifest.tsv
-scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean   # once the PR merges
+scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean   # once the PR merges, if land-pr didn't
 ```
+
+The task directory here holds the shots that come back, and, as on the
+host, it must be outside every Git checkout, so evidence never litters one.
 
 `pair` takes minutes: it builds two sides and may wait up to 30 minutes for
 a native slot while other sessions hold them all. So it runs as a job of its
@@ -3539,7 +3611,17 @@ scripts/native-evidence stop
 - **Fixture paths.** `{fixture}` in `cli` and `env` arguments becomes the
   fixture's root on the host, both on the command line here and in a steps
   file. A path you type into a file chooser is a host path, so put the file to
-  attach under the fixture first, as in `evidence env sh -c 'cp ... "$CAGENTS_EVIDENCE_FIXTURE/project/"'`.
+  attach under the fixture first, as in `evidence env sh -c 'cp ... "$CAGENTS_EVIDENCE_FIXTURE/home/project/"'`.
+- **The fixture project.** The default project is `{fixture}/home/project`.
+  It lies in the fixture's home, which the app writes as `~`, so the app shows
+  its paths as `~/project/...` rather than the host's home directory and login
+  name. `{fixture}/project` links to it for older steps, and the app resolves
+  the link when it opens the project; name it `{fixture}/home/project` all the
+  same, since a path the app takes as given, such as a terminal's folder,
+  shows the way it was named. A task made before keeps its project at
+  `{fixture}/project`, which still shows the host's home, until it is
+  recreated. Anything else under `{fixture}` but outside `home` shows the
+  host's home too, so keep files a view will show in the project.
 - **Cleaning up.** `clean` stops the task's session, if any, and removes its
   checkouts, the refs that pinned their commits, and its task directory from
   the host. The shots here stay. If the session won't stop, `clean` removes
@@ -3572,7 +3654,15 @@ image's text by OCR and refuses:
   account list`, and the repository's Git email;
 - each line of `~/.config/cagents/private-identities` (under
   `XDG_CONFIG_HOME`), a private list of names, logins and addresses that must
-  never appear in a public image. `--identity TEXT` adds one for a single run.
+  never appear in a public image. `--identity TEXT` adds one for a single run;
+- the login name, as a whole word, and the home directory of this machine and
+  of the evidence host, as a path such as
+  `/home/LOGIN/.local/state/cev/TASK/fixture/...` shows them. The evidence
+  host is `--evidence-host`, `CAGENTS_SCREENSHOT_EVIDENCE_HOST`,
+  `CAGENTS_EVIDENCE_REMOTE` or else fw16, asked over SSH for its own; only the
+  question goes there. When it can't answer, nothing is published, so name
+  another host, or `none` when the images came from this machine. OCR's `rn`
+  for `m` still counts as the login.
 
 For each of those addresses on a deliverable domain, the part before the `@`
 counts on its own when it has five or more characters, so an address OCR
@@ -3851,6 +3941,23 @@ two things:
 
 All three options record what they found in `records/after/carried.json`.
 
+`--permission-reviewer` rehearses the Permission reviewer becoming a built-in
+automation (#7964). Use it with a source that still has the reviewer's own
+`cagents permission-reviewer` command (0.2.9 through 0.2.12). Through that
+command, the seed sets a 45-minute reuse time and turns the reviewer on. It
+then opens `codex-reviewed`, a Codex chat in the `Permission rehearsal`
+channel. Its turn asks to run the tests and waits for approval. The offline
+Codex peer plays the reviewer agent too, and the reviewer approves the
+request. The seed turns the reviewer off for that chat and requires an open
+reviewer agent. After the update, NEW must have the built-in Permission
+reviewer, enabled, with the 45-minute reuse time. It must keep the decision
+and opt-out, and every agent the old reviewer kept open must be closed. The
+comparison accepts only the closing of those agents, their conversations and
+their channel. Every other seeded chat, agent and terminal must survive as
+usual. The evidence is in `permission-reviewer.json` and
+`records/after/permission-reviewer.json`. The option needs the seeded Codex
+chat and a completed update.
+
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
 completion receipt; `--codex-never-confirm-close` retains the connection to
@@ -4029,9 +4136,9 @@ and the startup bind fixture's check skips without a C compiler.
 | The UI talks to an old daemon after you changed daemon, host, or IPC code | Relaunch with `--fresh-daemon`. |
 | `the daemon (process PID) did not exit within 30 seconds of SIGTERM` | `--fresh-daemon` stopped the instance's daemon and waited for that process to exit; it is still stopping its sessions. Let it exit (`ps -p PID`), then retry `--fresh-daemon`. |
 | `instance NAME daemon did not stop within 5 seconds` | `--stop-instance` stopped the daemon with a CLI that may predate waiting for exit, and its socket remained. Look for the lingering daemon with `pgrep -a cagentsd`, let it exit (or stop that process), then retry. |
-| Compilation exhausts RAM or swap | Lower `CARGO_BUILD_JOBS`, use `--browserless`, and build through `scripts/cargo-gate` rather than starting builds side by side; see [resource usage](#build-and-test-resource-usage). |
+| Compilation exhausts RAM or swap | Lower `CARGO_BUILD_JOBS`, omit `--browser` when not needed, and build through `scripts/cargo-gate` rather than starting builds side by side; see [resource usage](#build-and-test-resource-usage). |
 | A UI problem needs logs | Add `--debug --log-file /tmp/cagents-ui.log` and read the file after reproducing. |
-| New links do not open in browserless mode | Install `xdg-utils`, or use a desktop with a working portal. |
+| New links do not open when the embedded browser is unavailable | Install `xdg-utils`, or use a desktop with a working portal. |
 
 ## Scripts and mise shims
 

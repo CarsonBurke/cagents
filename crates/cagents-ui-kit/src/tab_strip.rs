@@ -42,6 +42,51 @@ pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
     fitting.max(scrolling).max(NARROWEST_TAB_WIDTH)
 }
 
+/// Where a strip scrolled to `offset` scrolls to show the tab at `index`
+/// whole, moving as little as it can, or `None` when the tab is already in
+/// view.
+///
+/// The strip lays out `count` tabs `width` wide, [`SPACING`] apart, between
+/// [`EDGE_INSET`]s, with `trailing` after them, such as a new tab control,
+/// and shows `viewport` of that row. The tab is kept
+/// [`OVERFLOW_FADE`](crate::interaction::OVERFLOW_FADE) clear of an edge
+/// where the strip fades, so a revealed tab never reads as cut off; at the
+/// row's own ends there is no fade, and the tab may reach the inset.
+///
+/// A tab already in view stays where it is whatever the offset, even one
+/// past the row's end, as while the pointer holds a strip's extent after a
+/// close: scrolling then would slide the tabs out from under the pointer.
+pub fn reveal_offset(
+    index: usize,
+    count: usize,
+    width: f32,
+    trailing: f32,
+    viewport: f32,
+    offset: f32,
+) -> Option<f32> {
+    let pitch = width + SPACING;
+    let content = 2.0 * EDGE_INSET + count as f32 * pitch + trailing;
+    let max = (content - viewport).max(0.0);
+    let margin = crate::interaction::OVERFLOW_FADE;
+    let leading = EDGE_INSET + index as f32 * pitch;
+    // Each fade is as deep as what lies past its edge, up to `margin`.
+    let leading_fade = offset.clamp(0.0, margin);
+    let trailing_fade = (content - offset - viewport).clamp(0.0, margin);
+    if leading >= offset + leading_fade && leading + width <= offset + viewport - trailing_fade {
+        return None;
+    }
+    // The least and greatest offsets that keep the tab clear of both fades;
+    // a tab too wide for both keeps its start in view.
+    let least = (leading + width + margin - viewport).clamp(0.0, max);
+    let greatest = (leading - margin).clamp(0.0, max);
+    let target = if least > greatest {
+        greatest
+    } else {
+        offset.clamp(least, greatest)
+    };
+    ((target - offset).abs() >= 0.5).then_some(target)
+}
+
 /// Wraps a tab so a middle click closes it without changing left-click
 /// selection behavior.
 pub fn middle_click_close<'a, Message: Clone + 'a>(
@@ -256,6 +301,44 @@ mod tests {
         assert!(width < SHRUNK_TAB_WIDTH);
         assert!((row(4, width) - room).abs() < 0.01, "four tabs in view");
         assert_eq!(shared_tab_width(30, 420.0, 100.0), NARROWEST_TAB_WIDTH);
+    }
+
+    #[test]
+    fn revealing_a_tab_scrolls_just_far_enough_to_show_it_clear_of_the_fades() {
+        let margin = crate::interaction::OVERFLOW_FADE;
+        // Eleven 112 px tabs and a 32 px control in a 600 px strip.
+        let reveal = |index, offset| reveal_offset(index, 11, 112.0, 32.0, 600.0, offset);
+        let max = 2.0 * EDGE_INSET + 11.0 * (112.0 + SPACING) + 32.0 - 600.0;
+        // In view, clear of the fades: no scroll at all.
+        assert_eq!(reveal(1, 0.0), None);
+        assert_eq!(reveal(5, 400.0), None);
+        // Past the trailing edge: its end comes to rest one fade inside it.
+        let leading = |index: usize| EDGE_INSET + index as f32 * (112.0 + SPACING);
+        let target = reveal(6, 0.0).unwrap();
+        assert!((leading(6) + 112.0 + margin - (target + 600.0)).abs() < 0.01);
+        // Before the leading edge: its start comes to rest one fade inside.
+        let target = reveal(2, max).unwrap();
+        assert!((target - (leading(2) - margin)).abs() < 0.01);
+        // Under a fade counts as hidden: a tab cut at the edge is revealed.
+        assert!(reveal(5, leading(5) + 112.0 - 600.0 + margin / 2.0).is_some());
+        // The row's ends have no fade to keep clear of.
+        assert_eq!(reveal(0, 30.0), Some(0.0));
+        assert_eq!(reveal(10, max), None);
+        // The last tab still clears the new tab control's fade.
+        let last = reveal(10, 0.0).unwrap();
+        assert!((last - (leading(10) + 112.0 + margin - 600.0)).abs() < 0.01);
+        assert!(last <= max);
+        // A row that fits never scrolls, and settles back from an offset it
+        // no longer has.
+        assert_eq!(reveal_offset(2, 3, 112.0, 32.0, 600.0, 0.0), None);
+        assert_eq!(reveal_offset(0, 3, 112.0, 32.0, 600.0, 40.0), Some(0.0));
+        // A strip held past its end after a close stays put for a tab in
+        // view, rather than settling under the pointer.
+        assert_eq!(reveal_offset(2, 3, 112.0, 32.0, 600.0, 40.0), None);
+        assert_eq!(reveal(9, max + 116.0), None);
+        // A tab wider than the strip keeps its start in view.
+        let wide = reveal_offset(1, 3, 900.0, 32.0, 600.0, 0.0).unwrap();
+        assert!((wide - (EDGE_INSET + 904.0 - margin)).abs() < 0.01);
     }
 
     #[test]

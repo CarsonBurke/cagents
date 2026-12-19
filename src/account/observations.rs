@@ -59,6 +59,70 @@ impl std::ops::Deref for CatalogObservation {
     }
 }
 
+impl CatalogObservation {
+    /// The levels this catalog has evidence for, including an empty report.
+    pub fn reported_reasoning(&self, id: &str) -> Option<&[String]> {
+        let model = self.models.iter().find(|model| model.id == id)?;
+        reasoning_stamp(&self.reasoning_observed_at, model, self.observed_at)?;
+        Some(&model.reasoning)
+    }
+
+    /// Whether `provider`'s `model` is known to take `effort`: false only
+    /// when the catalog has evidence of the levels it takes and `effort`
+    /// isn't among them. ACP providers report levels per model, so only a
+    /// report counts; the others list them with the model, if they do.
+    pub fn takes_reasoning(&self, provider: Provider, model: &str, effort: &str) -> bool {
+        let levels = if provider.speaks_acp() {
+            self.reported_reasoning(model)
+        } else {
+            self.models
+                .iter()
+                .find(|listed| listed.id == model)
+                .map(|listed| listed.reasoning.as_slice())
+                .filter(|levels| !levels.is_empty())
+        };
+        levels.is_none_or(|levels| levels.iter().any(|level| level == effort))
+    }
+}
+
+/// What a new conversation of `provider` starts with from the remembered
+/// `model` and `reasoning`, as a draft keeps them against what the provider
+/// last listed in `catalog`: the remembered model while the list is unknown
+/// or names it, else the provider's own default; and an ACP provider's
+/// remembered effort only while the model isn't known not to take it.
+pub fn supported_preference<'a>(
+    provider: Provider,
+    catalog: Option<&CatalogObservation>,
+    model: &'a str,
+    reasoning: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if catalog.is_some_and(|catalog| {
+        !catalog.models.is_empty() && !catalog.models.iter().any(|listed| listed.id == model)
+    }) {
+        return (None, None);
+    }
+    let reasoning = reasoning.filter(|effort| {
+        !provider.speaks_acp()
+            || catalog
+                .and_then(|catalog| catalog.reported_reasoning(model))
+                .is_none_or(|levels| levels.iter().any(|level| level.as_str() == *effort))
+    });
+    (Some(model), reasoning)
+}
+
+/// Legacy ACP catalogs recorded evidence only implicitly. A populated list
+/// is evidence; an empty one could have meant the model was unobserved.
+pub(super) fn reasoning_stamp(
+    observations: &Option<std::sync::Arc<BTreeMap<String, u64>>>,
+    model: &Model,
+    catalog_at: u64,
+) -> Option<u64> {
+    match observations {
+        Some(observations) => observations.get(&model.id).copied(),
+        None => (!model.reasoning.is_empty()).then_some(catalog_at),
+    }
+}
+
 /// What a probe learned.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {

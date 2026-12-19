@@ -100,6 +100,9 @@ pub enum GlobalShortcut {
     AssignSlot9,
     OpenSettings,
     OpenWorktrees,
+    /// Opens the Work pane on the work agents filed for review, while the
+    /// settings offer candidates.
+    OpenCandidates,
     MovePaneLeft,
     MovePaneRight,
     ReopenPane,
@@ -113,6 +116,8 @@ pub enum GlobalShortcut {
     FocusPane8,
     FocusPane9,
     NewTerminal,
+    /// Opens an editor pane on the worktree the sidebar shows.
+    NewEditor,
     NewChannel,
     ClonePane,
     CloseFocusedCard,
@@ -403,6 +408,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::OpenCandidates,
+        label: "Open candidates",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::MovePaneLeft,
         label: "Move pane left",
         repeatable: false,
@@ -477,6 +488,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::NewTerminal,
         label: "New terminal",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::NewEditor,
+        label: "New editor",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -584,6 +601,58 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
 ];
 
+/// A set of global shortcuts, such as those the owner does not offer now:
+/// one bit per entry of [`GLOBAL_SHORTCUT_DESCRIPTORS`], so the set is
+/// `Copy` and a view hands it to the strip without borrowing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShortcutSet(u128);
+
+const _: () = assert!(GLOBAL_SHORTCUT_DESCRIPTORS.len() <= u128::BITS as usize);
+
+impl ShortcutSet {
+    pub const EMPTY: Self = Self(0);
+
+    /// The bit of `action`, or none for one without a descriptor, which is
+    /// never dispatched.
+    fn bit(action: GlobalShortcut) -> u128 {
+        GLOBAL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .position(|descriptor| descriptor.action == action)
+            .map_or(0, |index| 1 << index)
+    }
+
+    pub fn insert(&mut self, action: GlobalShortcut) {
+        self.0 |= Self::bit(action);
+    }
+
+    pub fn contains(self, action: GlobalShortcut) -> bool {
+        self.0 & Self::bit(action) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The shortcuts in the set, in descriptor order.
+    pub fn iter(self) -> impl Iterator<Item = GlobalShortcut> {
+        GLOBAL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, descriptor)| descriptor.action)
+    }
+}
+
+impl FromIterator<GlobalShortcut> for ShortcutSet {
+    fn from_iter<I: IntoIterator<Item = GlobalShortcut>>(actions: I) -> Self {
+        let mut set = Self::EMPTY;
+        for action in actions {
+            set.insert(action);
+        }
+        set
+    }
+}
+
 pub fn shortcut_descriptor(action: GlobalShortcut) -> &'static ShortcutDescriptor {
     GLOBAL_SHORTCUT_DESCRIPTORS
         .iter()
@@ -620,6 +689,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::AssignSlot9 => &shortcuts.assign_slot_9,
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
+        GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,
         GlobalShortcut::ReopenPane => &shortcuts.reopen_pane,
@@ -633,6 +703,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::FocusPane8 => &shortcuts.focus_pane_8,
         GlobalShortcut::FocusPane9 => &shortcuts.focus_pane_9,
         GlobalShortcut::NewTerminal => &shortcuts.new_terminal,
+        GlobalShortcut::NewEditor => &shortcuts.new_editor,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,
@@ -963,6 +1034,53 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
     })
 }
 
+/// Returns the keyboard to `target` where it is still drawn, and to
+/// `fallback` where it is not, as closing a panel returns it to the
+/// control that opened it, which may since have gone.
+pub fn focus_or<Message: Send + 'static>(
+    target: widget::Id,
+    fallback: widget::Id,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{Outcome, focusable};
+    use cosmic::iced::core::id::IdEq;
+
+    struct Find {
+        target: widget::Id,
+        fallback: widget::Id,
+        present: bool,
+    }
+
+    impl<Message: Send + 'static> Operation<Message> for Find {
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            _state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+        ) {
+            self.present |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            let to = if self.present {
+                &self.target
+            } else {
+                &self.fallback
+            };
+            Outcome::Chain(Box::new(focusable::focus(to.clone())))
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Find {
+        target,
+        fallback,
+        present: false,
+    })
+}
+
 /// Hover activation hands the keyboard to the pane under the pointer, but
 /// only from somewhere inside `workspace` or from nowhere: a field outside
 /// the strip, such as sidebar search, keeps what is being typed into it.
@@ -1169,7 +1287,7 @@ pub fn is_global_shortcut_press(
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
 ) -> bool {
-    is_offered_shortcut_press(event, shortcuts, focused, &[])
+    is_offered_shortcut_press(event, shortcuts, focused, ShortcutSet::EMPTY)
 }
 
 /// [`is_global_shortcut_press`], but not for a shortcut in `withheld`.
@@ -1177,14 +1295,14 @@ pub fn is_offered_shortcut_press(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
-    withheld: &[GlobalShortcut],
+    withheld: ShortcutSet,
 ) -> bool {
     let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return false;
     };
     crate::tab_history::is_chord(key, *modifiers)
         || global_shortcut_event_descriptor(event, shortcuts, focused)
-            .is_some_and(|descriptor| !withheld.contains(&descriptor.action))
+            .is_some_and(|descriptor| !withheld.contains(descriptor.action))
 }
 
 fn global_shortcut_descriptor(
@@ -1374,21 +1492,25 @@ fn physical_digit(physical_key: keyboard::key::Physical) -> Option<char> {
 /// parser accepts never fired at all without the physical-digit fallback.
 #[must_use]
 pub fn shortcut_event_matches(binding: ShortcutBinding, event: &keyboard::Event) -> bool {
-    if shortcut_event_matches_unmodified(binding, event) {
-        return true;
-    }
+    matches!(event, keyboard::Event::KeyPressed { repeat: false, .. })
+        && shortcut_press_matches(binding, event)
+}
+
+/// A held shortcut must stay reserved even when its action only runs once.
+pub(crate) fn shortcut_press_matches(binding: ShortcutBinding, event: &keyboard::Event) -> bool {
     let keyboard::Event::KeyPressed {
         key,
         modified_key,
         physical_key,
         modifiers,
-        repeat: false,
         ..
     } = event
     else {
         return false;
     };
-    modified_key != key && shortcut_matches(binding, modified_key, *physical_key, *modifiers)
+    shortcut_matches(binding, key, *physical_key, *modifiers)
+        || (modified_key != key
+            && shortcut_matches(binding, modified_key, *physical_key, *modifiers))
 }
 
 /// Matches the unmodified/native physical form of a pressed chord. Dispatchers
@@ -1429,7 +1551,70 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// Configured shortcuts the owner does not offer now, such as an
     /// experiment's while it is off, whose chords reach the panes as if
     /// unbound.
-    pub withheld: &'static [GlobalShortcut],
+    pub withheld: ShortcutSet,
+}
+
+/// What a card's view produces for [`VirtualStrip`].
+///
+/// `Live` rebuilds and diffs every frame. `Retained` wraps the card's body in
+/// a [`crate::retained_subtree::RetainedSubtree`] keyed by `fingerprint`,
+/// keeping `CardSurface`, `id_container`, and any enclosing `ui_trace::region`
+/// live outside the retained boundary.
+pub enum CardElement<'a, Message> {
+    Live(Element<'a, Message>),
+    Retained {
+        fingerprint: u64,
+        build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
+    },
+}
+
+impl<'a, Message: 'static> CardElement<'a, Message> {
+    /// Builds a retained card entry that invokes `build` only on initial mount,
+    /// when `fingerprint` changes, or on remount after parking.
+    pub fn retained(
+        fingerprint: u64,
+        build: impl FnOnce() -> Element<'static, Message> + 'a,
+    ) -> Self {
+        Self::Retained {
+            fingerprint,
+            build: Box::new(build),
+        }
+    }
+
+    /// Builds a retained card entry whose pure function pointer `build` cannot
+    /// capture state outside `props`, so `D: PartialEq` is enforced by the
+    /// compiler as the exact invalidation contract.
+    pub fn retained_pure<D: PartialEq + 'static>(
+        props: D,
+        build: fn(&D) -> Element<'static, Message>,
+    ) -> Self {
+        Self::Live(crate::retained_subtree::view_pure(props, build))
+    }
+
+    /// Converts this card entry into its inner widget element.
+    pub fn into_element(self) -> Element<'a, Message> {
+        match self {
+            Self::Live(element) => element,
+            Self::Retained { fingerprint, build } => {
+                crate::retained_subtree::view(fingerprint, build)
+            }
+        }
+    }
+
+    /// Wraps this card in a [`crate::ui_trace::region`] outside
+    /// any retained subtree when UI tracing is active.
+    pub fn traced(self, label: &'static str) -> Self {
+        if !crate::ui_trace::enabled() {
+            return self;
+        }
+        Self::Live(crate::ui_trace::region(label, self.into_element()))
+    }
+}
+
+impl<'a, Message> From<Element<'a, Message>> for CardElement<'a, Message> {
+    fn from(element: Element<'a, Message>) -> Self {
+        Self::Live(element)
+    }
 }
 
 /// Renders the workspace strip.
@@ -1462,7 +1647,7 @@ pub fn view<'a, Message, BuildCard, ContainerId, ViewportMessage, ReadsOnScroll>
 ) -> Element<'a, Message>
 where
     Message: Clone + 'static,
-    BuildCard: Fn(CardViewContext) -> Element<'a, Message> + 'a,
+    BuildCard: Fn(CardViewContext) -> CardElement<'a, Message> + 'a,
     ContainerId: Fn(CardId) -> widget::Id + 'a,
     ViewportMessage: Fn(WorkspaceViewportEvent) -> Message + Clone + 'a,
     ReadsOnScroll: Fn(CardId) -> bool,
@@ -1489,8 +1674,10 @@ where
                         id: card.id,
                         focused,
                     };
-                    let content =
-                        cosmic::widget::id_container(build_card(context), container_id(card.id));
+                    let content = cosmic::widget::id_container(
+                        build_card(context).into_element(),
+                        container_id(card.id),
+                    );
                     let on_screen = mounted.visibility == VisibilityClass::Visible;
                     Some(VirtualCard {
                         id: card.id,
@@ -2191,6 +2378,9 @@ struct VirtualStripState {
 // reclaim those states before being parked outside the traversed child tree;
 // otherwise the next frame drops them and remounting downcasts State::None.
 pub(crate) fn reclaim_named_states(tree: &mut Tree) {
+    if tree.isolated_named {
+        return;
+    }
     if let Some(widget::Id(iced_accessibility::id::Internal::Custom(_, name))) = &tree.id
         && let Some((state, children)) = tree::NAMED.with(|named| named.borrow_mut().remove(name))
     {
@@ -2247,7 +2437,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
             for (id, mut child) in previous_band.iter().copied().zip(children.drain(..)) {
                 reclaim_named_states(&mut child);
                 if !self.cards.iter().any(|card| card.id == id) {
-                    crate::ui_memory::release_parked(&mut child);
+                    crate::retained_subtree::release_parked(&mut child);
                 }
                 state.detached.insert(id, child);
             }
@@ -2565,7 +2755,7 @@ struct WorkspaceSurface<'a, Message> {
     content: Element<'a, Message>,
     shortcuts: &'a KeyboardShortcuts,
     /// The shortcuts the owner does not offer now.
-    withheld: &'static [GlobalShortcut],
+    withheld: ShortcutSet,
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
     /// The strip viewport width the owner already holds, which is what the
@@ -2583,7 +2773,54 @@ struct WorkspaceSurface<'a, Message> {
 #[derive(Default)]
 struct WorkspaceSurfaceState {
     initialized_scroll: Option<widget::Id>,
-    reserved_keys: HashSet<ReservedKey>,
+    reserved_keys: ReservedKeys,
+}
+
+/// Keep releases and repeats with the surface that took the press,
+/// even when modifiers or native focus change while the key is down.
+#[derive(Default)]
+pub(crate) struct ReservedKeys(HashSet<ReservedKey>);
+
+impl ReservedKeys {
+    pub(crate) fn routes(&mut self, event: &Event, reserved: bool) -> bool {
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                repeat,
+                ..
+            }) => {
+                match ReservedKey::new(*physical_key, key, modified_key, *location) {
+                    // Preserve the reservation even if Shift or pane focus changed.
+                    Some(identity) if *repeat => reserved || self.0.contains(&identity),
+                    Some(identity) => {
+                        if reserved {
+                            self.0.insert(identity);
+                        } else {
+                            self.0.remove(&identity);
+                        }
+                        reserved
+                    }
+                    None => reserved,
+                }
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                ..
+            }) => ReservedKey::new(*physical_key, key, modified_key, *location)
+                .is_some_and(|identity| self.0.remove(&identity)),
+            Event::Window(window::Event::Unfocused) => {
+                self.0.clear();
+                false
+            }
+            _ => reserved,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -2625,7 +2862,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         Self {
             content: content.into(),
             shortcuts,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
             focused_pane,
             reported_width,
             on_resize: Box::new(on_resize),
@@ -2639,7 +2876,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         self
     }
 
-    fn with_withheld(mut self, withheld: &'static [GlobalShortcut]) -> Self {
+    fn with_withheld(mut self, withheld: ShortcutSet) -> Self {
         self.withheld = withheld;
         self
     }
@@ -2751,56 +2988,17 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
                     key,
-                    modified_key,
                     physical_key,
-                    location,
                     modifiers,
-                    repeat,
                     ..
                 },
             ) => {
-                let reserved = is_offered_shortcut_press(
-                    press,
-                    self.shortcuts,
-                    self.focused_pane,
-                    self.withheld,
-                ) && !defers_to_focused_editor(
-                    key,
-                    *physical_key,
-                    *modifiers,
-                    self.focused_pane,
-                );
-                match ReservedKey::new(*physical_key, key, modified_key, *location) {
-                    // Preserve the reservation even if Shift or pane focus changed.
-                    Some(identity) if *repeat => {
-                        reserved || state.reserved_keys.contains(&identity)
-                    }
-                    Some(identity) => {
-                        if reserved {
-                            state.reserved_keys.insert(identity);
-                        } else {
-                            state.reserved_keys.remove(&identity);
-                        }
-                        reserved
-                    }
-                    None => reserved,
-                }
-            }
-            Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
-                modified_key,
-                physical_key,
-                location,
-                ..
-            }) => ReservedKey::new(*physical_key, key, modified_key, *location)
-                .is_some_and(|identity| state.reserved_keys.remove(&identity)),
-            Event::Window(window::Event::Unfocused) => {
-                state.reserved_keys.clear();
-                false
+                is_offered_shortcut_press(press, self.shortcuts, self.focused_pane, self.withheld)
+                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane)
             }
             _ => false,
         };
-        if reserved {
+        if state.reserved_keys.routes(event, reserved) {
             shell.capture_event();
             return;
         }

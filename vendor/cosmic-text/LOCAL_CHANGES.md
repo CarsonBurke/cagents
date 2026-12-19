@@ -186,3 +186,44 @@ whole word can keep its glyphs when line breaking finds the same range again
 under the same font database. Moved words have their source offsets rebased.
 The wrapped editor contract compares edited layout and caret positions against
 a fresh layout, including a Unicode edit and a change in wrap width.
+
+Unindent with the caret inside the indentation (cagents #1078)
+
+`Action::Unindent` moved the caret and the selection anchor back by the width
+of the whitespace it removed whenever they were past the line's last indent
+stop. A caret inside the removed whitespace underflowed: a panic in debug
+builds and a caret far past the line in release builds. Both now land on the
+indent stop the whitespace was removed back to. The editor fuzz test
+`editor_widget::tests` in cagents-ui-kit performs Unindent at random carets and
+selections. Remove this patch when upstream clamps the adjustment.
+
+Floor a glyph's vertical position (cagents #7918)
+
+`LayoutGlyph::physical` snaps a glyph's vertical position to a whole pixel by
+truncating it toward zero, so positions in (-1, 1) all land on row 0. A text
+area whose origin is above the window's top, such as a long paragraph or a
+code block scrolled partly out of view, drew its lines one pixel below where
+the same origin one pixel lower would put them, and its text jumped a pixel
+against everything around it as the origin crossed the top edge. It now
+floors, which matches truncation for every non-negative position, so glyph
+cache keys and the placement of text below the origin are unchanged.
+
+Coverage: the `physical_glyph` contract in `cagents-cosmic-text-contracts`.
+Remove this patch when upstream floors the position.
+
+Projections keep their lines' paragraph positions (cagents #7919)
+
+A projection's runs started at zero, and the application drew it at the
+paragraph's position plus the first projected row's top. Renderers place a
+glyph at `round(line_y * scale)` plus the floored text-area top, so moving
+that top out of `line_y` rounded each line differently for every first row:
+at scale 2 and a 19.6 px line pitch, every line of a long paragraph moved by a
+device pixel whenever a row scrolled past the top. `Buffer` now has an
+`origin`, zero except in a projection, where it is the first projected row's
+top; `LayoutRunIter` accumulates line tops from it in the snapshot's order, so
+projected `line_top` and `line_y` equal the snapshot's bit for bit and
+`Buffer::hit` takes paragraph coordinates. The buffer's height and overscan
+still measure from its first line. `LayoutProjection::top` is unchanged.
+Covered by `tests/projection_line_origin.rs` (run through
+`cagents-cosmic-text-contracts`, `mise run test:contracts`) and,
+in cagents-ui, `projected_lines_land_on_the_same_device_pixels_at_any_first_row`.

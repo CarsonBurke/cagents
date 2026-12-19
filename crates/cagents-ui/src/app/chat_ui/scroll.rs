@@ -28,8 +28,11 @@ pub(super) fn transcript<'a>(
     transcript_impl(
         content.into(),
         target,
-        subagent,
-        anchors,
+        subagent.map(Cow::Borrowed),
+        anchors
+            .into_iter()
+            .map(|(index, id)| (index, Cow::Borrowed(id)))
+            .collect(),
         follow_end,
         Rc::new(Aliases::new(items)),
         None,
@@ -68,14 +71,46 @@ struct PreserveRefresh {
     latest: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ANCHORED_BOUNDS_SCANS: Cell<usize> = const { Cell::new(0) };
+    static ANCHORED_LAYOUTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn anchored_bounds_scans() -> usize {
+    ANCHORED_BOUNDS_SCANS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn anchored_layouts() -> usize {
+    ANCHORED_LAYOUTS.with(Cell::get)
+}
+
+struct SteadyLayout {
+    aliases: std::rc::Weak<Aliases>,
+    subagent: Option<String>,
+    content_bounds: Rectangle,
+    top: Option<f32>,
+    restoration_pending: bool,
+}
+
 struct ReaderState {
     memory: Memory,
     restore: bool,
     revealing: bool,
     needs_layout: bool,
+    steady: Option<SteadyLayout>,
 }
 
 impl Memory {
+    /// Monotonic revision bumped whenever external model code mutates scroll
+    /// intent (`request_edge`, `land`, `preserve_refresh`, `latest_source`,
+    /// `clear`, `move_child`, etc.), so a retained transcript subtree knows to
+    /// re-run `Anchored::layout`.
+    pub(super) fn revision(&self) -> u64 {
+        self.0.borrow().revision
+    }
     pub(super) fn edge(&self, subagent: Option<&str>) -> Option<Edge> {
         self.0
             .borrow()
@@ -86,6 +121,7 @@ impl Memory {
     }
     pub(super) fn request_edge(&self, subagent: Option<&str>, edge: Edge) {
         let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(subagent);
         anchor.clock += 1;
         anchor.contexts[index].used = anchor.clock;
@@ -94,14 +130,14 @@ impl Memory {
     }
     /// Clear a deferred Main wheel before a different reader action owns it.
     pub(super) fn cancel_history_wheel(&self) {
-        if let Some(main) = self
-            .0
-            .borrow_mut()
+        let mut anchor = self.0.borrow_mut();
+        if let Some(main) = anchor
             .contexts
             .iter_mut()
             .find(|context| context.subagent.is_none())
+            && main.pending_wheel.take().is_some()
         {
-            main.pending_wheel = None;
+            anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
     /// Have the conversation's item at `index` start `at` below the
@@ -109,11 +145,16 @@ impl Memory {
     /// that is not loaded replaces every row, so no row survives to anchor the
     /// reader: this is the place they asked for instead.
     pub(super) fn land(&self, index: u64, at: f32) {
-        self.0.borrow_mut().landing = Some(Landing { index, at });
+        let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
+        anchor.landing = Some(Landing { index, at });
     }
     /// Forget where the reader asked to land: they are back in loaded rows.
     pub(super) fn cancel_landing(&self) {
-        self.0.borrow_mut().landing = None;
+        let mut anchor = self.0.borrow_mut();
+        if anchor.landing.take().is_some() {
+            anchor.revision = anchor.revision.wrapping_add(1);
+        }
     }
     /// The conversation index the reader is waiting to land on.
     pub(super) fn landing(&self) -> Option<u64> {
@@ -122,18 +163,19 @@ impl Memory {
     /// Let the main transcript's reader go from `edge`, if they are held
     /// there.
     pub(super) fn release(&self, edge: Edge) {
-        if let Some(context) = self
-            .0
-            .borrow_mut()
+        let mut anchor = self.0.borrow_mut();
+        if let Some(context) = anchor
             .contexts
             .iter_mut()
             .find(|context| context.subagent.is_none() && context.edge == Some(edge))
         {
             context.edge = None;
+            anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
     pub(super) fn preserve_refresh(&self, request: u64, generation: u64) {
         let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(None);
         anchor.contexts[index].preserve = Some(PreserveRefresh {
             request,
@@ -150,9 +192,8 @@ impl Memory {
         has_later: bool,
         loading: bool,
     ) {
-        if let Some(context) = self
-            .0
-            .borrow_mut()
+        let mut anchor = self.0.borrow_mut();
+        if let Some(context) = anchor
             .contexts
             .iter_mut()
             .find(|context| context.subagent.is_none())
@@ -163,12 +204,12 @@ impl Memory {
             preserve.source = generation;
             preserve.arrived = true;
             preserve.latest = !has_later && !loading;
+            anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
     pub(super) fn cancel_preserve(&self, request: u64) {
-        if let Some(context) = self
-            .0
-            .borrow_mut()
+        let mut anchor = self.0.borrow_mut();
+        if let Some(context) = anchor
             .contexts
             .iter_mut()
             .find(|context| context.subagent.is_none())
@@ -177,6 +218,7 @@ impl Memory {
                 .is_some_and(|preserve| preserve.request == request)
         {
             context.preserve = None;
+            anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
     pub(super) fn preserve_arrived(&self, subagent: Option<&str>) -> bool {
@@ -188,11 +230,16 @@ impl Memory {
             .is_some_and(|context| context.preserve.is_some_and(|preserve| preserve.arrived))
     }
     pub fn clear(&self) {
-        *self.0.borrow_mut() = Anchor::default();
+        let next = self.0.borrow().revision.wrapping_add(1);
+        *self.0.borrow_mut() = Anchor {
+            revision: next,
+            ..Anchor::default()
+        };
         *self.1.borrow_mut() = block::Positions::default();
     }
     pub(super) fn move_child(&self, from: &str, into: &str) {
         let mut state = self.0.borrow_mut();
+        state.revision = state.revision.wrapping_add(1);
         let active = state
             .active
             .and_then(|index| state.contexts.get(index))
@@ -355,6 +402,7 @@ impl Memory {
     pub(super) fn save_window(&self, context: Option<&str>, rows: &[&str]) {
         const HEIGHT: f32 = 100.0;
         let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(context);
         let saved = &mut anchor.contexts[index];
         saved.geometry = Some(Geometry {
@@ -405,14 +453,17 @@ pub(super) fn transcript_observed<'a>(
     transcript_observed_with_aliases(
         content,
         target,
-        subagent,
-        anchors,
+        subagent.map(Cow::Borrowed),
+        anchors
+            .into_iter()
+            .map(|(index, id)| (index, Cow::Borrowed(id)))
+            .collect(),
         follow_end,
         Rc::new(Aliases::new(items)),
         observations,
         memory,
         restoration_pending,
-        preparing,
+        preparing.into_iter().map(Cow::Borrowed).collect(),
         find_intent,
         history,
     )
@@ -421,14 +472,14 @@ pub(super) fn transcript_observed<'a>(
 pub(super) fn transcript_observed_with_aliases<'a>(
     content: impl Into<Element<'a, Message>>,
     target: Target,
-    subagent: Option<&'a str>,
-    anchors: Vec<(usize, &'a str)>,
+    subagent: Option<Cow<'a, str>>,
+    anchors: Vec<(usize, Cow<'a, str>)>,
     follow_end: bool,
     items: Rc<Aliases>,
     observations: Observations,
     memory: Memory,
     restoration_pending: bool,
-    preparing: HashSet<&'a str>,
+    preparing: HashSet<Cow<'a, str>>,
     find_intent: Option<find_navigation::Intent>,
     history: History<'a>,
 ) -> Element<'a, Message> {
@@ -449,7 +500,7 @@ pub(super) fn transcript_observed_with_aliases<'a>(
 }
 
 /// The history around the loaded window that the transcript stands in for.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct History<'a> {
     /// Whether there is history before and after the loaded window.
     pub pages: Pages,
@@ -458,7 +509,7 @@ pub(super) struct History<'a> {
     /// The space standing for history before and after the window.
     pub unloaded: view::Unloaded,
     /// The loaded item the reader asked to land on, see [`Memory::land`].
-    pub landing: Option<&'a str>,
+    pub landing: Option<Cow<'a, str>>,
     /// The provider extent when a page failure can be retried in its placeholder.
     pub earlier_failure: Option<crate::chat::HistoryExtent>,
     /// The main history window this viewport presents.
@@ -485,14 +536,14 @@ pub(super) struct Pages {
 fn transcript_impl<'a>(
     content: Element<'a, Message>,
     target: Target,
-    subagent: Option<&'a str>,
-    anchors: Vec<(usize, &'a str)>,
+    subagent: Option<Cow<'a, str>>,
+    anchors: Vec<(usize, Cow<'a, str>)>,
     follow_end: bool,
     items: Rc<Aliases>,
     observations: Option<Observations>,
     memory: Memory,
     restoration_pending: bool,
-    preparing: HashSet<&'a str>,
+    preparing: HashSet<Cow<'a, str>>,
     find_intent: Option<find_navigation::Intent>,
     history: History<'a>,
 ) -> Element<'a, Message> {
@@ -1141,24 +1192,30 @@ impl Operation for ItemBounds<'_> {
 }
 
 /// Times one stage of the transcript's layout when tracing (`--ui-trace`).
-fn layout_part(label: &'static str) -> crate::performance::ui_trace::Scope {
-    crate::performance::ui_trace::part(crate::performance::ui_trace::Phase::Layout, label)
+fn layout_part(label: &'static str) -> crate::ui_trace::Scope {
+    crate::ui_trace::part(crate::ui_trace::Phase::Layout, label)
 }
 
 struct Anchored<'a> {
     captured: Option<Rc<Cell<bool>>>,
     target: Option<Target>,
     content: Element<'a, Message>,
-    subagent: Option<&'a str>,
-    anchors: Vec<(usize, &'a str)>,
+    subagent: Option<Cow<'a, str>>,
+    anchors: Vec<(usize, Cow<'a, str>)>,
     follow_end: bool,
     items: Rc<Aliases>,
     observations: Option<Observations>,
     memory: Memory,
     restoration_pending: bool,
-    preparing: HashSet<&'a str>,
+    preparing: HashSet<Cow<'a, str>>,
     find_intent: Option<find_navigation::Intent>,
     history: History<'a>,
+}
+
+impl Anchored<'_> {
+    fn subagent_str(&self) -> Option<&str> {
+        self.subagent.as_deref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1208,7 +1265,10 @@ impl Position {
 /// What a layout pass asks of the native offset, as a distance from the end.
 enum Placement {
     /// The reader's place is decided, and the offset moves only if given.
-    Settled(Option<f32>),
+    /// The second element is `Some(delta)` for a layout-time anchor shift
+    /// (preserving any in-flight wheel animation), or `None` for an explicit
+    /// jump (`Edge`, `Landing`, context switch) that cancels wheel animation.
+    Settled(Option<(f32, Option<f32>)>),
     /// The reader's saved place is kept, and the offset moves to an estimate
     /// of it so the rows it is anchored to are mounted for the next pass.
     Estimated(f32),
@@ -1440,6 +1500,7 @@ struct Report {
 
 #[derive(Default)]
 struct Anchor {
+    revision: u64,
     contexts: Vec<Context>,
     active: Option<usize>,
     clock: u64,
@@ -1613,9 +1674,9 @@ impl Anchor {
             current_top,
             follow_end,
             true,
-            History::default(),
+            &History::default(),
         ) {
-            Placement::Settled(bottom) => bottom,
+            Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
         }
     }
@@ -1633,7 +1694,7 @@ impl Anchor {
         current_top: Option<f32>,
         follow_end: bool,
         settle: bool,
-        history: History<'_>,
+        history: &History<'_>,
     ) -> Placement {
         if let Some(index) = self.active
             && let Some(top) = current_top
@@ -1671,6 +1732,7 @@ impl Anchor {
         let edge = context.edge;
         let landing = history
             .landing
+            .as_deref()
             .zip(landing)
             .map(|(id, landing)| (id, landing.at));
         let position = match edge {
@@ -1727,13 +1789,13 @@ impl Anchor {
         // The next layout reads the native offset back. Leaving a fractional
         // correction unapplied loses it, so repeated changes can drift by
         // whole pixels even when the total height stays unchanged.
+        let explicit_jump = position.landed || edge.is_some() || switched;
+        let anchor_delta = (!explicit_jump)
+            .then(|| old_bottom.map(|old| bottom - old))
+            .flatten();
         Placement::Settled(
-            (position.landed
-                || edge.is_some()
-                || switched
-                || freeze_reading
-                || old_bottom != Some(bottom))
-            .then_some(bottom),
+            (explicit_jump || freeze_reading || old_bottom != Some(bottom))
+                .then_some((bottom, anchor_delta)),
         )
     }
 }
@@ -1923,8 +1985,12 @@ impl Operation for ReadTop {
 /// The logical viewport top used to save and restore a reader's position.
 /// Transcript and tool readers both anchor their native scrollables at the
 /// bottom. Native drawing and hit testing round the top to a pixel.
+///
+/// `.0` is the current logical top, `.1` is the active wheel-animation target
+/// top (equal to `.0` when idle), and `.2` is whether a wheel animation is
+/// currently active.
 #[derive(Default)]
-struct ReadAnchorTop(Option<f32>);
+struct ReadAnchorTop(Option<f32>, Option<f32>, bool);
 
 impl Operation for ReadAnchorTop {
     fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
@@ -1937,13 +2003,18 @@ impl Operation for ReadAnchorTop {
         translation: Vector,
         state: &mut dyn operation::Scrollable,
     ) {
+        let travel = (content_bounds.height - bounds.height).max(0.0);
         self.0 = Some(
             state
                 .absolute_offset(bounds, content_bounds)
-                .map_or(translation.y, |offset| {
-                    ((content_bounds.height - bounds.height).max(0.0) - offset.y).max(0.0)
-                }),
+                .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
         );
+        self.1 = Some(
+            state
+                .target_offset(bounds, content_bounds)
+                .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
+        );
+        self.2 = state.is_wheel_animating();
     }
 }
 
@@ -1967,6 +2038,40 @@ impl Operation for SetBottom {
     }
 }
 
+/// Anchor-preserving bottom offset shift: updates the native scrollable's
+/// bottom offset while shifting any in-flight wheel animation by `delta` so
+/// layout-time row settling or streaming growth never cancels the user's glide.
+struct AnchorBottom {
+    offset: f32,
+    delta: f32,
+}
+
+impl Operation for AnchorBottom {
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        state.anchor_to(
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.offset),
+            },
+            iced::widget::scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: self.delta,
+            },
+            bounds,
+            content_bounds,
+        );
+    }
+}
+
 impl Anchored<'_> {
     fn report_scroll(
         &self,
@@ -1975,7 +2080,7 @@ impl Anchored<'_> {
         direction: Option<view::Page>,
         settled_navigation: bool,
     ) {
-        let subagent = self.subagent.map(str::to_owned);
+        let subagent = self.subagent_str().map(str::to_owned);
         let retry_changed = self.observations.as_ref().is_some_and(|observations| {
             let previous = observations.borrow_mut().insert(subagent.clone(), scroll);
             self.history.earlier_failure.is_some_and(|history| {
@@ -2015,7 +2120,7 @@ impl Anchored<'_> {
             .history
             .pivot
             .filter(|_| scroll.within_prefetch_reach())
-            .and_then(|pivot| anchor.kept(self.subagent, &self.items.items, pivot));
+            .and_then(|pivot| anchor.kept(self.subagent_str(), &self.items.items, pivot));
         scroll.with_kept(kept)
     }
 }
@@ -2045,6 +2150,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             restore: true,
             revealing: self.target.is_some(),
             needs_layout: false,
+            steady: None,
         })
     }
 
@@ -2070,20 +2176,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         renderer: &cosmic::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        #[cfg(test)]
+        ANCHORED_LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
         let source_pending = self.restoration_pending;
         let state = tree.state.downcast_mut::<ReaderState>();
-        if state.memory.edge(self.subagent).is_some()
-            || state.memory.preserve_arrived(self.subagent)
+        if state.memory.edge(self.subagent_str()).is_some()
+            || state.memory.preserve_arrived(self.subagent_str())
         {
             state.restore = true;
         }
         let switching = state.memory.0.borrow().active.is_none_or(|index| {
-            state.memory.0.borrow().contexts[index].subagent.as_deref() != self.subagent
+            state.memory.0.borrow().contexts[index].subagent.as_deref() != self.subagent_str()
         });
         state.revealing |= self.target.is_some() && switching;
         state.needs_layout = false;
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
+            state.steady = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
             // exact selected source is prepared; never retain its old widgets.
@@ -2100,12 +2209,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if !anchor
             .contexts
             .iter()
-            .any(|context| context.subagent.as_deref() == self.subagent)
+            .any(|context| context.subagent.as_deref() == self.subagent_str())
         {
             anchor.seed = self.observations.as_ref().and_then(|observations| {
                 observations
                     .borrow()
-                    .get(&self.subagent.map(str::to_owned))
+                    .get(&self.subagent_str().map(str::to_owned))
                     .copied()
             });
         }
@@ -2125,9 +2234,57 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
         }
         drop(read_part);
+        let _relayout_stand_ins = flow_layout::hold_relayout_stand_ins();
         let content_part = layout_part("anchored content");
+        let layouts_before = virtualized::column_layouts();
+        let changes_before = virtualized::layout_change_epoch();
         let mut node = self.content.as_widget_mut().layout(child, renderer, limits);
+        let content_steady = virtualized::column_layouts() > layouts_before
+            && virtualized::layout_change_epoch() == changes_before;
         drop(content_part);
+        let content_bounds = node.children()[0].bounds();
+        let next = Geometry {
+            viewport: node.size(),
+            content: content_bounds.size(),
+        };
+        let spaced = self.history.unloaded != view::Unloaded::default();
+        if content_steady
+            && !restore
+            && !switching
+            && !state.revealing
+            && self.anchors.is_empty()
+            && self.preparing.is_empty()
+            && anchor.landing.is_none()
+            && let Some(steady) = &state.steady
+            && steady.aliases.as_ptr() == Rc::as_ptr(&self.items)
+            && steady.subagent.as_deref() == self.subagent_str()
+            && steady.content_bounds == content_bounds
+            && steady.top == top.0
+            && steady.restoration_pending == self.restoration_pending
+            && let Some(active) = anchor.active
+            && {
+                let context = &anchor.contexts[active];
+                context.subagent.as_deref() == self.subagent_str()
+                    && context.edge.is_none()
+                    && context.preserve.is_none()
+                    && context.geometry == Some(next)
+                    && context.top == top.0
+                    && !context.rows.is_empty()
+                    && context.follow_end == self.follow_end
+                    && context.spaced == spaced
+            }
+        {
+            anchor.clock += 1;
+            let clock = anchor.clock;
+            let context = &mut anchor.contexts[active];
+            context.used = clock;
+            if !self.restoration_pending {
+                context.history_layout = self.history.window_layout;
+            }
+            state.needs_layout = false;
+            return node;
+        }
+        state.steady = None;
         let aliases = &self.items;
         const PASSES: usize = 4;
         let mut settle = false;
@@ -2137,6 +2294,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 content: node.children()[0].size(),
             };
             let bounds_part = layout_part("anchored bounds");
+            #[cfg(test)]
+            ANCHORED_BOUNDS_SCANS.with(|scans| scans.set(scans.get() + 1));
             let mut rows: Vec<_> = self
                 .anchors
                 .iter()
@@ -2144,7 +2303,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     node.children()[0]
                         .children()
                         .get(*index)
-                        .map(|child| (*id, child.bounds()))
+                        .map(|child| (id.as_ref(), child.bounds()))
                 })
                 .collect();
             // Only a row the reader saw can anchor their place (see
@@ -2206,7 +2365,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             let pending_window_top = anchor
                 .contexts
                 .iter()
-                .find(|context| context.subagent.as_deref() == self.subagent)
+                .find(|context| context.subagent.as_deref() == self.subagent_str())
                 .filter(|context| {
                     context.edge.is_none()
                         && context.preserve.is_some_and(|preserve| preserve.arrived)
@@ -2219,7 +2378,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .filter(|top| {
                     let top = top.round();
                     rows.iter().any(|(id, bounds)| {
-                        self.preparing.contains(id)
+                        self.preparing.contains(*id)
                             && bounds.y + bounds.height > top
                             && bounds.y < top + next.viewport.height
                     })
@@ -2255,35 +2414,47 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             // moves the native offset toward them; the next one, with them
             // mounted, places the reader from the saved measurements.
             let placement = anchor.layout_following(
-                self.subagent,
+                self.subagent_str(),
                 &rows,
                 &placeholders,
                 next,
                 top.0,
                 self.follow_end,
                 settle || pass + 1 == PASSES,
-                self.history,
+                &self.history,
             );
             let estimated = matches!(placement, Placement::Estimated(_));
             let offset = match placement {
-                Placement::Estimated(bottom) => Some(bottom),
-                Placement::Settled(bottom) => bottom.or_else(|| {
+                Placement::Estimated(bottom) => Some((bottom, None)),
+                Placement::Settled(pair) => pair.or_else(|| {
                     restore.then(|| {
-                        next.travel()
-                            - anchor
-                                .active
-                                .and_then(|index| anchor.contexts[index].top)
-                                .unwrap_or_default()
+                        (
+                            next.travel()
+                                - anchor
+                                    .active
+                                    .and_then(|index| anchor.contexts[index].top)
+                                    .unwrap_or_default(),
+                            None,
+                        )
                     })
                 }),
             };
-            if let Some(offset) = offset {
-                self.content.as_widget_mut().operate(
-                    child,
-                    Layout::new(&node),
-                    renderer,
-                    &mut SetBottom(offset),
-                );
+            if let Some((offset, anchor_delta)) = offset {
+                if let Some(delta) = anchor_delta.filter(|_| !restore && !estimated) {
+                    self.content.as_widget_mut().operate(
+                        child,
+                        Layout::new(&node),
+                        renderer,
+                        &mut AnchorBottom { offset, delta },
+                    );
+                } else {
+                    self.content.as_widget_mut().operate(
+                        child,
+                        Layout::new(&node),
+                        renderer,
+                        &mut SetBottom(offset),
+                    );
+                }
                 // An estimate is not where the reader is: the next pass starts
                 // from the saved place, and must apply whatever it settles on.
                 top.0 = (!estimated).then(|| (next.travel() - offset).max(0.0));
@@ -2318,6 +2489,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     && let Some(index) = anchor.active
                 {
                     anchor.contexts[index].history_layout = self.history.window_layout;
+                }
+                if !state.revealing && self.anchors.is_empty() && self.preparing.is_empty() {
+                    state.steady = Some(SteadyLayout {
+                        aliases: Rc::downgrade(&self.items),
+                        subagent: self.subagent_str().map(str::to_owned),
+                        content_bounds: node.children()[0].bounds(),
+                        top: anchor.active.and_then(|index| anchor.contexts[index].top),
+                        restoration_pending: self.restoration_pending,
+                    });
                 }
                 break;
             }
@@ -2363,56 +2543,75 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 renderer,
                 &mut after,
             );
-            let state = tree.state.downcast_mut::<ReaderState>();
-            let mut anchor = state.memory.0.borrow_mut();
-            if let Some(top) = after.0 {
-                let changed = before.0.is_some_and(|before| before != top);
-                let retain_edge = self.restoration_pending
-                    && !correction.corrected
-                    && anchor.contexts.iter().any(|context| {
-                        context.subagent.as_deref() == self.subagent && context.edge.is_some()
-                    });
-                if (changed || correction.corrected) && !retain_edge {
-                    state.restore = false;
-                    if let Some(index) = anchor
-                        .contexts
-                        .iter()
-                        .position(|context| context.subagent.as_deref() == self.subagent)
-                    {
-                        anchor.active = Some(index);
-                        let context = &mut anchor.contexts[index];
-                        context.edge = None;
-                        context.top = Some(top);
-                        context.pending_wheel = None;
-                        if self.restoration_pending {
-                            context.history_layout = None;
-                            context.geometry = Some(Geometry {
-                                viewport: layout.bounds().size(),
-                                content: layout
-                                    .children()
-                                    .next()
-                                    .expect("transcript content")
-                                    .bounds()
-                                    .size(),
-                            });
-                            context.rows.clear();
+            let mut invalidate_virtual = false;
+            {
+                let state = tree.state.downcast_mut::<ReaderState>();
+                let mut anchor = state.memory.0.borrow_mut();
+                if let Some(top) = after.0 {
+                    let changed = before.0.is_some_and(|before| before != top);
+                    let retain_edge = self.restoration_pending
+                        && !correction.corrected
+                        && anchor.contexts.iter().any(|context| {
+                            context.subagent.as_deref() == self.subagent_str()
+                                && context.edge.is_some()
+                        });
+                    if (changed || correction.corrected) && !retain_edge {
+                        invalidate_virtual = true;
+                        state.restore = false;
+                        state.steady = None;
+                        if let Some(index) = anchor
+                            .contexts
+                            .iter()
+                            .position(|context| context.subagent.as_deref() == self.subagent_str())
+                        {
+                            anchor.active = Some(index);
+                            let context = &mut anchor.contexts[index];
+                            context.edge = None;
+                            context.top = Some(top);
+                            context.pending_wheel = None;
+                            if self.restoration_pending {
+                                context.history_layout = None;
+                                context.geometry = Some(Geometry {
+                                    viewport: layout.bounds().size(),
+                                    content: layout
+                                        .children()
+                                        .next()
+                                        .expect("transcript content")
+                                        .bounds()
+                                        .size(),
+                                });
+                                context.rows.clear();
+                            }
                         }
                     }
                 }
+                if !correction.corrected
+                    && let Some((top, geometry)) = after.0.zip(anchor.geometry())
+                {
+                    anchor.pending_input = navigation_input(
+                        before.0,
+                        top,
+                        Scroll::new(top, geometry.content.height, geometry.viewport.height)
+                            .with_unloaded(self.history.unloaded),
+                        None,
+                        false,
+                        self.history.pages,
+                    )
+                    .or(anchor.pending_input);
+                }
             }
-            if !correction.corrected
-                && let Some((top, geometry)) = after.0.zip(anchor.geometry())
-            {
-                anchor.pending_input = navigation_input(
-                    before.0,
-                    top,
-                    Scroll::new(top, geometry.content.height, geometry.viewport.height)
-                        .with_unloaded(self.history.unloaded),
-                    None,
-                    false,
-                    self.history.pages,
-                )
-                .or(anchor.pending_input);
+            if invalidate_virtual {
+                let mut virtual_viewport = virtualized::UpdateViewport::default();
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut virtual_viewport,
+                );
+                if virtual_viewport.changed {
+                    tree.state.downcast_mut::<ReaderState>().needs_layout = true;
+                    operation::invalidate_layout();
+                }
             }
         }
     }
@@ -2492,7 +2691,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             let context = anchor
                 .contexts
                 .iter()
-                .find(|context| context.subagent.as_deref() == self.subagent)?;
+                .find(|context| context.subagent.as_deref() == self.subagent_str())?;
             Some((context.top?, context.geometry?))
         })
         .flatten();
@@ -2563,11 +2762,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if self.target.is_none() {
             return;
         }
-        let mut top = ReadAnchorTop::default();
+        let mut after = ReadAnchorTop::default();
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut top);
-        if let Some(top) = top.0 {
+            .operate(&mut tree.children[0], layout, renderer, &mut after);
+        if let Some(top) = after.0 {
             let geometry = Geometry {
                 viewport: layout.bounds().size(),
                 content: layout
@@ -2587,11 +2786,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     && let Some(index) = anchor
                         .contexts
                         .iter()
-                        .position(|context| context.subagent.as_deref() == self.subagent)
+                        .position(|context| context.subagent.as_deref() == self.subagent_str())
                 {
                     let context = &mut anchor.contexts[index];
                     context.edge = None;
-                    let movement = top - before.0.unwrap_or(top);
+                    let movement = if after.2 && before.0 == Some(top) {
+                        after.1.unwrap_or(top) - before.1.unwrap_or(top)
+                    } else {
+                        top - before.0.unwrap_or(top)
+                    };
                     let top = (saved_top + movement).clamp(0.0, saved_geometry.travel());
                     context.top = Some(top);
                     let scroll = self.with_page_geometry(
@@ -2631,12 +2834,24 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     let direction = direction.or(anchor.pending_input);
                     anchor.pending_input = None;
                     anchor.reported = Some(Report {
-                        subagent: self.subagent.map(str::to_owned),
+                        subagent: self.subagent_str().map(str::to_owned),
                         top,
                         geometry: saved_geometry,
                         window_layout: None,
                     });
                     self.report_scroll(shell, scroll, direction, false);
+                }
+                // Cancel any wheel animation started on the provisional
+                // scrollable so subsequent RedrawRequested frames while still
+                // cold-revealing cannot advance the provisional offset and
+                // clobber `context.top` or `state.restore`.
+                if after.2 {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        &mut SetBottom((geometry.travel() - top).max(0.0)),
+                    );
                 }
                 // Preserve row-relative restoration across the remaining cold
                 // measurements, including a fitting placeholder's zero delta.
@@ -2660,7 +2875,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 if let Some(context) = anchor
                     .contexts
                     .iter_mut()
-                    .find(|context| context.subagent.as_deref() == self.subagent)
+                    .find(|context| context.subagent.as_deref() == self.subagent_str())
                 {
                     context.edge = None;
                 }
@@ -2673,7 +2888,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 if let Some(index) = anchor
                     .contexts
                     .iter()
-                    .position(|context| context.subagent.as_deref() == self.subagent)
+                    .position(|context| context.subagent.as_deref() == self.subagent_str())
                 {
                     anchor.active = Some(index);
                     let context = &mut anchor.contexts[index];
@@ -2694,7 +2909,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .is_none_or(|previous| previous.window_layout != window_layout);
             let changed = window_changed
                 || anchor.reported.as_ref().is_none_or(|previous| {
-                    previous.subagent.as_deref() != self.subagent
+                    previous.subagent.as_deref() != self.subagent_str()
                         || previous.top != top
                         || previous.geometry != geometry
                 });
@@ -2714,6 +2929,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         }
                         mouse::ScrollDelta::Pixels { y, .. } => y,
                     })
+                }
+                // Wheel-notch animation frames move on RedrawRequested, not
+                // WheelScrolled; treat their movement with the same wheel
+                // prefetch rules so routine mid-transcript animation never
+                // publishes per-frame Action::Scrolled view rebuilds.
+                Event::Window(iced::window::Event::RedrawRequested(_))
+                    if moved && (before.2 || after.2) =>
+                {
+                    before.0.map(|old| if top < old { 1.0 } else { -1.0 })
                 }
                 _ => None,
             };
@@ -2760,7 +2984,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             if changed || direction.is_some() {
                 anchor.pending_input = None;
                 anchor.reported = Some(Report {
-                    subagent: self.subagent.map(str::to_owned),
+                    subagent: self.subagent_str().map(str::to_owned),
                     top,
                     geometry,
                     window_layout,

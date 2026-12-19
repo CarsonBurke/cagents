@@ -18,12 +18,12 @@ INSERT INTO file_metadata VALUES(0,0,0,0,0,0,1);
 CREATE TABLE file_edits(source TEXT NOT NULL,item_id TEXT NOT NULL,file_index INTEGER NOT NULL,
  ordinal INTEGER NOT NULL,path TEXT NOT NULL,kind BLOB NOT NULL,status BLOB NOT NULL,
  imported INTEGER NOT NULL,additions INTEGER,deletions INTEGER,start INTEGER NOT NULL,len INTEGER NOT NULL,
- placed INTEGER NOT NULL,PRIMARY KEY(source,item_id,file_index));
+ placed INTEGER NOT NULL,too_large INTEGER NOT NULL,PRIMARY KEY(source,item_id,file_index));
 CREATE INDEX file_edits_path ON file_edits(source,path,ordinal,file_index);
 CREATE INDEX file_edits_status ON file_edits(source,path,status,ordinal,file_index);
 CREATE TABLE file_totals(source TEXT NOT NULL,path TEXT NOT NULL,succeeded INTEGER NOT NULL,
  pending INTEGER NOT NULL,failed INTEGER NOT NULL,imported INTEGER NOT NULL,
- additions INTEGER NOT NULL,deletions INTEGER NOT NULL,unknown INTEGER NOT NULL,revision INTEGER NOT NULL,resolved TEXT,
+ additions INTEGER NOT NULL,deletions INTEGER NOT NULL,unknown INTEGER NOT NULL,too_large INTEGER NOT NULL,revision INTEGER NOT NULL,resolved TEXT,
  PRIMARY KEY(source,path));
 CREATE INDEX file_totals_imported ON file_totals(imported);
 CREATE TABLE file_paths(identity TEXT PRIMARY KEY,applied INTEGER NOT NULL);
@@ -45,54 +45,6 @@ fn source(value: String) -> FileChangeSource {
 }
 fn unresolved_file_identity(source: &str, path: &str) -> String {
     format!("u:{}", serde_json::to_string(&(source, path)).unwrap())
-}
-
-/// Only unified hunk lines represent additions/deletions. An empty/opaque patch
-/// has unknown counts; a recognizable zero-edit hunk has known zero counts.
-fn counts(patch: &str) -> Option<(u64, u64)> {
-    fn range(text: &str) -> Option<u64> {
-        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
-        start.parse::<u64>().ok()?;
-        count.parse().ok()
-    }
-    let mut remaining = (0_u64, 0_u64);
-    let mut recognized = false;
-    let (mut added, mut deleted) = (0, 0);
-    for line in patch.lines() {
-        if let Some(header) = line.strip_prefix("@@ -") {
-            if remaining != (0, 0) {
-                return None;
-            }
-            let (old, new) = header.split_once(" +")?;
-            let new = new.split_once(" @@")?.0;
-            remaining = (range(old)?, range(new)?);
-            recognized = true;
-        } else if remaining != (0, 0) {
-            match line.as_bytes().first()? {
-                b'+' => {
-                    remaining.1 = remaining.1.checked_sub(1)?;
-                    added += 1;
-                }
-                b'-' => {
-                    remaining.0 = remaining.0.checked_sub(1)?;
-                    deleted += 1;
-                }
-                b' ' => {
-                    remaining.0 = remaining.0.checked_sub(1)?;
-                    remaining.1 = remaining.1.checked_sub(1)?;
-                }
-                b'\\' => {} // \ No newline at end of file
-                _ => return None,
-            }
-        } else if (line.starts_with('+') && !line.starts_with("+++ "))
-            || (line.starts_with('-') && !line.starts_with("--- "))
-        {
-            // Declared hunk lengths must account for every edit line. File
-            // headers outside hunks are metadata; extra edits are malformed.
-            return None;
-        }
-    }
-    (recognized && remaining == (0, 0)).then_some((added, deleted))
 }
 
 fn kind_bytes(kind: &crate::chat::ChangeKind) -> usize {
@@ -127,7 +79,7 @@ pub(super) fn stop_running_edits(
     )? > 0)
 }
 
-type FileEditTotals = (String, Vec<u8>, bool, Option<u64>, Option<u64>);
+type FileEditTotals = (String, Vec<u8>, bool, Option<u64>, Option<u64>, bool);
 
 impl Store {
     /// Apply signed deltas instead of regrouping every old patch on each streamed
@@ -157,6 +109,7 @@ impl Store {
         }
         Some(normalized.to_string_lossy().into_owned())
     }
+    #[allow(clippy::too_many_arguments)]
     fn adjust_file_total(
         &mut self,
         source: &str,
@@ -164,6 +117,7 @@ impl Store {
         status: ToolStatus,
         imported: bool,
         counts: Option<(u64, u64)>,
+        too_large: bool,
         sign: i64,
     ) -> Result<(), StoreError> {
         let succeeded = i64::from(status == ToolStatus::Succeeded);
@@ -223,17 +177,18 @@ impl Store {
             )?;
         } else {
             let (added, deleted) = counts.unwrap_or_default();
-            self.db.execute("INSERT INTO file_totals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            self.db.execute("INSERT INTO file_totals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                 ON CONFLICT(source,path) DO UPDATE SET succeeded=succeeded+excluded.succeeded,
                 pending=pending+excluded.pending,failed=failed+excluded.failed,imported=imported+excluded.imported,
-                additions=additions+excluded.additions,deletions=deletions+excluded.deletions,unknown=unknown+excluded.unknown,revision=excluded.revision",
+                additions=additions+excluded.additions,deletions=deletions+excluded.deletions,unknown=unknown+excluded.unknown,
+                too_large=too_large+excluded.too_large,revision=excluded.revision",
                 params![source,path,sign*succeeded,sign*pending,sign*failed,sign*i64::from(imported),sign*succeeded*added as i64,sign*succeeded*deleted as i64,
-                    sign*succeeded*i64::from(counts.is_none()),self.file_revision.saturating_add(1),resolved])?;
+                    sign*succeeded*i64::from(counts.is_none()),sign*succeeded*i64::from(too_large),self.file_revision.saturating_add(1),resolved])?;
         }
         Ok(())
     }
     fn file_item_totals(&self, source: &str, id: &str) -> Result<Vec<FileEditTotals>, StoreError> {
-        let mut statement = self.db.prepare_cached("SELECT path,status,imported,additions,deletions FROM file_edits WHERE source=?1 AND item_id=?2")?;
+        let mut statement = self.db.prepare_cached("SELECT path,status,imported,additions,deletions,too_large FROM file_edits WHERE source=?1 AND item_id=?2")?;
         let rows = statement.query_map(params![source, id], |row| {
             Ok((
                 row.get(0)?,
@@ -241,6 +196,7 @@ impl Store {
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -258,12 +214,12 @@ impl Store {
             .then(|| postcard::to_stdvec(&ChangeKind::Updated))
             .transpose()?;
         let mut changed = false;
-        for (path, previous, imported, added, deleted) in rows {
+        for (path, previous, imported, added, deleted, too_large) in rows {
             let previous = postcard::from_bytes(&previous)?;
             if previous != status {
                 let counts = added.zip(deleted);
-                self.adjust_file_total(source, &path, previous, imported, counts, -1)?;
-                self.adjust_file_total(source, &path, status, imported, counts, 1)?;
+                self.adjust_file_total(source, &path, previous, imported, counts, too_large, -1)?;
+                self.adjust_file_total(source, &path, status, imported, counts, too_large, 1)?;
                 changed = true;
             }
             if let Some(kind) = kind.as_deref()
@@ -318,6 +274,7 @@ impl Store {
                     kind: postcard::from_bytes(&kind)?,
                     diff: String::new(),
                     lines: LineOrigin::default(),
+                    patch_too_large: false,
                 }],
                 status: ToolStatus::Running,
             },
@@ -326,15 +283,23 @@ impl Store {
 
     fn remove_file_item(&mut self, source: &str, id: &str) -> Result<bool, StoreError> {
         let rows = self.file_item_totals(source, id)?;
-        for (path, status, imported, added, deleted) in &rows {
+        for (path, status, imported, added, deleted, too_large) in &rows {
             let status = postcard::from_bytes(status)?;
-            self.adjust_file_total(source, path, status, *imported, added.zip(*deleted), -1)?;
+            self.adjust_file_total(
+                source,
+                path,
+                status,
+                *imported,
+                added.zip(*deleted),
+                *too_large,
+                -1,
+            )?;
         }
         self.db.execute(
             "DELETE FROM file_edits WHERE source=?1 AND item_id=?2",
             params![source, id],
         )?;
-        for (path, _, _, _, _) in &rows {
+        for (path, _, _, _, _, _) in &rows {
             self.db.execute("DELETE FROM file_totals WHERE source=?1 AND path=?2 AND succeeded+pending+failed=0",params![source,path])?;
         }
         Ok(!rows.is_empty())
@@ -420,9 +385,9 @@ impl Store {
                 } else {
                     &change.diff
                 };
-                let count = counts(patch);
+                let count = crate::unified_diff::counts(patch);
                 self.db.execute(
-                    "INSERT INTO file_edits VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    "INSERT INTO file_edits VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         source,
                         item.id,
@@ -436,10 +401,19 @@ impl Store {
                         count.map(|v| v.1),
                         start as i64,
                         length as i64,
-                        change.lines == crate::chat::LineOrigin::File
+                        change.lines == crate::chat::LineOrigin::File,
+                        change.patch_too_large,
                     ],
                 )?;
-                self.adjust_file_total(source, &change.path, *status, imported, count, 1)?;
+                self.adjust_file_total(
+                    source,
+                    &change.path,
+                    *status,
+                    imported,
+                    count,
+                    change.patch_too_large,
+                    1,
+                )?;
                 if !source.is_empty() {
                     for (part, bytes) in patch.as_bytes().chunks(super::PART_BYTES).enumerate() {
                         self.db.execute(
@@ -599,7 +573,7 @@ impl FileIndex<'_> {
         let (after_source, after_path) = after
             .map(|k| (source_key(&k.source), k.path.clone()))
             .unwrap_or_default();
-        let mut statement=self.0.prepare_cached("SELECT source,path,succeeded,pending,failed,imported,additions,deletions,unknown,
+        let mut statement=self.0.prepare_cached("SELECT source,path,succeeded,pending,failed,imported,additions,deletions,unknown,too_large,
             COALESCE((SELECT kind FROM file_edits e WHERE e.source=t.source AND e.path=t.path AND status=?5 ORDER BY ordinal DESC,file_index DESC LIMIT 1),
             (SELECT kind FROM file_edits e WHERE e.source=t.source AND e.path=t.path ORDER BY ordinal DESC,file_index DESC LIMIT 1)),revision,resolved
             FROM file_totals t WHERE (?1=0 OR (source,path)>(?2,?3)) ORDER BY source,path LIMIT ?4").map_err(|e|e.to_string())?;
@@ -623,9 +597,10 @@ impl FileIndex<'_> {
                         r.get::<_, u64>(6)?,
                         r.get::<_, u64>(7)?,
                         r.get::<_, u64>(8)?,
-                        r.get::<_, Vec<u8>>(9)?,
-                        r.get::<_, u64>(10)?,
-                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, u64>(9)?,
+                        r.get::<_, Vec<u8>>(10)?,
+                        r.get::<_, u64>(11)?,
+                        r.get::<_, Option<String>>(12)?,
                     ))
                 },
             )
@@ -644,6 +619,7 @@ impl FileIndex<'_> {
                 added,
                 deleted,
                 unknown,
+                too_large,
                 kind,
                 revision,
                 resolved_path,
@@ -663,6 +639,7 @@ impl FileIndex<'_> {
                 imported,
                 additions: (succeeded > 0 && unknown == 0).then_some(added),
                 deletions: (succeeded > 0 && unknown == 0).then_some(deleted),
+                patch_too_large: too_large > 0,
             };
             let size = postcard::to_stdvec(&file).map_err(|e| e.to_string())?.len() + 128;
             if files.len() == FILES || bytes + size > PATCH_BYTES {
@@ -785,7 +762,7 @@ impl FileIndex<'_> {
             }
         }
 
-        let mut statement=self.0.prepare_cached("SELECT item_id,file_index,ordinal,kind,status,imported,start,len,placed FROM file_edits WHERE source=?1 AND path=?2 AND (ordinal,file_index)>=(?3,?4) ORDER BY ordinal,file_index LIMIT ?5").map_err(|e|e.to_string())?;
+        let mut statement=self.0.prepare_cached("SELECT item_id,file_index,ordinal,kind,status,imported,start,len,placed,too_large FROM file_edits WHERE source=?1 AND path=?2 AND (ordinal,file_index)>=(?3,?4) ORDER BY ordinal,file_index LIMIT ?5").map_err(|e|e.to_string())?;
         let records = statement
             .query_map(
                 params![
@@ -806,6 +783,7 @@ impl FileIndex<'_> {
                         r.get::<_, usize>(6)?,
                         r.get::<_, usize>(7)?,
                         r.get::<_, bool>(8)?,
+                        r.get::<_, bool>(9)?,
                     ))
                 },
             )
@@ -813,7 +791,9 @@ impl FileIndex<'_> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         let mut remaining = PATCH_BYTES.saturating_sub(key.len() + page.key.path.len() + 256);
-        for (id, index, ordinal, kind, status, imported, start, length, placed) in records {
+        for (id, index, ordinal, kind, status, imported, start, length, placed, patch_too_large) in
+            records
+        {
             let offset = cursor
                 .filter(|c| c.ordinal == ordinal && c.file_index == index)
                 .map_or(0, |c| c.offset);
@@ -881,6 +861,7 @@ impl FileIndex<'_> {
                 } else {
                     crate::chat::LineOrigin::Excerpt
                 },
+                patch_too_large,
             });
             if offset + valid < length {
                 page.next = Some(FilePatchCursor {
@@ -911,6 +892,7 @@ mod tests {
                     path: path.into(),
                     diff: diff.into(),
                     kind,
+                    patch_too_large: false,
                 }],
                 status,
             },
@@ -1737,26 +1719,6 @@ mod tests {
         assert_eq!(result.total_files, 10);
     }
     #[test]
-    fn file_changes_counts_literal_header_like_source_and_rejects_partial_hunks() {
-        assert_eq!(
-            counts("@@ -1,2 +1,2 @@\n--- marker\n-old\n+++ marker\n+new\n"),
-            Some((2, 2))
-        );
-        assert_eq!(counts("@@ -0,0 +1,0 @@\n"), Some((0, 0)));
-        assert_eq!(counts("@@ -1 +1 @@\n-old\n"), None);
-        assert_eq!(counts("@@ gibberish\n+new\n"), None);
-        assert_eq!(counts("opaque provider patch"), None);
-        assert_eq!(counts("@@ -0,0 +1,0 @@\n+unaccounted\n"), None);
-        assert_eq!(counts("@@ -1 +1 @@\n-old\n+new\n+extra\n"), None);
-        assert_eq!(
-            counts(
-                "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+another\n"
-            ),
-            Some((2, 1))
-        );
-    }
-
-    #[test]
     fn file_changes_count_resolved_paths_once_without_losing_owner_rows() {
         let mut store = Store::new().unwrap();
         store.file_cwd = Some("/project".into());
@@ -1860,7 +1822,7 @@ mod tests {
         }
         assert!(store.window().unwrap().has_earlier);
         assert!(!summary(&mut store).coverage.has_unloaded_history);
-        assert!(store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), super::super::PageResult::Cached);
         assert!(store.window().unwrap().has_earlier);
         let indexed = summary(&mut store);
         assert!(!indexed.coverage.has_unloaded_history);
@@ -1895,5 +1857,104 @@ mod tests {
             std::fs::read_to_string(path).unwrap(),
             "actual provider target"
         );
+    }
+
+    #[test]
+    fn oversized_patch_flag_survives_summary_patch_pages_settle_and_removal() {
+        let mut store = Store::new().unwrap();
+        let oversized = Item {
+            id: "edit-huge".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Changes {
+                changes: vec![
+                    FileChange {
+                        path: "src/huge.rs".into(),
+                        kind: ChangeKind::Updated,
+                        diff: String::new(),
+                        lines: LineOrigin::File,
+                        patch_too_large: true,
+                    },
+                    FileChange {
+                        path: "src/empty.rs".into(),
+                        kind: ChangeKind::Updated,
+                        diff: String::new(),
+                        lines: LineOrigin::File,
+                        patch_too_large: false,
+                    },
+                ],
+                status: ToolStatus::Running,
+            },
+        };
+        store.apply(Event::Item(oversized)).unwrap();
+        let files = summary(&mut store).files;
+        let huge = files.iter().find(|f| f.key.path == "src/huge.rs").unwrap();
+        let empty = files.iter().find(|f| f.key.path == "src/empty.rs").unwrap();
+        // While still Running (not yet applied), summary-level `patch_too_large`
+        // tracks applied edits only, while the patch page retains the flag.
+        assert!(!huge.patch_too_large);
+        assert!(!empty.patch_too_large);
+        let running_page = page(&mut store, key("src/huge.rs"), None, 0);
+        assert!(running_page.patches[0].patch_too_large);
+
+        // Settling via ToolSettlement (`settle_file_item`) promotes `too_large`
+        // into the applied summary totals.
+        store
+            .apply(Event::ToolSettlement {
+                id: "edit-huge".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: None,
+                parent: None,
+            })
+            .unwrap();
+        let files = summary(&mut store).files;
+        let huge = files.iter().find(|f| f.key.path == "src/huge.rs").unwrap();
+        assert!(huge.patch_too_large);
+        assert_eq!(huge.additions, None);
+        assert_eq!(huge.deletions, None);
+
+        let huge_page = page(&mut store, key("src/huge.rs"), None, 0);
+        assert_eq!(huge_page.patches.len(), 1);
+        assert!(huge_page.patches[0].patch_too_large);
+        assert!(huge_page.patches[0].diff.is_empty());
+
+        let empty_page = page(&mut store, key("src/empty.rs"), None, 0);
+        assert!(!empty_page.patches[0].patch_too_large);
+
+        // An unrelated failed oversized edit on `src/empty.rs` must not taint
+        // the applied edit's absent-patch summary with `patch_too_large`.
+        store
+            .apply(Event::Item(Item {
+                id: "edit-failed-huge".into(),
+                role: Role::Assistant,
+                started_at: None,
+                at: None,
+                content: ItemContent::Changes {
+                    changes: vec![FileChange {
+                        path: "src/empty.rs".into(),
+                        kind: ChangeKind::Updated,
+                        diff: String::new(),
+                        lines: LineOrigin::File,
+                        patch_too_large: true,
+                    }],
+                    status: ToolStatus::Failed,
+                },
+            }))
+            .unwrap();
+        let files = summary(&mut store).files;
+        let empty = files.iter().find(|f| f.key.path == "src/empty.rs").unwrap();
+        assert!(!empty.patch_too_large);
+
+        // Removing the oversized item via ItemsRemoved clears `file_totals`
+        // cleanly without underflow.
+        store
+            .apply(Event::ItemsRemoved {
+                ids: vec!["edit-huge".into()],
+            })
+            .unwrap();
+        let files = summary(&mut store).files;
+        assert!(files.iter().all(|f| f.key.path != "src/huge.rs"));
     }
 }

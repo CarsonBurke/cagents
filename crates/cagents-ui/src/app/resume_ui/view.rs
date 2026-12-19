@@ -47,8 +47,8 @@ const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
 /// The header above the list: the title and the search, then the places to
 /// look when there is a choice of them. Each line an agent adds, saying why
 /// it listed nothing, adds one [`NOTICE_HEIGHT`].
-const HEADER_HEIGHT: f32 = 113.0;
-const PLACES_HEIGHT: f32 = 34.0;
+const HEADER_HEIGHT: f32 = 115.0;
+const PLACES_HEIGHT: f32 = 36.0;
 const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
 
 /// How tall the header is laid out, with or without the places to look.
@@ -90,7 +90,7 @@ pub(in crate::app) struct Preview {
     reply: Arc<[markdown::Item]>,
     fences: crate::code_fence::Fences,
     /// The syntax theme its fences were highlighted in.
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 /// The panel's size in a window, for `rows` matches.
@@ -151,7 +151,7 @@ impl Cagents {
             state.preview = None;
             return;
         };
-        let theme = self.settings.editor_syntax_theme;
+        let theme = self.settings.syntax_theme();
         if state.preview.as_ref().is_some_and(|preview| {
             preview.card == card
                 && Arc::ptr_eq(&preview.summary, &summary)
@@ -175,7 +175,7 @@ impl Cagents {
     fn resume_geometry(&self) -> Geometry {
         let state = &self.resume_ui;
         Geometry::new(
-            iced::Size::new(self.window_width, self.window_height),
+            self.window_geometry.size(),
             state.visible.len(),
             header_height(state.scope.is_some())
                 + (self.resume_unlisted().len() + usize::from(state.withdrawn.is_some())) as f32
@@ -362,11 +362,11 @@ impl Cagents {
         let state = &self.resume_ui;
         let selected = state.selected_index();
         let rows = ROWS.options(
-            state.scroll,
+            state.results.offset(),
             // Before the list first reports its view, build what the
             // tallest one could show.
-            if state.viewport > 0.0 {
-                state.viewport
+            if state.results.view() > 0.0 {
+                state.results.view()
             } else {
                 PANEL_MAX_HEIGHT
             },
@@ -377,22 +377,23 @@ impl Cagents {
             },
         );
         let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
-        crate::interaction::overflow_fade_y(
-            widget::scrollable(rows)
-                .id(results_id())
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                .on_scroll(|viewport| {
-                    Message::ResumeConversation(Action::Scrolled {
-                        offset: viewport.absolute_offset().y,
-                        viewport: viewport.bounds().height,
-                    })
-                })
-                .width(Length::Fill)
-                .height(Length::Fill),
-            workspace_switcher::panel_color,
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves.
+        ROWS.report_scroll(
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(results_id())
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                workspace_switcher::panel_color,
+            ),
+            &state.results,
+            state.visible.len(),
+            |offset, viewport| Message::ResumeConversation(Action::Scrolled { offset, viewport }),
         )
     }
 
@@ -902,17 +903,23 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
         scope
             .reaches()
             .map(|reach| {
+                let selected = reach == scope.reach;
                 let count = counts[reach.index()].to_string();
                 // As a scan finds conversations, the counts climb; each
                 // segment keeps room for three digits, so the others don't
                 // shuffle along the bar while it does.
                 let room = "0".repeat(count.len().max(3));
                 let counted = |count: String| -> Element<'a, Message> {
+                    let label = if selected {
+                        design::heading(scope.label(reach))
+                    } else {
+                        design::body(scope.label(reach))
+                    };
                     widget::row::with_children(vec![
-                        design::body(scope.label(reach)).into(),
-                        crate::ui_controls::count_badge(count, Default::default()),
+                        label.into(),
+                        crate::ui_controls::filter_count_badge(count, selected),
                     ])
-                    .spacing(space::XS)
+                    .spacing(space::XS + space::XXS)
                     .align_y(Alignment::Center)
                     .into()
                 };
@@ -937,15 +944,13 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 ));
                 widget::button::custom(
                     widget::row::with_children(contents)
-                        .spacing(space::XXS)
+                        .spacing(space::XS)
                         .align_y(Alignment::Center),
                 )
                 .name(format!("Show conversations from {}", scope.label(reach)))
-                .padding([space::XXS, space::S])
-                .class(crate::ui_controls::control_style(
-                    reach == scope.reach,
-                    None,
-                ))
+                .selected(selected)
+                .padding([space::XXS + 1.0, space::S + space::XXS])
+                .class(crate::ui_controls::segment_button_style(selected))
                 .on_press(Message::ResumeConversation(Action::Reach(reach)))
                 .into()
             })

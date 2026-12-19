@@ -323,6 +323,11 @@ impl LayoutSnapshot {
     /// glyphs, so rendering does not walk a hidden wrapped prefix. It must be
     /// consumed read-only; resizing or editing it requires a new projection.
     /// No horizontal glyph culling is performed.
+    ///
+    /// Its runs keep the vertical positions they have in the snapshot: the
+    /// buffer's [`Buffer::origin`] is the first projected line's top, so a
+    /// line lands on the same device pixel whichever line a projection
+    /// starts at.
     pub fn project(&self, range: Range<usize>) -> Option<LayoutProjection> {
         if range.start > range.end || range.end > self.visual.len() {
             return None;
@@ -370,7 +375,7 @@ impl LayoutSnapshot {
             .iter()
             .map(|row| row.height)
             .sum();
-        let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, projected);
+        let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, top, projected);
         Some(LayoutProjection {
             buffer,
             source_starts,
@@ -582,7 +587,7 @@ impl LayoutSnapshot {
             .iter()
             .map(|row| row.height)
             .sum();
-        let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, projected);
+        let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, top, projected);
         Some(LayoutProjection {
             buffer,
             source_starts,
@@ -722,7 +727,7 @@ mod tests {
                 }
                 assert_eq!(runs[local].rtl, snapshot.lines[source.physical].rtl);
                 assert_eq!(runs[local].line_w.to_bits(), original.w.to_bits());
-                assert!((runs[local].line_top + projected.top() - source.top).abs() < 0.001);
+                assert_eq!(runs[local].line_top.to_bits(), source.top.to_bits());
             }
         }
     }

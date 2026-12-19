@@ -13,8 +13,8 @@ use ghostty_vt::{
 };
 
 use crate::terminal::{
-    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
-    Rgb, RowSnapshot, ScrollSnapshot, Underline,
+    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, LegibleInk,
+    RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, TerminalMinimumContrast, Underline,
 };
 
 fn own_rgb(value: GhosttyRgb) -> Rgb {
@@ -31,6 +31,7 @@ pub(crate) struct VisualResources {
     cells: CellIterator,
     previous: Option<Arc<RenderSnapshot>>,
     published_rows_match_colors: bool,
+    published_minimum_contrast: TerminalMinimumContrast,
     /// Reused across every cell of every capture. Ghostty appends the cluster
     /// to a caller-provided `String`; owning one keeps the per-cell cost at a
     /// memcpy into `CellText` instead of an allocate-and-free pair.
@@ -46,6 +47,7 @@ impl VisualResources {
             cells: CellIterator::new()?,
             previous: None,
             published_rows_match_colors: false,
+            published_minimum_contrast: TerminalMinimumContrast::default(),
             grapheme_scratch: String::new(),
             hyperlink_scratch: vec![0; 4096],
         })
@@ -59,6 +61,7 @@ impl VisualResources {
         generation: u64,
         force: bool,
         activity: Option<crate::model::TerminalOutputActivity>,
+        minimum_contrast: TerminalMinimumContrast,
     ) -> Result<Option<Arc<RenderSnapshot>>, ghostty_vt::Error> {
         let scrollbar = terminal.scrollbar()?;
         let scroll = ScrollSnapshot {
@@ -83,12 +86,15 @@ impl VisualResources {
         let colors = snapshot.colors()?;
         let foreground = own_rgb(colors.foreground);
         let background = own_rgb(colors.background);
+        let contrast_changed = self.published_minimum_contrast != minimum_contrast;
         let rebuild_all = force
+            || contrast_changed
             || damage == Dirty::Full
             || self
                 .previous
                 .as_ref()
                 .is_none_or(|previous| previous.columns != columns || previous.rows != rows);
+        should_publish |= contrast_changed;
 
         let row_count = usize::from(rows);
         let mut lines = if rebuild_all {
@@ -102,6 +108,7 @@ impl VisualResources {
 
         let mut row_iteration = self.rows.update(&snapshot)?;
         let mut row_index = 0usize;
+        let mut ink = LegibleInk::new(minimum_contrast);
         let local_host = std::cell::OnceCell::new();
         while let Some(row) = row_iteration.next() {
             let row_dirty = row.dirty()?;
@@ -152,17 +159,26 @@ impl VisualResources {
                     if style.inverse {
                         std::mem::swap(&mut cell_foreground, &mut cell_background);
                     }
+                    let themed = themed_text(&style);
 
                     self.grapheme_scratch.clear();
                     cell.graphemes_utf8(&mut self.grapheme_scratch)?;
+                    let background = own_rgb(cell_background);
+                    let (drawn_foreground, faint) = ink.ink(
+                        &self.grapheme_scratch,
+                        own_rgb(cell_foreground),
+                        background,
+                        themed,
+                        style.faint,
+                    );
                     owned_cells.push(CellSnapshot {
                         text: CellText::new(&self.grapheme_scratch),
-                        foreground: own_rgb(cell_foreground),
-                        background: own_rgb(cell_background),
+                        foreground: drawn_foreground,
+                        background,
                         style: CellStyle {
                             bold: style.bold,
                             italic: style.italic,
-                            faint: style.faint,
+                            faint,
                             blink: style.blink,
                             invisible: style.invisible,
                             strikethrough: style.strikethrough,
@@ -244,15 +260,22 @@ impl VisualResources {
         // row. Those retained rows still carry their old resolved colors.
         self.published_rows_match_colors = rebuild_all
             || (self.published_rows_match_colors
+                && self.published_minimum_contrast == minimum_contrast
                 && self.previous.as_ref().is_some_and(|previous| {
                     previous.foreground == foreground && previous.background == background
                 }));
+        self.published_minimum_contrast = minimum_contrast;
         self.previous = Some(Arc::clone(&owned));
         Ok(Some(owned))
     }
 
-    pub(crate) fn can_reuse_published_rows(&self, base: &RenderSnapshot) -> bool {
+    pub(crate) fn can_reuse_published_rows(
+        &self,
+        base: &RenderSnapshot,
+        minimum_contrast: TerminalMinimumContrast,
+    ) -> bool {
         self.published_rows_match_colors
+            && self.published_minimum_contrast == minimum_contrast
             && self
                 .previous
                 .as_deref()
@@ -296,6 +319,20 @@ fn localize_file_links(
     }
 }
 
+/// Whether a cell's text is one of the theme's sixteen ANSI colors on the
+/// terminal's own background: the theme chose both, so where they are the
+/// same color the program did not mean to hide the text. Black on black is
+/// a program's choice, and stays hidden.
+pub(super) fn themed_text(style: &ghostty_vt::style::Style) -> bool {
+    use ghostty_vt::style::StyleColor;
+    let (text, ground) = if style.inverse {
+        (style.bg_color, style.fg_color)
+    } else {
+        (style.fg_color, style.bg_color)
+    };
+    matches!(text, StyleColor::Palette(index) if index.0 < 16) && ground == StyleColor::None
+}
+
 fn map_underline(value: GhosttyUnderline) -> Underline {
     match value {
         GhosttyUnderline::None => Underline::None,
@@ -324,6 +361,7 @@ struct ViewportCapture {
     row_bytes: Vec<usize>,
     bytes: usize,
     palette: Palette,
+    minimum_contrast: TerminalMinimumContrast,
     history_end: u64,
 }
 
@@ -536,10 +574,14 @@ impl ViewportCache {
         rows: u16,
         share_rows: bool,
         reuse_published: bool,
+        minimum_contrast: TerminalMinimumContrast,
     ) -> Result<Arc<RenderSnapshot>, ghostty_vt::Error> {
         const MAX_BYTES: usize = 1024 * 1024;
         let rows = rows.clamp(1, 500);
-        let previous = self.window.as_ref();
+        let previous = self
+            .window
+            .as_ref()
+            .filter(|window| window.capture.minimum_contrast == minimum_contrast);
         let prior_frame = previous
             .filter(|window| window.is_current(base))
             .map(|window| &window.capture.frame);
@@ -549,8 +591,15 @@ impl ViewportCache {
             self.last_read = Some(Instant::now());
             return Ok(Arc::clone(frame));
         }
-        let capture =
-            capture_viewport_rows::<true>(terminal, base, offset, rows, previous, reuse_published)?;
+        let capture = capture_viewport_rows::<true>(
+            terminal,
+            base,
+            offset,
+            rows,
+            previous,
+            reuse_published,
+            minimum_contrast,
+        )?;
         let covered = prior_frame.is_some_and(|frame| {
             frame.scroll.offset <= capture.frame.scroll.offset
                 && frame.scroll.offset + frame.scroll.len
@@ -589,8 +638,9 @@ pub(crate) fn capture_viewport(
     base: &RenderSnapshot,
     offset: Option<u64>,
     rows: u16,
+    minimum_contrast: TerminalMinimumContrast,
 ) -> Result<Arc<RenderSnapshot>, ghostty_vt::Error> {
-    capture_viewport_rows::<false>(terminal, base, offset, rows, None, false)
+    capture_viewport_rows::<false>(terminal, base, offset, rows, None, false, minimum_contrast)
         .map(|capture| capture.frame)
 }
 
@@ -601,6 +651,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
     rows: u16,
     previous: Option<&CachedViewport>,
     reuse_published: bool,
+    minimum_contrast: TerminalMinimumContrast,
 ) -> Result<ViewportCapture, ghostty_vt::Error> {
     use ghostty_vt::{
         style::StyleColor,
@@ -648,6 +699,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
                 || frame.foreground != foreground
                 || frame.background != background
                 || capture.palette != palette
+                || capture.minimum_contrast != minimum_contrast
             {
                 return None;
             }
@@ -671,6 +723,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
     let mut text = String::new();
     let mut uri = if RETAIN { Vec::new() } else { vec![0; 1024] };
     let local_host = std::cell::OnceCell::new();
+    let mut ink = LegibleInk::new(minimum_contrast);
     for row in snapshot.scroll.offset..snapshot.scroll.offset + snapshot.scroll.len {
         if RETAIN {
             if let Some((old, bytes)) = previous.and_then(|(start, capture)| {
@@ -742,14 +795,16 @@ fn capture_viewport_rows<const RETAIN: bool>(
             if RETAIN {
                 text_bytes = text_bytes.saturating_add(text.len());
             }
+            let (drawn_foreground, faint) =
+                ink.ink(&text, fg, bg, themed_text(&style), style.faint);
             cells.push(CellSnapshot {
                 text: CellText::new(&text),
-                foreground: fg,
+                foreground: drawn_foreground,
                 background: bg,
                 style: CellStyle {
                     bold: style.bold,
                     italic: style.italic,
-                    faint: style.faint,
+                    faint,
                     blink: style.blink,
                     invisible: style.invisible,
                     strikethrough: style.strikethrough,
@@ -820,6 +875,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
         row_bytes,
         bytes,
         palette,
+        minimum_contrast,
         history_end,
     })
 }
@@ -855,10 +911,21 @@ mod tests {
         .unwrap();
         terminal.vt_write(b"history\r\n".repeat(40).as_slice());
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let mut cache = ViewportCache::default();
         let first = cache
-            .capture(&terminal, &live, Some(0), 4, false, false)
+            .capture(
+                &terminal,
+                &live,
+                Some(0),
+                4,
+                false,
+                false,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert!(cache.window.as_ref().unwrap().history.is_some());
         (terminal, visual, cache, first)
@@ -873,11 +940,25 @@ mod tests {
                 b"\x1b[?2026;25hhttps://example.test/?q=1\r\n\x1b[?25l\x1b[?2026l",
             );
             let live = visual
-                .capture(&terminal, generation, false, None)
+                .capture(
+                    &terminal,
+                    generation,
+                    false,
+                    None,
+                    TerminalMinimumContrast::default(),
+                )
                 .unwrap()
                 .unwrap();
             let captured = cache
-                .capture(&terminal, &live, Some(0), 4, false, false)
+                .capture(
+                    &terminal,
+                    &live,
+                    Some(0),
+                    4,
+                    false,
+                    false,
+                    TerminalMinimumContrast::default(),
+                )
                 .unwrap();
             assert_eq!(captured.generation, generation);
             assert!(Arc::ptr_eq(&captured.lines[0], &previous.lines[0]));
@@ -907,9 +988,20 @@ mod tests {
         cache.write_output(&mut terminal, b"?25;");
         assert!(cache.window.is_none());
 
-        let live = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 2, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         cache
-            .capture(&terminal, &live, Some(0), 4, false, false)
+            .capture(
+                &terminal,
+                &live,
+                Some(0),
+                4,
+                false,
+                false,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert!(cache.window.is_some());
         cache.write_output(&mut terminal, b"3;25h");
@@ -948,14 +1040,33 @@ mod tests {
             terminal.vt_write(format!("build output line {line}\r\n").as_bytes());
         }
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let mut cache = ViewportCache::default();
         let mut previous = cache
-            .capture(&terminal, &live, Some(0), 100, true, true)
+            .capture(
+                &terminal,
+                &live,
+                Some(0),
+                100,
+                true,
+                true,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         for offset in 1..=48 {
             let snapshot = cache
-                .capture(&terminal, &live, Some(offset), 100, true, true)
+                .capture(
+                    &terminal,
+                    &live,
+                    Some(offset),
+                    100,
+                    true,
+                    true,
+                    TerminalMinimumContrast::default(),
+                )
                 .unwrap();
             assert_eq!(snapshot.scroll.offset, offset);
             assert!(Arc::ptr_eq(&previous.lines[99], &snapshot.lines[98]));
@@ -963,7 +1074,14 @@ mod tests {
         }
         assert_eq!(
             previous,
-            capture_viewport(&terminal, &live, Some(48), 100).unwrap()
+            capture_viewport(
+                &terminal,
+                &live,
+                Some(48),
+                100,
+                TerminalMinimumContrast::default()
+            )
+            .unwrap()
         );
         let last_read = cache.last_read.unwrap();
         assert_eq!(
@@ -975,7 +1093,15 @@ mod tests {
             None
         );
         let expired = cache
-            .capture(&terminal, &live, Some(48), 100, true, true)
+            .capture(
+                &terminal,
+                &live,
+                Some(48),
+                100,
+                true,
+                true,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert_eq!(previous, expired);
         assert!(!Arc::ptr_eq(&previous, &expired));
@@ -1009,11 +1135,29 @@ mod tests {
                 .as_bytes(),
         );
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let offset = Some(live.scroll.offset.checked_sub(1).unwrap());
-        let history = capture_viewport(&terminal, &live, offset, 4).unwrap();
+        let history = capture_viewport(
+            &terminal,
+            &live,
+            offset,
+            4,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
         let shared = ViewportCache::default()
-            .capture(&terminal, &live, offset, 4, false, true)
+            .capture(
+                &terminal,
+                &live,
+                offset,
+                4,
+                false,
+                true,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert_eq!(shared, history);
         assert!(!Arc::ptr_eq(&shared.lines[0], &live.lines[0]));
@@ -1026,25 +1170,60 @@ mod tests {
         let mut decorated = (*live).clone();
         Arc::make_mut(&mut Arc::make_mut(&mut decorated.lines)[1]).cells[0].selected = true;
         let shared = ViewportCache::default()
-            .capture(&terminal, &decorated, offset, 4, false, true)
+            .capture(
+                &terminal,
+                &decorated,
+                offset,
+                4,
+                false,
+                true,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert_eq!(shared, history);
         assert!(!Arc::ptr_eq(&shared.lines[2], &decorated.lines[1]));
 
         terminal.vt_write(b"\x1b[?5h");
-        let reverse = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+        let reverse = visual
+            .capture(&terminal, 2, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let shared = ViewportCache::default()
-            .capture(&terminal, &reverse, offset, 4, false, true)
+            .capture(
+                &terminal,
+                &reverse,
+                offset,
+                4,
+                false,
+                true,
+                TerminalMinimumContrast::default(),
+            )
             .unwrap();
         assert_eq!(
             shared,
-            capture_viewport(&terminal, &reverse, offset, 4).unwrap()
+            capture_viewport(
+                &terminal,
+                &reverse,
+                offset,
+                4,
+                TerminalMinimumContrast::default()
+            )
+            .unwrap()
         );
         assert!(!Arc::ptr_eq(&shared.lines[2], &reverse.lines[1]));
 
         terminal.vt_write(b"\x1b[?5l\x1b[4;1Hchanged");
-        let mixed = visual.capture(&terminal, 3, false, None).unwrap().unwrap();
-        assert!(!visual.can_reuse_published_rows(&mixed));
+        let mixed = visual
+            .capture(
+                &terminal,
+                3,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!visual.can_reuse_published_rows(&mixed, TerminalMinimumContrast::default()));
         let shared = ViewportCache::default()
             .capture(
                 &terminal,
@@ -1052,12 +1231,20 @@ mod tests {
                 offset,
                 4,
                 false,
-                visual.can_reuse_published_rows(&mixed),
+                visual.can_reuse_published_rows(&mixed, TerminalMinimumContrast::default()),
+                TerminalMinimumContrast::default(),
             )
             .unwrap();
         assert_eq!(
             shared,
-            capture_viewport(&terminal, &mixed, offset, 4).unwrap()
+            capture_viewport(
+                &terminal,
+                &mixed,
+                offset,
+                4,
+                TerminalMinimumContrast::default()
+            )
+            .unwrap()
         );
     }
 
@@ -1073,13 +1260,40 @@ mod tests {
             terminal.vt_write(format!("line-{line:02}\r\n").as_bytes());
         }
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
-        let first = capture_viewport(&terminal, &live, Some(0), 3).unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        let first = capture_viewport(
+            &terminal,
+            &live,
+            Some(0),
+            3,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
         for line in 20..25 {
             terminal.vt_write(format!("line-{line:02}\r\n").as_bytes());
         }
-        let live = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
-        let mut second = (*capture_viewport(&terminal, &live, Some(0), 3).unwrap()).clone();
+        let live = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let mut second = (*capture_viewport(
+            &terminal,
+            &live,
+            Some(0),
+            3,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap())
+        .clone();
         assert_eq!(first.scroll.offset, 0);
         assert_eq!(second.scroll.offset, 0);
         assert!(second.scroll.total > first.scroll.total);
@@ -1110,16 +1324,35 @@ mod tests {
                 .as_bytes(),
         );
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(live.lines[0].hyperlinks[0].uri, uri);
         assert_eq!(live.lines[1].cells[1].text, "漢");
         assert_eq!(live.lines[2].cells[1].text, "👩‍💻");
         for _ in 0..8 {
             terminal.vt_write(b"\r\nline");
         }
-        let bottom = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
+        let bottom = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert!(bottom.scroll.offset > 0);
-        let history = capture_viewport(&terminal, &bottom, Some(0), 4).unwrap();
+        let history = capture_viewport(
+            &terminal,
+            &bottom,
+            Some(0),
+            4,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
 
         for (history, live) in history.lines[..3].iter().zip(live.lines[..3].iter()) {
             assert_eq!(
@@ -1144,7 +1377,10 @@ mod tests {
         .unwrap();
         terminal.vt_write(b"\x1b]8;;https://example.com/\x1b\\abcdefghij\x1b]8;;\x1b\\\r\nnext");
         let mut visual = VisualResources::new().unwrap();
-        let snapshot = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let snapshot = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         assert!(snapshot.lines[0].wrapped);
         assert!(!snapshot.lines[1].wrapped);
         assert_eq!(
@@ -1235,16 +1471,35 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut visual = VisualResources::new().unwrap();
-        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(uris(&live), expected);
         // Push the links off the screen; only history holds them now.
         for _ in 0..8 {
             terminal.vt_write(b"line\r\n");
         }
-        let live = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
+        let live = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert!(live.lines.iter().all(|line| line.hyperlinks.is_empty()));
         assert!(live.scroll.offset > 0);
-        let history = capture_viewport(&terminal, &live, Some(0), 3).unwrap();
+        let history = capture_viewport(
+            &terminal,
+            &live,
+            Some(0),
+            3,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
         assert_eq!(history.scroll.offset, 0);
         assert_eq!(uris(&history), expected);
     }
@@ -1259,30 +1514,89 @@ mod tests {
         })
         .unwrap();
         let mut visual = VisualResources::new().unwrap();
-        let initial = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let initial = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         assert!(!initial.scroll.scrollable());
         for _ in 0..10 {
             terminal.vt_write(b"line\r\n");
         }
-        let bottom = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
+        let bottom = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert!(bottom.scroll.scrollable());
         assert_eq!(bottom.scroll.len, 3);
         assert_eq!(bottom.scroll.offset, bottom.scroll.max_offset());
         terminal.scroll_viewport(ScrollViewport::Row(0));
-        let top = visual.capture(&terminal, 3, false, None).unwrap().unwrap();
+        let top = visual
+            .capture(
+                &terminal,
+                3,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(top.scroll.offset, 0);
         terminal.scroll_viewport(ScrollViewport::Row(usize::MAX));
-        let clamped = visual.capture(&terminal, 4, false, None).unwrap().unwrap();
+        let clamped = visual
+            .capture(
+                &terminal,
+                4,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(clamped.scroll.offset, bottom.scroll.max_offset());
         terminal.vt_write(b"\x1b[?1049h\x1b[?1000h");
-        let alternate = visual.capture(&terminal, 5, false, None).unwrap().unwrap();
+        let alternate = visual
+            .capture(
+                &terminal,
+                5,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert!(alternate.scroll.alternate_screen);
         assert!(alternate.scroll.mouse_tracking);
         assert!(!alternate.scroll.scrollable());
         terminal.vt_write(b"\x1b[?1000l\x1b[?1049l");
-        let restored = visual.capture(&terminal, 6, false, None).unwrap().unwrap();
+        let restored = visual
+            .capture(
+                &terminal,
+                6,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.scroll, bottom.scroll);
-        assert!(visual.capture(&terminal, 7, false, None).unwrap().is_none());
+        assert!(
+            visual
+                .capture(
+                    &terminal,
+                    7,
+                    false,
+                    None,
+                    TerminalMinimumContrast::default()
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1296,7 +1610,10 @@ mod tests {
         terminal.vt_write(b"plain \x1b[31mred\x1b[0m");
 
         let mut visual = VisualResources::new().unwrap();
-        let snapshot = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let snapshot = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
 
         assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.columns, 12);
@@ -1315,33 +1632,110 @@ mod tests {
         .unwrap();
         terminal.vt_write(
             b"\x1b]10;#c0c0c0\x07\x1b]11;#101010\x07\
-              \x1b]4;1;#aa0000;200;#aa00aa\x07\
-              D\x1b[31mA\x1b[38;5;200mI\x1b[38;2;18;52;86mT\
+              \x1b]4;1;#ff5555;200;#ff55ff\x07\
+              D\x1b[31mA\x1b[38;5;200mI\x1b[38;2;120;170;220mT\
               \x1b[0;48;5;200mB\x1b[0;7mR\x1b[0m",
         );
         let mut visual = VisualResources::new().unwrap();
-        let first = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let first = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let rgb = |red, green, blue| Rgb { red, green, blue };
-        assert_eq!(first.lines[0].cells[1].foreground, rgb(0xaa, 0, 0));
-        assert_eq!(first.lines[0].cells[2].foreground, rgb(0xaa, 0, 0xaa));
-        assert_eq!(first.lines[0].cells[4].background, rgb(0xaa, 0, 0xaa));
+        assert_eq!(first.lines[0].cells[1].foreground, rgb(0xff, 0x55, 0x55));
+        assert_eq!(first.lines[0].cells[2].foreground, rgb(0xff, 0x55, 0xff));
+        assert_eq!(first.lines[0].cells[4].background, rgb(0xff, 0x55, 0xff));
         terminal.vt_write(
             b"\x1b]10;#eeeeee\x07\x1b]11;#222222\x07\
               \x1b]4;1;#00bb00;200;#00bbbb\x07",
         );
         // No text is written and no forced capture is requested: palette/default
         // changes still have to invalidate previously resolved, cached rows.
-        let changed = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
+        let changed = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         let cells = &changed.lines[0].cells;
         assert_eq!(cells[0].foreground, rgb(0xee, 0xee, 0xee));
         assert_eq!(cells[0].background, rgb(0x22, 0x22, 0x22));
         assert_eq!(cells[1].foreground, rgb(0, 0xbb, 0));
         assert_eq!(cells[2].foreground, rgb(0, 0xbb, 0xbb));
-        assert_eq!(cells[3].foreground, rgb(18, 52, 86));
+        assert_eq!(cells[3].foreground, rgb(120, 170, 220));
         assert_eq!(cells[4].background, rgb(0, 0xbb, 0xbb));
         assert_eq!(cells[5].foreground, rgb(0x22, 0x22, 0x22));
         assert_eq!(cells[5].background, rgb(0xee, 0xee, 0xee));
-        assert!(visual.capture(&terminal, 3, false, None).unwrap().is_none());
+        assert!(
+            visual
+                .capture(
+                    &terminal,
+                    3,
+                    false,
+                    None,
+                    TerminalMinimumContrast::default()
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The Dark palette's black and bright black on its own background,
+    /// as text and as backgrounds, in the live capture and in a scrolled
+    /// back read of the same rows.
+    #[test]
+    fn faint_palette_text_is_lifted_and_its_backgrounds_are_kept() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 8,
+            rows: 2,
+            max_scrollback: 16,
+        })
+        .unwrap();
+        terminal.vt_write(
+            b"\x1b]11;#101010\x07\x1b]4;0;#3b4252;8;#4c566a;3;#ebcb8b\x07\
+              \x1b[30mK\x1b[90mB\x1b[0;40m \x1b[100m \x1b[30;43mY\x1b[0;30m\xe2\x96\x80\x1b[30;40mH\x1b[0m",
+        );
+        let rgb = |value: u32| Rgb {
+            red: (value >> 16) as u8,
+            green: (value >> 8) as u8,
+            blue: value as u8,
+        };
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        let history = capture_viewport(
+            &terminal,
+            &live,
+            Some(0),
+            2,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+        for snapshot in [&live, &history] {
+            let cells = &snapshot.lines[0].cells;
+            for (index, was) in [(0, 0x3b4252), (1, 0x4c566a)] {
+                let ink = crate::terminal::ThemeColor::from(cells[index].foreground);
+                let reached = ink.contrast(cells[index].background.into());
+                assert!(
+                    (crate::terminal::MINIMUM_TEXT_CONTRAST..3.1).contains(&reached),
+                    "cell {index} reads at {reached}"
+                );
+                assert_ne!(cells[index].foreground, rgb(was));
+            }
+            assert_eq!(cells[2].background, rgb(0x3b4252));
+            assert_eq!(cells[3].background, rgb(0x4c566a));
+            // Black on yellow already reads, and a half block is a drawing.
+            assert_eq!(cells[4].foreground, rgb(0x3b4252));
+            assert_eq!(cells[5].foreground, rgb(0x3b4252));
+            // Black text on black was hidden on purpose.
+            assert_eq!(cells[6].foreground, rgb(0x3b4252));
+        }
     }
 
     #[test]
@@ -1354,10 +1748,22 @@ mod tests {
         .unwrap();
         let mut visual = VisualResources::new().unwrap();
         terminal.vt_write(b"header\r\nwaiting\r\nfooter");
-        let first = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let first = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
 
         terminal.vt_write(b"\x1b[2;1H\x1b[2Kdone");
-        let second = visual.capture(&terminal, 2, false, None).unwrap().unwrap();
+        let second = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(second.lines[0].cells, first.lines[0].cells);
         assert_eq!(second.lines[2].cells, first.lines[2].cells);
         assert_eq!(second.lines[1].cells[0].text, "d");
@@ -1367,11 +1773,31 @@ mod tests {
         // More output after the previous damage was consumed must remain
         // visible without a forced refresh from mouse or keyboard input.
         terminal.vt_write(b"\x1b[3;1H\x1b[2Kfinal");
-        let third = visual.capture(&terminal, 3, false, None).unwrap().unwrap();
+        let third = visual
+            .capture(
+                &terminal,
+                3,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(third.lines[1].cells, second.lines[1].cells);
         assert_eq!(third.lines[2].cells[0].text, "f");
         assert_eq!(third.lines[2].cells[4].text, "l");
-        assert!(visual.capture(&terminal, 4, false, None).unwrap().is_none());
+        assert!(
+            visual
+                .capture(
+                    &terminal,
+                    4,
+                    false,
+                    None,
+                    TerminalMinimumContrast::default()
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1389,7 +1815,10 @@ mod tests {
         .unwrap();
         terminal.vt_write("a漢b".as_bytes());
         let mut visual = VisualResources::new().unwrap();
-        let snapshot = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let snapshot = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
         let cells = &snapshot.lines[0].cells;
 
         assert!(cells[0].text.is_narrow_ascii(), "plain ASCII must coalesce");
@@ -1410,11 +1839,133 @@ mod tests {
         .unwrap();
         let mut visual = VisualResources::new().unwrap();
 
-        let first = visual.capture(&terminal, 7, true, None).unwrap().unwrap();
-        let second = visual.capture(&terminal, 8, true, None).unwrap().unwrap();
+        let first = visual
+            .capture(&terminal, 7, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        let second = visual
+            .capture(&terminal, 8, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
 
         assert_eq!(first.generation, 7);
         assert_eq!(second.generation, 8);
         assert!(Arc::ptr_eq(&first.lines, &second.lines) || first.lines == second.lines);
+    }
+
+    #[test]
+    fn capture_and_viewport_apply_minimum_contrast_sgr2_dim_and_box_drawing() {
+        use crate::terminal::{ENHANCED_TEXT_CONTRAST, MINIMUM_TEXT_CONTRAST, ThemeColor};
+
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 12,
+            rows: 2,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        // Dark background (#101010) with:
+        // col 0: low-contrast truecolor text (#4c566a)
+        // col 1: SGR 2 dim text (#d8d8d8 with faint)
+        // col 2: SGR 2 dim box-drawing glyph (─ with #4c566a and faint)
+        terminal.vt_write(
+            b"\x1b]11;#101010\x07\x1b]10;#d8d8d8\x07\
+              \x1b[38;2;76;86;106mA\x1b[0m\
+              \x1b[2mB\x1b[0m\
+              \x1b[2;38;2;76;86;106m\xe2\x94\x80\x1b[0m",
+        );
+
+        let mut visual = VisualResources::new().unwrap();
+        let off = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::Off)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            off.lines[0].cells[0].foreground,
+            Rgb {
+                red: 76,
+                green: 86,
+                blue: 106
+            }
+        );
+        assert!(off.lines[0].cells[1].style.faint);
+        assert!(off.lines[0].cells[2].style.faint);
+
+        // Switching to Standard (3:1) without new terminal damage forces a full rebuild.
+        let std_snap = visual
+            .capture(&terminal, 2, false, None, TerminalMinimumContrast::Standard)
+            .unwrap()
+            .expect("contrast change must rebuild snapshot even without terminal damage");
+        let bg = ThemeColor::from(std_snap.lines[0].cells[0].background);
+        assert!(
+            ThemeColor::from(std_snap.lines[0].cells[0].foreground).contrast(bg)
+                >= MINIMUM_TEXT_CONTRAST
+        );
+        assert!(
+            !std_snap.lines[0].cells[1].style.faint,
+            "SGR 2 dim text is composited before contrast enforcement"
+        );
+        assert!(
+            ThemeColor::from(std_snap.lines[0].cells[1].foreground).contrast(bg)
+                >= MINIMUM_TEXT_CONTRAST
+        );
+        // Box-drawing preserves exact color and faint alpha.
+        assert_eq!(
+            std_snap.lines[0].cells[2].foreground,
+            Rgb {
+                red: 76,
+                green: 86,
+                blue: 106
+            }
+        );
+        assert!(std_snap.lines[0].cells[2].style.faint);
+
+        // Switching to High (4.5:1) lifts both normal and SGR 2 dim text to >= 4.5,
+        // and independent viewport capture matches live capture.
+        let high = visual
+            .capture(&terminal, 3, false, None, TerminalMinimumContrast::High)
+            .unwrap()
+            .expect("4.5:1 contrast change must rebuild snapshot");
+        assert!(
+            ThemeColor::from(high.lines[0].cells[0].foreground).contrast(bg)
+                >= ENHANCED_TEXT_CONTRAST
+        );
+        assert!(
+            ThemeColor::from(high.lines[0].cells[1].foreground).contrast(bg)
+                >= ENHANCED_TEXT_CONTRAST
+        );
+        assert!(!high.lines[0].cells[1].style.faint);
+        assert!(high.lines[0].cells[2].style.faint);
+
+        let viewport_high =
+            capture_viewport(&terminal, &high, Some(0), 2, TerminalMinimumContrast::High).unwrap();
+        assert_eq!(viewport_high.lines[0].cells, high.lines[0].cells);
+
+        let mut cache = ViewportCache::default();
+        let cached_std = cache
+            .capture(
+                &terminal,
+                &std_snap,
+                Some(0),
+                2,
+                true,
+                true,
+                TerminalMinimumContrast::Standard,
+            )
+            .unwrap();
+        let cached_high = cache
+            .capture(
+                &terminal,
+                &std_snap,
+                Some(0),
+                2,
+                true,
+                false,
+                TerminalMinimumContrast::High,
+            )
+            .unwrap();
+        assert_ne!(
+            cached_std.lines[0].cells[0].foreground,
+            cached_high.lines[0].cells[0].foreground
+        );
     }
 }

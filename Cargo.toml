@@ -24,7 +24,7 @@ notify = "9"
 
 [package]
 name = "cagents"
-version = "0.2.10"
+version = "0.2.19"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -39,11 +39,11 @@ development = ["cagents-os/development"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["ui"]
 # Product identity only. Keep this separate from the embedded-browser
-# implementation so the CLI and daemon do not resolve Servo.
+# implementation so the CLI and daemon do not resolve browser crates.
 full = []
 # Test fixtures that the UI and daemon crates' tests share with this
 # library's. Only a dev-dependency selects it.
-test-support = ["cagents-os/test-support", "cagents-repository/test-support"]
+test-support = ["cagents-os/test-support", "cagents-repository/test-support", "dep:png"]
 host = [
     "cagents-os/host",
     "cagents-repository/host",
@@ -51,7 +51,6 @@ host = [
     "dep:yaml-rust",
     "dep:croner",
     "dep:jiff",
-    "dep:ashpd",
     "dep:hmac",
     "dep:image",
     "dep:ksni",
@@ -68,29 +67,15 @@ ui = [
     "cagents-os/ui",
     "cagents-repository/ui",
     "cagents-source-control/ui",
-    "dep:accesskit_unix",
-    "dep:ashpd",
     "dep:async-channel",
     "dep:blake3",
     "dep:croner",
-    "dep:iced_accessibility",
-    "dep:image",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
-    "image/ico",
-    "image/tiff",
     "dep:jiff",
-    "dep:libcosmic",
     "dep:rusqlite",
     "dep:tokio",
     "dep:tracing-subscriber",
     "dep:yaml-rust",
 ]
-# The UI crate adds the embedded browser itself; this selects the product
-# identity and browser-only paths in the shared code.
-integrated-browser = ["full", "ui"]
 
 [[example]]
 name = "enrich-shared-terminal-hint"
@@ -130,15 +115,13 @@ hmac = { version = "0.12", optional = true }
 # without decoding one that holds none. Daemon only.
 memchr = { version = "2.8", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", optional = true }
-libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"], optional = true }
 imara-diff = "0.2.0"
 libc = "0.2.189"
 notify.workspace = true
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 percent-encoding = { version = "2.3", optional = true }
-# The mobile bridge validates PNG bytes before staging an attachment.
-png = "0.18"
+# Used only by test fixtures in `chat::attachment_assets`; `cagents-cli` depends on `png` directly.
+png = { version = "0.18", optional = true }
 # Binary IPC codec. The terminal snapshot protocol is a per-frame, per-cell
 # binary payload; a self-describing text format costs ~24x more bytes and one
 # heap allocation per character cell on both sides. postcard is already in the
@@ -173,16 +156,8 @@ tungstenite = { version = "=0.29.0", default-features = false, features = ["hand
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 zstd = { version = "0.13", default-features = false, optional = true }
-# Platform backends are explicit rather than inherited from iced/winit defaults.
-# Match the common package identities so Cargo unifies widget/runtime features.
 [target.'cfg(target_os = "linux")'.dependencies]
-# The UI diagnostics regression exercises the same native accessibility adapter
-# used by iced, without requiring a display server or affecting CLI/host lanes.
-accesskit_unix = { version = "0.18.0", git = "https://github.com/wash2/accesskit", tag = "cosmic-0.14", default-features = false, features = ["tokio"], optional = true }
-libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["wayland", "x11"], optional = true }
-# Desktop integration over D-Bus: portals, notifications and the tray. macOS
-# opens with open(1) and has no tray yet.
-ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"], optional = true }
+# System tray over D-Bus. macOS has no tray yet.
 ksni = { version = "0.3.6", optional = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
@@ -195,6 +170,7 @@ cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 # The real Git contracts share the production source-control runner.
 cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
+png = "0.18"
 tokio = { version = "1.47", features = ["test-util"] }
 # Match the features tracing-subscriber selects in focused UI tests.
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
@@ -203,75 +179,19 @@ tracing-log = { version = "0.2", default-features = false, features = ["log-trac
 debug = "line-tables-only"
 
 [profile.release]
+# ThinLTO optimizes across codegen units and crates, so Cargo's default
+# 16 codegen units parallelize LLVM across every workspace and dependency
+# crate without giving up cross-unit inlining.
 lto = "thin"
-codegen-units = 1
-
-# Parallelize LLVM for the workspace crates on the release build's critical
-# path while keeping the dependency profile and cross-crate LTO.
-[profile.release.package.cagents]
-codegen-units = 16
-
-[profile.release.package.cagents-cli]
-codegen-units = 16
-
-[profile.release.package.cagents-chat-host]
-codegen-units = 16
-
-[profile.release.package.cagents-host]
-codegen-units = 16
-
-[profile.release.package.cagents-terminal-host]
-codegen-units = 16
-
-[profile.release.package.cagents-ui]
-codegen-units = 16
-
-[profile.release.package.cagents-ui-kit]
-codegen-units = 16
-
-[profile.release.package.cagents-ui-settings]
-codegen-units = 16
-
-[profile.release.package.cagents-ui-transcript]
-codegen-units = 16
 
 # Production builds for this workstation: release identity and optimization,
-# without the whole-crate code generation that makes each release take tens of
-# minutes. `scripts/install-local` uses it; published releases keep `release`.
+# without cross-crate LTO. `scripts/install-local` uses it; published releases
+# keep `release`.
 [profile.local]
 inherits = "release"
 lto = false
 codegen-units = 256
 incremental = true
-
-# Package overrides are inherited from release and outrank the profile-wide
-# setting, so keep these crates incremental at the same partition size.
-[profile.local.package.cagents]
-codegen-units = 256
-
-[profile.local.package.cagents-cli]
-codegen-units = 256
-
-[profile.local.package.cagents-chat-host]
-codegen-units = 256
-
-[profile.local.package.cagents-host]
-codegen-units = 256
-
-[profile.local.package.cagents-terminal-host]
-codegen-units = 256
-
-[profile.local.package.cagents-ui]
-codegen-units = 256
-
-[profile.local.package.cagents-ui-kit]
-codegen-units = 256
-
-[profile.local.package.cagents-ui-settings]
-codegen-units = 256
-
-[profile.local.package.cagents-ui-transcript]
-codegen-units = 256
 
 [profile.dev.package."*"]
 debug = 0
@@ -367,7 +287,7 @@ iced_widget = { path = "vendor/iced-widget" }
 
 # Backport upstream long-line shaping fix until cosmic-text accepts its release.
 [patch.crates-io]
-# Keep rusqlite/Servo compatibility while backporting upstream SQLite 3.50.7.
+# Backport upstream SQLite 3.50.7 while keeping rusqlite 0.37 compatibility.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
@@ -387,12 +307,3 @@ cryoglyph = { path = "vendor/cryoglyph" }
 # Keep the clipboard worker alive when an input device is removed (#1464).
 [patch."https://github.com/pop-os/smithay-clipboard"]
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
-
-# Enforce SameSite cookies in the embedded browser; see vendor/servo-net/README.cagents.md.
-[patch."https://github.com/servo/servo.git"]
-servo = { path = "vendor/servo" }
-servo-constellation = { path = "vendor/servo-constellation" }
-servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
-servo-net = { path = "vendor/servo-net" }
-servo-net-traits = { path = "vendor/servo-net-traits" }
-servo-script = { path = "vendor/servo-script" }

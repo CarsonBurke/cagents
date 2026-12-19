@@ -6,8 +6,6 @@ user manager is never asked."""
 
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -22,9 +20,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-_loader = importlib.machinery.SourceFileLoader("prebuild_release", str(ROOT / "scripts/prebuild-release"))
-prebuild = importlib.util.module_from_spec(importlib.util.spec_from_loader("prebuild_release", _loader))
-_loader.exec_module(prebuild)
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+prebuild = script_loader.load_repo_script(ROOT, "scripts/prebuild-release", name="prebuild_release")
 
 # Bounds only a hang.
 HANG_GUARD = 60
@@ -119,6 +118,9 @@ class Prebuild(unittest.TestCase):
             "CAGENTS_BUILD_LOCK": str(self.lock), "PATH": f"{bin_directory}:{os.environ['PATH']}"})
         environment.start()
         self.addCleanup(environment.stop)
+        hand_over_patch = patch.object(prebuild, "hand_over", lambda *_: None)
+        hand_over_patch.start()
+        self.addCleanup(hand_over_patch.stop)
         for name, value in (("WATCH_SECONDS", 0.05), ("GRACE_SECONDS", 10), ("BACKOFF_SECONDS", 600),
                             ("SMOKE_CACHE", self.root / "smoke-cache")):
             patcher = patch.object(prebuild, name, value)
@@ -528,7 +530,7 @@ class Prebuild(unittest.TestCase):
         build_marker = checkout / self.cache / ".cagents-release-cache"
         smoke_marker = prebuild.SMOKE_CACHE / ".cagents-release-smoke-cache"
         for marker, prefix in ((build_marker, "cagents-local-release-v1"),
-                               (smoke_marker, "cagents-release-smoke-v5")):
+                               (smoke_marker, "cagents-release-smoke-v6")):
             marker.parent.mkdir(mode=0o700)
             (marker.parent / ".lock").touch(mode=0o600)
             pending = marker.with_name(f"{marker.name}.pending")
@@ -953,6 +955,321 @@ class Prebuild(unittest.TestCase):
         self.assertEqual(self.run_once(), 0)
         with patch.object(sys, "argv", [*arguments, "wait", self.first]):
             self.assertEqual(prebuild.main(), 0)
+
+    def test_cache_path_is_keyed_by_builder_identity_and_reclaims_stale_caches(self):
+        # Matches the real scripts/release-build-cache --print-cache-id output.
+        real_id = subprocess.run(
+            [str(ROOT / "scripts/release-build-cache"), "--print-cache-id"],
+            check=True, text=True, capture_output=True,
+        ).stdout.strip()
+        self.assertEqual(prebuild.builder_cache_id(ROOT), real_id)
+
+        old_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 deadbeef"
+        new_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 deadbeef"
+        (self.repository / "scripts/release-build-cache").write_text(
+            'BASE_SHA256=deadbeef\n'
+            'CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 $BASE_SHA256"\n'
+        )
+        old_commit = self.commit("zig 0.15.2 builder")
+
+        # Seed a legacy unkeyed cache (the pre-keyed path) and an unrelated directory.
+        self.cache.mkdir(mode=0o700)
+        (self.cache / ".cagents-release-cache").write_text(old_id + "\n")
+        unrelated = self.cache.parent / "unrelated-dir"
+        unrelated.mkdir(mode=0o700)
+        (unrelated / "keep").write_text("do not touch")
+
+        self.compiled(old_commit)
+        self.assertEqual(self.run_once(), 0)
+        old_keyed = prebuild.keyed_cache_path(self.cache, old_id)
+        self.assertNotEqual(old_keyed, self.cache)
+        self.assertEqual(self.builds()[-1][4], str(old_keyed))
+        # Legacy cache had the same old_id so it is still kept until the identity bumps.
+        self.assertTrue(self.cache.is_dir())
+        old_keyed.mkdir(mode=0o700, exist_ok=True)
+        (old_keyed / ".cagents-release-cache").write_text(old_id + "\n")
+
+        # Hold a lock on another stale cache to confirm locked caches are left alone.
+        locked_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.92.0 zig-0.15.2 deadbeef"
+        locked_cache = prebuild.keyed_cache_path(self.cache, locked_id)
+        locked_cache.mkdir(mode=0o700)
+        (locked_cache / ".cagents-release-cache").write_text(locked_id + "\n")
+        lock_file = (locked_cache / ".lock").open("a")
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+
+        # Bump builder identity (e.g. Zig 0.17.1): new keyed path is used and unlocked stale caches are reclaimed.
+        (self.repository / "scripts/release-build-cache").write_text(
+            'BASE_SHA256=deadbeef\n'
+            'CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 $BASE_SHA256"\n'
+        )
+        new_commit = self.commit("zig 0.17.1 builder")
+        self.compiled(new_commit)
+        self.assertEqual(self.run_once(), 0)
+        new_keyed = prebuild.keyed_cache_path(self.cache, new_id)
+        self.assertNotEqual(new_keyed, old_keyed)
+        self.assertEqual(self.builds()[-1][4], str(new_keyed))
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(old_keyed.exists())
+        self.assertTrue(locked_cache.is_dir())
+        self.assertTrue(unrelated.is_dir())
+
+    def test_builder_cache_id_parser_and_reclaim_safety_boundaries(self):
+        # Supports legacy scripts/build-release-linux, ${VAR}, unquoted, single-quoted,
+        # inline comments, ignores indented assignments, and resets variables per file.
+        self.assertEqual(
+            prebuild.parse_cache_id_text(
+                'BASE=abc123 # comment\n'
+                'f() {\n'
+                '    CACHE_ID="indented-should-be-ignored"\n'
+                '}\n'
+                'CACHE_ID=prefix-${BASE} # trailing comment\n'
+            ),
+            "prefix-abc123",
+        )
+        self.assertEqual(
+            prebuild.parse_cache_id_text("CACHE_ID='literal-$NO_EXPAND' # ok\n"),
+            "literal-$NO_EXPAND",
+        )
+        # Unresolved variable in CACHE_ID returns None.
+        self.assertIsNone(prebuild.parse_cache_id_text('CACHE_ID="v1 $MISSING"\n'))
+
+        # Legacy scripts/build-release-linux fallback & symlink refusal.
+        legacy_dir = self.root / "legacy-checkout"
+        (legacy_dir / "scripts").mkdir(parents=True)
+        (legacy_dir / "scripts/build-release-linux").write_text('CACHE_ID="legacy-id-v1"\n')
+        self.assertEqual(prebuild.builder_cache_id(legacy_dir), "legacy-id-v1")
+        outside = self.root / "outside-cache-file"
+        outside.write_text('CACHE_ID="evil-id"\n')
+        (legacy_dir / "scripts/release-build-cache").symlink_to(outside)
+        # Symlink release-build-cache is ignored and falls back to regular build-release-linux.
+        self.assertEqual(prebuild.builder_cache_id(legacy_dir), "legacy-id-v1")
+
+        # Reclaim safety: parent must be owned and non-group/world-writable.
+        cache_parent = self.root / "reclaim-parent"
+        cache_parent.mkdir(mode=0o700)
+        base = cache_parent / "ubuntu-22.04-amd64"
+        active_id = "active-builder-id"
+        active = prebuild.keyed_cache_path(base, active_id)
+
+        # Read-only subdir (0555) inside a stale cache is cleanly reclaimed.
+        stale_id = "stale-builder-id"
+        stale = prebuild.keyed_cache_path(base, stale_id)
+        stale.mkdir(mode=0o700)
+        (stale / ".cagents-release-cache").write_text(stale_id + "\n")
+        ro_dir = stale / "rootfs/usr"
+        ro_dir.mkdir(parents=True)
+        (ro_dir / "file").write_text("immutable")
+        ro_dir.chmod(0o555)
+
+        # Non-0700 directory, symlinked dir, symlinked .lock, unreadable marker, and
+        # unrelated .evict- prefix must all be left untouched.
+        wrong_mode = prebuild.keyed_cache_path(base, "wrong-mode-id")
+        wrong_mode.mkdir(mode=0o755)
+        wrong_mode.chmod(0o755)
+        (wrong_mode / ".cagents-release-cache").write_text("wrong-mode-id\n")
+
+        symlink_target = self.root / "symlink-target"
+        symlink_target.mkdir(mode=0o700)
+        (symlink_target / ".cagents-release-cache").write_text("sym-id\n")
+        symlink_entry = prebuild.keyed_cache_path(base, "sym-id")
+        symlink_entry.symlink_to(symlink_target)
+
+        unreadable = prebuild.keyed_cache_path(base, "unreadable-id")
+        unreadable.mkdir(mode=0o700)
+        unreadable_marker = unreadable / ".cagents-release-cache"
+        unreadable_marker.write_text("unreadable-id\n")
+        unreadable_marker.chmod(0o000)
+        self.addCleanup(lambda: unreadable_marker.chmod(0o600) if unreadable_marker.exists() else None)
+
+        symlink_lock_cache = prebuild.keyed_cache_path(base, "symlock-id")
+        symlink_lock_cache.mkdir(mode=0o700)
+        (symlink_lock_cache / ".cagents-release-cache").write_text("symlock-id\n")
+        (symlink_lock_cache / ".lock").symlink_to(outside)
+
+        unrelated_evict = cache_parent / ".evict-ubuntu-22.04-amd64-unrelated"
+        unrelated_evict.mkdir(mode=0o700)
+
+        prebuild.reclaim_stale_caches(base, {active}, {active_id})
+        self.assertFalse(stale.exists())
+        self.assertTrue(wrong_mode.is_dir())
+        self.assertTrue(symlink_entry.is_symlink())
+        self.assertTrue(symlink_target.is_dir())
+        self.assertTrue(unreadable.is_dir())
+        self.assertTrue(symlink_lock_cache.is_dir())
+        self.assertTrue(unrelated_evict.is_dir())
+
+        # When repository working tree lags behind sentinel compiled commit,
+        # keep_ids protects the compiled commit's cache, not the stale working tree's.
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v1"\n')
+        c1 = self.commit("v1")
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v2"\n')
+        c2 = self.commit("v2")
+        # Reset working tree to c1 while sentinel compiled points to c2.
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v1"\n')
+        self.compiled(c2)
+        v1_cache = prebuild.keyed_cache_path(self.cache, "id-v1")
+        v2_cache = prebuild.keyed_cache_path(self.cache, "id-v2")
+        v1_cache.mkdir(mode=0o700, exist_ok=True)
+        (v1_cache / ".cagents-release-cache").write_text("id-v1\n")
+        v2_cache.mkdir(mode=0o700, exist_ok=True)
+        (v2_cache / ".cagents-release-cache").write_text("id-v2\n")
+        # Requesting c1 must keep c2's cache (compiled on main), not evict it.
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel), "request", c1]
+        with patch.object(sys, "argv", arguments):
+            self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(v2_cache.is_dir())
+
+
+class HandOverTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="cagents-prebuild-handover-")
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.origin = root / "origin"
+        self.repo = root / "repo"
+        self.runner = self.repo / ".worktrees" / prebuild.RUNNER
+        self.origin.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=self.origin)
+        self.publish("first")
+        self.git("clone", "-q", str(self.origin), str(self.repo))
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                               *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def publish(self, version):
+        script = self.origin / "scripts/prebuild-release"
+        script.parent.mkdir(exist_ok=True)
+        lock = "$(dirname \"$0\")/../../.prebuild-release-runner.lock"
+        script.write_text(f"#!/bin/sh\nflock -n -x \"{lock}\" true && held=free || held=held\n"
+                          f"echo {version} \"$CAGENTS_PREBUILD_HANDED_OVER\" $held \"$@\"\n")
+        script.chmod(0o755)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", version, cwd=self.origin)
+
+    def fetch(self):
+        self.git("fetch", "-q", "origin", "main", cwd=self.repo)
+
+    def runner_copy(self):
+        found = prebuild.newest_runner(self.repo)
+        self.assertIsNotNone(found)
+        self.addCleanup(found[1].close)
+        return found
+
+    def test_the_runner_follows_fetched_main(self):
+        script, lock = self.runner_copy()
+        self.assertEqual(script, self.runner / "scripts/prebuild-release")
+        self.assertIn("first", script.read_text())
+        lock.close()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.runner_copy()
+        self.assertIn("second", script.read_text())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.runner),
+                         self.git("rev-parse", "origin/main", cwd=self.repo))
+
+    def test_it_fetches_main_once_an_interval_has_passed(self):
+        _, lock = self.runner_copy()
+        lock.close()
+        self.publish("second")
+        script, lock = self.runner_copy()
+        self.assertIn("first", script.read_text())
+        lock.close()
+        stamp = self.repo / f".worktrees/.{prebuild.RUNNER}.fetched"
+        past = time.time() - prebuild.MAIN_FETCH_INTERVAL
+        os.utime(stamp, (past, past))
+        script, _ = self.runner_copy()
+        self.assertIn("second", script.read_text())
+
+    def test_a_removed_runner_is_checked_out_again(self):
+        _, lock = self.runner_copy()
+        lock.close()
+        shutil.rmtree(self.runner)
+        script, _ = self.runner_copy()
+        self.assertIn("first", script.read_text())
+
+    def test_a_running_prebuilder_keeps_its_copy_in_place(self):
+        self.runner_copy()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.runner_copy()
+        self.assertIn("first", script.read_text())
+
+    def test_main_without_the_prebuilder_or_with_symlink_runs_this_one(self):
+        script = self.origin / "scripts/prebuild-release"
+        script.unlink()
+        self.git("commit", "-qam", "removed", cwd=self.origin)
+        self.fetch()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("running this checkout's prebuilder", stderr.getvalue())
+
+        script.symlink_to("/bin/true")
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", "symlinked", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+
+        # Non-executable prebuild-release is refused.
+        script.unlink()
+        script.write_text("#!/bin/sh\necho nonexec\n")
+        script.chmod(0o644)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", "nonexec", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+
+        # Symlinked runner worktree directory is refused without modifying its target.
+        outside = Path(self.directory.name) / "outside-checkout"
+        outside.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=outside)
+        (outside / "sentinel.txt").write_text("keep\n")
+        shutil.rmtree(self.runner, ignore_errors=True)
+        self.runner.symlink_to(outside)
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+        self.assertEqual((outside / "sentinel.txt").read_text(), "keep\n")
+
+    def test_absent_origin_main_and_failed_fetch_fall_back_cleanly(self):
+        # Failed fetch still runs previously fetched origin/main.
+        self.git("remote", "set-url", "origin", str(Path(self.directory.name) / "missing.git"), cwd=self.repo)
+        script, lock = self.runner_copy()
+        self.assertIn("first", script.read_text())
+        lock.close()
+
+        # Repo with no origin/main ref at all falls back to local checkout on stderr only.
+        local_only = Path(self.directory.name) / "local-only"
+        local_only.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=local_only)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertIsNone(prebuild.newest_runner(local_only))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("running this checkout's prebuilder", stderr.getvalue())
+
+    def hand_over(self, environment):
+        program = ("import sys\n"
+                   f"sys.path.insert(0, {str(Path(PROGRAM_PATH).parent)!r})\n"
+                   "from script_loader import load_script\n"
+                   f"prebuild = load_script('prebuild', {PROGRAM_PATH!r})\n"
+                   "sys.argv = ['prebuild-release', '--repository', sys.argv[1], 'status']\n"
+                   "prebuild.hand_over(prebuild.Path(sys.argv[2]))\n"
+                   "print('not handed over')\n")
+        return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
+                              env=environment, check=True, capture_output=True, text=True).stdout
+
+    def test_a_run_continues_as_mains_prebuilder_once(self):
+        environment = {name: value for name, value in os.environ.items()
+                       if name != prebuild.HANDED_OVER}
+        self.assertEqual(self.hand_over(environment), f"first 1 held --repository {self.repo} status\n")
+        self.assertEqual(self.hand_over(environment | {prebuild.HANDED_OVER: "1"}), "not handed over\n")
 
 
 class Waited(Exception):

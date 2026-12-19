@@ -9,10 +9,8 @@ pub(super) fn retain_pane(
 ) {
     let result = (|| -> Result<usize, String> {
         let registry = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_registry
-            .clone()
+            .services()
+            .execution_registry()
             .ok_or("The workspace registry is unavailable")?;
         // SQLite commit and model hydration must not borrow HostState. The
         // accept loop has not begun, so no client publication is required.
@@ -308,6 +306,7 @@ mod tests {
                             id: CardId::new(),
                             title: "Worktree setup".into(),
                             user_title: None,
+                            agent_title: None,
                             pending_terminal_start: true,
                             width_fraction: 1.0,
                             scope: Some(root.to_owned()),
@@ -427,6 +426,7 @@ mod tests {
             id: CardId::new(),
             title: "setup".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: true,
             width_fraction: 1.0,
             scope: Some(root.to_owned()),
@@ -580,7 +580,7 @@ mod tests {
         state.install_model(
             super::super::super::model::Registry::at(&root.join("model.sqlite3")).unwrap(),
         );
-        assert!(state.execution_registry.is_some());
+        assert!(state.services.execution_registry().is_some());
         state.enable_holder_recovery();
         let host = Arc::new(HostLock::new(state));
         let _cleanup = CloseFixtureTerminals(host.clone());

@@ -16,6 +16,18 @@ pub mod wayland;
 #[cfg(wayland_platform)]
 pub use wayland::*;
 
+static IS_X11: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_x11(is_x11: bool) {
+    IS_X11.store(is_x11, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active winit event loop is connected to an X11 display server.
+pub fn is_x11() -> bool {
+    IS_X11.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Without Wayland there are no popups to show.
 #[cfg(not(wayland_platform))]
 pub fn popups_available() -> bool {

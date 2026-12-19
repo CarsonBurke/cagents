@@ -1351,6 +1351,7 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
         id: crate::model::CardId::new(),
         title: "browser".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -2221,7 +2222,7 @@ fn worktree_execution_adopts_into_exact_strip_without_a_channel_or_focus_change(
     assert!(app.adopt_execution_agent(&agent).is_none());
     drop(app.update(Message::ProjectUi(
         crate::app::project_ui::Action::Deleted {
-            capture: app.capture_worktree_removal(&deletion),
+            capture: Box::new(app.capture_worktree_removal(&deletion)),
             target: deletion,
             result: Err("fixture deletion refused".into()),
         },
@@ -2342,6 +2343,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             id: card,
             title: "Mailbox lead".into(),
             user_title: Some("Mailbox lead".into()),
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Chat(session.clone()),
@@ -2365,7 +2367,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     let settings = tempfile::tempdir().unwrap();
     app.settings_path = Some(settings.path().join("settings.toml"));
     app.settings_write_blocked = false;
-    let saved = app.settings_save_generation;
+    let saved = app.settings_persistence.save_generation;
     drop(app.reconcile_workspace_model());
     assert!(
         app.durable
@@ -2382,7 +2384,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
         app.chrome_ui.user_titles.get(&card).map(String::as_str),
         Some("Mailbox lead")
     );
-    assert!(app.settings_save_generation > saved);
+    assert!(app.settings_persistence.save_generation > saved);
     assert!(
         !app.durable
             .channels
@@ -2409,7 +2411,8 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     // even when its retained agent record still names the original target.
     use crate::automation_ui::{Action, Effect};
     use crate::automations::{
-        Definition, Firing, FiringState, RunDetail, Schedule, SchedulePattern, SessionMode, Trigger,
+        Definition, Firing, FiringState, RunDetail, Schedule, SchedulePattern, SessionMode,
+        Trigger, When,
     };
     let automation = uuid::Uuid::new_v4();
     let mut automated = agent.clone();
@@ -2420,17 +2423,19 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             name: "Mailbox".into(),
             prompt: "Review".into(),
             agent: automated.spec.clone(),
-            schedule: Schedule {
+            when: When::Schedule(Schedule {
                 pattern: SchedulePattern::Weekly {
                     weekday: 1,
                     hour: 9,
                     minute: 0,
                 },
                 timezone: "UTC".into(),
-            },
+            }),
             visibility: None,
             session_mode: SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
+            builtin: None,
         },
         firing: Firing {
             id: uuid::Uuid::new_v4(),
@@ -2617,6 +2622,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                     id,
                     title: "Existing primary".into(),
                     user_title: Some("Existing primary".into()),
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.5,
                     kind: CardKind::Chat(primary_session),
@@ -2657,6 +2663,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                     id,
                     title: "Conflicting saved descriptor".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 0.72,
                     kind: CardKind::Chat(foreign_session),
@@ -3636,6 +3643,7 @@ fn review2789_ahead_scope_must_not_discard_reconnect_metadata() {
         id: CardId::new(),
         title: "Browser".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -4597,6 +4605,7 @@ fn managed_display_fixture() -> (
         id: CardId::from_uuid(agent.id.as_uuid()),
         title: "Current managed title".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.6,
         kind: CardKind::Terminal(console),
@@ -4772,7 +4781,7 @@ fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
         });
         // The sidebar search receives the keyboard before this model edge.
         // Any focus debt created here would pull it into the loading chat.
-        app.keyboard_owed = None;
+        app.input_focus.keyboard_owed = None;
         app.workspace.take_widget_focus_request();
         model.sequence += 1;
         model.views[0].revision += 1;
@@ -4788,7 +4797,7 @@ fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
             assert_eq!(app.workspace.focused(), Some(pane.id));
         }
         assert_eq!(app.workspace.take_widget_focus_request(), None);
-        assert_eq!(app.keyboard_owed, None);
+        assert_eq!(app.input_focus.keyboard_owed, None);
     }
 }
 
@@ -4839,7 +4848,7 @@ fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus
     drop(app.apply_workspace_model_update(connected(model.clone())));
     assert_eq!(app.workspace.focused(), Some(previous_pane.id));
     assert!(app.shared_views.attached.contains(&previous_pane.id));
-    app.keyboard_owed = None;
+    app.input_focus.keyboard_owed = None;
     app.workspace.take_widget_focus_request();
 
     model.sequence += 1;
@@ -4855,7 +4864,7 @@ fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus
     assert_eq!(app.workspace.focused(), Some(next_pane.id));
     assert!(app.card_state(previous_pane.id).is_none());
     assert_eq!(app.workspace.take_widget_focus_request(), None);
-    assert_eq!(app.keyboard_owed, None);
+    assert_eq!(app.input_focus.keyboard_owed, None);
 }
 
 #[test]
@@ -5560,6 +5569,7 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
             id: managed,
             title: "Canonical title".into(),
             user_title: Some("Canonical user title".into()),
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.8,
             kind: CardKind::Terminal(current.clone()),
@@ -5721,7 +5731,10 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
             // holds it, wherever this window showed it, and recently closed
             // can reopen it.
             drop(app.update(Message::CloseCard(managed)));
-            assert!(app.terminal_close.is_none(), "no terminal is stopped");
+            assert!(
+                app.terminal_close_state.intent.is_none(),
+                "no terminal is stopped"
+            );
             drop(app.update(Message::CommitClose(managed)));
             assert!(!app.card_state(managed).unwrap().existence.is_open());
             assert!(!app.workspace.order().any(|id| id == managed));
@@ -5860,6 +5873,7 @@ fn fenced_terminal_whose_attachment_failed_cannot_be_retried() {
             id: managed,
             title: "Canonical title".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.8,
             kind: CardKind::Terminal(current),
@@ -5901,8 +5915,8 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     // installs the canonical agent without exposing a provisional pane.
     app.workspace_model.agents.clear();
     let sequence = app.workspace_model.sequence + 1;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Committed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Committed {
             receipt: EditReceipt {
                 identity: app.workspace_model.identity,
                 sequence,
@@ -5913,8 +5927,8 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
             },
             edit: ModelEdit::AgentsChanged,
             views: ViewChanges::default(),
-        })),
-    );
+        },
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert!(
         app.workspace_model
@@ -5925,11 +5939,9 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     assert!(app.card_state(pane.id).is_none());
     // Metadata alone retries adoption, even though the canonical edge is
     // already installed and the model sequence does not advance again.
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::AgentLabels(
-            vec![(agent.id, label.clone())],
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert!(
         app.chat_start_pending(pane.id),
@@ -6178,11 +6190,9 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     app.refresh_attention_card_rows();
     assert_eq!(row_title(&app), pane.title);
     let sequence = app.workspace_model.sequence;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::AgentLabels(
-            vec![(agent.id, label.clone())],
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert_eq!(row_title(&app), label);
     assert!(app.chat_start_pending(pane.id));
@@ -6621,6 +6631,7 @@ fn shared(id: ChannelId, repository: &Path, title: &str, ordinal: u32) -> ModelC
         ordinal,
         checkout: None,
         internal: false,
+        agent_title: None,
     }
 }
 
@@ -7164,7 +7175,7 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
     let old_reopen = Arc::clone(old.reopen.as_ref().unwrap());
 
     drop(app.project_load_task(repository.clone(), Some(project), false, None));
-    let generation = app.repository_generations[&project];
+    let generation = app.repository_load.generations[&project];
     drop(app.update(Message::RepositoryLoaded {
         open_cards: false,
         project_id: project,
@@ -7436,7 +7447,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     fn sidebar_frame(
         app: &Cagents,
         renderer: &mut cosmic::Renderer,
-        navigation: &crate::sidebar::NavigationCache,
         cache: cosmic::iced::runtime::user_interface::Cache,
     ) -> (
         cosmic::iced::runtime::user_interface::Cache,
@@ -7448,13 +7458,12 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         };
         let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut ui = cosmic::iced::runtime::UserInterface::build(
-            crate::sidebar::view_cached(
+            crate::sidebar::view_in_window(
                 &app.sidebar_model,
                 &app.sidebar_state,
                 crate::sidebar::SidebarMode::Expanded,
                 280.0,
                 false,
-                navigation,
                 &shortcuts,
                 crate::sidebar::WindowCorner::default(),
             ),
@@ -7510,7 +7519,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             ProjectKind::Folder,
             true,
         );
-        let task = app.update(Message::WorkspaceModelObserved(update));
+        let task = app.update(Message::WorkspaceModelObserved(Box::new(update)));
         let loaded = first_message(task).expect("the actual model edit schedules its loader");
         assert!(matches!(&loaded, Message::RepositoryLoaded {
             open_cards: false,
@@ -7524,7 +7533,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     }
 
     let mut renderer = super::super::tests::headless_renderer();
-    let navigation = crate::sidebar::NavigationCache::default();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let parent = root.join("parent");
@@ -7547,8 +7555,8 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     let strip = app.workspace.order().collect::<Vec<_>>();
     let published = intercept_publishes(&mut app);
     drop(
-        app.update(Message::WorkspaceModelObserved(connected(registry(
-            Vec::new(),
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            registry(Vec::new()),
         )))),
     );
     reopen(&mut app, &parent, 1);
@@ -7570,7 +7578,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         .find(|request| matches!(&request.edit, ModelEdit::SeedView { scope: seeded, .. } if *seeded == scope))
         .expect("the new folder offers its scope");
     let update = seed_receipt(&app, seed, &model);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     drain(&published);
     session.id = TerminalId::new();
     session.launch.working_directory = nested.clone();
@@ -7632,13 +7640,13 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     let (retained_cache, before_rows) = sidebar_frame(
         &app,
         &mut renderer,
-        &navigation,
         cosmic::iced::runtime::user_interface::Cache::default(),
     );
     assert!(
-        before_rows
-            .iter()
-            .any(|(label, _)| label == "Open project parent, agent working")
+        before_rows.iter().any(
+            |(label, _)| label == "Open project parent, 1 agent working, 1 unread conversation"
+        ),
+        "{before_rows:?}"
     );
     assert!(
         !before_rows
@@ -7667,7 +7675,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             .count(),
         1
     );
-    let (_, after_rows) = sidebar_frame(&app, &mut renderer, &navigation, retained_cache);
+    let (_, after_rows) = sidebar_frame(&app, &mut renderer, retained_cache);
     for expected in ["Open project parent", "Open project nested"] {
         let matches = after_rows
             .iter()
@@ -7697,9 +7705,10 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         "the pane joins its own Folder's channel, not the nested Folder's"
     );
     assert!(
-        after_rows.iter().any(
-            |(label, _)| label.starts_with("Open channel parent,") && label.contains("working")
-        ),
+        after_rows
+            .iter()
+            .any(|(label, _)| label.starts_with("Open channel New channel,")
+                && label.contains("working")),
         "the agent's activity follows it to that channel's row: {after_rows:?}"
     );
     assert_eq!(
@@ -7776,15 +7785,15 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
         .channels
         .push(shared(channel, &repository, "Shared", 1));
 
-    let attempt = app.update(Message::WorkspaceModelObserved(connected(model.clone())));
-    let sequence = app.repository_load_sequence;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    let attempt = app.update(Message::WorkspaceModelObserved(Box::new(connected(
+        model.clone(),
+    ))));
+    let sequence = app.repository_load.sequence;
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "only one read owns the path"
     );
     let failed = first_message(attempt).expect("the worker checks the missing path");
@@ -7796,7 +7805,7 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     app.sidebar_model.data_state = SidebarDataState::Error("An earlier picker read failed".into());
     drop(app.update(failed));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "completion waits for refresh"
     );
     assert!(app.sidebar_model.projects.is_empty());
@@ -7820,13 +7829,11 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     );
 
     std::fs::create_dir(&repository).unwrap();
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "unchanged model reads respect backoff"
     );
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
@@ -7848,10 +7855,12 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(app.durable.channels[0].id, channel);
     assert_eq!(app.durable.channels[0].project_id, project.id);
     assert!(app.durable.cards.is_empty());
-    let sequence = app.repository_load_sequence;
-    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    let sequence = app.repository_load.sequence;
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "an installed project needs no second read"
     );
     assert_eq!(app.sidebar_model.projects.len(), 1);
@@ -7876,8 +7885,9 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
         ordinal: 1,
     });
 
-    let failed = first_message(app.update(Message::WorkspaceModelObserved(connected(model))))
-        .expect("the worker tries the existing directory");
+    let failed =
+        first_message(app.update(Message::WorkspaceModelObserved(Box::new(connected(model)))))
+            .expect("the worker tries the existing directory");
     let Message::RepositoryLoaded {
         project_id: failed_id,
         result: Err(_),
@@ -7896,8 +7906,12 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
             checkout.path().canonicalize().unwrap().display()
         )
     );
-    assert!(!app.repository_generations.contains_key(&failed_id));
-    assert!(!app.github_availability.contains_key(&failed_id));
+    assert!(!app.repository_load.generations.contains_key(&failed_id));
+    assert!(
+        !app.repository_load
+            .github_availability
+            .contains_key(&failed_id)
+    );
     assert!(app.shared_project_recovery.retry_deadline().is_some());
 
     std::fs::rename(&saved_head, &head).unwrap();
@@ -7927,9 +7941,12 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         kind: ProjectKind::Folder,
         ordinal: 1,
     });
-    let failed =
-        first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
-            .unwrap();
+    let failed = first_message(
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            model.clone(),
+        )))),
+    )
+    .unwrap();
     drop(app.update(failed));
     model.sequence += 1;
     model.projects.push(ModelProject {
@@ -7938,38 +7955,32 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         kind: ProjectKind::Folder,
         ordinal: 2,
     });
-    let failed = first_message(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    )
+    let failed = first_message(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))))
     .unwrap();
     drop(app.update(failed));
     assert_eq!(app.sidebar_model.unavailable_projects.len(), 2);
 
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     model.sequence += 1;
     model.projects[0].ordinal = 3;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "a reorder elsewhere keeps the backoff"
     );
 
     std::fs::create_dir(&model.projects[1].repository).unwrap();
     model.sequence += 1;
     model.projects[1].name = "Renamed second".into();
-    let loaded = first_message(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    )
+    let loaded = first_message(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))))
     .unwrap();
-    assert_eq!(app.repository_load_sequence, sequence + 1);
+    assert_eq!(app.repository_load.sequence, sequence + 1);
     drop(app.update(loaded));
     assert!(
         app.project_for_repository(&model.projects[1].repository)
@@ -8030,7 +8041,7 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
         });
     }
     let loads = matching_messages(
-        app.update(Message::WorkspaceModelObserved(connected(model))),
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(model)))),
         |message| matches!(message, Message::RepositoryLoaded { .. }),
     );
     assert_eq!(loads.len(), 2);
@@ -8049,12 +8060,12 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
     assert!(!app.sidebar_model.unavailable_projects[0].reloading);
 
     std::fs::create_dir(&docs).unwrap();
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     let retry = app.update(Message::Sidebar(SidebarAction::RetryUnavailableProject(
         docs.clone(),
     )));
     assert_eq!(
-        app.repository_load_sequence,
+        app.repository_load.sequence,
         sequence + 1,
         "Try again does not wait for the backoff"
     );
@@ -8065,7 +8076,7 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
         ))),
     );
     assert_eq!(
-        app.repository_load_sequence,
+        app.repository_load.sequence,
         sequence + 1,
         "a read in flight is not started twice"
     );
@@ -8092,8 +8103,12 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
         kind: ProjectKind::Folder,
         ordinal: 1,
     });
-    let old = first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
-        .expect("the original load completes but its message remains queued");
+    let old = first_message(
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            model.clone(),
+        )))),
+    )
+    .expect("the original load completes but its message remains queued");
     let Message::RepositoryLoaded {
         project_id,
         result: Ok(_),
@@ -8106,9 +8121,11 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
     model.sequence = 2;
     model.projects.clear();
     model.closed_projects.push(repository.clone());
-    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    ))));
     assert!(app.project_ui.closed.contains(&repository));
-    assert!(!app.repository_generations.contains_key(&old_id));
+    assert!(!app.repository_load.generations.contains_key(&old_id));
     assert!(app.shared_project_recovery.retry_deadline().is_none());
 
     let reopen = observed_project(
@@ -8119,7 +8136,7 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
         ProjectKind::Folder,
         true,
     );
-    let new = app.update(Message::WorkspaceModelObserved(reopen));
+    let new = app.update(Message::WorkspaceModelObserved(Box::new(reopen)));
     assert!(!app.project_ui.closed.contains(&repository));
     drop(app.update(old));
     assert!(app.sidebar_model.projects.is_empty());
@@ -8471,11 +8488,9 @@ fn a_receipt_confirming_a_held_project_neither_reconciles_nor_projects() {
     assert_eq!(projection, Projection::Unchanged);
     // Through the window's update too, where the projection oracle checks
     // that skipping the projection left nothing stale.
-    drop(
-        app.update(Message::WorkspaceModelObserved(receipt(held_project(
-            &repository,
-        )))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt(
+        held_project(&repository),
+    )))));
     assert_eq!(app.shared_views.structural_pass_count.get(), 0);
     assert_eq!(app.shared_views.topology_build_count.get(), 0);
     assert_eq!(app.workspace_model, held);
@@ -8530,13 +8545,13 @@ fn a_connection_while_loads_wait_reconciles_them_first() {
     let mut model = app.workspace_model.clone();
     model.sequence += 1;
 
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::ConnectedClosed {
             proof: None,
             model,
             closed: Vec::new(),
         },
-    )));
+    ))));
 
     assert!(app.pending_repository_reconciliation.is_empty());
     assert_eq!(
@@ -8572,8 +8587,8 @@ fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
     app.shared_views.topology_build_count.set(0);
     app.shared_views.structural_pass_count.set(0);
 
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Committed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Committed {
             receipt: EditReceipt {
                 identity: held.identity,
                 sequence: 12,
@@ -8588,8 +8603,8 @@ fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
                 kind: ProjectKind::Git,
             },
             views: ViewChanges::default(),
-        })),
-    );
+        },
+    ))));
 
     // Discovery is not primed, so a save would have built a topology.
     assert_eq!(app.shared_views.structural_pass_count.get(), 0);
@@ -10076,7 +10091,7 @@ fn a_window_that_has_reached_no_registry_yet_neither_retires_nor_publishes() {
 /// its cache; a changed order still reaches the sidebar.
 #[test]
 fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
-    use crate::sidebar::Revisioned;
+    use crate::sidebar::SharedRevisioned;
     use crate::workspace_model::{NavigationItem, NavigationOrder};
 
     let (mut app, _, repository) = app_with_project();
@@ -10097,11 +10112,11 @@ fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
         app.sidebar_model.projects[0].navigation_order,
         vec![NavigationItem::Worktree("/repo/worktree".into())]
     );
-    let settled = Revisioned::revision(&app.sidebar_model.projects);
+    let settled = SharedRevisioned::revision(&app.sidebar_model.projects);
 
     drop(app.reconcile_workspace_model());
     assert_eq!(
-        Revisioned::revision(&app.sidebar_model.projects),
+        SharedRevisioned::revision(&app.sidebar_model.projects),
         settled,
         "an order the sidebar already shows takes no new revision"
     );
@@ -10109,7 +10124,10 @@ fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
     app.workspace_model.navigation_orders[0].items =
         vec![NavigationItem::Worktree("/repo/other".into())];
     drop(app.reconcile_workspace_model());
-    assert_ne!(Revisioned::revision(&app.sidebar_model.projects), settled);
+    assert_ne!(
+        SharedRevisioned::revision(&app.sidebar_model.projects),
+        settled
+    );
     assert_eq!(
         app.sidebar_model.projects[0].navigation_order,
         vec![NavigationItem::Worktree("/repo/other".into())]
@@ -10216,7 +10234,7 @@ fn a_run_of_observed_edges_reconciles_once_and_ends_where_each_alone_would() {
     let count = edges.len();
     let before = complete_reconciliations();
     for edge in edges {
-        drop(each.update(Message::WorkspaceModelObserved(edge)));
+        drop(each.update(Message::WorkspaceModelObserved(Box::new(edge))));
     }
     assert_eq!(complete_reconciliations() - before, count);
     assert!(channel_ids(&each).contains(&created));
@@ -10332,7 +10350,7 @@ fn a_run_applies_its_edges_in_the_order_they_were_sent() {
     let id = ChannelId::new();
     let (mut each, baseline, repository) = window_with_registry();
     for edge in edges(&baseline, &repository, id) {
-        drop(each.update(Message::WorkspaceModelObserved(edge)));
+        drop(each.update(Message::WorkspaceModelObserved(Box::new(edge))));
     }
     let (mut run, baseline, repository) = window_with_registry();
     deliver_run(&mut run, edges(&baseline, &repository, id));
@@ -10470,6 +10488,7 @@ fn an_edge_that_changes_nothing_skips_the_complete_reconciliation() {
         id: crate::model::CardId::new(),
         title: "docs".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,
@@ -10780,6 +10799,7 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
         id: card.id,
         title: card.title.clone(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,
@@ -10855,7 +10875,7 @@ fn a_skipped_edge_applies_a_held_channel_name_and_projects_its_chrome() {
     // the edge declares.
     let (mut app, channel, echo) = window_holding_a_channel_name();
     let before = complete_reconciliations();
-    drop(app.update(Message::WorkspaceModelObserved(echo)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(echo))));
     assert_eq!(complete_reconciliations(), before, "the echo skips");
     assert_eq!(channel_title(&app, channel), Some("Parser cache"));
 }
@@ -11376,11 +11396,11 @@ fn a_partial_project_order_keeps_first_ranks_and_the_settled_sidebar_revision() 
             .collect::<Vec<_>>()
     );
 
-    let revision = sidebar::Revisioned::revision(&app.sidebar_model.projects);
+    let revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
     let durable = Arc::clone(&app.durable);
     assert!(!app.order_sidebar_projects());
     assert_eq!(
-        sidebar::Revisioned::revision(&app.sidebar_model.projects),
+        sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
         revision
     );
     assert!(Arc::ptr_eq(&app.durable, &durable));
@@ -11812,6 +11832,7 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
             id: CardId::new(),
             title: "Pane".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: pending,
             width_fraction: 0.5,
             scope: None,

@@ -6,7 +6,7 @@ use std::{future::Future, path::Path, process::Stdio};
 
 #[cfg(target_os = "linux")]
 use ashpd::zbus;
-use url::Url;
+pub use url::Url;
 
 use crate::location::SanitizedLocation;
 
@@ -16,8 +16,90 @@ pub enum RevealOutcome {
     OpenedContainingFolder,
 }
 
+impl RevealOutcome {
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::Selected => "Revealed in file manager",
+            Self::OpenedContainingFolder => "Opened containing folder in file manager",
+        }
+    }
+}
+
 pub async fn reveal(path: &Path) -> Result<RevealOutcome, String> {
     reveal_with(path, show_item, open_folder).await
+}
+
+/// Reveals a validated transcript file in the system file manager after
+/// rechecking its descriptor receipt immediately before activation.
+pub async fn reveal_transcript(
+    transcript: cagents::transcript_location::ValidatedTranscript,
+) -> Result<(), cagents::transcript_location::Unavailable> {
+    use std::time::Duration;
+
+    use cagents::transcript_location::Unavailable;
+
+    let file = transcript.recheck_file()?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        show_validated_file_in_file_manager(&file),
+    )
+    .await
+    .map_err(|_| Unavailable::DesktopUnavailable)?
+}
+
+/// The portal receives the validated descriptor itself, so the folder it
+/// opens is the one this check approved, whatever the path names by then.
+#[cfg(target_os = "linux")]
+async fn show_validated_file_in_file_manager(
+    file: &std::fs::File,
+) -> Result<(), cagents::transcript_location::Unavailable> {
+    use cagents::transcript_location::Unavailable;
+
+    let request = ashpd::desktop::open_uri::OpenDirectoryRequest::default()
+        .send(file)
+        .await
+        .map_err(|_| Unavailable::DesktopUnavailable)?;
+    request
+        .response()
+        .map_err(|_| Unavailable::DesktopUnavailable)
+}
+
+/// Finder takes a path, not a descriptor, so this is weaker than the Linux
+/// portal: the kernel's current path for the validated file is handed to
+/// `open -R`, and a rename between that lookup and Finder's would reveal
+/// whatever then holds the name. Finder only selects the item in its
+/// folder, so the cost of that race is showing the wrong folder, never
+/// opening or running the file.
+#[cfg(target_os = "macos")]
+async fn show_validated_file_in_file_manager(
+    file: &std::fs::File,
+) -> Result<(), cagents::transcript_location::Unavailable> {
+    use cagents::transcript_location::Unavailable;
+
+    let path = cagents::descriptor::path_of(file).map_err(|_| Unavailable::DesktopUnavailable)?;
+    let status = tokio::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(|_| Unavailable::DesktopUnavailable)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Unavailable::DesktopUnavailable)
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+async fn show_validated_file_in_file_manager(
+    _file: &std::fs::File,
+) -> Result<(), cagents::transcript_location::Unavailable> {
+    Err(cagents::transcript_location::Unavailable::DesktopUnavailable)
 }
 
 /// Opens a folder in the file manager. Linux runs the opener directly:

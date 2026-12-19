@@ -22,8 +22,12 @@ import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.StepTally
+import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.ToolStatus
+import dev.cagents.mobile.protocol.TurnEnd
+import dev.cagents.mobile.protocol.TurnOutcome
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
@@ -274,6 +278,52 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun stepsArriveNamedAsTheDesktopNamesThem() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome step titles")).welcome.supports(Feature.StepTitles))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StepTitles))
+
+        val update = event<Event.Conversation>("event conversation step titles").update
+        val items = update.items.associateBy { it.id }
+        assertEquals(StepTitle("Read", "src/report.rs", path = true, tally = StepTally.Read), items["read"]?.step)
+        assertEquals(StepTitle("Searched", "for invoice in src", tally = StepTally.Search), items["search"]?.step)
+        assertEquals(StepTitle("Edited", "2 files", tally = StepTally.Edit, count = 2), items["edit"]?.step)
+        assertEquals(StepTitle("Updated the plan", "1 of 3 done", tally = StepTally.Tool), items["plan"]?.step)
+        assertEquals(StepTally.Web, items["web"]?.step?.tally)
+        assertEquals(StepTitle("Viewed", "A screenshot", tally = StepTally.Image), items["image"]?.step)
+
+        val files = assertIs<ItemBody.Changes>(items["edit"]?.body).files
+        assertEquals(
+            listOf("-let total = 0;", "+let total = sum(lines);", "", "+const RETRIES: u32 = 3;"),
+            files.first().preview,
+        )
+        assertEquals(listOf("+pub mod report;"), files.last().preview)
+
+        assertEquals(TurnEnd(TurnOutcome.FinishedWithError, 1700000000000), update.state.finished)
+
+        // A computer without the feature sends none of it.
+        val plain = event<Event.Conversation>("item changes").update
+        assertTrue(plain.items.all { it.step == null })
+        assertTrue(assertIs<ItemBody.Changes>(plain.items.first { it.id == "c" }.body).files.single().preview.isEmpty())
+        assertNull(plain.state.finished)
+    }
+
+    @Test
+    fun unknownStepTalliesAndOutcomesStillDecode() {
+        val line = """{"type":"event","event":"conversation","data":{"session":"s","reset":false,""" +
+            """"state":{"activity":"idle","busy":false,"ready":true,"exited":false,"has_earlier":false,"loading_earlier":false,""" +
+            """"finished":{"outcome":"vanished","at":5}},""" +
+            """"items":[{"id":"x","role":"assistant","kind":"tool","name":"n","step":{"verb":"Did","tally":"teleport"}}]}}"""
+        val update = assertIs<Event.Conversation>(assertIs<ServerLine.EventLine>(decodeServerLine(line)).event).update
+        assertEquals(StepTitle("Did", tally = StepTally.Unknown), update.items.single().step)
+        assertEquals(TurnEnd(TurnOutcome.Unknown, 5), update.state.finished)
+
+        val unreadable = line.replace("""{"verb":"Did","tally":"teleport"}""", """{"verb":7,"count":"many"}""")
+        val item = assertIs<Event.Conversation>(assertIs<ServerLine.EventLine>(decodeServerLine(unreadable)).event).update.items.single()
+        assertEquals("n", assertIs<ItemBody.Tool>(item.body).name)
+        assertNull(item.step)
+    }
+
+    @Test
     fun featuresDecodeAndAnInstalledAppStillReadsDetails() {
         val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome
         assertEquals(setOf("conversation_details"), welcome.features)
@@ -361,6 +411,70 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun severalPhotosNeedTheirOwnFeature() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.MultipleImages))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.MultipleImages))
+    }
+
+    @Test
+    fun startingWorkAnswersWithWhatItMade() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome answer unwatched features")).welcome.supports(Feature.StartWork))
+
+        val options = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options")).start)
+        assertEquals("claude", options.defaultProvider)
+        assertTrue(options.canCreateWorktrees)
+        assertEquals(listOf("feature/invoices"), options.worktrees)
+        val (claude, omp) = options.providers
+        assertEquals("Claude Code", claude.label)
+        assertEquals(listOf(Surface.Chat, Surface.Terminal), claude.surfaces)
+        assertEquals(listOf("manual", "acceptEdits"), claude.permissionModes.map { it.id })
+        assertEquals("Allow file edits; review other tool requests", claude.permissionModes[1].description)
+        assertEquals("acceptEdits", claude.defaultPermissionMode)
+        assertEquals(emptyList(), omp.permissionModes)
+        assertNull(omp.defaultPermissionMode)
+        val none = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options for a folder with no provider")).start)
+        assertEquals(emptyList(), none.providers)
+        assertNull(none.defaultProvider)
+        assertFalse(none.canCreateWorktrees)
+
+        assertEquals("fix/totals", assertIs<ServerLine.Ok>(server("ok worktree")).worktree)
+        assertEquals("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", assertIs<ServerLine.Ok>(server("ok channel")).channel)
+        val started = assertIs<ServerLine.Ok>(server("ok session started"))
+        assertEquals("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f", started.agent)
+        assertNull(started.session)
+        assertEquals(
+            "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10",
+            assertIs<ServerLine.Ok>(server("ok session started with its session")).session,
+        )
+        val unknown = assertIs<ServerLine.Error>(server("error session.start outcome unknown"))
+        assertEquals(ErrorCode.OutcomeUnknown, unknown.error.code)
+
+        // What the desktop would start on, sent back as shown.
+        val remembered = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with the remembered model")).start).providers.single()
+        assertEquals("gpt-5.5", remembered.model)
+        assertEquals("high", remembered.reasoning)
+        assertNull(claude.model)
+        assertNull(claude.reasoning)
+    }
+
+    @Test
+    fun aPhonePairedBeforeStartingWorkIsToldToPairAgain() {
+        val withheld = assertIs<ServerLine.WelcomeLine>(server("welcome start work withheld")).welcome
+        assertFalse(withheld.supports(Feature.StartWork))
+        assertTrue(withheld.withholds(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.withholds(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome.withholds(Feature.StartWork))
+        val refused = assertIs<ServerLine.Error>(server("error start work not allowed"))
+        assertEquals(ErrorCode.NotAllowed, refused.error.code)
+        // Something withheld by a newer computer is kept, and withholds nothing known.
+        val newer = """{"type":"welcome","api":1,"server_version":"9","withheld":["teleport"]}"""
+        val later = assertIs<ServerLine.WelcomeLine>(decodeServerLine(newer)).welcome
+        assertEquals(setOf("teleport"), later.withheld)
+        Feature.entries.forEach { assertFalse(later.withholds(it)) }
+    }
+
+    @Test
     fun endings() {
         val ended = event<Event.ConversationEnded>("event conversation_ended")
         assertEquals("The conversation closed.", ended.message)
@@ -370,6 +484,7 @@ class RecordedMessagesTest {
     @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
+        val shop = "/home/person/shop/.git"
         val calls: Map<String, Call> = mapOf(
             "ping" to Call.Ping,
             "sessions.watch" to Call.WatchSessions,
@@ -389,6 +504,12 @@ class RecordedMessagesTest {
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),
             "conversation.image" to Call.ReadDetail(session, "image", DetailKind.Image),
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
+            "conversation.send_images" to Call.SendImages(
+                session,
+                "Which is right?",
+                SendMode.Queue,
+                listOf(ImageAttachment("before.png", "YmVmb3Jl"), ImageAttachment("after.png", "YWZ0ZXI=")),
+            ),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
             "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
@@ -398,6 +519,24 @@ class RecordedMessagesTest {
             "conversation.set_permission_mode" to Call.SetPermissionMode(session, "plan"),
             "conversation.set_fast_mode" to Call.SetFastMode(session, true),
             "conversation.compact" to Call.Compact(session),
+            "work.options" to Call.ReadWorkOptions(shop),
+            "work.options in a worktree" to Call.ReadWorkOptions(shop, "feature/invoices"),
+            "worktree.create" to Call.CreateWorktree(shop, "fix/totals"),
+            "channel.create" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "Fix the totals", "fix/totals"),
+            "channel.create in the main checkout without a title" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a45"),
+            "session.start" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "claude", "acceptEdits",
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92",
+            ),
+            "session.start in the default mode" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Terminal, "codex", null,
+                "Run the tests.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93",
+            ),
+            "session.start with a model and reasoning" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", "workspaceWrite",
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94",
+                model = "gpt-5.5", reasoning = "high",
+            ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(
                 "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg",

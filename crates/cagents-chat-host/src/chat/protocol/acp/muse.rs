@@ -42,6 +42,12 @@ pub static PROFILE: Profile = Profile {
     // Muse's models offer reasoning effort, and what its thoughts carry has
     // not been recorded, so they stay reasoning.
     thoughts_narrate: false,
+    // 1.4.24 also lists `/import`, `/migrate`, `/resume-claude` and
+    // `/resume-codex`, which ask for input.
+    commands: &["compact"],
+    // As recorded from 1.4.24: Muse puts a skill's instructions before a
+    // message that opens with it, and leaves one named later as words.
+    skill_reach: crate::chat::SkillReach::Leading,
 };
 
 pub(crate) fn create(

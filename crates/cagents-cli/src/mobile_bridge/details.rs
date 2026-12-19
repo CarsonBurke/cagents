@@ -1,6 +1,7 @@
 //! On-demand access to content owned by a watched transcript.
 use std::{
     io::Cursor,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -10,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use cagents::{chat, terminal::ipc::ServerResponse};
+use cagents::{
+    chat::{self, step_title},
+    terminal::ipc::ServerResponse,
+};
 
 const IMAGE_PAGE_BYTES: usize = 192 * 1024;
-const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_UPLOAD_EDGE: u32 = 2048;
 const MAX_UPLOAD_DECODE: usize = 32 * 1024 * 1024;
 const MAX_ITEM_BYTES: usize = 64 * 1024;
@@ -79,13 +82,17 @@ impl Shared {
 pub struct Scope {
     identity: Uuid,
     shared: Arc<Shared>,
+    /// The watched conversation's directory, which the phone's file paths
+    /// are named relative to.
+    directory: PathBuf,
 }
 
 impl Scope {
-    pub fn new(shared: Arc<Shared>) -> Self {
+    pub fn new(shared: Arc<Shared>, directory: PathBuf) -> Self {
         Self {
             identity: Uuid::new_v4(),
             shared,
+            directory,
         }
     }
 
@@ -328,9 +335,8 @@ pub fn read(
                 binding,
             }))
         }
-        (Request::Diff { path, .. }, chat::ItemContent::Changes { changes, .. })
-            if changes.iter().any(|change| change.path == path) =>
-        {
+        (Request::Diff { path, .. }, chat::ItemContent::Changes { changes, .. }) => {
+            let change = changed_file(changes, &path, &scope.directory).ok_or_else(no_detail)?;
             let (position, revision) = match cursor {
                 None => (None, 0),
                 Some(Continuation::Diff { position, revision }) => (Some(position), revision),
@@ -339,7 +345,7 @@ pub fn read(
             Ok(Page::Daemon(Read::Diff {
                 key: chat::FileChangeKey {
                     source: chat::FileChangeSource::Conversation,
-                    path,
+                    path: change.path.clone(),
                 },
                 position,
                 revision,
@@ -355,11 +361,30 @@ pub fn read(
         ) => scope
             .image_page(reference, binding, cursor)
             .map(Page::Local),
-        _ => Err(error(
-            api::ErrorCode::NotFound,
-            "This item has no such detail.",
-        )),
+        _ => Err(no_detail()),
     }
+}
+
+fn no_detail() -> api::Error {
+    error(api::ErrorCode::NotFound, "This item has no such detail.")
+}
+
+/// The change among `changes` that `path` names: as the daemon wrote it,
+/// which older phones send, or as the phone is now sent it, relative to
+/// `directory`.
+fn changed_file<'a>(
+    changes: &'a [chat::FileChange],
+    path: &str,
+    directory: &std::path::Path,
+) -> Option<&'a chat::FileChange> {
+    changes
+        .iter()
+        .find(|change| change.path == path)
+        .or_else(|| {
+            changes
+                .iter()
+                .find(|change| step_title::edited_file(&change.path, directory) == path)
+        })
 }
 
 impl Scope {
@@ -416,11 +441,15 @@ impl Scope {
     }
 }
 
+/// The message with `images` as the conversation takes it, after each
+/// image is stored on this computer. `conversation.send_image` is a list of
+/// one. What would refuse the message is checked, and every image decoded,
+/// before any is stored, so a message refused as malformed or unsendable
+/// leaves nothing behind.
 pub fn upload(
     snapshot: &chat::Snapshot,
     text: String,
-    name: String,
-    encoded: &str,
+    images: Vec<api::ImageUpload>,
     mode: api::SendMode,
 ) -> Result<chat::Command, api::Error> {
     if snapshot.exited || snapshot.read_only_reason.is_some() {
@@ -435,10 +464,23 @@ pub fn upload(
             "This conversation cannot receive images.",
         ));
     }
-    if text.len() > MAX_PROMPT_BYTES || name.len() > 256 {
+    if images.is_empty() || images.len() > api::MAX_UPLOAD_IMAGES {
         return Err(error(
             api::ErrorCode::BadRequest,
-            "The message or image name is too long.",
+            &format!(
+                "Send 1 to {} images with a message.",
+                api::MAX_UPLOAD_IMAGES
+            ),
+        ));
+    }
+    if text.len() > api::MAX_IMAGE_TEXT_BYTES
+        || images
+            .iter()
+            .any(|image| image.name.len() > api::MAX_IMAGE_NAME_BYTES)
+    {
+        return Err(error(
+            api::ErrorCode::BadRequest,
+            "The message or an image name is too long.",
         ));
     }
     let mode = match mode {
@@ -452,27 +494,41 @@ pub fn upload(
             ));
         }
     };
-    // What the message would be refused for with its image is refused
-    // before the image is staged, so a refusal leaves nothing behind.
-    super::conversation::submission(snapshot, &text, &[chat::Attachment::file(&name)], mode)?;
-    let bytes = decode_upload(encoded)?;
-    let attachment = chat::attachment_assets::stage_validated(
-        &bytes,
-        &name,
-        "png",
-        api::MAX_UPLOAD_IMAGE_BYTES as u64,
-    )
-    .map_err(|message| error(api::ErrorCode::Unavailable, &message))?;
+    let placeholders: Vec<_> = images
+        .iter()
+        .map(|image| chat::Attachment::file(&image.name))
+        .collect();
+    super::conversation::submission(snapshot, &text, &placeholders, mode)?;
+    let decoded = images
+        .iter()
+        .map(|image| decode_upload(&image.png_base64))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A store that fails part way leaves the images before it stored, as
+    // a message the daemon refuses leaves its images: stored images are
+    // removed only by the person, on the computer.
+    let attachments = images
+        .iter()
+        .zip(&decoded)
+        .map(|(image, bytes)| {
+            chat::attachment_assets::stage_validated(
+                bytes,
+                &image.name,
+                "png",
+                api::MAX_UPLOAD_IMAGE_BYTES as u64,
+            )
+            .map_err(|message| error(api::ErrorCode::Unavailable, &message))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(chat::Command::Prompt {
-        text: with_reference(text, &attachment),
-        attachments: vec![attachment],
+        text: attachments.iter().fold(text, with_reference),
+        attachments,
         mode,
     })
 }
 
 /// The daemon sends an image where the text names it, and refuses text that
 /// leaves an attached image unnamed. The phone cannot know the number the
-/// computer's image store assigns, so the bridge, which stages the one image,
+/// computer's image store assigns, so the bridge, which stages each image,
 /// names it: after the text, unless the text already does.
 fn with_reference(mut text: String, attachment: &chat::Attachment) -> String {
     let Some(reference) = &attachment.reference else {
@@ -558,6 +614,153 @@ mod tests {
         bytes
     }
 
+    fn photo(name: &str) -> api::ImageUpload {
+        api::ImageUpload {
+            name: name.into(),
+            png_base64: STANDARD.encode(png(1, 1)),
+        }
+    }
+
+    fn attachable() -> chat::Snapshot {
+        chat::Snapshot {
+            capabilities: chat::Capabilities {
+                attachments: true,
+                compact: true,
+                ..chat::Capabilities::default()
+            },
+            ..chat::Snapshot::default()
+        }
+    }
+
+    /// The prompt's text and its images' references, in order.
+    fn sent(command: chat::Command) -> (String, Vec<String>) {
+        let chat::Command::Prompt {
+            text, attachments, ..
+        } = command
+        else {
+            panic!("an upload is a prompt");
+        };
+        let references = attachments
+            .iter()
+            .map(|attachment| attachment.reference.as_ref().unwrap().token())
+            .collect();
+        (text, references)
+    }
+
+    #[test]
+    fn several_images_go_in_one_prompt_each_named_unless_the_text_names_it() {
+        let snapshot = attachable();
+        chat::attachment_assets::with_test_image(|_| {
+            let images = vec![photo("a.png"), photo("b.png"), photo("c.png")];
+            assert_eq!(
+                sent(
+                    upload(
+                        &snapshot,
+                        "Compare these".into(),
+                        images,
+                        api::SendMode::Queue
+                    )
+                    .unwrap()
+                ),
+                (
+                    "Compare these [Image 2] [Image 3] [Image 4]".into(),
+                    vec!["[Image 2]".into(), "[Image 3]".into(), "[Image 4]".into()]
+                )
+            );
+            let images = vec![photo("a.png"), photo("b.png")];
+            assert_eq!(
+                sent(
+                    upload(
+                        &snapshot,
+                        "Is [Image 6] like this?\n".into(),
+                        images,
+                        api::SendMode::Send
+                    )
+                    .unwrap()
+                ),
+                (
+                    "Is [Image 6] like this?\n[Image 5]".into(),
+                    vec!["[Image 5]".into(), "[Image 6]".into()]
+                )
+            );
+            let most = vec![photo("a.png"); api::MAX_UPLOAD_IMAGES];
+            let (_, references) =
+                sent(upload(&snapshot, String::new(), most, api::SendMode::Send).unwrap());
+            assert_eq!(references.len(), api::MAX_UPLOAD_IMAGES);
+        });
+    }
+
+    #[test]
+    fn a_refused_message_stores_none_of_its_images() {
+        let snapshot = attachable();
+        chat::attachment_assets::with_test_image(|_| {
+            let refused = |text: &str, images: Vec<api::ImageUpload>| {
+                upload(&snapshot, text.into(), images, api::SendMode::Send)
+                    .unwrap_err()
+                    .code
+            };
+            assert_eq!(refused("", Vec::new()), api::ErrorCode::BadRequest);
+            assert_eq!(
+                refused("", vec![photo("a.png"); api::MAX_UPLOAD_IMAGES + 1]),
+                api::ErrorCode::BadRequest
+            );
+            let long_name = "a".repeat(api::MAX_IMAGE_NAME_BYTES + 1);
+            assert_eq!(
+                refused("", vec![photo("a.png"), photo(&long_name)]),
+                api::ErrorCode::BadRequest
+            );
+            assert_eq!(
+                refused(
+                    &"a".repeat(api::MAX_IMAGE_TEXT_BYTES + 1),
+                    vec![photo("a.png")]
+                ),
+                api::ErrorCode::BadRequest
+            );
+            // A command with images, and a later image that isn't a PNG,
+            // refuse the message before the earlier images are stored.
+            assert_eq!(
+                refused("/compact", vec![photo("a.png"), photo("b.png")]),
+                api::ErrorCode::BadRequest
+            );
+            let broken = api::ImageUpload {
+                name: "b.png".into(),
+                png_base64: STANDARD.encode(b"not a png"),
+            };
+            assert_eq!(
+                refused("Look", vec![photo("a.png"), broken]),
+                api::ErrorCode::BadRequest
+            );
+            let read_only = chat::Snapshot {
+                read_only_reason: Some("Closed".into()),
+                ..attachable()
+            };
+            assert_eq!(
+                upload(
+                    &read_only,
+                    String::new(),
+                    vec![photo("a.png")],
+                    api::SendMode::Send
+                )
+                .unwrap_err()
+                .code,
+                api::ErrorCode::NotAllowed
+            );
+            // The store numbered only the image it started with.
+            assert_eq!(
+                sent(
+                    upload(
+                        &snapshot,
+                        String::new(),
+                        vec![photo("a.png")],
+                        api::SendMode::Send
+                    )
+                    .unwrap()
+                ),
+                ("[Image 2]".into(), vec!["[Image 2]".into()])
+            );
+        });
+    }
+
     #[test]
     fn upload_verifies_png_bytes_and_refuses_dimensions_before_decoding_pixels() {
         let valid = png(1, 1);
@@ -582,8 +785,7 @@ mod tests {
             } = upload(
                 &snapshot,
                 text.into(),
-                "photo.png".into(),
-                &STANDARD.encode(png(1, 1)),
+                vec![photo("photo.png")],
                 api::SendMode::Send,
             )
             .unwrap()
@@ -642,7 +844,7 @@ mod tests {
             bytes: 20,
         };
         let prefix = source.clone();
-        let scope = Scope::new(Arc::default());
+        let scope = Scope::new(Arc::default(), PathBuf::new());
         let offset = 4;
         let cursor = Continuation::Output {
             source: prefix.clone(),
@@ -674,7 +876,14 @@ mod tests {
             read(request(), &snapshot, &scope),
             Ok(Page::Daemon(Read::Output { source, offset: 4, .. })) if source == prefix
         ));
-        assert!(read(request(), &snapshot, &Scope::new(Arc::default())).is_err());
+        assert!(
+            read(
+                request(),
+                &snapshot,
+                &Scope::new(Arc::default(), PathBuf::new())
+            )
+            .is_err()
+        );
         source.revision += 1;
         snapshot.text_copy_sources.conversation = vec![Some(source)];
         assert!(read(request(), &snapshot, &scope).is_err());
@@ -683,8 +892,8 @@ mod tests {
     #[test]
     fn diff_cursors_belong_to_the_original_item_path_and_watch() {
         let shared = Arc::new(Shared::default());
-        let scope = Scope::new(shared.clone());
-        let replacement = Scope::new(shared);
+        let scope = Scope::new(shared.clone(), PathBuf::new());
+        let replacement = Scope::new(shared, PathBuf::new());
         let first = "src/first.rs";
         let second = "src/second.rs";
         let item = |id: &str| {
@@ -702,6 +911,7 @@ mod tests {
                             kind: chat::ChangeKind::Updated,
                             diff: String::new(),
                             lines: chat::LineOrigin::File,
+                            patch_too_large: false,
                         })
                         .collect(),
                 },
@@ -733,6 +943,50 @@ mod tests {
         assert!(read(request("first", second), &snapshot, &scope).is_err());
         assert!(read(request("second", first), &snapshot, &scope).is_err());
         assert!(read(request("first", first), &snapshot, &replacement).is_err());
+    }
+
+    /// The phone is sent a changed file's path relative to the
+    /// conversation's directory, and an older one the daemon's own path;
+    /// either opens the change, read by the daemon's path.
+    #[test]
+    fn a_diff_is_found_by_the_path_the_phone_was_sent() {
+        let scope = Scope::new(Arc::default(), PathBuf::from("/home/person/project"));
+        let absolute = "/home/person/project/src/lib.rs";
+        let snapshot = chat::Snapshot {
+            items: vec![Arc::new(chat::Item {
+                id: "edit".into(),
+                role: chat::Role::Assistant,
+                at: None,
+                started_at: None,
+                content: chat::ItemContent::Changes {
+                    status: chat::ToolStatus::Succeeded,
+                    changes: vec![chat::FileChange {
+                        path: absolute.into(),
+                        kind: chat::ChangeKind::Updated,
+                        diff: String::new(),
+                        lines: chat::LineOrigin::File,
+                        patch_too_large: false,
+                    }],
+                },
+            })],
+            ..Default::default()
+        };
+        let key = |path: &str| match read(
+            Request::Diff {
+                item: "edit".into(),
+                path: path.into(),
+                cursor: None,
+            },
+            &snapshot,
+            &scope,
+        ) {
+            Ok(Page::Daemon(Read::Diff { key, .. })) => Ok(key.path),
+            Ok(_) => panic!("a diff reads from the daemon"),
+            Err(error) => Err(error.code),
+        };
+        assert_eq!(key("src/lib.rs"), Ok(absolute.to_owned()));
+        assert_eq!(key(absolute), Ok(absolute.to_owned()));
+        assert_eq!(key("src/main.rs"), Err(api::ErrorCode::NotFound));
     }
 
     #[test]
@@ -780,7 +1034,7 @@ mod tests {
             })],
             ..Default::default()
         };
-        let scope = Scope::new(Arc::default());
+        let scope = Scope::new(Arc::default(), PathBuf::new());
         assert!(matches!(
             read(
                 Request::Image {

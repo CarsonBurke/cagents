@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 // Preserve SQLite's primary error class before its diagnostic becomes text.
 // Busy snapshots and shared-cache locks have extended codes in these classes.
-fn store_error(error: rusqlite::Error) -> AcceptanceError {
+pub(super) fn store_error(error: rusqlite::Error) -> AcceptanceError {
     if store_busy(&error) {
         AcceptanceError::StoreBusy(error.to_string())
     } else {
@@ -266,8 +266,53 @@ impl ToSql for Recipient {
     }
 }
 
-const COLUMNS: &str = "id, sender_lineage, sender_session, sender_title, recipient_lineage,
-     delivered_session, reply_to, body, wait_until_ms, state, created_ms";
+/// Counts the messages left through a registry and the connections opened
+/// from it, so a thread can wait for the next without holding the registry.
+/// Anything else that should end such a wait, such as a peer being
+/// forgotten or the daemon stopping, notifies it too.
+#[derive(Default)]
+pub(crate) struct MailPosted {
+    generation: std::sync::Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+impl MailPosted {
+    pub(crate) fn notify(&self) {
+        *self.generation.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// How many notifications there have been.
+    pub(crate) fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits until a notification after `seen`, or `deadline`.
+    pub(crate) fn wait_past(&self, seen: u64, deadline: std::time::Instant) {
+        let generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        drop(
+            self.changed
+                .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+    }
+}
+
+/// How a message comes to be recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Posting<'a> {
+    /// Left here, and recorded as a new message.
+    New,
+    /// Left by a linked computer's session, which may send it again.
+    Relayed,
+    /// Carried from the linked device it names, which may give it again.
+    Carried(&'a str),
+}
+
+pub(super) const COLUMNS: &str =
+    "id, sender_lineage, sender_session, sender_title, recipient_lineage,
+     delivered_session, reply_to, body, wait_until_ms, state, created_ms, sender_device";
 
 // Group only the pending index. An index ordered by recipient across all states
 // can satisfy GROUP BY but reads settled mail too.
@@ -313,7 +358,7 @@ fn attention_heads(
     Ok((heads, needs_advance))
 }
 
-fn message(row: &Row<'_>) -> rusqlite::Result<Message> {
+pub(super) fn message(row: &Row<'_>) -> rusqlite::Result<Message> {
     fn id<T: std::str::FromStr>(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<T>> {
         row.get::<_, Option<String>>(column)?
             .map(|value| {
@@ -337,11 +382,13 @@ fn message(row: &Row<'_>) -> rusqlite::Result<Message> {
             lineage: id::<TerminalId>(row, 1)?.map(Lineage),
             session: id(row, 2)?,
             title: row.get(3)?,
+            device: row.get(11)?,
         },
         to: Party {
             lineage: id::<TerminalId>(row, 4)?.map(Lineage),
             session: id(row, 5)?,
             title: None,
+            device: None,
         },
         reply_to: id(row, 6)?,
         body: row.get(7)?,
@@ -473,7 +520,27 @@ impl Registry {
     /// so each sender has its own allowance there and one cannot use up
     /// everyone's.
     pub(crate) fn post_message(&mut self, message: &Message) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, None)
+        self.post_routed_message(message, None, Posting::New)
+    }
+
+    /// Records a reply a linked computer's session sent here, unless it was
+    /// kept already: that computer sends it again when it did not hear it was.
+    pub(crate) fn keep_relayed_message(
+        &mut self,
+        message: &Message,
+    ) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Relayed)
+    }
+
+    /// Records mail `device` carried here for a session of this computer,
+    /// unless it was kept already: the device gives it again until it hears
+    /// it was kept. A reply to it goes back to the device.
+    pub(crate) fn keep_carried_message(
+        &mut self,
+        message: &Message,
+        device: &str,
+    ) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Carried(device))
     }
 
     /// The current daemon alone can hand this raw user message to its exact
@@ -483,7 +550,7 @@ impl Registry {
         message: &Message,
         session: TerminalId,
     ) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, Some(session))
+        self.post_routed_message(message, Some(session), Posting::New)
     }
 
     #[cfg(test)]
@@ -495,12 +562,24 @@ impl Registry {
         &mut self,
         message: &Message,
         exact_recipient: Option<TerminalId>,
+        posting: Posting<'_>,
     ) -> Result<(), AcceptanceError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         if exact_recipient.is_some() && has_user_message(&tx, message)? {
+            return Ok(());
+        }
+        if posting != Posting::New
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+                    [message.id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(store_error)?
+        {
             return Ok(());
         }
         let pending: i64 = tx
@@ -532,8 +611,9 @@ impl Registry {
         super::pause(super::Pause::MailboxRead);
         tx.execute(
             "INSERT INTO messages(id, sender_lineage, sender_session, sender_title,
-                 recipient_lineage, reply_to, body, wait_until_ms, state, created_ms, exact_recipient)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10)",
+                 recipient_lineage, reply_to, body, wait_until_ms, state, created_ms, exact_recipient,
+                 sender_device, carried_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, ?12)",
             params![
                 message.id.to_string(),
                 Recipient(message.from.lineage),
@@ -545,6 +625,11 @@ impl Registry {
                 message.wait_until_ms.map(|ms| ms as i64),
                 message.created_ms as i64,
                 exact_recipient.map(|id| id.to_string()),
+                message.from.device,
+                match posting {
+                    Posting::Carried(device) => Some(device),
+                    Posting::New | Posting::Relayed => None,
+                },
             ],
         )
         .map_err(store_error)?;
@@ -565,7 +650,15 @@ impl Registry {
             )
             .map_err(store_error)?;
         }
-        tx.commit().map_err(store_error)
+        tx.commit().map_err(store_error)?;
+        self.mail_posted.notify();
+        Ok(())
+    }
+
+    /// Has this connection tell `posted`'s waiters of the mail it leaves, so
+    /// a waiter outlives the connection it began beside.
+    pub(crate) fn share_mail_posted(&mut self, posted: std::sync::Arc<MailPosted>) {
+        self.mail_posted = posted;
     }
 
     /// Actual unread recipients, including temporarily held replies. This
@@ -802,11 +895,11 @@ impl Registry {
         let messages = statement
             .query_map([now as i64], |row| {
                 let exact = row
-                    .get::<_, Option<String>>(11)?
+                    .get::<_, Option<String>>(12)?
                     .map(|id| {
                         id.parse::<TerminalId>().map_err(|error| {
                             rusqlite::Error::FromSqlConversionFailure(
-                                11,
+                                12,
                                 rusqlite::types::Type::Text,
                                 Box::new(error),
                             )
@@ -1079,15 +1172,10 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
     ) -> Result<(), AcceptanceError> {
-        use std::time::Duration;
-
-        let timeout = self
-            .db
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .map_err(store_error)?;
-        self.db.busy_timeout(Duration::ZERO).map_err(store_error)?;
-        let result = write(&mut self.db);
-        let restored = self.db.busy_timeout(Duration::from_millis(timeout));
+        let mut db =
+            super::PragmaOverride::set(&mut self.db, "busy_timeout", 0).map_err(store_error)?;
+        let result = write(&mut db);
+        let restored = db.restore();
         result.and(restored).map_err(store_error)
     }
 
@@ -1267,6 +1355,7 @@ impl Registry {
                 SELECT 1 FROM messages WHERE id=mailbox_attention_heads.message);",
         )
         .map_err(|e| e.to_string())?;
+        super::device_relay::prune_peer_lineages_in(&tx, before)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }
@@ -1456,6 +1545,7 @@ mod tests {
             lineage: Some(lineage),
             session: Some(lineage.0),
             title: None,
+            device: None,
         }
     }
 

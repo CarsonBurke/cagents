@@ -12,6 +12,7 @@ fn message(body: &str) -> Message {
             lineage: None,
             session: Some(crate::model::TerminalId::new()),
             title: Some("courier sender marker".into()),
+            device: None,
         },
         to: Party::user(),
         reply_to: None,
@@ -305,7 +306,10 @@ for line in sys.stdin:
         .unwrap();
 
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let identity = spec.arguments.pop().unwrap();
     spec.arguments = vec!["-u".into(), script.to_string_lossy().into_owned(), identity];
     spec.execution = Some(Arc::new(ExecutionContext::capture(root.path()).unwrap()));
@@ -319,8 +323,16 @@ for line in sys.stdin:
             let _ = self.0.finish_close();
         }
     }
-    let original =
-        Owner(RemoteActor::spawn(spec, source.clone(), prepared, BTreeMap::new(), |_| {}).unwrap());
+    let original = Owner(
+        RemoteActor::spawn(
+            spec,
+            source.clone(),
+            Some(prepared),
+            BTreeMap::new(),
+            |_| {},
+        )
+        .unwrap(),
+    );
     original.0.commit_installation().unwrap();
     wait_idle(&original.0);
     let identity = original.0.identity();

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Offline Codex for rehearse-update. Install this as ROOT/bin/codex, alongside
-# ROOT/libexec/codex/{rehearsal-codex,codex-tool-rows,terminal-escape-codex}.py.
+# ROOT/libexec/codex/{rehearsal-codex,codex-tool-rows,codex-permission-review,terminal-escape-codex}.py.
 # Derive ROOT from the executable because native launches remove CAGENTS_*
 # environment values.
 set -eu

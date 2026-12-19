@@ -3,7 +3,9 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
+use crate::host::state::DeliberateClose;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+use crate::upgrade::handoff::CloseReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) enum Reconciliation {
@@ -35,12 +37,7 @@ pub(in crate::host) fn interactive(
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
         _ => return apply(request),
     };
-    let registry = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone();
-    let Some(registry) = registry else {
+    let Some(registry) = host.services().execution_registry() else {
         return apply(request);
     };
     let unavailable =
@@ -61,11 +58,9 @@ pub(in crate::host) fn interactive(
             ClientRequest::ChatCommand { command, .. }
             | ClientRequest::ChatDeliver { command, .. } => {
                 let handle = host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .chats
-                    .get(&id)
-                    .map(|record| record.handle.clone());
+                    .chat_presentation()
+                    .stream(id)
+                    .map(|stream| stream.lock().handle.clone());
                 !handle.is_some_and(|handle| answers_grant(&handle, agent.spec.provider, command))
             }
             _ => true,
@@ -103,12 +98,10 @@ pub(in crate::host) fn interactive(
             .get(&id)
         {
             None => Some(delivery::DETACHED_REQUEST),
-            Some(record) if !record.subscribers.contains_key(&client) => {
-                Some(delivery::DETACHED_REQUEST)
-            }
+            Some(record) if !record.has_subscriber(client) => Some(delivery::DETACHED_REQUEST),
             Some(record)
                 if !agent.session.as_ref().is_some_and(|source| {
-                    source.same_process(&HostedSession::Chat(record.session.clone()))
+                    source.same_process(&HostedSession::Chat(record.session()))
                 }) =>
             {
                 Some(delivery::UNFOLLOWED_RESTART)
@@ -176,8 +169,8 @@ pub(super) fn deferred_interactive_record(
     id: TerminalId,
 ) -> Option<&crate::host::chat::Record> {
     state.chats.get(&id).filter(|record| {
-        record.session.proof.as_ref() == Some(state.proof())
-            && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance)
+        record.session().proof.as_ref() == Some(state.proof())
+            && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance())
     })
 }
 
@@ -202,13 +195,13 @@ fn running_successor(
 ) -> Option<RestartAttachment<'static>> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state.chats.get(&id)?;
-    let running = HostedSession::Chat(record.session.clone());
+    let running = HostedSession::Chat(record.session());
     if agent
         .session
         .as_ref()
         .is_some_and(|bound| bound.id() == id && !bound.same_process(&running))
     {
-        RestartAttachment::capture(&state, &record.session, Some(client), None)
+        RestartAttachment::capture(&state, &record.session(), Some(client), None)
     } else {
         None
     }
@@ -311,7 +304,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             let record = state.chats.get(&source.id).filter(|record| {
                 HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session.clone()))
+                    .same_process(&HostedSession::Chat(record.session()))
             });
             // A provider from an earlier kernel boot or with a durable stop
             // receipt cannot still own work. Fence any replacement with the
@@ -337,7 +330,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && !state.chat_handoffs.contains_key(&source.id)
                 && !state.native_closing.contains_key(&source.id)
                 && !state.native_actor_startups.contains_key(&source.id);
-            let handle = record.map(|record| record.handle.clone());
+            let handle = record.map(|record| record.handle());
             if can_settle_without_provider {
                 state.chat_spawning.insert(source.id, source.clone());
                 state
@@ -417,18 +410,27 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && expected.finished_ms.is_some_and(|finished| {
                     now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
                 })
-                && host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .console_run_reads
-                    .get(&source.id)
-                    != Some(&(expected.id, expected.revision))
+                && host.execution().console_run_read(source.id)
+                    != Some((expected.id, expected.revision))
             {
                 return Ok(Reconciliation::AwaitingConsoleOutput);
             }
             let detached = super::detached_work_on_close(host, source.id);
+            // Output that follows the turn's result, such as its final usage,
+            // can advance an idle actor's generation after the snapshot. That
+            // closes nothing; retry from a new snapshot, as below.
             if let Some(generation) = idle_generation {
-                handle.close_if_idle_for_resume(generation, detached)?;
+                let stopping =
+                    DeliberateClose::record(host, source.id, CloseReason::AutomationRelease)?;
+                let stopped = handle.try_close_if_idle_for_resume(generation, detached);
+                drop(stopping);
+                match stopped? {
+                    crate::chat::runtime::IdleCloseOutcome::Granted => {}
+                    crate::chat::runtime::IdleCloseOutcome::Changed
+                    | crate::chat::runtime::IdleCloseOutcome::Unready => {
+                        return Ok(Reconciliation::Busy);
+                    }
+                }
             }
             super::super::chat::settle_fresh_automation(
                 host,
@@ -450,19 +452,29 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if release == AutomationRelease::Reuse {
             return Ok(Reconciliation::Idle);
         }
+        // Only a running conversation is recorded: one already stopped was
+        // not stopped here.
+        let closing = idle_generation
+            .map(|_| DeliberateClose::record(host, source.id, CloseReason::AutomationRelease))
+            .transpose()?;
         if let Some(generation) = idle_generation {
             // An automation nobody took part in leaves nothing running.
             handle.decide_detached_work(super::detached_work_on_close(host, source.id));
-            if !handle.try_close_if_idle(generation)? {
-                return Ok(Reconciliation::Busy);
+            match handle.try_close_if_idle(generation)? {
+                crate::chat::runtime::IdleCloseOutcome::Granted => {}
+                crate::chat::runtime::IdleCloseOutcome::Changed
+                | crate::chat::runtime::IdleCloseOutcome::Unready => {
+                    return Ok(Reconciliation::Busy);
+                }
             }
         }
-        super::super::chat::process(
+        let closed = super::super::chat::process(
             host,
             EXECUTION_CLIENT,
             ClientRequest::ChatClose { chat_id: source.id },
-        )
-        .map_err(|error| error.message)?;
+        );
+        drop(closing);
+        closed.map_err(|error| error.message)?;
     } else if release == AutomationRelease::Reuse {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the
@@ -539,9 +551,9 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .get(&source.id)
             .filter(|record| {
                 HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session.clone()))
+                    .same_process(&HostedSession::Chat(record.session()))
             })
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
     handle.interrupt_run(expected.id)

@@ -2369,6 +2369,7 @@ fn active_native_chat_moves_without_restarting_and_accepts_followups() {
         id: CardId::from_uuid(agent.parse().unwrap()),
         title: "Native chat".into(),
         user_title: Some("Keep this identity".into()),
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.6,
         scope: Some(project.into()),

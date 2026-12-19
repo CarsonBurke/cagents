@@ -382,6 +382,29 @@ impl Place {
     }
 }
 
+/// The name of the computer `card`'s pane works on, as its inspector's
+/// Environment section heads it: another device's by the name the window
+/// knows it by, a device window's device by its own, and this computer by
+/// its host name. Reads no file, so a view may ask.
+pub(super) fn environment_computer(device: Option<DeviceKey>) -> Cow<'static, str> {
+    match device.map(place) {
+        Some(Place::Named(name)) => Cow::Owned(name),
+        Some(Place::Unknown) => Cow::Borrowed("Another computer"),
+        Some(Place::ThisComputer) | None => match crate::device::selected() {
+            Some(device) => Cow::Borrowed(device.name.as_str()),
+            None => this_host_name(),
+        },
+    }
+}
+
+/// This computer's host name, read once: a view asks on every frame.
+fn this_host_name() -> Cow<'static, str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(cagents::mobile::host_name)
+        .as_deref()
+        .map_or(Cow::Borrowed("This computer"), Cow::Borrowed)
+}
+
 /// Where `device` is: this computer, or its connected profile's name, or,
 /// while it isn't connected, the name it was saved under. Reads no file, so
 /// a view may ask.
@@ -976,7 +999,7 @@ mod tests {
         // otherwise, as a review opened before the project was assigned
         // leaves it.
 
-        app.review_repositories.insert(
+        app.repository_load.review_repositories.insert(
             project,
             crate::github::GitHubRepoKey {
                 host: "github.com".into(),
@@ -1043,7 +1066,7 @@ mod tests {
             None,
         ));
         assert!(refused(&app));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         // Opened while the project was the primary's, submitted after.
         quiet(&mut app);
         app.project_devices.forget(there);
@@ -1053,7 +1076,7 @@ mod tests {
             super::super::worktree_dialog::WorktreeDraft::branch("main"),
             None,
         ));
-        assert!(app.worktree_dialog.is_some());
+        assert!(app.dialogs.worktree.is_some());
         app.project_devices.assign(there, away());
         drop(app.submit_worktree_dialog());
         assert!(refused(&app));

@@ -6,14 +6,25 @@
 //! names each daemon variant: a new one fails to compile here until someone
 //! decides how a phone sees it.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cagents_mobile_api as api;
 
 use cagents::{
     agent::{ActivityState, Provider},
     agent_execution::{State, directory},
-    chat,
+    chat::{
+        self,
+        command_reading::{self, Reading},
+        edit_preview,
+        step_title::{self, Tally},
+        tool_title::Title,
+        turn_outcome::{self, TurnOutcome},
+    },
     model::AgentId,
     notifications,
     workspace_model::{self, NavigationItem, WorkspaceModel},
@@ -172,7 +183,7 @@ pub(super) fn terminal_provider(member: &directory::Member) -> Option<Provider> 
 
 /// A provider's ID in the mobile API, fixed here rather than borrowed from
 /// an internal name that could change.
-fn provider_id(provider: Provider) -> &'static str {
+pub(super) fn provider_id(provider: Provider) -> &'static str {
     match provider {
         Provider::Omp => "omp",
         Provider::Claude => "claude",
@@ -182,7 +193,7 @@ fn provider_id(provider: Provider) -> &'static str {
     }
 }
 
-fn path_text(path: &std::path::Path) -> String {
+pub(super) fn path_text(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -280,7 +291,25 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .capabilities
             .fast_mode
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
+        finished: finished(snapshot, TurnOutcome::of(snapshot)),
     }
+}
+
+/// How a settled conversation's last turn ended, `outcome` as kept since
+/// it did, said as the desktop's closing stamp says it. Nothing while the
+/// conversation is still at work or the turn's end is unknown.
+fn finished(snapshot: &chat::Snapshot, outcome: TurnOutcome) -> Option<api::TurnEnd> {
+    let at = snapshot.finished_at?;
+    turn_outcome::settled(snapshot).then(|| api::TurnEnd {
+        outcome: match outcome.with_error(turn_outcome::reports_error(snapshot)) {
+            TurnOutcome::Finished => api::TurnOutcome::Finished,
+            TurnOutcome::FinishedWithError => api::TurnOutcome::FinishedWithError,
+            TurnOutcome::Stopped => api::TurnOutcome::Stopped,
+            TurnOutcome::Failed => api::TurnOutcome::Failed,
+            TurnOutcome::Unknown => api::TurnOutcome::Unknown,
+        },
+        at,
+    })
 }
 
 fn controls(snapshot: &chat::Snapshot) -> api::Controls {
@@ -460,7 +489,25 @@ fn tool_status(status: chat::ToolStatus) -> api::ToolStatus {
     }
 }
 
-pub fn item(item: &chat::Item) -> api::Item {
+/// Where a conversation's steps are named from: the directory it runs in,
+/// which its rows name paths relative to, and this computer's home.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub directory: PathBuf,
+    pub home: Option<PathBuf>,
+}
+
+impl Place {
+    /// A conversation running in `directory` on this computer.
+    pub fn local(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            home: step_title::local_home().map(Path::to_path_buf),
+        }
+    }
+}
+
+pub fn item(item: &chat::Item, place: &Place) -> api::Item {
     let body = match &item.content {
         chat::ItemContent::Text {
             text,
@@ -502,7 +549,10 @@ pub fn item(item: &chat::Item) -> api::Item {
             }
         }
         chat::ItemContent::Changes { changes, status } => api::ItemBody::Changes {
-            files: changes.iter().map(file_change).collect(),
+            files: changes
+                .iter()
+                .map(|change| file_change(change, &place.directory))
+                .collect(),
             status: tool_status(*status),
         },
         chat::ItemContent::WebSearch { query, results } => api::ItemBody::WebSearch {
@@ -572,34 +622,116 @@ pub fn item(item: &chat::Item) -> api::Item {
         body,
         started_at: item.started_at,
         at: item.at,
+        step: step(&item.content, place),
     }
 }
 
-fn file_change(change: &chat::FileChange) -> api::FileChange {
-    let (mut added_lines, mut removed_lines) = (0, 0);
-    for line in change.diff.lines() {
-        if line.starts_with("+++") || line.starts_with("---") {
-            continue;
+/// What a step's row on the desktop says it did, and what it counts as in
+/// its group's summary. A tool call is titled from its whole input, not
+/// the start the phone is sent.
+fn step(content: &chat::ItemContent, place: &Place) -> Option<api::StepTitle> {
+    let title = match content {
+        chat::ItemContent::Tool {
+            name,
+            input,
+            status,
+            ..
+        } => Some(Title::of(name, input, *status)),
+        _ => None,
+    };
+    let reading: Option<Reading> = match content {
+        chat::ItemContent::Command {
+            action: chat::CommandAction::Run,
+            command,
+            ..
+        } => Some(command_reading::read(command)),
+        _ => None,
+    };
+    let (tally, count) = step_title::tally(content, reading.as_ref())?;
+    let row = step_title::step_row(
+        content,
+        title.as_ref(),
+        reading.as_ref(),
+        &place.directory,
+        place.home.as_deref(),
+    );
+    Some(api::StepTitle {
+        verb: row.verb.into(),
+        // Bounded as the desktop bounds a summary: a command or query's
+        // first line, at most `SUMMARY_LIMIT` characters.
+        label: step_title::headline(row.label),
+        path: row.path,
+        tally: match tally {
+            Tally::Edit => api::StepTally::Edit,
+            Tally::Preparing => api::StepTally::Preparing,
+            Tally::Run => api::StepTally::Run,
+            Tally::Read => api::StepTally::Read,
+            Tally::Search => api::StepTally::Search,
+            Tally::List => api::StepTally::List,
+            Tally::Web => api::StepTally::Web,
+            Tally::Tool => api::StepTally::Tool,
+            Tally::Skill => api::StepTally::Skill,
+            Tally::Context => api::StepTally::Context,
+            Tally::Image => api::StepTally::Image,
+        },
+        // A finished edit that named no files still counts as one.
+        count: count.max(1) as u64,
+    })
+}
+
+/// `change` as the phone is sent it, its paths named as the desktop keys
+/// them: relative to `directory`, the conversation's folder, where they lie
+/// within it, so one file named both ways is counted once.
+fn file_change(change: &chat::FileChange, directory: &Path) -> api::FileChange {
+    let read = edit_preview::Preview::read(&change.diff);
+    // Counted as the desktop counts them where the hunks add up, and
+    // otherwise line by line.
+    let (added_lines, removed_lines) = read.counts.unwrap_or_else(|| {
+        let (mut added, mut removed) = (0, 0);
+        for line in change.diff.lines() {
+            if line.starts_with("+++") || line.starts_with("---") {
+                continue;
+            }
+            if line.starts_with('+') {
+                added += 1;
+            } else if line.starts_with('-') {
+                removed += 1;
+            }
         }
-        if line.starts_with('+') {
-            added_lines += 1;
-        } else if line.starts_with('-') {
-            removed_lines += 1;
-        }
-    }
+        (added, removed)
+    });
     let (change_kind, from) = match &change.kind {
         chat::ChangeKind::Added => (api::ChangeKind::Added, None),
         chat::ChangeKind::Deleted => (api::ChangeKind::Deleted, None),
         chat::ChangeKind::Updated => (api::ChangeKind::Updated, None),
-        chat::ChangeKind::Renamed { from } => (api::ChangeKind::Renamed, Some(from.clone())),
+        chat::ChangeKind::Renamed { from } => (
+            api::ChangeKind::Renamed,
+            Some(step_title::edited_file(from, directory).into_owned()),
+        ),
     };
     api::FileChange {
-        path: change.path.clone(),
+        path: step_title::edited_file(&change.path, directory).into_owned(),
         change: change_kind,
         from,
         added_lines,
         removed_lines,
+        preview: preview(read.lines),
     }
+}
+
+/// `lines`, the first a patch changes, as the desktop's edit card shows them.
+fn preview(mut lines: Vec<edit_preview::Line>) -> Vec<String> {
+    edit_preview::dedent(&mut lines);
+    let mut shown = Vec::with_capacity(lines.len() * 2);
+    for line in &lines {
+        // A hunk after the first lies elsewhere in the file.
+        if line.opens && !shown.is_empty() {
+            shown.push(String::new());
+        }
+        let marker = if line.added { '+' } else { '-' };
+        shown.push(format!("{marker}{}", line.text));
+    }
+    shown
 }
 
 /// The last `limit` bytes of `text`, cut at a character boundary.
@@ -689,19 +821,30 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
 pub struct Mirror {
     /// Names the conversation's permission modes.
     provider: Provider,
+    /// Where its steps name their paths from.
+    place: Place,
+    /// When the last turn ended and how, as kept since it did: the
+    /// provider's later account of that turn may move an ordinary finish,
+    /// and nothing else does.
+    ended: Option<(u64, TurnOutcome)>,
     state: Option<api::ConversationState>,
     /// What the phone's catalog was made from, compared on each update
     /// rather than the catalog, which would be rebuilt for every streamed
     /// word.
     catalog: Option<CatalogSource>,
     order: Vec<String>,
-    items: HashMap<String, api::Item>,
+    /// Each item as the phone holds it, with the daemon's item it was
+    /// translated from: a publication shares the items it did not change,
+    /// so those are not translated again.
+    items: HashMap<String, (Arc<chat::Item>, api::Item)>,
 }
 
 impl Mirror {
-    pub fn new(provider: Provider) -> Self {
+    pub fn new(provider: Provider, place: Place) -> Self {
         Self {
             provider,
+            place,
+            ended: None,
             state: None,
             catalog: None,
             order: Vec::new(),
@@ -718,7 +861,14 @@ impl Mirror {
         snapshot: &chat::Snapshot,
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
-        let state = conversation_state(snapshot);
+        let mut state = conversation_state(snapshot);
+        self.ended = snapshot.finished_at.map(|at| match self.ended {
+            Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
+            _ => (at, TurnOutcome::of(snapshot)),
+        });
+        state.finished = self
+            .ended
+            .and_then(|(_, outcome)| finished(snapshot, outcome));
         let catalog_changed = reset
             || !self
                 .catalog
@@ -728,19 +878,30 @@ impl Mirror {
         let mut items = Vec::new();
         let mut appends = Vec::new();
         let mut next = HashMap::with_capacity(snapshot.items.len());
-        for current in &snapshot.items {
-            let current = item(current);
-            if !reset && let Some(held) = self.items.get(&current.id) {
-                if *held != current {
-                    match appended(held, &current) {
-                        Some(append) => appends.push(append),
-                        None => items.push(current.clone()),
+        for source in &snapshot.items {
+            let held = self.items.remove(&source.id);
+            if let Some((held_source, held)) = &held
+                && Arc::ptr_eq(held_source, source)
+            {
+                if reset {
+                    items.push(held.clone());
+                }
+                next.insert(source.id.clone(), (source.clone(), held.clone()));
+                continue;
+            }
+            let current = item(source, &self.place);
+            match held {
+                Some((_, held)) if !reset => {
+                    if held != current {
+                        match appended(&held, &current) {
+                            Some(append) => appends.push(append),
+                            None => items.push(current.clone()),
+                        }
                     }
                 }
-            } else {
-                items.push(current.clone());
+                _ => items.push(current.clone()),
             }
-            next.insert(current.id.clone(), current);
+            next.insert(source.id.clone(), (source.clone(), current));
         }
         let order_changed = reset || order != self.order;
         self.items = next;

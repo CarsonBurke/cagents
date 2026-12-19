@@ -32,6 +32,11 @@ a dedicated worker that says it ran.
 A page that /plant.js is planted in by a script, or by the service worker at
 /sw.js, reports each change to its text fields as /seen?WHERE=TEXT, which
 the log records, and shows it as the page's title.
+The page at /downloads links to files the browser downloads rather than
+shows: /report.zip, sent slowly enough that its progress shows; /export,
+which redirects to /data.csv and then, by itself, starts /notes.txt as
+well; and /private.zip, which a browser without the cookie /set gives is
+refused.
 It serves nothing but these invented pages.
 """
 
@@ -39,6 +44,7 @@ import html
 import http.server
 import pathlib
 import sys
+import time
 
 directory = pathlib.Path(sys.argv[1])
 log = directory / "requests.log"
@@ -88,6 +94,27 @@ srcdoc="{html.escape(FRAME_FIELDS.format(text="Copied from the reached frame"))}
 <script>
 const reached = document.getElementById("reached");
 reached.addEventListener("load", () => reached.contentDocument.body.dataset.reached = "yes");
+</script>
+</body></html>
+"""
+
+
+# A button that reads the clipboard with navigator.clipboard.readText, which
+# the person is asked about, and what the read gave or why it failed.
+CLIPBOARD_READ_PAGE = """<!doctype html>
+<html><head><title>Clipboard read</title></head>
+<body style="font: 28px sans-serif; margin: 24px">
+<button id="read" style="font: 28px sans-serif; padding: 12px 20px">Read the clipboard</button>
+<p>Read: <output id="result" style="font-weight: bold">nothing yet</output></p>
+<script>
+const result = document.getElementById("result");
+document.getElementById("read").addEventListener("click", () => {
+  result.textContent = "waiting";
+  navigator.clipboard.readText().then(
+    (text) => { result.textContent = JSON.stringify(text); },
+    (error) => { result.textContent = error.name + ": " + error.message; },
+  );
+});
 </script>
 </body></html>
 """
@@ -271,7 +298,50 @@ SIGN_IN_PAGE = """<!doctype html>
 """
 
 
+# Links to downloads, large enough to click by their text.
+DOWNLOADS_PAGE = """<!doctype html>
+<html><head><title>Downloads</title></head>
+<body style="font: 32px sans-serif; margin: 32px; line-height: 2.4">
+<p style="margin: 0">Quarterly figures</p>
+<p style="margin: 0"><a href="/report.zip">Download the report</a></p>
+<p style="margin: 0"><a href="/export" onclick="setTimeout(() => location.href = '/notes.txt', 1500)">Export the table</a></p>
+<p style="margin: 0"><a href="/private.zip">Download the private archive</a></p>
+</body></html>
+"""
+
+# The report's size, and how long it takes to send, so its progress shows.
+REPORT_BYTES = 24_000_000
+REPORT_SECONDS = 20
+
+TABLE = b"quarter,revenue,costs\nQ1,120,80\nQ2,135,84\nQ3,150,90\nQ4,171,97\n"
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
+    def attachment(self, name, kind, body):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def report(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", 'attachment; filename="q4-report.zip"')
+        self.send_header("Content-Length", str(REPORT_BYTES))
+        self.end_headers()
+        chunk = bytes(REPORT_BYTES // (REPORT_SECONDS * 10))
+        sent = 0
+        try:
+            while sent < REPORT_BYTES:
+                part = chunk[: REPORT_BYTES - sent]
+                self.wfile.write(part)
+                sent += len(part)
+                time.sleep(0.1)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         cookie = self.headers.get("Cookie", "")
         with log.open("a") as requests:
@@ -288,8 +358,37 @@ class Pages(http.server.BaseHTTPRequestHandler):
             step = 2 if self.path.endswith("step=2") else 1
             self.respond(inner_page(step, self.path.endswith("?plant")).encode())
             return
+        if self.path == "/downloads":
+            self.respond(DOWNLOADS_PAGE.encode())
+            return
+        if self.path == "/report.zip":
+            self.report()
+            return
+        if self.path == "/export":
+            self.send_response(302)
+            self.send_header("Location", "/data.csv")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/data.csv":
+            self.attachment("q4-table.csv", "text/csv", TABLE)
+            return
+        if self.path == "/notes.txt":
+            self.attachment("q4-notes.txt", "text/plain", b"Figures are unaudited.\n")
+            return
+        if self.path == "/private.zip":
+            if "agent-page=signed-in" in cookie:
+                self.attachment("private.zip", "application/zip", b"PK\x05\x06" + bytes(18))
+            else:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())
+            return
+        if self.path == "/clipboard-read":
+            self.respond(CLIPBOARD_READ_PAGE.encode())
             return
         if self.path == "/selection":
             self.respond(SELECTION_PAGE.encode())

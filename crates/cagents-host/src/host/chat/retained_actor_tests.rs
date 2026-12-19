@@ -232,7 +232,8 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -248,7 +249,7 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle
         .actor_identity()
         .expect("real execed retained Claude actor");
@@ -299,7 +300,7 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         .expect("the helper's journal stays in its runtime directory");
     assert!(!runtime_chat.join("transcript.sqlite").exists());
     let registry = super::super::agent_execution::registry(&host).unwrap();
-    let source = host.lock().unwrap().chats[&id].session.clone();
+    let source = host.lock().unwrap().chats[&id].session();
     registry
         .lock()
         .unwrap()
@@ -434,7 +435,9 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     if fail_final_save {
         // No Ready checkpoint was published; only the exact holder remains.
         super::native_recovery::restore(&successor, 0, &prepared.chats[0].source).unwrap();
@@ -446,7 +449,7 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         assert!(successor.lock().unwrap().startup_recovery().is_none());
         assert!(store.load().unwrap().is_none());
     }
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
     assert!(
         transcript.is_file(),
         "the original helper still owns the cache"
@@ -697,7 +700,8 @@ fn retained_turn_final_action(action: &str) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -709,7 +713,7 @@ fn retained_turn_final_action(action: &str) {
     let context =
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
     start_execution(&host, 0, source, context).unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle
         .actor_identity()
         .expect("the test opts into a real retained actor");
@@ -822,11 +826,11 @@ fn retained_turn_final_action(action: &str) {
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.session = paired_source;
+        record.set_session_for_test(paired_source);
         record.paired_terminal = Some(console.clone());
     }
     let registry = super::super::agent_execution::registry(&host).unwrap();
-    let hosted_source = host.lock().unwrap().chats[&id].session.clone();
+    let hosted_source = host.lock().unwrap().chats[&id].session();
     registry
         .lock()
         .unwrap()
@@ -1000,7 +1004,9 @@ fn retained_turn_final_action(action: &str) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(_notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(_notifications.handle()));
     super::super::state::restore_orphaned_holders(&successor).unwrap();
     let restored_console = {
         let state = successor.lock().unwrap();
@@ -1042,7 +1048,7 @@ fn retained_turn_final_action(action: &str) {
             "the exact original console process must survive"
         );
         assert_eq!(
-            record.session.terminal.as_deref(),
+            record.session().terminal.as_deref(),
             Some(&state.native_terminal_projection(id).unwrap())
         );
         assert!(
@@ -1053,7 +1059,7 @@ fn retained_turn_final_action(action: &str) {
                 .same_worker(&state.terminals[&id].handle)
         );
     }
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
     assert_eq!(
         handle.actor_identity(),
         Some(identity.clone()),
@@ -1181,7 +1187,7 @@ fn retained_turn_final_action(action: &str) {
         committed, 1,
         "the retained attention must commit once before helper ACK"
     );
-    let mut expected_retirement = successor.lock().unwrap().chats[&id].session.clone();
+    let mut expected_retirement = successor.lock().unwrap().chats[&id].session();
     expected_retirement.launch.session_id = handle.confirmed_session_id();
     let proof = successor.lock().unwrap().proof().clone();
     if matches!(action, "close" | "unknown") {
@@ -1537,7 +1543,7 @@ fn running_commit_diagnostic(
         .unwrap()
         .chats
         .get(&identity.record.terminal)
-        .map(|record| record.session.clone());
+        .map(|record| record.session());
     let source = expected_source.map(|source| {
         (
             source.id,
@@ -2560,7 +2566,8 @@ fn sigkill_host_fixture(semantic_held: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(_notifications.handle());
+    host.services()
+        .set_notifications(Some(_notifications.handle()));
     if let Some(accepted) = accepted {
         let session = chat::fresh_session(
             Provider::Claude,
@@ -2579,10 +2586,7 @@ fn sigkill_host_fixture(semantic_held: bool) {
         .unwrap();
         let (source, handle) = {
             let state = host.lock().unwrap();
-            (
-                state.chats[&id].session.clone(),
-                state.chats[&id].handle.clone(),
-            )
+            (state.chats[&id].session(), state.chats[&id].handle())
         };
         let mut startup = SigkillStartupGuard(Some(handle.clone()));
         let receipt = SigkillReceipt {
@@ -2678,7 +2682,7 @@ fn sigkill_host_fixture(semantic_held: bool) {
         "the original provider must survive the host SIGKILL"
     );
     restore_orphaned_native(&host, &[]).unwrap();
-    let handle = host.lock().unwrap().chats[&receipt.session].handle.clone();
+    let handle = host.lock().unwrap().chats[&receipt.session].handle();
     assert_eq!(handle.actor_identity(), Some(receipt.identity.clone()));
     let registry = super::super::agent_execution::registry(&host).unwrap();
     let retained = retained_actor::retained_runs(&host);
@@ -3008,7 +3012,7 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {
@@ -3029,7 +3033,7 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
     );
     assert!(
         matches!(
-            host.lock().unwrap().chats[&id].session.native_continuity,
+            host.lock().unwrap().chats[&id].session().native_continuity,
             chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
         ),
         "registered source must equal published actor capability before first input"
@@ -3043,11 +3047,9 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         .unwrap();
     assert_eq!(
         authority,
-        crate::agent_execution::HostedSession::Chat(
-            host.lock().unwrap().chats[&id].session.clone()
-        )
+        crate::agent_execution::HostedSession::Chat(host.lock().unwrap().chats[&id].session())
     );
-    let source = host.lock().unwrap().chats[&id].session.clone();
+    let source = host.lock().unwrap().chats[&id].session();
     assert!(source.launch.session_id.is_none());
     assert!(source.has_valid_native_continuity());
     let pane = crate::model::CardId::new();
@@ -3088,9 +3090,9 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
     state.install_model(super::super::model::Registry::at(&registry_path).unwrap());
     let successor = Arc::new(HostLock::new(state));
     restore_orphaned_native(&successor, &[]).unwrap();
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
-    let replacement = successor.lock().unwrap().chats[&id].session.clone();
+    let replacement = successor.lock().unwrap().chats[&id].session();
     assert!(replacement.launch.session_id.is_none());
     assert_ne!(source.proof, replacement.proof);
     // Authenticated helper adoption is not a UI writer witness. The separate
@@ -3124,7 +3126,9 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     handle
         .command(chat::Command::Prompt {
             text: "One explicit prompt after unnamed adoption".into(),
@@ -3161,8 +3165,8 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     {
         let state = successor.lock().unwrap();
-        assert_eq!(state.chats[&id].session, replacement);
-        assert!(state.chats[&id].subscribers.is_empty());
+        assert_eq!(state.chats[&id].session(), replacement);
+        assert!(!state.chats[&id].has_subscribers());
     }
     let inspection =
         Handle::inspect_remote(&identity.record, listed.proof.clone().unwrap()).unwrap();
@@ -3368,7 +3372,7 @@ fn retired_helper_receipt_completes_after_host_sigkill_before_registry_commit() 
             Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let identity = handle.actor_identity().unwrap();
         struct Cleanup(crate::daemon::holder_registry::Record);
         impl Drop for Cleanup {
@@ -3387,7 +3391,7 @@ fn retired_helper_receipt_completes_after_host_sigkill_before_registry_commit() 
             || handle.attachment_snapshot().ready,
             "actor never initialized",
         );
-        let source = host.lock().unwrap().chats[&id].session.clone();
+        let source = host.lock().unwrap().chats[&id].session();
         assert!(source.launch.session_id.is_none());
         assert!(handle.uncommitted_outcomes().unwrap().is_empty());
         let registry = super::super::agent_execution::registry(&host).unwrap();
@@ -3777,7 +3781,7 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(Vec<crate::daemon::holder_registry::Record>);
     impl Drop for Cleanup {
@@ -3799,7 +3803,7 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
         "actor never initialized",
     );
     // This alias predates pair publication and the successor daemon's proof.
-    let requested = host.lock().unwrap().chats[&id].session.clone();
+    let requested = host.lock().unwrap().chats[&id].session();
     let original_scope = handle.launch_account_scope().unwrap().clone();
     // Obtain a real provider-confirmed identity from one explicit offline turn.
     // Neither the issued allocation nor an input correlation UUID proves it.
@@ -3838,7 +3842,7 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
     let mut expected = requested.clone();
     expected.launch.session_id = handle.confirmed_session_id();
     assert_eq!(confirmed_source, expected);
-    assert_eq!(host.lock().unwrap().chats[&id].session, requested);
+    assert_eq!(host.lock().unwrap().chats[&id].session(), requested);
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();
     assert_eq!(inspection.identity, identity);
@@ -3902,7 +3906,7 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
-            record.session = source.clone();
+            record.set_session_for_test(source.clone());
             record.paired_terminal = Some(console.clone());
         }
         retained_actor::register_ownership(&host, &handle, &source).unwrap();
@@ -3937,7 +3941,9 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(_notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(_notifications.handle()));
     if paired {
         super::super::state::restore_orphaned_holders(&successor).unwrap();
     }
@@ -3973,9 +3979,9 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
             "failed durable retirement must retain exact cleanup handle"
         );
         assert!(state.terminals[&id].handle.is_completed());
-        assert!(state.chats[&id].handle.is_close_only());
+        assert!(state.chats[&id].handle().is_close_only());
         assert!(state.chat_spawning.is_empty());
-        let closed_source = state.chats[&id].session.clone();
+        let closed_source = state.chats[&id].session();
         drop(state);
         assert!(
             process_inner(
@@ -4219,7 +4225,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let launch = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -4235,7 +4242,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(Vec<crate::daemon::holder_registry::Record>);
     impl Drop for Cleanup {
@@ -4273,7 +4280,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         },
         "fixture provider never confirmed its completed conversation",
     );
-    let mut confirmed_source = host.lock().unwrap().chats[&id].session.clone();
+    let mut confirmed_source = host.lock().unwrap().chats[&id].session();
     confirmed_source.launch.session_id = handle.confirmed_session_id();
     // Pair the console the way an execution console is published.
     let recipe = crate::model::LaunchRecipe {
@@ -4310,7 +4317,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.session = saved.clone();
+        record.set_session_for_test(saved.clone());
         record.paired_terminal = Some(console.clone());
     }
     retained_actor::register_ownership(&host, &handle, &saved).unwrap();
@@ -4413,7 +4420,9 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     // The reconciliation a daemon runs before its listener admits a client.
     retained_actor::reconcile_previous_boot_history(&successor).unwrap();
     super::super::state::restore_orphaned_holders(&successor).unwrap();
@@ -4444,14 +4453,14 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         for (chat, record) in &state.chats {
             assert!(
                 *chat == id
-                    && record.handle.is_close_only()
-                    && record.handle.is_completed()
-                    && !record.handle.owns_work(),
+                    && record.handle().is_close_only()
+                    && record.handle().is_completed()
+                    && !record.handle().owns_work(),
                 "a closed helper must not be adopted as a live conversation: \
                  chat={chat} close_only={} completed={} owns_work={}",
-                record.handle.is_close_only(),
-                record.handle.is_completed(),
-                record.handle.owns_work(),
+                record.handle().is_close_only(),
+                record.handle().is_completed(),
+                record.handle().owns_work(),
             );
         }
         assert!(state.chat_spawning.is_empty());
@@ -4666,7 +4675,7 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record, std::path::PathBuf);
     impl Drop for Cleanup {
@@ -4891,7 +4900,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record, std::path::PathBuf);
     impl Drop for Cleanup {
@@ -4974,7 +4983,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
         .unwrap();
         let pair = console.holder_identity().unwrap().clone();
         let _console = Cleanup(pair.clone(), root.clone());
-        let mut saved = host.lock().unwrap().chats[&id].session.clone();
+        let mut saved = host.lock().unwrap().chats[&id].session();
         saved.launch.session_id = handle.confirmed_session_id();
         saved.terminal = Some(Box::new(descriptor.session));
         handle
@@ -4983,7 +4992,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
-            record.session = saved.clone();
+            record.set_session_for_test(saved.clone());
             record.paired_terminal = Some(console.clone());
         }
         retained_actor::register_ownership(&host, &handle, &saved).unwrap();
@@ -5185,7 +5194,8 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     };
     let first = proof("first");
@@ -5206,7 +5216,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {
@@ -5227,8 +5237,8 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     );
     // The card saved the descriptor before its provider named anything, as a
     // card does whose UI never saw the conversation ID.
-    let unnamed = host.lock().unwrap().chats[&id].session.clone();
-    assert!(unnamed.has_unnamed_retained_claude_actor());
+    let unnamed = host.lock().unwrap().chats[&id].session();
+    assert!(unnamed.has_unnamed_retained_actor());
     let mut conversation = None;
     if mode != "unconfirmed" {
         handle
@@ -5377,7 +5387,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let live = successor.lock().unwrap().chats[&running].handle.clone();
+    let live = successor.lock().unwrap().chats[&running].handle();
     let _live_cleanup = Cleanup(live.actor_identity().unwrap().record.clone());
     wait_until(
         || live.attachment_snapshot().ready,
@@ -5552,7 +5562,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         broker
     };
     struct Cleanup(crate::daemon::holder_registry::Record);
@@ -5617,7 +5627,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     let _cleanup = Cleanup(identity.record.clone());
     wait_until(
@@ -5709,7 +5719,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             let state = host.lock().unwrap();
             let record = &state.chats[&id];
             source = record.current_session();
-            owner = record.handle.clone();
+            owner = record.handle();
             cleanup.push(Cleanup(owner.actor_identity().unwrap().record));
         }
         assert_eq!(
@@ -5821,6 +5831,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         id: crate::model::CardId::new(),
         title: "Retained Claude".into(),
         user_title: None,
+        agent_title: None,
         kind: crate::model::CardKind::Chat(card.clone()),
         width_fraction: 1.0,
         scope: Some(root.join("project")),
@@ -5903,7 +5914,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         panic!("the prepared successor did not start");
     };
     assert!(chat::is_retained_resume_commit(&card, &started));
-    let resumed = host.lock().unwrap().chats[&started.id].handle.clone();
+    let resumed = host.lock().unwrap().chats[&started.id].handle();
     let _resumed_cleanup = Cleanup(resumed.actor_identity().unwrap().record);
     if let Some(superseded) = superseded {
         assert!(
@@ -6093,7 +6104,8 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     struct Cleanup(Vec<crate::daemon::holder_registry::Record>);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -6135,7 +6147,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     };
     // A finished turn, after which no window shows the chat.
     let finish_turn = |id: TerminalId, cleanup: &mut Cleanup| {
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         cleanup.0.push(handle.actor_identity().unwrap().record);
         wait_until(
             || handle.attachment_snapshot().ready,
@@ -6163,6 +6175,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
             .chats
             .get_mut(&id)
             .unwrap()
+            .stream()
             .subscribers
             .clear();
         handle
@@ -6173,6 +6186,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
             .chats
             .get_mut(&id)
             .unwrap()
+            .stream()
             .subscribers
             .insert(9, visible);
     };
@@ -6219,11 +6233,18 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");
     assert!(!first_handle.is_completed());
 
+    // An update handed this chat over; stopping it for room records that,
+    // so the update accounts for the chat it no longer lists.
+    let current = host.lock().unwrap().chats[&first].current_session();
+    let handed = crate::host::agent_execution::tests::HandedOver::record(&host, &current);
+    assert!(!handed.closed_on_purpose());
+
     // Hidden, the finished chat makes room.
     set_visible(first, false);
     let second = start(1).unwrap();
     assert!(first_handle.is_completed() && first_handle.attachment_snapshot().exited);
     assert!(!first_handle.owns_work());
+    assert!(handed.closed_on_purpose());
     {
         let state = host.lock().unwrap();
         assert!(state.chats.contains_key(&first), "the stopped chat stays");
@@ -6261,7 +6282,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     else {
         panic!("the resumed chat did not start");
     };
-    let resumed = host.lock().unwrap().chats[&started.id].handle.clone();
+    let resumed = host.lock().unwrap().chats[&started.id].handle();
     cleanup.0.push(resumed.actor_identity().unwrap().record);
     assert!(second_handle.is_completed());
     assert_eq!(capacity::usage(&host.lock().unwrap()), 1);

@@ -453,7 +453,7 @@ fn paired_source(mode: &str) -> PairedSource {
         initial.terminal.as_ref().unwrap().continuity.live_proof(),
         Some(original.lock().unwrap().proof().clone())
     );
-    let actor = original.lock().unwrap().chats[&id].handle.clone();
+    let actor = original.lock().unwrap().chats[&id].handle();
     let deadline = Instant::now() + Duration::from_secs(5);
     while actor.confirmed_session_id().as_deref() != Some(ID) {
         assert!(
@@ -658,7 +658,7 @@ fn run_pair(mode: &str) {
         paired.continuity = source.terminal.as_ref().unwrap().continuity.clone();
         assert_eq!(&paired, source.terminal.as_ref().unwrap());
         let current_terminal = replacement.lock().unwrap().terminals[&id].handle.clone();
-        let current_actor = replacement.lock().unwrap().chats[&id].handle.clone();
+        let current_actor = replacement.lock().unwrap().chats[&id].handle();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(process) = current_terminal.observe_agent_process() {

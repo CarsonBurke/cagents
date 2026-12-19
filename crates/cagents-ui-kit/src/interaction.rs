@@ -15,18 +15,30 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Theme, widget};
 use serde::Deserialize;
 
+mod faded_theme;
+mod overflow_fade;
+use faded_theme::*;
+use overflow_fade::*;
+
 mod composer_popover;
 pub use composer_popover::composer_popover;
-mod footed;
-pub use footed::footed;
+mod pair;
+pub use pair::{footed, with_inspector};
 mod hover_card;
-pub use hover_card::HoverCard;
+pub use hover_card::{HoverCard, place_for_anchor};
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
 mod keyed_list;
+mod raised;
+pub(crate) use raised::Raised;
+pub(crate) use raised::closed_beneath_front;
+pub use raised::dismissing_backdrop;
 mod list_navigation;
-pub use list_navigation::{UniformRows, reveal_list_selection, selection_offset};
+pub use list_navigation::{
+    ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
+    selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
+};
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod reveal_start;
@@ -402,15 +414,17 @@ pub fn font_zoom_chord(
     }
 }
 
-/// Reserve tab-history keys before editor widgets can treat Tab as indentation.
+/// Keep tab cycling and location history shortcuts from indenting text or
+/// moving the caret in the editor before navigation.
 /// The application's keyboard subscription owns navigation and Control release.
 pub fn reserve_tab_history<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     enabled: bool,
+    navigation: [Option<crate::settings::ShortcutBinding>; 2],
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::TabHistory(enabled),
+        kind: Kind::TabHistory(enabled.then_some(navigation)),
         tip: None,
         on_focused_key: None,
     }
@@ -799,8 +813,34 @@ pub fn tooltip_above<'a, Message: 'a>(
     tooltip_positioned(content, label, TipPlacement::Above)
 }
 
-/// A tooltip for a control as tall as its pane, such as a rail along its
-/// edge, where one above or below would open far from the pointer. It opens
+/// Like [`tooltip_above`], but builds its body on demand while open and
+/// refreshes it only when `generation` advances. Used by live status
+/// indicators that redraw without rebuilding the window's view.
+pub fn tooltip_above_live<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    generation: impl Fn() -> u64 + 'a,
+    label: impl Fn() -> TipBody<'static> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Dynamic {
+                generation: Box::new(generation),
+                build: Box::new(label),
+                built: None,
+            },
+            placement: TipPlacement::Above,
+            explains_disabled: false,
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// A tooltip for a control as tall as its pane, such as the model picker's
+/// provider rail, where one above or below would open far from the pointer. It opens
 /// at the control's leading side, level with where the pointer rested, or
 /// beside its middle when no pointer opened it.
 pub fn tooltip_beside<'a, Message: 'a>(
@@ -825,7 +865,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: reason.into(),
+            source: TipSource::Static(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
             content: None,
@@ -903,7 +943,7 @@ fn tooltip_positioned<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: label.into(),
+            source: TipSource::Static(label.into()),
             placement,
             explains_disabled: false,
             content: None,
@@ -1414,23 +1454,6 @@ fn is_typed_text(event: &Event) -> bool {
     )
 }
 
-/// A fresh, unmodified Space press: the key that, with Enter, presses a
-/// focused button. The pinned COSMIC button answers only Enter, so a control
-/// outside a [`focus_scope`] that should answer Space too routes it with
-/// [`focused_key`], or a row of them with [`space_presses`].
-pub fn is_space_press(event: &cosmic::iced::keyboard::Event) -> bool {
-    use cosmic::iced::keyboard;
-    matches!(
-        event,
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character(character),
-            modifiers,
-            repeat: false,
-            ..
-        } if character.as_str() == " " && modifiers.is_empty()
-    )
-}
-
 /// An unmodified Space press restated as Enter, the key that presses a
 /// focused button.
 fn space_as_enter(event: &Event) -> Option<Event> {
@@ -1476,7 +1499,29 @@ pub fn pressed<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::Pressed(pressed),
+        kind: Kind::Pressed {
+            pressed,
+            radio: false,
+        },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Tells assistive technology that a button is one of a list's mutually
+/// exclusive choices, and whether it is the one chosen: a radio button,
+/// which the pinned COSMIC button can neither be nor say it is checked.
+pub fn radio<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    checked: bool,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Pressed {
+            pressed: checked,
+            radio: true,
+        },
         tip: None,
         on_focused_key: None,
     }
@@ -1508,6 +1553,35 @@ pub fn layer<'a, Message: 'a>(
     })
 }
 
+/// `content`, a transient surface such as the command palette, over the
+/// rest of its region, which is inert while it is up: a press of any button
+/// there, Back and Forward included, or a touch, only `dismiss`es it, as
+/// a palette in VS Code or Zed closes on a click away, and nothing beneath
+/// answers the press or shows a hover meanwhile. Placed as the front of a layer, such as
+/// [`focus_holding_layer`], the press's release stays with the front too,
+/// so it opens no context menu beneath once the surface has closed. Wrap
+/// the surface itself in [`opaque`] so its own presses, such as on its
+/// padding, stay with it rather than reaching the backdrop.
+///
+/// With no `dismiss`, as while a dialog beneath has the reader's attention,
+/// presses beyond `content` go on to what they are over; `content` keeps
+/// its state either way.
+pub fn click_away<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    dismiss: Option<Message>,
+) -> Element<'a, Message> {
+    let space = || {
+        cosmic::iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+    };
+    let backdrop = match dismiss {
+        Some(dismiss) => dismissing_backdrop(space(), dismiss),
+        None => space().into(),
+    };
+    layer(backdrop, content.into())
+}
+
 /// `front` over `base` as [`layer`] does, but while `holds_focus`, as for
 /// the command palette, the keyboard stays with `front`: a press on `base`
 /// still does what it would, but no control there keeps keyboard focus from
@@ -1521,8 +1595,10 @@ pub fn layer<'a, Message: 'a>(
 /// no app state records a focus the field never keeps (its `on_unfocus`
 /// doesn't fire for this). A press in `base` reads nothing from the
 /// clipboard either, so a middle click pastes no primary selection beneath
-/// `front`. A popup `base` raised, such as a picker, is kept but not shown
-/// until `front` lets go, rather than drawn over it and answering presses.
+/// `front`. A popup `base` raised, such as a picker, is asked to close as
+/// `front` takes the keyboard, as a press outside it would close it, so it
+/// doesn't come back once `front` lets go; until it has, it isn't drawn
+/// over `front` or answering presses.
 pub fn focus_holding_layer<'a, Message: 'a>(
     base: Element<'a, Message>,
     front: Element<'a, Message>,
@@ -1583,7 +1659,63 @@ struct Layers<'a, Message> {
     front_holds_focus: bool,
 }
 
+/// A press the front of a [`Layers`] took, whose release is the front's too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Button(mouse::Button),
+    Finger(cosmic::iced::touch::Finger),
+}
+
+impl Held {
+    fn pressed(event: &Event) -> Option<Self> {
+        use cosmic::iced::touch;
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(Self::Button(*button)),
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => Some(Self::Finger(*id)),
+            _ => None,
+        }
+    }
+
+    fn released(event: &Event) -> Option<Self> {
+        use cosmic::iced::touch;
+        match event {
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => Some(Self::Button(*button)),
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) => Some(Self::Finger(*id)),
+            _ => None,
+        }
+    }
+}
+
+/// The presses the front of a [`Layers`] took and hasn't seen let go. Their
+/// releases go to the front alone, even once it has closed: a press that
+/// dismissed it, such as a right press beyond the command palette, would
+/// otherwise end in the base, where a release opens a context menu.
+///
+/// Beside them, whether the front held the keyboard when it last saw an
+/// event: a front that has just taken it closes the popups raised beneath
+/// it, see [`raised`].
+#[derive(Default)]
+struct FrontPresses(Vec<Held>, bool);
+
+impl Drop for FrontPresses {
+    /// A front gone while it held the keyboard, with its window or its
+    /// place in the view, holds it no longer.
+    fn drop(&mut self) {
+        if self.1 {
+            raised::front_released();
+        }
+    }
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FrontPresses>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(FrontPresses::default())
+    }
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -1658,6 +1790,75 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let held = &mut tree.state.downcast_mut::<FrontPresses>().1;
+        if std::mem::replace(held, self.front_holds_focus) != self.front_holds_focus {
+            if !self.front_holds_focus {
+                raised::front_released();
+            }
+            // A popup raised beneath, such as a chat's account picker, would
+            // wait hidden for the front to close and come back then, to be
+            // closed with a second click: the front takes its place instead.
+            if self.front_holds_focus {
+                let mut close = raised::CloseRaised::default();
+                self.children[0].as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout
+                        .children()
+                        .next()
+                        .expect("layer base")
+                        .with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    &mut close,
+                );
+                if close.asked > 0 {
+                    // A context menu closed itself in place.
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                }
+            }
+        }
+        let taken = &mut tree.state.downcast_mut::<FrontPresses>().0;
+        // A release the window never saw, as the pointer left it or the
+        // window lost the keyboard, is given up on.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Unfocused)
+        ) {
+            taken.clear();
+        }
+        if let Some(released) = Held::released(event)
+            && let Some(at) = taken.iter().position(|held| *held == released)
+        {
+            taken.swap_remove(at);
+            let front = layout
+                .children()
+                .nth(1)
+                .expect("layer front")
+                .with_virtual_offset(layout.virtual_offset());
+            self.children[1].as_widget_mut().update(
+                &mut tree.children[1],
+                event,
+                front,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            shell.capture_event();
+            return;
+        }
+        let pressed = Held::pressed(event);
+        // A press says its button was let go of since, wherever that went,
+        // as when an overlay or a covering layer above took the release.
+        if let Some(pressed) = pressed {
+            tree.state
+                .downcast_mut::<FrontPresses>()
+                .0
+                .retain(|held| *held != pressed);
+        }
+        let pressed = pressed.filter(|_| !shell.is_event_captured());
+        let mut front_took = false;
         if self.front_exclusive
             && matches!(
                 event,
@@ -1820,6 +2021,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             child.as_widget_mut().update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
+            front_took |= index == 1 && shell.is_event_captured();
             if self.front_exclusive || shell.is_event_captured() {
                 break 'dispatch;
             }
@@ -1831,6 +2033,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                     != mouse::Interaction::None
             {
                 cursor = cursor.levitate();
+            }
+        }
+        if front_took && let Some(pressed) = pressed {
+            let taken = &mut tree.state.downcast_mut::<FrontPresses>().0;
+            if !taken.contains(&pressed) {
+                taken.push(pressed);
             }
         }
         let Some(front_focus) = front_focus else {
@@ -2391,792 +2599,6 @@ impl<Message> Widget<Message, Theme, Renderer> for WheelInput<'_, Message> {
 /// view keeps it this far from an edge that may be fading.
 pub const OVERFLOW_FADE: f32 = 24.0;
 
-/// How far each edge's fade reaches, given how far the content has scrolled
-/// from its start and how much of it lies past the viewport's end.
-///
-/// The fade is as deep as the content still hidden beyond that edge, up to
-/// [`OVERFLOW_FADE`], so it shrinks to nothing as the content's own end comes
-/// into view rather than vanishing over whatever row last reached the edge.
-fn overflow_fades(offset: f32, viewport: f32, content: f32) -> (f32, f32) {
-    let fade = |hidden: f32| {
-        if hidden > 0.5 {
-            hidden.min(OVERFLOW_FADE)
-        } else {
-            0.0
-        }
-    };
-    (fade(offset), fade(content - offset - viewport))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Axis {
-    Horizontal,
-    Vertical,
-}
-
-struct OverflowFade<'a, Message> {
-    content: Element<'a, Message>,
-    axis: Axis,
-    fill: Box<dyn Fn(&Theme) -> Color + 'a>,
-    /// Whether the content is a list whose headers pin to its leading edge.
-    headers: bool,
-    /// Whether the content is a strip of bare labels; see
-    /// [`overflow_fade_x_labels`].
-    labels: bool,
-}
-
-/// How far the fade reaches at the start and the end of the strip.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct OverflowState {
-    start: f32,
-    end: f32,
-    /// How far the start's edge lies from the nearest group of a list whose
-    /// headers pin there, when it has any: none while one spans the edge.
-    header_room: Option<f32>,
-    /// How much of a label cut by each edge the fade covers in full before
-    /// its ramp begins; see [`label_cuts`].
-    start_solid: f32,
-    end_solid: f32,
-}
-
-struct OverflowProbe {
-    axis: Axis,
-    state: OverflowState,
-    found: bool,
-    /// Whether to look inside the scrollable for [`PinnedHeaders`].
-    headers: bool,
-    /// The extents of the strip's focusable controls, in its content's
-    /// coordinates, when it is a strip of bare labels.
-    labels: Option<Vec<(f32, f32)>>,
-    /// Where the strip's content starts, how far it is scrolled, and how wide
-    /// its viewport is.
-    strip: (f32, f32, f32),
-    /// The strip's start, where the scrollable lays its content out.
-    edge: f32,
-    /// How far below the scrollable, or once inside the list below it, the
-    /// walk has come.
-    depth: usize,
-    seek: Seek,
-}
-
-/// How far a probe has come through a list whose headers pin.
-#[derive(Clone, Copy, PartialEq)]
-enum Seek {
-    Looking,
-    /// The list was marked; its own children are its groups.
-    Entering,
-    /// Inside the list, looking for its groups.
-    Groups,
-    /// A group was marked; its own children are its rows.
-    Group,
-    Done,
-}
-
-impl OverflowProbe {
-    fn new(axis: Axis, headers: bool, labels: bool) -> Self {
-        Self {
-            axis,
-            state: OverflowState::default(),
-            found: false,
-            headers,
-            labels: labels.then(Vec::new),
-            strip: (0.0, 0.0, 0.0),
-            edge: 0.0,
-            depth: 0,
-            seek: Seek::Looking,
-        }
-    }
-}
-
-impl<T> Operation<T> for OverflowProbe {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
-        // The strip is found near the root; every row beneath it would
-        // otherwise be walked on each event and layout for nothing.
-        if !self.found || self.labels.is_some() {
-            operate(self);
-            return;
-        }
-        if !self.headers {
-            return;
-        }
-        let mut descend = |probe: &mut Self, limit: usize| {
-            if probe.depth < limit {
-                probe.depth += 1;
-                operate(probe);
-                probe.depth -= 1;
-            }
-        };
-        match self.seek {
-            Seek::Looking => descend(self, PINNED_LIST_DEPTH),
-            Seek::Entering => {
-                self.seek = Seek::Groups;
-                let outside = std::mem::take(&mut self.depth);
-                descend(self, PINNED_GROUP_DEPTH);
-                self.depth = outside;
-                self.seek = Seek::Done;
-            }
-            // A group's own rows say nothing more.
-            Seek::Group => self.seek = Seek::Groups,
-            Seek::Groups => descend(self, PINNED_GROUP_DEPTH),
-            Seek::Done => {}
-        }
-    }
-
-    fn focusable(
-        &mut self,
-        _id: Option<&Id>,
-        bounds: Rectangle,
-        _state: &mut dyn operation::Focusable,
-    ) {
-        if self.found
-            && let Some(labels) = self.labels.as_mut()
-        {
-            let start = bounds.x - self.strip.0;
-            labels.push((start, start + bounds.width));
-        }
-    }
-
-    fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if !self.found {
-            return;
-        }
-        match (self.seek, state.downcast_ref::<PinnedHeaders>()) {
-            (Seek::Looking, Some(PinnedHeaders::List)) => self.seek = Seek::Entering,
-            (Seek::Groups, Some(PinnedHeaders::Group)) => {
-                self.seek = Seek::Group;
-                let (top, bottom) = (bounds.y - self.edge, bounds.y + bounds.height - self.edge);
-                // Above the edge, the room is how far the group's end has
-                // gone past it; below, how far its header is from reaching
-                // it; spanning it, its header is pinned there.
-                let room = if bottom <= 0.0 { -bottom } else { top.max(0.0) };
-                self.state.header_room = Some(self.state.header_room.map_or(room, |r| r.min(room)));
-            }
-            _ => {}
-        }
-    }
-
-    fn scrollable(
-        &mut self,
-        _id: Option<&Id>,
-        bounds: Rectangle,
-        content_bounds: Rectangle,
-        translation: Vector,
-        _state: &mut dyn operation::Scrollable,
-    ) {
-        // The strip is the outermost scrollable. Nested ones (editor
-        // panes, menus, code blocks) would otherwise overwrite the fade with
-        // their offset.
-        if self.found {
-            return;
-        }
-        self.found = true;
-        // The content is laid out from the viewport's start and drawn
-        // shifted back by the scroll.
-        self.edge = bounds.y + translation.y;
-        self.strip = (content_bounds.x, translation.x, bounds.width);
-        let (start, end) = match self.axis {
-            Axis::Horizontal => overflow_fades(translation.x, bounds.width, content_bounds.width),
-            Axis::Vertical => overflow_fades(translation.y, bounds.height, content_bounds.height),
-        };
-        self.state = OverflowState {
-            start,
-            end,
-            ..OverflowState::default()
-        };
-    }
-}
-
-fn read_overflow<Message>(
-    axis: Axis,
-    (headers, labels): (bool, bool),
-    content: &mut Element<'_, Message>,
-    tree: &mut Tree,
-    layout: Layout<'_>,
-    renderer: &Renderer,
-) -> OverflowState {
-    let mut probe = OverflowProbe::new(axis, headers, labels);
-    content
-        .as_widget_mut()
-        .operate(tree, layout, renderer, &mut probe);
-    let mut state = probe.state;
-    if let Some(mut labels) = probe.labels {
-        let (_, offset, viewport) = probe.strip;
-        (state.start_solid, state.end_solid) = label_cuts(&mut labels, offset, viewport);
-    }
-    state
-}
-
-/// The most of a cut label an overflow fade covers in full: about the width
-/// of a short name. Past it, the rest of a long name shows on through the
-/// fade's ramp, where it reads as a sentence cut off rather than as stray
-/// letters.
-const LABEL_CUT_HIDE: f32 = 3.0 * OVERFLOW_FADE;
-
-/// How much of the label cut by each edge of a strip of bare labels the
-/// fade covers in full, given each control's extent, how far the strip has
-/// scrolled and how wide its viewport is. Controls laid edge to edge make one
-/// label.
-///
-/// It is what still shows of the label, up to [`LABEL_CUT_HIDE`], and never
-/// more than the label has lost past the edge, so the cover grows from
-/// nothing as the edge starts to cut a label rather than blanking a whole
-/// one the moment the strip moves.
-fn label_cuts(controls: &mut [(f32, f32)], offset: f32, viewport: f32) -> (f32, f32) {
-    controls.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut labels: Vec<(f32, f32)> = Vec::with_capacity(controls.len());
-    for &(start, end) in controls.iter() {
-        match labels.last_mut() {
-            Some(label) if start <= label.1 + 0.5 => label.1 = label.1.max(end),
-            _ => labels.push((start, end)),
-        }
-    }
-    let cover = |shown: f32, lost: f32| shown.min(lost).clamp(0.0, LABEL_CUT_HIDE);
-    let edge = offset + viewport;
-    let cut = |at: f32| labels.iter().find(|(start, end)| *start < at && *end > at);
-    (
-        cut(offset).map_or(0.0, |(start, end)| cover(end - offset, offset - start)),
-        cut(edge).map_or(0.0, |(start, end)| cover(edge - start, end - edge)),
-    )
-}
-
-/// The pointer as the strip's content sees it: lifted off it where the fade
-/// covers a cut label in full, which hides that label and so must not take
-/// its hover or press either.
-fn uncovered(state: &OverflowState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
-    let covered = cursor.position_over(bounds).is_some_and(|point| {
-        point.x < bounds.x + state.start_solid
-            || point.x > bounds.x + bounds.width - state.end_solid
-    });
-    if covered { cursor.levitate() } else { cursor }
-}
-
-impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<OverflowState>()
-    }
-    fn state(&self) -> tree::State {
-        tree::State::new(OverflowState::default())
-    }
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-    fn size_hint(&self) -> Size<Length> {
-        self.content.as_widget().size_hint()
-    }
-    fn id(&self) -> Option<Id> {
-        self.content.as_widget().id()
-    }
-    fn set_id(&mut self, id: Id) {
-        self.content.as_widget_mut().set_id(id);
-    }
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let node = self
-            .content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits);
-        let overflow = read_overflow(
-            self.axis,
-            (self.headers, self.labels),
-            &mut self.content,
-            &mut tree.children[0],
-            Layout::new(&node),
-            renderer,
-        );
-        *tree.state.downcast_mut::<OverflowState>() = overflow;
-        node
-    }
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout.with_virtual_offset(layout.virtual_offset()),
-            renderer,
-            operation,
-        );
-    }
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        let child_layout = layout.with_virtual_offset(layout.virtual_offset());
-        // A wheel there still scrolls the strip, to bring the label back.
-        let cursor = if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
-            cursor
-        } else {
-            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor)
-        };
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            child_layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-        let overflow = read_overflow(
-            self.axis,
-            (self.headers, self.labels),
-            &mut self.content,
-            &mut tree.children[0],
-            child_layout,
-            renderer,
-        );
-        let state = tree.state.downcast_mut::<OverflowState>();
-        if *state != overflow {
-            *state = overflow;
-            shell.request_redraw();
-        }
-    }
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
-    ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout.with_virtual_offset(layout.virtual_offset()),
-            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
-            viewport,
-            renderer,
-        )
-    }
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout.with_virtual_offset(layout.virtual_offset()),
-            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
-            viewport,
-        );
-        let mut state = *tree.state.downcast_ref::<OverflowState>();
-        if self.headers {
-            // One statement rather than a nested `if`: without the test probe
-            // below, Clippy would collapse the two and move the probe out.
-            state.start = state
-                .header_room
-                .map_or(state.start, |room| state.start.min(room));
-            #[cfg(test)]
-            TOP_FADES.with(|fades| {
-                if let Some(fades) = fades.borrow_mut().as_mut() {
-                    fades.push(state.start);
-                }
-            });
-        }
-        if state.start <= 0.0 && state.end <= 0.0 {
-            return;
-        }
-        let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
-            return;
-        };
-        // The fill keeps its own alpha: on a translucent theme the fade
-        // matches the composited surface instead of painting an opaque band.
-        let color = (self.fill)(theme);
-        renderer.with_layer(clip, |renderer| match self.axis {
-            Axis::Horizontal => {
-                if state.start > 0.0 {
-                    let fade = Rectangle {
-                        width: (state.start + state.start_solid).min(bounds.width),
-                        ..bounds
-                    };
-                    fill_solid_overflow_fade(renderer, fade, Edge::Left, color, state.start_solid);
-                }
-                if state.end > 0.0 {
-                    let width = (state.end + state.end_solid).min(bounds.width);
-                    let fade = Rectangle {
-                        x: bounds.x + bounds.width - width,
-                        width,
-                        ..bounds
-                    };
-                    fill_solid_overflow_fade(renderer, fade, Edge::Right, color, state.end_solid);
-                }
-            }
-            Axis::Vertical => {
-                // The scrollbar's rail keeps full strength: the thumb is the
-                // position indicator, and every vertical scrollable keeps its
-                // content out of the rail.
-                let width = (bounds.width - crate::design::SCROLLBAR_GUTTER).max(0.0);
-                if state.start > 0.0 {
-                    let fade = Rectangle {
-                        width,
-                        height: state.start.min(bounds.height),
-                        ..bounds
-                    };
-                    fill_overflow_fade(renderer, fade, Edge::Top, color);
-                }
-                if state.end > 0.0 {
-                    let height = state.end.min(bounds.height);
-                    let fade = Rectangle {
-                        y: bounds.y + bounds.height - height,
-                        width,
-                        height,
-                        ..bounds
-                    };
-                    fill_overflow_fade(renderer, fade, Edge::Bottom, color);
-                }
-            }
-        });
-    }
-    fn overlay<'a>(
-        &'a mut self,
-        tree: &'a mut Tree,
-        layout: Layout<'a>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout.with_virtual_offset(layout.virtual_offset()),
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-    fn a11y_nodes(
-        &self,
-        layout: Layout<'_>,
-        tree: &Tree,
-        cursor: mouse::Cursor,
-    ) -> iced_accessibility::A11yTree {
-        self.content.as_widget().a11y_nodes(
-            layout.with_virtual_offset(layout.virtual_offset()),
-            &tree.children[0],
-            cursor,
-        )
-    }
-    fn drag_destinations(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
-    ) {
-        self.content.as_widget().drag_destinations(
-            &tree.children[0],
-            layout.with_virtual_offset(layout.virtual_offset()),
-            renderer,
-            destinations,
-        );
-    }
-}
-
-struct Inert<'a, Message> {
-    content: Element<'a, Message>,
-    clip_redraw: bool,
-}
-
-impl<Message> Widget<Message, Theme, Renderer> for Inert<'_, Message> {
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-    fn size_hint(&self) -> Size<Length> {
-        self.content.as_widget().size_hint()
-    }
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if let Event::Window(window::Event::RedrawRequested(_)) = event {
-            let viewport = if self.clip_redraw {
-                layout.bounds().intersection(viewport).unwrap_or_default()
-            } else {
-                *viewport
-            };
-            self.content.as_widget_mut().update(
-                &mut tree.children[0],
-                event,
-                layout,
-                mouse::Cursor::Unavailable,
-                renderer,
-                clipboard,
-                shell,
-                &viewport,
-            );
-        }
-    }
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            mouse::Cursor::Unavailable,
-            viewport,
-        );
-    }
-}
-
-struct FadeOverflow<'a, Message> {
-    content: Element<'a, Message>,
-    background: Box<dyn Fn(&Theme) -> Color + 'a>,
-}
-
-impl<Message> Widget<Message, Theme, Renderer> for FadeOverflow<'_, Message> {
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
-    }
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let natural =
-            layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, limits.max().height));
-        let child = self
-            .content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, &natural);
-        let size = limits.width(Length::Fill).height(Length::Shrink).resolve(
-            Length::Fill,
-            Length::Shrink,
-            child.size(),
-        );
-        layout::Node::with_children(Size::new(size.width, child.size().height), vec![child])
-    }
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
-            return;
-        };
-        let Some(child) = layout.children().next() else {
-            return;
-        };
-        renderer.with_layer(clip, |renderer| {
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                child,
-                cursor,
-                &clip,
-            );
-        });
-        if child.bounds().width > bounds.width + 0.5 {
-            // A layer of its own: within one layer, quads are drawn beneath
-            // text, so the fade would sit under the letters it should cover.
-            let width = OVERFLOW_FADE.min(bounds.width);
-            let fade = Rectangle {
-                x: bounds.x + bounds.width - width,
-                width,
-                ..bounds
-            };
-            renderer.with_layer(clip, |renderer| {
-                fill_overflow_fade(renderer, fade, Edge::Right, (self.background)(theme));
-            });
-        }
-    }
-    fn a11y_nodes(
-        &self,
-        layout: Layout<'_>,
-        tree: &Tree,
-        cursor: mouse::Cursor,
-    ) -> iced_accessibility::A11yTree {
-        layout
-            .children()
-            .next()
-            .map_or_else(Default::default, |child| {
-                self.content
-                    .as_widget()
-                    .a11y_nodes(child, &tree.children[0], cursor)
-            })
-    }
-}
-
-/// The edge of a scrolling surface that an overflow fade is opaque at.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Edge {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-/// How far a fade's quad runs on past the edge it is opaque at.
-///
-/// iced's wgpu pipeline never snaps gradient quads to the pixel grid (its
-/// vertex layout reads the snap flag from the quad's shadow colour), while
-/// the layer clip and the scrollable's own clip are rounded out to whole
-/// pixels. At a fractional scale the fade then stops half a pixel short of
-/// the clip, and one column or row of content shows through it at half
-/// strength: the light seam at the end of the tab strip. Running the quad on
-/// past the edge, at full strength, and leaving the clip to cut it covers
-/// that pixel at any scale.
-const FADE_OVERDRAW: f32 = 1.0;
-
-/// The quad that fills `fade` from clear to `color` at `edge`, run on past
-/// that edge by [`FADE_OVERDRAW`], and where in it the colour is reached.
-fn overflow_fade_quad(fade: Rectangle, edge: Edge) -> (Rectangle, Radians, f32) {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    // iced treats 0 rad as upward (CSS 0deg); a gradient runs from its first
-    // stop toward the angle, so it points at the opaque edge.
-    let (quad, angle, depth) = match edge {
-        Edge::Left => (
-            Rectangle {
-                x: fade.x - FADE_OVERDRAW,
-                width: fade.width + FADE_OVERDRAW,
-                ..fade
-            },
-            Radians(3.0 * FRAC_PI_2),
-            fade.width,
-        ),
-        Edge::Right => (
-            Rectangle {
-                width: fade.width + FADE_OVERDRAW,
-                ..fade
-            },
-            Radians(FRAC_PI_2),
-            fade.width,
-        ),
-        Edge::Top => (
-            Rectangle {
-                y: fade.y - FADE_OVERDRAW,
-                height: fade.height + FADE_OVERDRAW,
-                ..fade
-            },
-            Radians(0.0),
-            fade.height,
-        ),
-        Edge::Bottom => (
-            Rectangle {
-                height: fade.height + FADE_OVERDRAW,
-                ..fade
-            },
-            Radians(PI),
-            fade.height,
-        ),
-    };
-    (quad, angle, depth / (depth + FADE_OVERDRAW))
-}
-
-fn fill_overflow_fade(renderer: &mut Renderer, fade: Rectangle, edge: Edge, color: Color) {
-    fill_solid_overflow_fade(renderer, fade, edge, color, 0.0);
-}
-
-/// [`fill_overflow_fade`], at full strength over the last `solid` of `fade`
-/// before its edge.
-fn fill_solid_overflow_fade(
-    renderer: &mut Renderer,
-    fade: Rectangle,
-    edge: Edge,
-    color: Color,
-    solid: f32,
-) {
-    let (bounds, angle, opaque) = overflow_fade_quad(fade, edge);
-    let depth = match edge {
-        Edge::Left | Edge::Right => fade.width,
-        Edge::Top | Edge::Bottom => fade.height,
-    };
-    let opaque = if depth > 0.0 {
-        opaque * ((depth - solid) / depth).clamp(0.0, 1.0)
-    } else {
-        opaque
-    };
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds,
-            border: Border::default(),
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        Background::Gradient(Gradient::Linear(
-            Linear::new(angle)
-                .add_stop(0.0, Color { a: 0.0, ..color })
-                .add_stop(opaque, color)
-                .add_stop(1.0, color),
-        )),
-    );
-}
-
 #[derive(Clone, Copy)]
 enum Kind {
     A11yTarget,
@@ -3184,7 +2606,7 @@ enum Kind {
     FocusedKey,
     ListRow,
     ListEntry,
-    TabHistory(bool),
+    TabHistory(Option<[Option<crate::settings::ShortcutBinding>; 2]>),
     Hover,
     ContextMenu,
     Fade(f32),
@@ -3196,7 +2618,11 @@ enum Kind {
         leading: bool,
     },
     Opaque,
-    Pressed(bool),
+    /// A toggle button's pressed state, or a radio button's checked one.
+    Pressed {
+        pressed: bool,
+        radio: bool,
+    },
     KeyboardModal,
     UnclaimedKey,
     /// Keeps focus among its controls; a `form` only for Tab: see
@@ -3218,8 +2644,44 @@ struct Effect<'a, Message> {
     on_focused_key: Option<Box<dyn Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a>>,
 }
 
+enum TipSource<'a> {
+    Static(TipBody<'a>),
+    Dynamic {
+        generation: Box<dyn Fn() -> u64 + 'a>,
+        build: Box<dyn Fn() -> TipBody<'static> + 'a>,
+        built: Option<(u64, TipBody<'static>)>,
+    },
+}
+
+impl TipSource<'_> {
+    fn refresh(&mut self) -> bool {
+        match self {
+            Self::Static(_) => false,
+            Self::Dynamic {
+                generation,
+                build,
+                built,
+            } => {
+                let current = generation();
+                if built.as_ref().is_some_and(|(seen, _)| *seen == current) {
+                    return false;
+                }
+                *built = Some((current, build()));
+                true
+            }
+        }
+    }
+
+    fn body(&self) -> &TipBody<'_> {
+        match self {
+            Self::Static(body) => body,
+            Self::Dynamic { built, .. } => &built.as_ref().expect("dynamic tip refreshed").1,
+        }
+    }
+}
+
 struct Tip<'a, Message> {
-    label: TipBody<'a>,
+    source: TipSource<'a>,
     placement: TipPlacement,
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
@@ -3231,8 +2693,51 @@ struct Tip<'a, Message> {
 }
 
 impl<'a, Message: 'a> Tip<'a, Message> {
-    fn content(&mut self) -> &mut Element<'a, Message> {
-        self.content.get_or_insert_with(|| tip_content(&self.label))
+    /// Initializes `content` and `children[1]` when opening a tip for the first
+    /// time (or after a fresh view build). Leaves an already-open tip untouched
+    /// so `draw()` / `operate()` never mutate content or tree out from under an
+    /// already-computed `overlay.layout`.
+    fn ensure_initialized(&mut self, children: &mut Vec<Tree>) {
+        if let Some(content) = &self.content {
+            if children.len() < 2 {
+                children.push(Tree::new(content));
+            }
+            return;
+        }
+        if matches!(self.source, TipSource::Dynamic { built: None, .. }) {
+            let _ = self.source.refresh();
+        }
+        let content = self.content.insert(match &self.source {
+            TipSource::Static(label) => tip_content(label),
+            TipSource::Dynamic { built, .. } => {
+                tip_content(&built.as_ref().expect("dynamic tip initialized").1)
+            }
+        });
+        if children.len() < 2 {
+            children.push(Tree::new(&*content));
+        } else {
+            children[1].diff(&mut *content);
+        }
+    }
+
+    /// Refreshes a dynamic tip immediately before layout so `content`,
+    /// `tip_tree`, and the returned layout node always belong to the same
+    /// generation.
+    fn refresh_into(&mut self, tip_tree: &mut Tree) -> &mut Element<'a, Message> {
+        if self.source.refresh() {
+            self.content = None;
+        }
+        let created = self.content.is_none();
+        let content = self.content.get_or_insert_with(|| match &self.source {
+            TipSource::Static(label) => tip_content(label),
+            TipSource::Dynamic { built, .. } => {
+                tip_content(&built.as_ref().expect("dynamic tip refreshed").1)
+            }
+        });
+        if created {
+            tip_tree.diff(&mut *content);
+        }
+        content
     }
 }
 
@@ -3612,12 +3117,26 @@ impl<'a, Message: 'a> Effect<'a, Message> {
                 )
             }
         };
-        let Tip { label, content, .. } = tip;
-        let label: &TipBody<'a> = label;
+        if tip.source.refresh() {
+            tip.content = None;
+        }
+        let Tip {
+            source, content, ..
+        } = tip;
+        let source: &TipSource<'a> = source;
+        let label = source.body();
         surface_tip::claim(anchor, side, label, || {
-            let content = content.get_or_insert_with(|| tip_content(label));
+            let created = content.is_none();
+            let content = content.get_or_insert_with(|| match source {
+                TipSource::Static(label) => tip_content(label),
+                TipSource::Dynamic { built, .. } => {
+                    tip_content(&built.as_ref().expect("dynamic tip refreshed").1)
+                }
+            });
             if tree.children.len() < 2 {
                 tree.children.push(Tree::new(&*content));
+            } else if created {
+                tree.children[1].diff(&mut *content);
             }
             content
                 .as_widget_mut()
@@ -3645,7 +3164,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Tooltip => tree::Tag::of::<TooltipTag>(),
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
-            Kind::Pressed(_) => tree::Tag::of::<PressedTag>(),
+            Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
@@ -3880,12 +3399,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        if let Kind::TabHistory(true) = self.kind
-            && let Event::Keyboard(
-                cosmic::iced::keyboard::Event::KeyPressed { key, modifiers, .. }
-                | cosmic::iced::keyboard::Event::KeyReleased { key, modifiers, .. },
-            ) = event
-            && crate::tab_history::is_chord(key, *modifiers)
+        if let Kind::TabHistory(Some(navigation)) = self.kind
+            && let Event::Keyboard(key_event) = event
+            && let cosmic::iced::keyboard::Event::KeyPressed { key, modifiers, .. }
+            | cosmic::iced::keyboard::Event::KeyReleased { key, modifiers, .. } = key_event
+            && (crate::tab_history::is_chord(key, *modifiers)
+                || navigation.into_iter().flatten().any(|binding| {
+                    crate::workspace_widget::shortcut_press_matches(binding, key_event)
+                }))
         {
             shell.capture_event();
             return;
@@ -4532,10 +4053,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         // A host's tips are shown on surfaces of their own.
         let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
-        if let Some(tip) = self.tip.as_mut().filter(|_| tip_open)
-            && tree.children.len() < 2
-        {
-            tree.children.push(Tree::new(&*tip.content()));
+        if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
+            tip.ensure_initialized(&mut tree.children);
         }
         let (content_state, tip_state) = tree.children.split_at_mut(1);
         let child = self.content.as_widget_mut().overlay(
@@ -4547,13 +4066,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         );
         let state = tree.state.downcast_ref::<State>();
         if tip_open && let Some(tip) = &mut self.tip {
-            let placement = tip.placement;
             let tip = overlay::Element::new(Box::new(TipOverlay {
-                content: tip.content(),
+                tip,
                 tree: &mut tip_state[0],
                 anchor: layout.bounds() + translation,
                 progress: state.tooltip.interpolate(0.0, 1.0, state.now),
-                placement,
                 pointer: state.tip_pointer,
             }));
             return Some(if let Some(child) = child {
@@ -4575,7 +4092,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             &tree.children[0],
             cursor,
         );
-        if let Kind::Pressed(pressed) = self.kind {
+        if let Kind::Pressed { pressed, radio } = self.kind {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =
                 |node: &iced_accessibility::A11yNode| node.node().role() == Role::Button;
@@ -4585,6 +4102,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 accessible.children_mut()
             };
             if let Some(button) = nodes.iter_mut().find(|node| is_button(node)) {
+                if radio {
+                    button.node_mut().set_role(Role::RadioButton);
+                }
                 button.node_mut().set_toggled(if pressed {
                     Toggled::True
                 } else {
@@ -4628,24 +4148,25 @@ fn control_identity(tree: &Tree) -> Option<&Id> {
 }
 
 struct TipOverlay<'a, 'b, Message> {
-    content: &'a mut Element<'b, Message>,
+    tip: &'a mut Tip<'b, Message>,
     tree: &'a mut Tree,
     anchor: Rectangle,
     progress: f32,
-    placement: TipPlacement,
     /// Where the pointer rested on the anchor, from its top-left corner.
     pointer: Option<Vector>,
 }
 
-impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, Message> {
+impl<'b, Message: 'b> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, 'b, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-        let node = self.content.as_widget_mut().layout(
+        let placement = self.tip.placement;
+        let content = self.tip.refresh_into(self.tree);
+        let node = content.as_widget_mut().layout(
             self.tree,
             renderer,
             &layout::Limits::new(Size::ZERO, bounds),
         );
         let size = node.size();
-        let (x, y) = match self.placement {
+        let (x, y) = match placement {
             TipPlacement::Beside => {
                 let leading = self.anchor.x - size.width - TIP_GAP;
                 let x = if leading >= 0.0 {
@@ -4684,7 +4205,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, 
         cursor: mouse::Cursor,
     ) {
         draw_tip(
-            self.content,
+            self.tip.content.as_ref().expect("open tip initialized"),
             self.tree,
             renderer,
             theme,
@@ -4747,3340 +4268,5 @@ fn draw_tip<Message>(
     });
 }
 
-struct FadedTheme {
-    source: Theme,
-    serialized: serde_json::Value,
-    progress: f32,
-    theme: Theme,
-}
-
-impl FadedTheme {
-    fn new(source: &Theme) -> Self {
-        Self {
-            source: source.clone(),
-            serialized: serde_json::to_value(source.cosmic())
-                .expect("pinned COSMIC theme is serializable"),
-            progress: 1.0,
-            theme: source.clone(),
-        }
-    }
-
-    fn at(&mut self, progress: f32) -> &Theme {
-        if self.progress == progress {
-            return &self.theme;
-        }
-        let source = self.source.cosmic();
-        // Only the six surface containers are private in cosmic_theme::Theme.
-        // Cache the source serialization, overwrite their colors from typed
-        // originals, and deserialize by reference (no per-frame JSON clone).
-        // ColorRepr explicitly accepts palette's floating-point RGBA variant;
-        // hex serialization would quantize alpha to 8 bits on every frame.
-        for (key, container) in [
-            ("background", source.background(false)),
-            ("primary", source.primary(false)),
-            ("secondary", source.secondary(false)),
-            ("transparent_background", source.background(true)),
-            ("transparent_primary", source.primary(true)),
-            ("transparent_secondary", source.secondary(true)),
-        ] {
-            set_container_colors(&mut self.serialized[key], container, progress);
-        }
-        let mut cosmic = cosmic::cosmic_theme::Theme::deserialize(&self.serialized)
-            .expect("typed RGBA colors preserve the pinned COSMIC theme schema");
-        // Public semantic colors can be adjusted directly without serializing,
-        // parsing, or rounding their RGB components or original transparency.
-        macro_rules! components {
-            ($($field:ident),+ $(,)?) => {$(
-                cosmic.$field = source.$field.clone();
-                for color in component_colors(&mut cosmic.$field) { color.alpha *= progress; }
-            )+};
-        }
-        components!(
-            button,
-            accent,
-            success,
-            destructive,
-            warning,
-            accent_button,
-            success_button,
-            destructive_button,
-            warning_button,
-            icon_button,
-            link_button,
-            list_button,
-            text_button
-        );
-        cosmic.palette = source.palette.clone();
-        macro_rules! palette_colors {
-            ($($field:ident),+ $(,)?) => {$(cosmic.palette.$field.alpha *= progress;)+};
-        }
-        palette_colors!(
-            bright_red,
-            bright_green,
-            bright_orange,
-            gray_1,
-            gray_2,
-            neutral_0,
-            neutral_1,
-            neutral_2,
-            neutral_3,
-            neutral_4,
-            neutral_5,
-            neutral_6,
-            neutral_7,
-            neutral_8,
-            neutral_9,
-            neutral_10,
-            accent_blue,
-            accent_indigo,
-            accent_purple,
-            accent_pink,
-            accent_red,
-            accent_orange,
-            accent_yellow,
-            accent_green,
-            accent_warm_grey,
-            ext_warm_grey,
-            ext_orange,
-            ext_yellow,
-            ext_blue,
-            ext_purple,
-            ext_pink,
-            ext_indigo
-        );
-        cosmic.shade = source.shade;
-        cosmic.shade.alpha *= progress;
-        cosmic.accent_text = source.accent_text.map(|mut color| {
-            color.alpha *= progress;
-            color
-        });
-        cosmic.control_tint = source.control_tint;
-        cosmic.text_tint = source.text_tint;
-        self.theme = Theme {
-            theme_type: cosmic::theme::ThemeType::Custom(Arc::new(cosmic)),
-            ..self.source.clone()
-        };
-        self.progress = progress;
-        &self.theme
-    }
-}
-
-fn component_colors(component: &mut Component) -> [&mut Srgba; 12] {
-    [
-        &mut component.base,
-        &mut component.hover,
-        &mut component.pressed,
-        &mut component.selected,
-        &mut component.selected_text,
-        &mut component.focus,
-        &mut component.divider,
-        &mut component.on,
-        &mut component.disabled,
-        &mut component.on_disabled,
-        &mut component.border,
-        &mut component.disabled_border,
-    ]
-}
-
-fn set_container_colors(value: &mut serde_json::Value, source: &Container, progress: f32) {
-    for (key, color) in [
-        ("base", source.base),
-        ("divider", source.divider),
-        ("on", source.on),
-        ("small_widget", source.small_widget),
-    ] {
-        set_color(&mut value[key], color, progress);
-    }
-    let component = &source.component;
-    for (key, color) in [
-        ("base", component.base),
-        ("hover", component.hover),
-        ("pressed", component.pressed),
-        ("selected", component.selected),
-        ("selected_text", component.selected_text),
-        ("focus", component.focus),
-        ("divider", component.divider),
-        ("on", component.on),
-        ("disabled", component.disabled),
-        ("on_disabled", component.on_disabled),
-        ("border", component.border),
-        ("disabled_border", component.disabled_border),
-    ] {
-        set_color(&mut value["component"][key], color, progress);
-    }
-}
-
-fn set_color(value: &mut serde_json::Value, source: Srgba, progress: f32) {
-    if !value.is_object() {
-        // Serialize the typed RGBA alternative once, not the hex-based theme
-        // serializer. Subsequent frames replace only its numeric alpha.
-        *value = serde_json::to_value(source).expect("palette RGBA is serializable");
-    }
-    value["alpha"] = (source.alpha * progress).into();
-}
-
 #[cfg(test)]
-mod tests {
-    /// Whichever press came last, a key's or the pointer's or a finger's or
-    /// an assistive technology's action, and wherever it landed, is the one
-    /// noted; releases, motion and modifiers change nothing.
-    #[test]
-    fn notes_input_keeps_the_last_press_wherever_it_lands() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Point, Size, keyboard, mouse, touch};
-        use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
-
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut ui = UserInterface::build(
-            super::notes_input(cosmic::iced::widget::Space::new().width(40).height(40)),
-            Size::new(200.0, 200.0),
-            Cache::new(),
-            &mut renderer,
-        );
-        let mut send = |event: Event, at: Point| {
-            let _ = ui.update(
-                &[event],
-                mouse::Cursor::Available(at),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::<()>::new(),
-            );
-            super::pointer_pressed_last()
-        };
-        let key = |key: keyboard::Key| {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        };
-        let inside = Point::new(10.0, 10.0);
-        let outside = Point::new(150.0, 150.0);
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-
-        assert!(!super::pointer_pressed_last(), "nothing pressed yet");
-        assert!(send(press.clone(), outside), "a click beyond the content");
-        assert!(
-            !send(
-                key(keyboard::Key::Named(keyboard::key::Named::Tab)),
-                outside
-            ),
-            "a key"
-        );
-        assert!(
-            !send(
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                inside
-            ),
-            "a release is no press"
-        );
-        assert!(
-            !send(
-                Event::Mouse(mouse::Event::CursorMoved { position: inside }),
-                inside
-            ),
-            "nor is motion"
-        );
-        assert!(
-            send(
-                Event::Touch(touch::Event::FingerPressed {
-                    id: touch::Finger(0),
-                    position: inside,
-                }),
-                inside
-            ),
-            "a finger"
-        );
-        assert!(
-            send(
-                Event::Keyboard(keyboard::Event::ModifiersChanged(
-                    keyboard::Modifiers::SHIFT
-                )),
-                inside
-            ),
-            "a modifier alone changes nothing"
-        );
-        assert!(!send(
-            key(keyboard::Key::Named(keyboard::key::Named::Escape)),
-            inside
-        ));
-        assert!(send(press, inside), "a click inside");
-        assert!(
-            !send(
-                Event::A11y(
-                    cosmic::iced::advanced::widget::Id::from(7u64),
-                    ActionRequest {
-                        action: Action::Click,
-                        target_tree: TreeId::ROOT,
-                        target_node: NodeId(7),
-                        data: None,
-                    },
-                ),
-                outside
-            ),
-            "an assistive technology's click"
-        );
-    }
-
-    /// After a popover closed with the pointer, Tab moves on from its opener
-    /// as from focus there, without the opener being focused and ringed.
-    /// Shift+Tab goes back from it, either end wraps, and only the next
-    /// Tab uses the place: a press or any key but a modifier forgets it,
-    /// and a control already focused keeps the window's own traversal.
-    #[test]
-    fn tab_continues_from_a_pointer_closed_popovers_opener() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::advanced::widget::{Id, Operation, operation::focusable};
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-        use cosmic::iced::{Event, Length, Point, Rectangle, Size, keyboard, mouse};
-
-        /// The focused control.
-        #[derive(Default)]
-        struct Focused(Option<Id>);
-        impl Operation for Focused {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&Id>,
-                _: Rectangle,
-                state: &mut dyn focusable::Focusable,
-            ) {
-                if state.is_focused() {
-                    assert!(self.0.is_none(), "more than one focused control");
-                    self.0 = id.cloned();
-                }
-            }
-        }
-
-        let ids = ["first", "opener", "last"].map(Id::new);
-        // A disabled opener is no stop of its own, yet still a place.
-        let overlay_control = Id::new("overlay");
-        let view = |opener_enabled: bool, keyboard_nav: bool, overlay_open: bool| {
-            let controls = cosmic::widget::row::with_children(
-                ids.iter()
-                    .enumerate()
-                    .map(|(index, id)| {
-                        cosmic::widget::button::custom(crate::design::caption("Control"))
-                            .id(id.clone())
-                            .width(Length::Fixed(80.0))
-                            .on_press_maybe((index != 1 || opener_enabled).then_some(()))
-                            .into()
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            let mut surface = cosmic::widget::popover(controls);
-            if overlay_open {
-                surface = surface.popup(super::notes_input(
-                    cosmic::widget::button::custom(crate::design::caption("Overlay control"))
-                        .id(overlay_control.clone())
-                        .on_press(()),
-                ));
-            }
-            super::window_input(surface, keyboard_nav)
-        };
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let press = |key: keyboard::Key, modifiers: keyboard::Modifiers| {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers,
-                text: None,
-                repeat: false,
-            })
-        };
-        let tab = press(
-            keyboard::Key::Named(keyboard::key::Named::Tab),
-            keyboard::Modifiers::empty(),
-        );
-        let shift_tab = press(
-            keyboard::Key::Named(keyboard::key::Named::Tab),
-            keyboard::Modifiers::SHIFT,
-        );
-        // Each case starts from nothing focused, or from `focused`, sends
-        // `events` in order, and reports where focus is after the last.
-        let mut in_view =
-            |opener_enabled, keyboard_nav, overlay_open, focused: Option<&Id>, events: &[Event]| {
-                let mut ui = UserInterface::build(
-                    view(opener_enabled, keyboard_nav, overlay_open),
-                    Size::new(600.0, 100.0),
-                    Cache::new(),
-                    &mut renderer,
-                );
-                if let Some(focused) = focused {
-                    ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
-                }
-                for event in events {
-                    let _ = ui.update(
-                        std::slice::from_ref(event),
-                        mouse::Cursor::Available(Point::new(590.0, 90.0)),
-                        &mut renderer,
-                        &mut clipboard::Null,
-                        &mut Vec::new(),
-                    );
-                }
-                let mut found = Focused::default();
-                ui.operate(&renderer, &mut found);
-                found.0
-            };
-        let mut after =
-            |focused: Option<&Id>, events: &[Event]| in_view(true, true, false, focused, events);
-        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let [first, opener, last] = &ids;
-
-        // As a popover's dismissal does after the click that closed it.
-        assert_eq!(after(None, &[click.clone()]), None);
-        let _ = crate::ui_controls::return_focus::<()>(opener.clone());
-        assert!(super::pointer_pressed_last());
-        assert_eq!(after(None, &[tab.clone()]), Some(last.clone()), "Tab");
-
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            after(None, &[shift_tab.clone()]),
-            Some(first.clone()),
-            "Shift+Tab"
-        );
-        super::continue_tab_from(last.clone());
-        assert_eq!(after(None, &[tab.clone()]), Some(first.clone()), "wraps");
-        super::continue_tab_from(first.clone());
-        assert_eq!(
-            after(None, &[shift_tab.clone()]),
-            Some(last.clone()),
-            "wraps back"
-        );
-
-        super::continue_tab_from(opener.clone());
-        let shift = press(
-            keyboard::Key::Named(keyboard::key::Named::Shift),
-            keyboard::Modifiers::SHIFT,
-        );
-        assert_eq!(
-            after(None, &[shift, tab.clone()]),
-            Some(last.clone()),
-            "a modifier alone keeps the place"
-        );
-        assert_eq!(after(None, &[tab.clone()]), None, "the place served once");
-
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            after(None, &[click, tab.clone()]),
-            None,
-            "a later click forgets it"
-        );
-        super::continue_tab_from(opener.clone());
-        let escape = press(
-            keyboard::Key::Named(keyboard::key::Named::Escape),
-            keyboard::Modifiers::empty(),
-        );
-        assert_eq!(after(None, &[escape, tab.clone()]), None, "so does a key");
-
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            after(Some(first), &[tab.clone()]),
-            Some(first.clone()),
-            "a focused control moves on by the window's own traversal"
-        );
-        assert_eq!(after(None, &[tab.clone()]), None, "which used up the place");
-
-        super::continue_tab_from(opener.clone());
-        let unfocused = Event::Window(cosmic::iced::window::Event::Unfocused);
-        assert_eq!(
-            after(None, &[unfocused, tab.clone()]),
-            None,
-            "leaving the window forgets it"
-        );
-        super::continue_tab_from(Id::new("closed with its pane"));
-        assert_eq!(after(None, &[tab.clone()]), None, "a place no longer here");
-
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            in_view(false, true, false, None, &[tab.clone()]),
-            Some(last.clone()),
-            "disabled"
-        );
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            in_view(false, true, false, None, &[shift_tab]),
-            Some(first.clone()),
-            "disabled, backwards"
-        );
-
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            in_view(true, true, true, None, &[tab.clone()]),
-            Some(last.clone()),
-            "an unfocused overlay leaves traversal to the window"
-        );
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            in_view(true, true, true, Some(&overlay_control), &[tab.clone()]),
-            Some(overlay_control.clone()),
-            "existing focus in an overlay takes precedence"
-        );
-        super::continue_tab_from(opener.clone());
-        assert_eq!(
-            in_view(true, false, false, None, &[tab.clone()]),
-            None,
-            "the saved opener cannot bypass disabled window traversal"
-        );
-        assert_eq!(in_view(true, true, false, None, &[tab]), None);
-    }
-
-    #[test]
-    fn latin_key_reads_latin_layouts_by_character_and_others_by_position() {
-        use cosmic::iced::keyboard::{
-            Key,
-            key::{Code, Physical},
-        };
-        let read =
-            |text: &str, code| super::latin_key(&Key::Character(text.into()), Physical::Code(code));
-        // A Latin layout keeps its own letters, including a remapped one:
-        // Dvorak's "o" sits where QWERTY has "s".
-        assert_eq!(read("s", Code::KeyS), Some('s'));
-        assert_eq!(read("S", Code::KeyS), Some('s'));
-        assert_eq!(read("o", Code::KeyS), Some('o'));
-        // Cyrillic and Greek letters fall back to the physical key.
-        assert_eq!(read("ы", Code::KeyS), Some('s'));
-        assert_eq!(read("Ы", Code::KeyS), Some('s'));
-        assert_eq!(read("с", Code::KeyC), Some('c'));
-        assert_eq!(read("σ", Code::KeyS), Some('s'));
-        assert_eq!(
-            super::latin_key(
-                &Key::Named(cosmic::iced::keyboard::key::Named::Enter),
-                Physical::Code(Code::Enter)
-            ),
-            None
-        );
-    }
-
-    /// A menu's hint is the text form of the key caps a tooltip draws for
-    /// the same chord, so the two read as one shortcut.
-    #[test]
-    fn menu_hints_name_keys_as_their_key_caps_do() {
-        let primary = cagents::settings::ModifierNames::CURRENT.primary;
-        for chord in [
-            format!("{primary}+Shift+T"),
-            format!("{primary}+Comma"),
-            "Ctrl+Alt+F5".to_owned(),
-            "Alt+Shift+Left".to_owned(),
-            format!("{primary}+PageDown"),
-            "Ctrl+Tab".to_owned(),
-            format!("{primary}+Shift+Space"),
-        ] {
-            let bind = crate::workspace_widget::menu_keybind(&chord).expect("a menu chord");
-            assert_eq!(
-                bind.to_string(),
-                KeyChord::new(chord.as_str()).label(),
-                "{chord}"
-            );
-        }
-    }
-
-    #[test]
-    fn native_menu_hints_use_effective_shortcut_configuration() {
-        use cosmic::iced::keyboard::{Key, Modifiers};
-        let chords = vec!["Ctrl+Alt+F5".to_owned(), "Ctrl+N".to_owned()];
-        let bindings = menu_shortcuts([(chords.as_slice(), 7u8)]);
-        assert_eq!(bindings.len(), 1);
-        let (key, action) = bindings.iter().next().unwrap();
-        assert_eq!(*action, 7);
-        assert!(key.matches(
-            Modifiers::CTRL | Modifiers::ALT,
-            &Key::Named(cosmic::iced::keyboard::key::Named::F5),
-            None
-        ));
-        assert!(!key.to_string().is_empty());
-    }
-
-    #[test]
-    fn pressed_tooltip_stays_hidden_until_pointer_leaves() {
-        use cosmic::iced::advanced::{clipboard, renderer::Headless};
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(Renderer::new(
-                cosmic::iced::Font::default(),
-                cosmic::iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
-        let mut element = tooltip(
-            cosmic::widget::button::text("Settings").on_press(1u8),
-            "Open settings",
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
-        );
-        let bounds = Rectangle::with_size(Size::new(300.0, 100.0));
-        let pointer = mouse::Cursor::Available(node.bounds().center());
-        let state = tree.state.downcast_mut::<State>();
-        state.tip_open = true;
-        state.tooltip = Animation::new(true).duration(HOVER_DURATION);
-        state.entered = Some(Instant::now() - TOOLTIP_DELAY);
-        let mut messages = Vec::new();
-        for event in [
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Window(window::Event::RedrawRequested(
-                Instant::now() + TOOLTIP_DELAY,
-            )),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                pointer,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-            assert!(!tree.state.downcast_ref::<State>().tip_open);
-            assert!(tree.state.downcast_ref::<State>().tip_suppressed.is_some());
-        }
-        // A context menu the press opened covers the control: the runtime
-        // hands this layer an unavailable cursor while the pointer stays put.
-        // Closing the menu returns the same position, which is not a re-entry.
-        for (event, cursor) in [
-            (
-                Event::Mouse(mouse::Event::CursorMoved {
-                    position: node.bounds().center(),
-                }),
-                mouse::Cursor::Unavailable,
-            ),
-            (
-                Event::Window(window::Event::RedrawRequested(
-                    Instant::now() + TOOLTIP_DELAY,
-                )),
-                mouse::Cursor::Unavailable,
-            ),
-            (
-                Event::Window(window::Event::RedrawRequested(
-                    Instant::now() + TOOLTIP_DELAY * 2,
-                )),
-                pointer,
-            ),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                cursor,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-            assert!(
-                !tree.state.downcast_ref::<State>().tip_open,
-                "a menu over the pressed control must not re-arm its tooltip"
-            );
-            assert!(tree.state.downcast_ref::<State>().tip_suppressed.is_some());
-        }
-        element.as_widget_mut().update(
-            &mut tree,
-            &Event::Mouse(mouse::Event::CursorLeft),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &bounds,
-        );
-        assert!(tree.state.downcast_ref::<State>().tip_suppressed.is_none());
-        for event in [
-            Event::Mouse(mouse::Event::CursorMoved {
-                position: node.bounds().center(),
-            }),
-            Event::Window(window::Event::RedrawRequested(
-                Instant::now() + TOOLTIP_DELAY + Duration::from_millis(1),
-            )),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                pointer,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-        }
-        assert!(
-            tree.state.downcast_ref::<State>().tip_open,
-            "a fresh hover can show the tooltip again"
-        );
-    }
-
-    #[test]
-    fn press_suppression_compares_against_the_last_position_before_it_was_hidden() {
-        let control = Rectangle::new(Point::new(10.0, 10.0), Size::new(100.0, 20.0));
-        let pressed = Point::new(20.0, 20.0);
-        let released = Point::new(21.0, 20.0);
-        let mut suppression = PressSuppression {
-            at: Some(pressed),
-            obscured: false,
-        };
-        // The right button is released a pixel away, then its menu opens.
-        assert!(!suppression.released_by(mouse::Cursor::Available(released), Some(control)));
-        assert!(!suppression.released_by(mouse::Cursor::Unavailable, Some(control)));
-        assert!(
-            !suppression.released_by(mouse::Cursor::Available(released), Some(control)),
-            "a menu closing under the unmoved pointer keeps the tooltip hidden"
-        );
-        assert!(!suppression.released_by(mouse::Cursor::Unavailable, Some(control)));
-        assert!(
-            suppression.released_by(
-                mouse::Cursor::Available(Point::new(90.0, 20.0)),
-                Some(control)
-            ),
-            "returning elsewhere on the control after being hidden is a re-entry"
-        );
-    }
-
-    #[test]
-    fn pressed_tooltip_returns_after_leaving_through_a_cursor_gate() {
-        use cosmic::iced::advanced::clipboard;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut element = tooltip(
-            cosmic::widget::button::text("Settings").on_press(1u8),
-            "Open settings",
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
-        );
-        let bounds = Rectangle::with_size(Size::new(300.0, 100.0));
-        let control = node.bounds();
-        let pressed = Point::new(control.x + 2.0, control.center_y());
-        let returned = Point::new(control.x + control.width - 2.0, control.center_y());
-        let start = Instant::now();
-        let mut messages = Vec::new();
-        // An ancestor that gates the cursor to its own region (a sidebar row
-        // list, a scrollable) reports no position once the pointer leaves it,
-        // so the control never sees a position outside itself.
-        for (event, cursor) in [
-            (
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                mouse::Cursor::Available(pressed),
-            ),
-            (
-                Event::Mouse(mouse::Event::CursorMoved {
-                    position: Point::new(900.0, 900.0),
-                }),
-                mouse::Cursor::Unavailable,
-            ),
-            (
-                Event::Mouse(mouse::Event::CursorMoved { position: returned }),
-                mouse::Cursor::Available(returned),
-            ),
-            (
-                Event::Window(window::Event::RedrawRequested(start + TOOLTIP_DELAY * 2)),
-                mouse::Cursor::Available(returned),
-            ),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                cursor,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-        }
-        let state = tree.state.downcast_ref::<State>();
-        assert!(state.tip_suppressed.is_none());
-        assert!(
-            state.tip_open,
-            "returning to the control after leaving its region shows the tooltip"
-        );
-    }
-
-    /// Gives or takes keyboard focus from every control an operation reaches.
-    struct SetFocus(bool);
-
-    impl Operation for SetFocus {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            _id: Option<&Id>,
-            _bounds: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if self.0 {
-                state.focus();
-            } else {
-                state.unfocus();
-            }
-        }
-    }
-
-    /// What a focus tip's control goes through, in order.
-    #[derive(Clone)]
-    enum Step {
-        /// Focus arrives or leaves without a key, as a click or a task gives it.
-        Focus(bool),
-        /// A key is pressed and released, after focus has moved.
-        Key(cosmic::iced::keyboard::key::Named),
-        /// A key that types this text is pressed and released.
-        Text(&'static str),
-        /// The pointer moves this far, away from the control.
-        Pointer(f32),
-        /// The window gains or loses focus.
-        Window(bool),
-        /// The view scrolls the control out of sight, or back.
-        Scrolled(bool),
-        /// The pointer presses the control.
-        Press,
-        /// A frame this long after the test started.
-        Frame(Duration),
-    }
-
-    /// Whether a settings button's tip is open after `steps`.
-    fn focus_tip(steps: &[Step]) -> bool {
-        focus_tip_on(
-            tooltip(
-                cosmic::widget::button::text("Settings").on_press(1u8),
-                "Open settings",
-            ),
-            steps,
-        )
-    }
-
-    /// Whether `element`'s tip is open after `steps`.
-    fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
-        );
-        let mut bounds = Rectangle::with_size(Size::new(300.0, 100.0));
-        let start = Instant::now();
-        let mut messages = Vec::new();
-        // The pointer is elsewhere in the window throughout.
-        let cursor = mouse::Cursor::Available(Point::new(600.0, 600.0));
-        for step in steps {
-            let events = match step {
-                Step::Focus(focused) => {
-                    element.as_widget_mut().operate(
-                        &mut tree,
-                        Layout::new(&node),
-                        &renderer,
-                        &mut SetFocus(*focused),
-                    );
-                    Vec::new()
-                }
-                Step::Key(_) | Step::Text(_) => {
-                    let key = match step {
-                        Step::Key(named) => Key::Named(*named),
-                        Step::Text(text) => Key::Character((*text).into()),
-                        _ => unreachable!(),
-                    };
-                    vec![
-                        Event::Keyboard(keyboard::Event::KeyPressed {
-                            key: key.clone(),
-                            modified_key: key.clone(),
-                            physical_key: keyboard::key::Physical::Unidentified(
-                                keyboard::key::NativeCode::Unidentified,
-                            ),
-                            location: Location::Standard,
-                            modifiers: Modifiers::empty(),
-                            text: None,
-                            repeat: false,
-                        }),
-                        Event::Keyboard(keyboard::Event::KeyReleased {
-                            key: key.clone(),
-                            modified_key: key,
-                            physical_key: keyboard::key::Physical::Unidentified(
-                                keyboard::key::NativeCode::Unidentified,
-                            ),
-                            location: Location::Standard,
-                            modifiers: Modifiers::empty(),
-                        }),
-                    ]
-                }
-                Step::Press => {
-                    let on = mouse::Cursor::Available(node.bounds().center());
-                    for event in [
-                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                    ] {
-                        element.as_widget_mut().update(
-                            &mut tree,
-                            &event,
-                            Layout::new(&node),
-                            on,
-                            &renderer,
-                            &mut clipboard::Null,
-                            &mut Shell::new(&mut messages),
-                            &bounds,
-                        );
-                    }
-                    Vec::new()
-                }
-                Step::Pointer(distance) => vec![Event::Mouse(mouse::Event::CursorMoved {
-                    position: Point::new(600.0 + distance, 600.0),
-                })],
-                Step::Scrolled(away) => {
-                    bounds.y = if *away { 500.0 } else { 0.0 };
-                    vec![Event::Mouse(mouse::Event::WheelScrolled {
-                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
-                    })]
-                }
-                Step::Window(focused) => vec![Event::Window(if *focused {
-                    window::Event::Focused
-                } else {
-                    window::Event::Unfocused
-                })],
-                Step::Frame(after) => {
-                    vec![Event::Window(window::Event::RedrawRequested(
-                        start + *after,
-                    ))]
-                }
-            };
-            for event in events {
-                element.as_widget_mut().update(
-                    &mut tree,
-                    &event,
-                    Layout::new(&node),
-                    cursor,
-                    &renderer,
-                    &mut clipboard::Null,
-                    &mut Shell::new(&mut messages),
-                    &bounds,
-                );
-            }
-        }
-        tree.state.downcast_ref::<State>().tip_open
-    }
-
-    /// Tab onto a control shows its tooltip after a delay; focus no key
-    /// brought, a key acting on the control, Escape, the pointer and focus
-    /// leaving each keep or put it away (#5771).
-    #[test]
-    fn keyboard_focus_shows_a_controls_tooltip() {
-        use Step::{Focus, Frame, Key, Pointer, Window};
-        use cosmic::iced::keyboard::key::Named;
-        let settled = || Frame(Duration::ZERO);
-        let late = || Frame(2 * FOCUS_TIP_DELAY);
-        let later = || Frame(4 * FOCUS_TIP_DELAY);
-        // libcosmic moves focus in a task after both of Tab's events.
-        let tabbed = || [Key(Named::Tab), Focus(true), Frame(Duration::ZERO)];
-        let after_tab = |rest: Vec<Step>| focus_tip(&[tabbed().into(), rest].concat());
-
-        assert!(after_tab(vec![late()]), "Tab onto a control shows its tip");
-        assert!(
-            !after_tab(vec![Frame(TOOLTIP_DELAY * 3 / 2)]),
-            "the tip waits longer than a resting pointer's"
-        );
-        assert!(
-            !focus_tip(&[Focus(true), late()]),
-            "focus a task gave shows nothing"
-        );
-        assert!(
-            !focus_tip(&[Focus(true), Key(Named::ArrowDown), settled(), late()]),
-            "a key after focus a task gave shows nothing"
-        );
-        assert!(
-            !focus_tip(&[Step::Press, Focus(true), Key(Named::Tab), settled(), late()]),
-            "a key after a click on the control shows nothing"
-        );
-        assert!(
-            !focus_tip(&[Key(Named::Escape), Focus(true), settled(), late()]),
-            "Escape that returns focus here shows nothing"
-        );
-        assert!(
-            !after_tab(vec![Key(Named::Tab), Focus(false), settled(), late()]),
-            "focus passing through never flashes the tip"
-        );
-        for (name, key) in [
-            ("Enter", Key(Named::Enter)),
-            ("Escape", Key(Named::Escape)),
-            ("Space", Step::Text(" ")),
-            ("typing", Step::Text("a")),
-        ] {
-            assert!(
-                !after_tab(vec![late(), key, later()]),
-                "{name} on the focused control puts the tip away"
-            );
-        }
-        assert!(
-            after_tab(vec![Key(Named::Shift), late()]),
-            "a modifier alone keeps the tip"
-        );
-        assert!(
-            after_tab(vec![Pointer(2.0), late()]),
-            "a pointer that barely moves keeps the tip"
-        );
-        assert!(
-            !after_tab(vec![late(), Pointer(40.0), later()]),
-            "the pointer takes over"
-        );
-        assert!(
-            !after_tab(vec![late(), Key(Named::Tab), Focus(false), later()]),
-            "focus a key moves away closes the tip"
-        );
-        assert!(
-            !after_tab(vec![
-                late(),
-                Focus(false),
-                later(),
-                Frame(5 * FOCUS_TIP_DELAY)
-            ]),
-            "focus a task moves away closes the tip, on the frames that follow"
-        );
-        assert!(
-            !after_tab(vec![late(), Step::Scrolled(true), later()]),
-            "a control scrolled out of sight hides its tip"
-        );
-        assert!(
-            after_tab(vec![
-                late(),
-                Step::Scrolled(true),
-                later(),
-                Step::Scrolled(false),
-                later()
-            ]),
-            "the tip returns with its control"
-        );
-        assert!(
-            !after_tab(vec![late(), Window(false), later()]),
-            "the window losing focus hides the tip"
-        );
-        assert!(
-            after_tab(vec![
-                late(),
-                Window(false),
-                later(),
-                Window(true),
-                Frame(8 * FOCUS_TIP_DELAY)
-            ]),
-            "the window regaining focus shows the tip again"
-        );
-        assert!(
-            after_tab(vec![
-                Key(Named::Escape),
-                Key(Named::Tab),
-                Focus(false),
-                settled(),
-                Key(Named::Tab),
-                Focus(true),
-                Frame(Duration::ZERO),
-                late(),
-            ]),
-            "focus returning by key shows the tip again"
-        );
-    }
-
-    /// Focus on a disabled control opens its tip only when the tip says
-    /// why it is disabled: its ordinary tip offers what it can't do. Focus
-    /// aimed at one by id lands on it, as Tab passes it over (#5845).
-    #[test]
-    fn a_focused_disabled_control_shows_only_why() {
-        use Step::{Focus, Frame, Key};
-        use cosmic::iced::keyboard::key::Named;
-        let steps = [
-            Key(Named::Tab),
-            Focus(true),
-            Frame(Duration::ZERO),
-            Frame(2 * FOCUS_TIP_DELAY),
-        ];
-        let disabled = || cosmic::widget::button::text("Settings");
-        assert!(
-            !focus_tip_on(tooltip(disabled(), "Open settings"), &steps),
-            "a disabled control's name stays away"
-        );
-        assert!(
-            focus_tip_on(disabled_tooltip(disabled(), "Sign in first"), &steps),
-            "why it is disabled shows"
-        );
-        assert!(focus_tip(&steps), "an enabled control's tip shows");
-    }
-
-    /// Whether each tooltip an operation reaches shows its tip, in order.
-    struct TipsShown(Vec<bool>);
-
-    impl Operation for TipsShown {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
-            if let Some(state) = state.downcast_ref::<State>() {
-                self.0.push(state.tooltip.value());
-            }
-        }
-    }
-
-    /// Puts the time the pointer entered a tooltip, if an event since
-    /// `since` set it, at `at`.
-    struct Entered {
-        since: Instant,
-        at: Instant,
-    }
-
-    impl Operation for Entered {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
-            if let Some(state) = state.downcast_mut::<State>()
-                && state.entered.is_some_and(|entered| entered >= self.since)
-            {
-                state.entered = Some(self.at);
-            }
-        }
-    }
-
-    /// Several tooltips laid out in a 600 by 200 window, taking events.
-    /// Frames name their time and wait for it, so the time any other event
-    /// reads is on the same clock; the pointer enters at the last frame's
-    /// time, however long the step took.
-    struct Tips<'a> {
-        element: Element<'a, u8>,
-        tree: Tree,
-        node: layout::Node,
-        renderer: Renderer,
-        start: Instant,
-        /// The last frame's time.
-        now: Duration,
-        cursor: mouse::Cursor,
-    }
-
-    impl<'a> Tips<'a> {
-        fn new(element: impl Into<Element<'a, u8>>) -> Self {
-            let mut element = element.into();
-            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
-            );
-            Self {
-                element,
-                tree,
-                node,
-                renderer,
-                start: Instant::now(),
-                now: Duration::ZERO,
-                cursor: mouse::Cursor::Unavailable,
-            }
-        }
-
-        /// The view is built again as `element`.
-        fn rebuild(&mut self, element: impl Into<Element<'a, u8>>) {
-            self.element = element.into();
-            self.tree.diff(self.element.as_widget_mut());
-            self.node = self.element.as_widget_mut().layout(
-                &mut self.tree,
-                &self.renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
-            );
-        }
-
-        fn send(&mut self, event: Event) -> Vec<u8> {
-            self.send_with(event, &mut cosmic::iced::advanced::clipboard::Null)
-        }
-
-        /// Sends `event` with `clipboard`, returning what it published.
-        fn send_with(&mut self, event: Event, clipboard: &mut dyn Clipboard) -> Vec<u8> {
-            let mut messages = Vec::new();
-            self.element.as_widget_mut().update(
-                &mut self.tree,
-                &event,
-                Layout::new(&self.node),
-                self.cursor,
-                &self.renderer,
-                clipboard,
-                &mut Shell::new(&mut messages),
-                &Rectangle::with_size(Size::new(600.0, 200.0)),
-            );
-            messages
-        }
-
-        fn operate(&mut self, operation: &mut dyn Operation) {
-            self.element.as_widget_mut().operate(
-                &mut self.tree,
-                Layout::new(&self.node),
-                &self.renderer,
-                operation,
-            );
-        }
-
-        /// The pointer moves to `at`, at the last frame's time.
-        fn point(&mut self, at: Point) {
-            let since = Instant::now();
-            self.cursor = mouse::Cursor::Available(at);
-            self.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
-            self.operate(&mut Entered {
-                since,
-                at: self.start + self.now,
-            });
-        }
-
-        /// `named` is pressed and released.
-        fn key(&mut self, named: cosmic::iced::keyboard::key::Named) {
-            use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
-            let key = Key::Named(named);
-            let physical =
-                keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
-            self.send(Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key.clone(),
-                physical_key: physical,
-                location: Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                repeat: false,
-            }));
-            self.send(Event::Keyboard(keyboard::Event::KeyReleased {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: physical,
-                location: Location::Standard,
-                modifiers: Modifiers::empty(),
-            }));
-        }
-
-        /// Keyboard focus moves to the control `id`, as a task does.
-        fn focus(&mut self, id: &'static str) {
-            let mut focus = operation::focusable::focus::<()>(Id::new(id));
-            self.operate(&mut focus);
-        }
-
-        /// A frame this long after the harness started.
-        fn frame(&mut self, after: Duration) {
-            self.now = after;
-            std::thread::sleep((self.start + after).saturating_duration_since(Instant::now()));
-            self.send(Event::Window(window::Event::RedrawRequested(
-                self.start + after,
-            )));
-        }
-
-        fn shown(&mut self) -> Vec<bool> {
-            let mut shown = TipsShown(Vec::new());
-            self.operate(&mut shown);
-            shown.0
-        }
-    }
-
-    /// An arrow in a keyboard list moves focus itself and takes the key, so
-    /// the tooltips in the list never see it. The row it reaches still opens
-    /// its tip, as Tab onto it would (#5845).
-    #[test]
-    fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
-        use cosmic::iced::keyboard::key::Named;
-        let row = |name: &'static str| {
-            keyboard_list_row(tooltip(
-                cosmic::widget::button::text(name)
-                    .id(Id::new(name))
-                    .on_press(1u8),
-                name,
-            ))
-        };
-        let mut tips = Tips::new(keyboard_list(
-            widget::column::with_children(vec![row("first"), row("second")]),
-            true,
-        ));
-        tips.focus("first");
-        tips.key(Named::ArrowDown);
-        tips.frame(Duration::ZERO);
-        tips.frame(2 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [false, true]);
-
-        // At the end of the list, the arrow moves nothing, and the tip stays.
-        tips.key(Named::ArrowDown);
-        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
-        tips.frame(4 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [false, true], "at the end of the list");
-
-        tips.key(Named::ArrowUp);
-        tips.frame(4 * FOCUS_TIP_DELAY + HOVER_DURATION);
-        tips.frame(6 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [true, false], "back up the list");
-    }
-
-    /// With the pointer resting on one control and its tip open, Tab to
-    /// another opens that one's tip in its place; the pointer moving on
-    /// takes over again (#5845).
-    #[test]
-    fn one_tip_shows_at_a_time() {
-        use cosmic::iced::keyboard::key::Named;
-        let control = |name: &'static str| {
-            tooltip(
-                cosmic::widget::button::text(name)
-                    .id(Id::new(name))
-                    .on_press(1u8)
-                    .width(Length::Fixed(200.0)),
-                name,
-            )
-        };
-        let mut tips = Tips::new(widget::row::with_children(vec![
-            control("pointed"),
-            control("tabbed"),
-        ]));
-        let pointed = tips.node.children()[0].bounds().center();
-        tips.point(pointed);
-        // libcosmic moves focus in a task after both of Tab's events. The
-        // pointer's tip opens sooner than focus's.
-        tips.key(Named::Tab);
-        tips.focus("tabbed");
-        tips.frame(Duration::ZERO);
-        tips.frame(TOOLTIP_DELAY * 3 / 2);
-        assert_eq!(tips.shown(), [true, false], "the resting pointer's tip");
-
-        tips.frame(2 * FOCUS_TIP_DELAY);
-        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
-        assert_eq!(tips.shown(), [false, true], "Tab's tip takes its place");
-
-        tips.point(pointed + Vector::new(20.0, 0.0));
-        tips.frame(4 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [true, false], "the pointer takes over");
-    }
-
-    /// With focus's tip open, a pointer that comes to rest on another
-    /// control without moving far, as when it arrives in the window, opens
-    /// that control's tip in its place. Focus's tip stays away after, until
-    /// focus moves on (#5845).
-    #[test]
-    fn a_pointer_tip_takes_the_place_of_an_open_focus_tip() {
-        use cosmic::iced::keyboard::key::Named;
-        let control = |name: &'static str| {
-            tooltip(
-                cosmic::widget::button::text(name)
-                    .id(Id::new(name))
-                    .on_press(1u8)
-                    .width(Length::Fixed(200.0)),
-                name,
-            )
-        };
-        let mut tips = Tips::new(widget::row::with_children(vec![
-            control("pointed"),
-            control("tabbed"),
-        ]));
-        tips.key(Named::Tab);
-        tips.focus("tabbed");
-        tips.frame(Duration::ZERO);
-        tips.frame(2 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [false, true], "focus's tip");
-
-        let pointed = tips.node.children()[0].bounds().center();
-        tips.point(pointed);
-        tips.frame(2 * FOCUS_TIP_DELAY + TOOLTIP_DELAY * 3 / 2);
-        assert_eq!(tips.shown(), [true, false], "the pointer's tip");
-
-        tips.point(Point::new(900.0, 900.0));
-        tips.frame(4 * FOCUS_TIP_DELAY);
-        tips.frame(6 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [false, false], "focus's tip stays away");
-    }
-
-    /// A focused control that a rebuilt view disables keeps focus, and puts
-    /// its tip away: it offers what the control can't do now (#5845).
-    #[test]
-    fn a_focused_control_disabled_by_a_rebuild_puts_its_tip_away() {
-        use cosmic::iced::keyboard::key::Named;
-        let settings = |enabled: bool| {
-            tooltip(
-                cosmic::widget::button::text("Settings")
-                    .id(Id::new("settings"))
-                    .on_press_maybe(enabled.then_some(1u8)),
-                "Open settings",
-            )
-        };
-        let mut tips = Tips::new(settings(true));
-        tips.key(Named::Tab);
-        tips.focus("settings");
-        tips.frame(Duration::ZERO);
-        tips.frame(2 * FOCUS_TIP_DELAY);
-        assert_eq!(tips.shown(), [true], "while enabled");
-
-        tips.rebuild(settings(false));
-        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
-        assert_eq!(tips.shown(), [false], "once disabled");
-    }
-
-    /// Whether `element`'s tip opens for a pointer resting on it, pressing
-    /// it first when `press`.
-    fn tip_opens(mut element: Element<'_, u8>, press: bool) -> bool {
-        use cosmic::iced::advanced::clipboard;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
-        );
-        let bounds = Rectangle::with_size(Size::new(300.0, 100.0));
-        let pointer = node.bounds().center();
-        let mut messages = Vec::new();
-        let mut events = vec![Event::Mouse(mouse::Event::CursorMoved {
-            position: pointer,
-        })];
-        if press {
-            events.push(Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            )));
-        }
-        events.push(Event::Window(window::Event::RedrawRequested(
-            Instant::now() + 2 * TOOLTIP_DELAY,
-        )));
-        for event in events {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(pointer),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-        }
-        // A control without a tooltip has none to open.
-        match &tree.state {
-            tree::State::Some(state) => state
-                .downcast_ref::<State>()
-                .is_some_and(|state| state.tip_open),
-            tree::State::None => false,
-        }
-    }
-
-    /// A tooltip that names a control hides on a disabled one, whose name is
-    /// no longer an offer, and a disabled checkbox is one: it has no
-    /// `on_toggle` (#3514). A tooltip that says why a control is disabled
-    /// shows on it, even after a press, which is when the reason is wanted.
-    #[test]
-    fn disabled_checkboxes_hide_name_tips_and_show_disabled_reasons() {
-        let checkbox = || crate::ui_controls::field::checkbox::<u8>(false).label("Selection");
-        assert!(
-            tip_opens(
-                tooltip(checkbox().on_toggle(|_| 1), "Search the selection"),
-                false
-            ),
-            "an enabled checkbox shows its tip"
-        );
-        assert!(
-            !tip_opens(
-                tooltip(checkbox().on_toggle(|_| 1), "Search the selection"),
-                true
-            ),
-            "pressing an enabled checkbox puts its tip away"
-        );
-        assert!(
-            !tip_opens(tooltip(checkbox(), "Search the selection"), false),
-            "a disabled checkbox hides its name tip"
-        );
-        for press in [false, true] {
-            assert!(
-                tip_opens(disabled_tooltip(checkbox(), "Select text first"), press),
-                "a disabled checkbox shows why it is disabled (pressed: {press})"
-            );
-        }
-        let button = || cosmic::widget::button::text("Refresh");
-        assert!(!tip_opens(tooltip(button(), "Refresh"), false));
-        assert!(tip_opens(
-            disabled_tooltip(button(), "Opening agent…"),
-            true
-        ));
-    }
-
-    /// A disabled icon button hides the tooltip that names it, unless it was
-    /// given a reason, which shows on it while disabled and gives way to the
-    /// name once it can be pressed again.
-    #[test]
-    fn a_disabled_icon_button_shows_its_reason_rather_than_its_name() {
-        use crate::ui_controls::{Icon, icon_button};
-        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
-            let mut control =
-                icon_button(Icon::Edit, "Edit draft comment").on_press_maybe(enabled.then_some(1));
-            if reason {
-                control = control.disabled_reason("Wait for the GitHub write to finish");
-            }
-            control.into()
-        };
-        assert!(
-            tip_opens(control(true, false), false),
-            "enabled, it is named"
-        );
-        assert!(
-            tip_opens(control(true, true), false),
-            "a reason doesn't hide the name"
-        );
-        assert!(
-            !tip_opens(control(false, false), false),
-            "disabled without a reason"
-        );
-        for press in [false, true] {
-            assert!(
-                tip_opens(control(false, true), press),
-                "disabled with a reason (pressed: {press})"
-            );
-        }
-    }
-
-    /// A text button has no tooltip while it can be pressed, as its label
-    /// names it; while disabled, a reason given for it shows, even after a
-    /// press, which is when it is wanted.
-    #[test]
-    fn a_disabled_text_button_shows_its_reason() {
-        use crate::ui_controls::button;
-        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
-            let mut control = button::secondary("Add rule for this conversation")
-                .on_press_maybe(enabled.then_some(1));
-            if reason {
-                control = control.disabled_reason("Type a rule first");
-            }
-            control.into()
-        };
-        let opened = TIPS_OPENED.get();
-        assert!(!tip_opens(control(true, true), false), "enabled");
-        assert_eq!(
-            TIPS_OPENED.get(),
-            opened,
-            "an enabled button's empty tip counts as no tip opening"
-        );
-        assert!(
-            !tip_opens(control(false, false), false),
-            "disabled without a reason"
-        );
-        for press in [false, true] {
-            assert!(
-                tip_opens(control(false, true), press),
-                "disabled with a reason (pressed: {press})"
-            );
-        }
-    }
-
-    /// An icon button kept a Tab stop while disabled says why on its tooltip,
-    /// so that tooltip opens to the pointer; a plain disabled icon button's
-    /// tooltip only names what it can't do now, and stays away.
-    #[test]
-    fn a_disabled_focus_stop_icon_button_shows_its_reason() {
-        use crate::ui_controls::{Icon, icon_button};
-        let reason = || RichTip::new("Can’t push").note("This branch’s upstream couldn’t be read.");
-        for press in [false, true] {
-            assert!(
-                tip_opens(icon_button(Icon::Push, reason()).focus_stop().into(), press),
-                "pressed: {press}"
-            );
-        }
-        assert!(!tip_opens(icon_button(Icon::Push, reason()).into(), false));
-        assert!(tip_opens(
-            icon_button(Icon::Push, "Push")
-                .focus_stop()
-                .on_press(1)
-                .into(),
-            false
-        ));
-    }
-
-    /// A Work list row is a `button::custom` holding tooltip-bearing
-    /// controls; the tooltip must open at the control, with the camera
-    /// translation of an enclosing workspace card applied once.
-    #[test]
-    fn tooltips_inside_an_offset_button_anchor_to_their_control() {
-        use cosmic::iced::advanced::clipboard;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let screen = Size::new(600.0, 400.0);
-        let control = Size::new(24.0, 24.0);
-        let mut element: Element<'_, u8> = widget::container(
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    cosmic::iced::widget::Space::new()
-                        .width(100)
-                        .height(24)
-                        .into(),
-                    tooltip(
-                        cosmic::iced::widget::Space::new()
-                            .width(control.width)
-                            .height(control.height),
-                        "Card actions",
-                    ),
-                ])
-                .spacing(8),
-            )
-            .padding(10)
-            .on_press(1),
-        )
-        .padding(cosmic::iced::Padding {
-            left: 140.0,
-            top: 90.0,
-            ..cosmic::iced::Padding::ZERO
-        })
-        .into();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, screen),
-        );
-        let anchor = Rectangle::new(Point::new(140.0 + 10.0 + 100.0 + 8.0, 90.0 + 10.0), control);
-        let start = Instant::now();
-        let viewport = Rectangle::with_size(screen);
-        for event in [
-            Event::Mouse(mouse::Event::CursorMoved {
-                position: anchor.center(),
-            }),
-            Event::Window(window::Event::RedrawRequested(start + TOOLTIP_DELAY * 2)),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(anchor.center()),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut Vec::new()),
-                &viewport,
-            );
-        }
-        for camera in [Vector::ZERO, Vector::new(-60.0, 35.0)] {
-            let mut overlay = element
-                .as_widget_mut()
-                .overlay(&mut tree, Layout::new(&node), &renderer, &viewport, camera)
-                .expect("hovering past the delay opens the tooltip");
-            // An overlay group spans the screen; the surface is its child.
-            let tip = overlay
-                .as_overlay_mut()
-                .layout(&renderer, screen)
-                .children()[0]
-                .bounds();
-            let anchor = anchor + camera;
-            assert!(
-                (tip.center_x() - anchor.center_x()).abs() < 0.5
-                    && (tip.y - (anchor.y + anchor.height + TIP_GAP)).abs() < 0.5,
-                "tooltip {tip:?} is not beneath its control {anchor:?}"
-            );
-        }
-    }
-
-    /// A rail the height of its pane: its tooltip opens at its leading side,
-    /// level with the pointer, not above it at the top of the window.
-    #[test]
-    fn a_tooltip_beside_a_tall_control_opens_level_with_the_pointer() {
-        use cosmic::iced::advanced::clipboard;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let screen = Size::new(600.0, 800.0);
-        let rail = Rectangle::new(Point::new(540.0, 40.0), Size::new(40.0, 740.0));
-        let mut element: Element<'_, u8> = widget::container(tooltip_beside(
-            cosmic::iced::widget::Space::new()
-                .width(rail.width)
-                .height(rail.height),
-            "Finished · 4 in Work\nShow inspector",
-        ))
-        .padding(cosmic::iced::Padding {
-            left: rail.x,
-            top: rail.y,
-            ..cosmic::iced::Padding::ZERO
-        })
-        .into();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, screen),
-        );
-        let pointer = Point::new(rail.center_x(), 420.0);
-        let start = Instant::now();
-        let viewport = Rectangle::with_size(screen);
-        for event in [
-            Event::Mouse(mouse::Event::CursorMoved { position: pointer }),
-            Event::Window(window::Event::RedrawRequested(start + TOOLTIP_DELAY * 2)),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(pointer),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut Vec::new()),
-                &viewport,
-            );
-        }
-        for camera in [Vector::ZERO, Vector::new(-60.0, 35.0)] {
-            let mut overlay = element
-                .as_widget_mut()
-                .overlay(&mut tree, Layout::new(&node), &renderer, &viewport, camera)
-                .expect("hovering past the delay opens the tooltip");
-            // With no overlay of its control's to group with, the tooltip
-            // is the overlay.
-            let tip = overlay.as_overlay_mut().layout(&renderer, screen).bounds();
-            let rail = rail + camera;
-            assert!(
-                (tip.x + tip.width - (rail.x - TIP_GAP)).abs() < 0.5,
-                "tooltip {tip:?} is not at the leading side of {rail:?}"
-            );
-            assert!(
-                (tip.center_y() - (pointer.y + camera.y)).abs() < 0.5,
-                "tooltip {tip:?} is not level with the pointer at {pointer:?}"
-            );
-        }
-    }
-
-    use super::*;
-    #[test]
-    fn an_exclusive_chooser_narrower_than_its_base_hides_the_base_from_the_pointer() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let bounds = Rectangle::with_size(Size::new(400.0, 200.0));
-        // Only the gutter beside the narrower chooser lies over the base.
-        let gutter = mouse::Cursor::Available(Point::new(390.0, 100.0));
-        for (front, expected) in [
-            (None, mouse::Interaction::Pointer),
-            (
-                Some(
-                    widget::container(cosmic::iced::widget::Space::new())
-                        .width(300)
-                        .height(Length::Fill)
-                        .into(),
-                ),
-                mouse::Interaction::None,
-            ),
-        ] {
-            let mut element: Element<'_, u8> = exclusive_layer(
-                widget::button::custom(cosmic::iced::widget::Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .on_press(1)
-                    .into(),
-                front,
-            );
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, bounds.size()),
-            );
-            assert_eq!(
-                element.as_widget().mouse_interaction(
-                    &tree,
-                    Layout::new(&node),
-                    gutter,
-                    &bounds,
-                    &renderer,
-                ),
-                expected
-            );
-        }
-    }
-
-    /// The controls holding keyboard focus in a harness's view, by ID.
-    fn focused_controls(tips: &mut Tips<'_>) -> Vec<Id> {
-        struct Focused(Vec<Id>);
-        impl Operation for Focused {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&Id>,
-                _bounds: Rectangle,
-                state: &mut dyn operation::Focusable,
-            ) {
-                if state.is_focused() {
-                    self.0.extend(id.cloned());
-                }
-            }
-        }
-        let mut focused = Focused(Vec::new());
-        tips.operate(&mut focused);
-        focused.0
-    }
-
-    /// Tab and Shift+Tab wrap within a form scope rather than reaching the
-    /// controls behind it, while the arrows stay with whatever is focused,
-    /// as they would in a text field (#7381).
-    #[test]
-    fn a_form_scope_keeps_tab_inside_and_leaves_the_arrows_alone() {
-        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
-        let field = |name: &'static str| {
-            widget::text_input("", "")
-                .id(Id::new(name))
-                .on_input(|_| 0u8)
-        };
-        let button =
-            |name: &'static str| widget::button::text(name).id(Id::new(name)).on_press(1u8);
-        let mut tips = Tips::new(widget::column::with_children(vec![
-            button("form-scope.behind").into(),
-            form_focus_scope(widget::column::with_children(vec![
-                field("form-scope.field").into(),
-                button("form-scope.run").into(),
-            ])),
-        ]));
-        tips.focus("form-scope.run");
-        tips.key(Named::Tab);
-        assert_eq!(
-            focused_controls(&mut tips),
-            [Id::new("form-scope.field")],
-            "Tab past the last control wraps to the first"
-        );
-        let shift_tab = |modifiers| {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: Key::Named(Named::Tab),
-                modified_key: Key::Named(Named::Tab),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-                location: Location::Standard,
-                modifiers,
-                text: None,
-                repeat: false,
-            })
-        };
-        tips.send(shift_tab(Modifiers::SHIFT));
-        assert_eq!(
-            focused_controls(&mut tips),
-            [Id::new("form-scope.run")],
-            "Shift+Tab before the first control wraps to the last"
-        );
-        tips.key(Named::ArrowRight);
-        tips.key(Named::ArrowLeft);
-        assert_eq!(
-            focused_controls(&mut tips),
-            [Id::new("form-scope.run")],
-            "the arrows move no focus in a form"
-        );
-    }
-
-    /// While the front of a layer holds focus, as the open palette does, a
-    /// press on a field beneath it leaves the front's field focused; without
-    /// it, the press gives the field beneath the caret (#7381).
-    #[test]
-    fn a_press_beneath_a_focus_holding_layer_leaves_the_front_its_focus() {
-        for holds_focus in [true, false] {
-            let mut tips = Tips::new(focus_holding_layer(
-                widget::column::with_children(vec![
-                    widget::text_input("", "")
-                        .id(Id::new("holding.find"))
-                        .on_input(|_| 0u8)
-                        .into(),
-                ])
-                .into(),
-                // The front's field lies below the one beneath it.
-                widget::container(
-                    widget::text_input("", "")
-                        .id(Id::new("holding.query"))
-                        .on_input(|_| 0u8),
-                )
-                .padding([100, 0, 0, 0])
-                .into(),
-                holds_focus,
-            ));
-            tips.focus("holding.query");
-            tips.point(Point::new(300.0, 10.0));
-            tips.send(Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            )));
-            tips.send(Event::Mouse(mouse::Event::ButtonReleased(
-                mouse::Button::Left,
-            )));
-            assert_eq!(
-                focused_controls(&mut tips),
-                [Id::new(if holds_focus {
-                    "holding.query"
-                } else {
-                    "holding.find"
-                })],
-                "holds focus: {holds_focus}"
-            );
-        }
-    }
-
-    /// A press beneath a front that holds focus does nothing to a text field
-    /// there: what the field reported, its `on_focus`, goes with the focus
-    /// it never keeps, so the app records no focus that no `on_unfocus`
-    /// would end (#7397). A middle click reads no primary selection for
-    /// anything beneath to paste, while a button there still answers its
-    /// press. Without holding, the field and the paste have them.
-    #[test]
-    fn a_press_beneath_a_focus_holding_layer_reaches_no_text_field() {
-        use cosmic::iced::advanced::clipboard;
-        use std::{cell::Cell, rc::Rc};
-
-        const FIELD_FOCUSED: u8 = 1;
-        const BUTTON: u8 = 3;
-
-        /// Counts the reads of a clipboard holding a primary selection.
-        struct Primary(Rc<Cell<usize>>);
-        impl Clipboard for Primary {
-            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
-                self.0.set(self.0.get() + 1);
-                reply(Some("primary".into()));
-            }
-            fn write(&mut self, _: clipboard::Kind, _: String) {}
-        }
-
-        struct Bounds(Vec<(Id, Rectangle)>);
-        impl Operation for Bounds {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&Id>,
-                bounds: Rectangle,
-                _: &mut dyn operation::Focusable,
-            ) {
-                self.0.extend(id.map(|id| (id.clone(), bounds)));
-            }
-        }
-
-        let content = crate::repository_widget::text_editor::Content::with_text("text\n");
-        for holds_focus in [true, false] {
-            let mut tips = Tips::new(focus_holding_layer(
-                widget::column::with_children(vec![
-                    widget::text_input("", "")
-                        .id(Id::new("held.field"))
-                        .on_input(|_| 0u8)
-                        .on_focus(FIELD_FOCUSED)
-                        .into(),
-                    crate::repository_widget::text_editor::TextEditor::new(&content)
-                        .id(Id::new("held.editor"))
-                        .height(Length::Fixed(40.0))
-                        .on_action(|_| 2u8)
-                        .into(),
-                    widget::button::text("Run")
-                        .id(Id::new("held.button"))
-                        .on_press(BUTTON)
-                        .into(),
-                ])
-                .into(),
-                widget::container(
-                    widget::text_input("", "")
-                        .id(Id::new("held.query"))
-                        .on_input(|_| 0u8),
-                )
-                .padding([160, 0, 0, 0])
-                .into(),
-                holds_focus,
-            ));
-            let mut bounds = Bounds(Vec::new());
-            tips.operate(&mut bounds);
-            let at = |name: &'static str| {
-                let bounds = bounds
-                    .0
-                    .iter()
-                    .find(|(id, _)| *id == Id::new(name))
-                    .unwrap_or_else(|| panic!("{name} is laid out"))
-                    .1;
-                Point::new(bounds.x + 8.0, bounds.center_y())
-            };
-            let (field, editor, button) = (at("held.field"), at("held.editor"), at("held.button"));
-            let reads = Rc::new(Cell::new(0));
-            let mut clipboard = Primary(reads.clone());
-            let mut click = |tips: &mut Tips<'_>, at: Point, button: mouse::Button| {
-                tips.focus("held.query");
-                tips.point(at);
-                let mut published = tips.send_with(
-                    Event::Mouse(mouse::Event::ButtonPressed(button)),
-                    &mut clipboard,
-                );
-                published.extend(tips.send_with(
-                    Event::Mouse(mouse::Event::ButtonReleased(button)),
-                    &mut clipboard,
-                ));
-                published
-            };
-
-            let published = click(&mut tips, field, mouse::Button::Left);
-            assert_eq!(
-                published.contains(&FIELD_FOCUSED),
-                !holds_focus,
-                "holds focus: {holds_focus}: {published:?}"
-            );
-            click(&mut tips, editor, mouse::Button::Middle);
-            assert_eq!(
-                reads.get(),
-                usize::from(!holds_focus),
-                "holds focus: {holds_focus}: the primary selection is read to paste"
-            );
-            let published = click(&mut tips, button, mouse::Button::Left);
-            assert!(
-                published.contains(&BUTTON),
-                "holds focus: {holds_focus}: the button answers: {published:?}"
-            );
-            if holds_focus {
-                assert_eq!(focused_controls(&mut tips), [Id::new("held.query")]);
-            }
-        }
-    }
-
-    /// A field beneath a front that holds focus can still take the keyboard
-    /// without a press, as a filter its button opened and focused does.
-    /// A press beneath then still reaches a button there, and the next key
-    /// or press gives the keyboard back to the front (#7397).
-    #[test]
-    fn a_focus_holding_layer_takes_back_a_keyboard_taken_without_a_press() {
-        use cosmic::iced::keyboard::key::Named;
-        const BUTTON: u8 = 3;
-        let view = || {
-            focus_holding_layer(
-                widget::column::with_children(vec![
-                    widget::text_input("", "")
-                        .id(Id::new("taken.field"))
-                        .on_input(|_| 0u8)
-                        .into(),
-                    widget::button::text("Run")
-                        .id(Id::new("taken.button"))
-                        .on_press(BUTTON)
-                        .into(),
-                ])
-                .into(),
-                widget::container(
-                    widget::text_input("", "")
-                        .id(Id::new("taken.query"))
-                        .on_input(|_| 0u8),
-                )
-                .padding([160, 0, 0, 0])
-                .into(),
-                true,
-            )
-        };
-        let mut tips = Tips::new(view());
-        tips.focus("taken.field");
-        tips.point(Point::new(20.0, 50.0));
-        let mut published = tips.send(Event::Mouse(mouse::Event::ButtonPressed(
-            mouse::Button::Left,
-        )));
-        published.extend(tips.send(Event::Mouse(mouse::Event::ButtonReleased(
-            mouse::Button::Left,
-        ))));
-        assert!(published.contains(&BUTTON), "{published:?}");
-        assert_eq!(focused_controls(&mut tips), [Id::new("taken.query")]);
-
-        let mut tips = Tips::new(view());
-        tips.focus("taken.field");
-        tips.key(Named::ArrowLeft);
-        assert_eq!(focused_controls(&mut tips), [Id::new("taken.query")]);
-    }
-
-    #[test]
-    fn font_zoom_accepts_layout_variants_without_claiming_typing() {
-        use cosmic::iced::keyboard::{
-            Key, Modifiers,
-            key::{Code, Physical},
-        };
-        let equal = Physical::Code(Code::Equal);
-        assert_eq!(
-            font_zoom_chord(&Key::Character("=".into()), equal, Modifiers::COMMAND),
-            Some(1)
-        );
-        assert_eq!(
-            font_zoom_chord(
-                &Key::Character("+".into()),
-                equal,
-                Modifiers::COMMAND | Modifiers::SHIFT
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            font_zoom_chord(
-                &Key::Character("-".into()),
-                Physical::Code(Code::Minus),
-                Modifiers::COMMAND
-            ),
-            Some(-1)
-        );
-        assert_eq!(
-            font_zoom_chord(
-                &Key::Character("0".into()),
-                Physical::Code(Code::Digit0),
-                Modifiers::COMMAND
-            ),
-            Some(0)
-        );
-        assert_eq!(
-            font_zoom_chord(&Key::Character("=".into()), equal, Modifiers::empty()),
-            None
-        );
-        assert_eq!(
-            font_zoom_chord(
-                &Key::Character("=".into()),
-                equal,
-                Modifiers::COMMAND | Modifiers::ALT
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn focused_escape_answers_before_the_native_field_blurs() {
-        use cosmic::iced::{
-            advanced::{clipboard, renderer::Headless},
-            keyboard,
-        };
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(Renderer::new(
-                cosmic::iced::Font::default(),
-                cosmic::iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
-        let id = Id::from("escape.find");
-        let mut element = focused_escape(
-            crate::ui_controls::field::search("Find", "needle")
-                .id(id.clone())
-                .on_input(|_| 0_u8)
-                .on_unfocus(2_u8),
-            || 1_u8,
-        );
-        let mut tree = Tree::new(&element);
-        let bounds = Rectangle::with_size(Size::new(260.0, 100.0));
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, bounds.size()),
-        );
-        let event = Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        });
-        let mut published = Vec::new();
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut published),
-            &bounds,
-        );
-        assert!(
-            published.is_empty(),
-            "an unfocused find field cannot steal Escape"
-        );
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut operation::focusable::focus::<()>(id),
-        );
-        let mut shell = Shell::new(&mut published);
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &bounds,
-        );
-        assert!(shell.is_event_captured());
-        assert_eq!(
-            published,
-            [1],
-            "Escape closes find before COSMIC publishes blur"
-        );
-    }
-
-    #[test]
-    fn list_arrows_move_native_focus_and_enter_activates_only_the_destination() {
-        use cosmic::iced::{
-            advanced::{clipboard, renderer::Headless},
-            keyboard,
-        };
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(Renderer::new(
-                cosmic::iced::Font::default(),
-                cosmic::iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
-        let first = Id::from("list.first");
-        let second = Id::from("list.second");
-        let mut element = keyboard_list(
-            widget::column::with_children(vec![
-                keyboard_list_row(
-                    crate::ui_controls::button::quiet("First")
-                        .id(first.clone())
-                        .on_press(1_u8),
-                ),
-                keyboard_list_row(
-                    crate::ui_controls::button::quiet("Second")
-                        .id(second)
-                        .on_press(2_u8),
-                ),
-            ]),
-            true,
-        );
-        let mut tree = Tree::new(&element);
-        let bounds = Rectangle::with_size(Size::new(260.0, 200.0));
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, bounds.size()),
-        );
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut operation::focusable::focus::<()>(first),
-        );
-        let mut published = Vec::new();
-        for key in [keyboard::key::Named::ArrowDown, keyboard::key::Named::Enter] {
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(key),
-                modified_key: keyboard::Key::Named(key),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut published),
-                &bounds,
-            );
-        }
-        assert_eq!(published, [2]);
-    }
-
-    #[test]
-    fn filter_entry_keeps_editing_keys_and_down_enters_the_first_result() {
-        use cosmic::iced::{
-            advanced::{clipboard, renderer::Headless},
-            keyboard,
-        };
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(Renderer::new(
-                cosmic::iced::Font::default(),
-                cosmic::iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
-        let entry = Id::from("filter.entry");
-        let mut element = keyboard_list(
-            widget::column::with_children(vec![
-                keyboard_list_entry(
-                    crate::ui_controls::field::search("Filter", "long query")
-                        .id(entry.clone())
-                        .on_input(|_| 99_u8)
-                        .on_submit(|_: String| 100_u8),
-                ),
-                keyboard_list_row(crate::ui_controls::button::quiet("First").on_press(1_u8)),
-                keyboard_list_row(crate::ui_controls::button::quiet("Second").on_press(2_u8)),
-            ]),
-            true,
-        );
-        let mut tree = Tree::new(&element);
-        let bounds = Rectangle::with_size(Size::new(260.0, 240.0));
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, bounds.size()),
-        );
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut operation::focusable::focus::<()>(entry),
-        );
-        let mut published = Vec::new();
-        for key in [
-            keyboard::key::Named::Home,
-            keyboard::key::Named::End,
-            keyboard::key::Named::ArrowUp,
-            keyboard::key::Named::Enter,
-            keyboard::key::Named::ArrowDown,
-            keyboard::key::Named::Enter,
-            keyboard::key::Named::ArrowDown,
-            keyboard::key::Named::Enter,
-        ] {
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(key),
-                modified_key: keyboard::Key::Named(key),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut published),
-                &bounds,
-            );
-        }
-        assert_eq!(
-            published,
-            [100, 1, 2],
-            "editing keys keep search focus; Down moves to results"
-        );
-    }
-
-    /// A letter typed while a picker's row has focus goes on searching, and
-    /// a chord, a control key or Space (which presses the row) does not.
-    #[test]
-    fn typing_on_a_focused_result_row_goes_to_the_search() {
-        use cosmic::iced::{advanced::clipboard, keyboard};
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let row = Id::from("picker.row");
-        let mut element: Element<'_, String> = type_to_search(
-            widget::column::with_children(vec![
-                widget::button::custom(widget::text("First"))
-                    .id(row.clone())
-                    .on_press("pressed".to_owned())
-                    .into(),
-            ]),
-            |text| format!("typed {text}"),
-        );
-        let mut tree = Tree::new(&element);
-        let bounds = Rectangle::with_size(Size::new(260.0, 120.0));
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, bounds.size()),
-        );
-        let mut published = Vec::new();
-        let mut press = |element: &mut Element<'_, String>,
-                         tree: &mut Tree,
-                         text: &str,
-                         modifiers: keyboard::Modifiers| {
-            let key = keyboard::Key::Character(text.into());
-            element.as_widget_mut().update(
-                tree,
-                &Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key,
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers,
-                    text: Some(text.into()),
-                    repeat: false,
-                }),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut published),
-                &bounds,
-            );
-        };
-        // Nothing is focused yet, so a letter is not the list's.
-        press(&mut element, &mut tree, "w", keyboard::Modifiers::empty());
-
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut operation::focusable::focus::<()>(row),
-        );
-        for (text, modifiers) in [
-            ("w", keyboard::Modifiers::empty()),
-            ("O", keyboard::Modifiers::SHIFT),
-            ("a", keyboard::Modifiers::CTRL),
-            ("x", keyboard::Modifiers::ALT),
-            (" ", keyboard::Modifiers::empty()),
-            ("\u{8}", keyboard::Modifiers::empty()),
-        ] {
-            press(&mut element, &mut tree, text, modifiers);
-        }
-        // Space is left to the row it would press.
-        let typed: Vec<_> = published
-            .iter()
-            .filter(|message| message.starts_with("typed"))
-            .collect();
-        assert_eq!(typed, ["typed w", "typed O"]);
-    }
-
-    #[test]
-    fn a_vertical_wheel_becomes_horizontal_pixels() {
-        let Event::Mouse(mouse::Event::WheelScrolled { delta }) =
-            wheel_as_horizontal(mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 })
-        else {
-            panic!("expected a wheel event");
-        };
-        assert_eq!(delta, mouse::ScrollDelta::Pixels { x: 60.0, y: 0.0 });
-    }
-
-    #[test]
-    fn a_wheel_scrolls_the_lane_under_the_pointer_and_moves_the_row_between_lanes() {
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-
-        /// Two 200-wide lanes, each a 40-high heading over a scrollable of
-        /// 2000, in a 300-wide row that scrolls sideways by up to 120.
-        fn view() -> Element<'static, ()> {
-            let lane = || -> Element<'static, ()> {
-                widget::column::with_children(vec![
-                    widget::Space::new().width(Length::Fill).height(40).into(),
-                    widget::scrollable(widget::Space::new().width(Length::Fill).height(2000))
-                        .height(Length::Fill)
-                        .into(),
-                ])
-                .width(200)
-                .into()
-            };
-            horizontal_wheel_around_vertical(
-                widget::scrollable::horizontal(
-                    widget::row::with_children(vec![lane(), lane()])
-                        .spacing(20)
-                        .height(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill),
-            )
-        }
-        /// The row's sideways offset and each lane's offset.
-        struct Offsets(Vec<Vector>);
-        impl Operation for Offsets {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn scrollable(
-                &mut self,
-                _id: Option<&Id>,
-                _bounds: Rectangle,
-                _content_bounds: Rectangle,
-                translation: Vector,
-                _state: &mut dyn operation::Scrollable,
-            ) {
-                self.0.push(translation);
-            }
-        }
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        // Built and drawn once, as the runtime does before any input arrives:
-        // a scrollable's first redraw records its viewport, and until then
-        // iced takes the first wheel it sees as news and keeps it.
-        let mut ui = || {
-            let mut ui =
-                UserInterface::build(view(), Size::new(300.0, 400.0), Cache::new(), &mut renderer);
-            let _ = ui.update(
-                &[Event::Window(
-                    window::Event::RedrawRequested(Instant::now()),
-                )],
-                mouse::Cursor::Unavailable,
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::new(),
-            );
-            ui
-        };
-        let wheel = |ui: &mut UserInterface<'_, (), Theme, Renderer>,
-                     x: f32,
-                     y: f32,
-                     delta: mouse::ScrollDelta| {
-            let position = Point::new(x, y);
-            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position }),
-                    Event::Mouse(mouse::Event::WheelScrolled { delta }),
-                ],
-                mouse::Cursor::Available(position),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::new(),
-            );
-            let mut offsets = Offsets(Vec::new());
-            ui.operate(&renderer, &mut offsets);
-            let [row, first, second] = offsets.0[..] else {
-                panic!("expected a row and two lanes: {:?}", offsets.0);
-            };
-            (row.x, first.y, second.y)
-        };
-        let notch = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
-        let pixels = |x, y| mouse::ScrollDelta::Pixels { x, y };
-
-        // Over a lane the wheel scrolls that lane, and the row stays put.
-        let mut over_lane = ui();
-        assert_eq!(wheel(&mut over_lane, 100.0, 200.0, notch), (0.0, 60.0, 0.0));
-        assert_eq!(
-            wheel(&mut over_lane, 100.0, 200.0, notch),
-            (0.0, 120.0, 0.0)
-        );
-        // So does a trackpad's vertical drag, whose small sideways jitter
-        // must not hand the gesture to the row.
-        assert_eq!(
-            wheel(&mut over_lane, 100.0, 200.0, pixels(-1.5, -30.0)),
-            (0.0, 150.0, 0.0)
-        );
-        // At the lane's end the wheel stays with the lane: the row does not
-        // slide out from under the pointer. The lane scrolls 1640 at most.
-        assert_eq!(
-            wheel(&mut over_lane, 100.0, 200.0, pixels(0.0, -5000.0)),
-            (0.0, 1640.0, 0.0)
-        );
-        assert_eq!(
-            wheel(&mut over_lane, 100.0, 200.0, notch),
-            (0.0, 1640.0, 0.0)
-        );
-
-        // A trackpad swipe that is mostly sideways moves the row, even over a
-        // lane, and that lane keeps its place.
-        let mut swiped = ui();
-        assert_eq!(
-            wheel(&mut swiped, 100.0, 200.0, pixels(-40.0, -10.0)),
-            (40.0, 0.0, 0.0)
-        );
-
-        // Shift asks for sideways motion, as it does of iced's scrollables,
-        // even over a lane.
-        let mut shifted = ui();
-        let shift = |ui: &mut UserInterface<'_, (), Theme, Renderer>, held: bool| {
-            let modifiers = if held {
-                cosmic::iced::keyboard::Modifiers::SHIFT
-            } else {
-                cosmic::iced::keyboard::Modifiers::empty()
-            };
-            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let _ = ui.update(
-                &[Event::Keyboard(
-                    cosmic::iced::keyboard::Event::ModifiersChanged(modifiers),
-                )],
-                mouse::Cursor::Available(Point::new(100.0, 200.0)),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::new(),
-            );
-        };
-        shift(&mut shifted, true);
-        assert_eq!(wheel(&mut shifted, 100.0, 200.0, notch), (60.0, 0.0, 0.0));
-        assert_eq!(wheel(&mut shifted, 100.0, 200.0, notch), (120.0, 0.0, 0.0));
-
-        // Over a heading the wheel moves the row sideways, and goes on doing
-        // so when that brings a lane under the pointer mid-gesture.
-        let mut over_heading = ui();
-        assert_eq!(
-            wheel(&mut over_heading, 100.0, 20.0, notch),
-            (60.0, 0.0, 0.0)
-        );
-        assert_eq!(
-            wheel(&mut over_heading, 100.0, 200.0, notch),
-            (120.0, 0.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn a_trackpad_drag_goes_sideways_along_the_axis_it_mostly_moves() {
-        let Event::Mouse(mouse::Event::WheelScrolled { delta }) =
-            wheel_as_horizontal(mouse::ScrollDelta::Pixels { x: 0.5, y: 12.0 })
-        else {
-            panic!("expected a wheel event");
-        };
-        assert_eq!(delta, mouse::ScrollDelta::Pixels { x: 12.0, y: 0.0 });
-    }
-
-    #[test]
-    fn a_diagonal_wheel_keeps_its_horizontal_component() {
-        // Summing the axes cancelled this gesture to a standstill, and the
-        // wrapper had already replaced the original event with the sum.
-        for (delta, expected) in [
-            (
-                mouse::ScrollDelta::Lines { x: -1.0, y: 1.0 },
-                mouse::ScrollDelta::Pixels { x: -60.0, y: 0.0 },
-            ),
-            (
-                mouse::ScrollDelta::Pixels { x: -8.0, y: 8.0 },
-                mouse::ScrollDelta::Pixels { x: -8.0, y: 0.0 },
-            ),
-            (
-                mouse::ScrollDelta::Pixels { x: 0.0, y: 8.0 },
-                mouse::ScrollDelta::Pixels { x: 8.0, y: 0.0 },
-            ),
-        ] {
-            let Event::Mouse(mouse::Event::WheelScrolled { delta }) = wheel_as_horizontal(delta)
-            else {
-                panic!("expected a wheel event");
-            };
-            assert_eq!(delta, expected);
-        }
-    }
-
-    #[test]
-    fn a_fade_runs_on_past_its_opaque_edge_at_full_strength() {
-        let fade = Rectangle {
-            x: 10.5,
-            y: 20.25,
-            width: 24.0,
-            height: 30.0,
-        };
-        // Each quad reaches FADE_OVERDRAW beyond the edge it is opaque at and
-        // no further on the clear side, with the colour reached at the edge.
-        let right_end = |quad: Rectangle| quad.x + quad.width;
-        let bottom_end = |quad: Rectangle| quad.y + quad.height;
-        let (quad, _, opaque) = overflow_fade_quad(fade, Edge::Right);
-        assert_eq!(
-            (quad.x, right_end(quad)),
-            (fade.x, right_end(fade) + FADE_OVERDRAW)
-        );
-        assert!((quad.x + quad.width * opaque - right_end(fade)).abs() < 1e-4);
-        let (quad, _, opaque) = overflow_fade_quad(fade, Edge::Left);
-        assert_eq!(
-            (quad.x, right_end(quad)),
-            (fade.x - FADE_OVERDRAW, right_end(fade))
-        );
-        assert!((right_end(quad) - quad.width * opaque - fade.x).abs() < 1e-4);
-        let (quad, _, opaque) = overflow_fade_quad(fade, Edge::Bottom);
-        assert_eq!(
-            (quad.y, bottom_end(quad)),
-            (fade.y, bottom_end(fade) + FADE_OVERDRAW)
-        );
-        assert!((quad.y + quad.height * opaque - bottom_end(fade)).abs() < 1e-4);
-        let (quad, _, opaque) = overflow_fade_quad(fade, Edge::Top);
-        assert_eq!(
-            (quad.y, bottom_end(quad)),
-            (fade.y - FADE_OVERDRAW, bottom_end(fade))
-        );
-        assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
-    }
-
-    /// #5712: where an edge cuts a bare label, the fade covers what still
-    /// shows of it, growing from nothing as the cut begins, up to a short
-    /// name's width; a tab and its own Stop control cut together.
-    #[test]
-    fn a_label_an_edge_cuts_fades_out_with_it() {
-        let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
-        assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
-        // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
-        // Stop at the far edge lose 28 and show 12.
-        assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
-        assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
-        // Between labels, nothing is cut.
-        assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
-        let mut long = vec![(0.0, 400.0)];
-        assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
-    }
-
-    /// What the fade covers in full takes no pointer: the hidden label under
-    /// it can be neither hovered nor pressed there, only beside it.
-    #[test]
-    fn a_covered_label_takes_no_pointer() {
-        let state = OverflowState {
-            start: OVERFLOW_FADE,
-            end: OVERFLOW_FADE,
-            start_solid: 20.0,
-            end_solid: 12.0,
-            ..OverflowState::default()
-        };
-        let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
-        let at = |x: f32| {
-            uncovered(
-                &state,
-                bounds,
-                mouse::Cursor::Available(Point::new(x, 10.0)),
-            )
-        };
-        assert!(at(110.0).is_levitating());
-        assert!(at(295.0).is_levitating());
-        assert!(!at(125.0).is_levitating());
-        assert!(!at(280.0).is_levitating());
-        let clear = OverflowState::default();
-        let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
-        assert!(!uncovered(&clear, bounds, cursor).is_levitating());
-    }
-
-    #[test]
-    fn overflow_fades_are_clear_when_content_fits() {
-        assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
-        assert_eq!(overflow_fades(0.0, 200.0, 200.0), (0.0, 0.0));
-        assert_eq!(overflow_fades(0.25, 200.0, 200.4), (0.0, 0.0));
-    }
-
-    #[test]
-    fn overflow_fades_mark_whichever_side_can_still_scroll() {
-        assert_eq!(overflow_fades(0.0, 200.0, 400.0), (0.0, OVERFLOW_FADE));
-        assert_eq!(
-            overflow_fades(120.0, 200.0, 400.0),
-            (OVERFLOW_FADE, OVERFLOW_FADE)
-        );
-        assert_eq!(overflow_fades(200.0, 200.0, 400.0), (OVERFLOW_FADE, 0.0));
-    }
-
-    /// A vertical fade reads the scrollable it wraps along the vertical
-    /// axis: none over content that fits, the far edge only at the start,
-    /// and both edges once a wheel has moved the content partway.
-    #[test]
-    fn vertical_fade_follows_the_scrollable_it_wraps() {
-        use cosmic::iced::advanced::clipboard;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
-        let faded = |content: f32| -> Element<'static, ()> {
-            overflow_fade_y(
-                widget::scrollable(widget::Space::new().width(300).height(content))
-                    .height(Length::Fill),
-                crate::design::base,
-            )
-        };
-        let mut fits = faded(180.0);
-        let mut tree = Tree::new(&fits);
-        fits.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        assert!(*tree.state.downcast_ref::<OverflowState>() == OverflowState::default());
-
-        let mut tall = faded(1000.0);
-        let mut tree = Tree::new(&tall);
-        let node = tall.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        assert!(
-            *tree.state.downcast_ref::<OverflowState>()
-                == OverflowState {
-                    start: 0.0,
-                    end: OVERFLOW_FADE,
-                    ..OverflowState::default()
-                }
-        );
-        let bounds = node.bounds();
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        tall.as_widget_mut().update(
-            &mut tree,
-            &Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -300.0 },
-            }),
-            Layout::new(&node),
-            mouse::Cursor::Available(bounds.center()),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &bounds,
-        );
-        assert!(
-            *tree.state.downcast_ref::<OverflowState>()
-                == OverflowState {
-                    start: OVERFLOW_FADE,
-                    end: OVERFLOW_FADE,
-                    ..OverflowState::default()
-                }
-        );
-    }
-
-    /// Under pinned headers, the top fade's room is the distance from the
-    /// edge to the nearest group: none while one spans the edge, and growing
-    /// from none as a header comes down from it or a group's end leaves it,
-    /// including the last group's, past which nothing else would say so.
-    #[test]
-    fn the_room_under_pinned_headers_follows_the_nearest_group() {
-        use cosmic::iced::advanced::clipboard;
-        struct Marked(fn() -> PinnedHeaders, Element<'static, ()>);
-        impl Widget<(), Theme, Renderer> for Marked {
-            fn children(&self) -> Vec<Tree> {
-                vec![Tree::new(&self.1)]
-            }
-            fn diff(&mut self, tree: &mut Tree) {
-                tree.diff_children(std::slice::from_mut(&mut self.1));
-            }
-            fn size(&self) -> Size<Length> {
-                self.1.as_widget().size()
-            }
-            fn layout(
-                &mut self,
-                tree: &mut Tree,
-                renderer: &Renderer,
-                limits: &layout::Limits,
-            ) -> layout::Node {
-                let child = self
-                    .1
-                    .as_widget_mut()
-                    .layout(&mut tree.children[0], renderer, limits);
-                layout::Node::with_children(child.size(), vec![child])
-            }
-            fn operate(
-                &mut self,
-                tree: &mut Tree,
-                layout: Layout<'_>,
-                renderer: &Renderer,
-                operation: &mut dyn Operation,
-            ) {
-                operation.custom(None, layout.bounds(), &mut (self.0)());
-                operation.container(None, layout.bounds());
-                operation.traverse(&mut |operation| {
-                    self.1.as_widget_mut().operate(
-                        &mut tree.children[0],
-                        layout.children().next().unwrap(),
-                        renderer,
-                        operation,
-                    );
-                });
-            }
-            fn draw(
-                &self,
-                _: &Tree,
-                _: &mut Renderer,
-                _: &Theme,
-                _: &renderer::Style,
-                _: Layout<'_>,
-                _: mouse::Cursor,
-                _: &Rectangle,
-            ) {
-            }
-        }
-        let group = || -> Element<'static, ()> {
-            Element::new(Marked(
-                || PinnedHeaders::Group,
-                widget::Space::new().width(300).height(100).into(),
-            ))
-        };
-        // Wrapped as deep as the sidebar wraps its list and groups, plus
-        // room to spare: the compact rail puts each group in a container, and
-        // the Attention filter adds sections after the list.
-        let wrap = |content: Element<'static, ()>, times: usize| {
-            (0..times).fold(content, |content, _| widget::container(content).into())
-        };
-        let list = Element::new(Marked(
-            || PinnedHeaders::List,
-            widget::column::with_children(vec![wrap(group(), 2), wrap(group(), 2)])
-                .spacing(8)
-                .into(),
-        ));
-        let mut list: Element<'static, ()> = overflow_fade_y_under_headers(
-            widget::scrollable(wrap(
-                widget::column::with_children(vec![
-                    wrap(list, 4),
-                    widget::Space::new().width(300).height(300).into(),
-                ])
-                .into(),
-                2,
-            ))
-            .height(Length::Fill),
-            crate::design::base,
-        );
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(&list);
-        let node = list.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0)),
-        );
-        let bounds = node.bounds();
-        // Groups span 0..100 and 108..208 of the content.
-        let expected = |offset: f32| {
-            let room = |top: f32, bottom: f32| {
-                if bottom <= offset {
-                    offset - bottom
-                } else {
-                    (top - offset).max(0.0)
-                }
-            };
-            room(0.0, 100.0).min(room(108.0, 208.0))
-        };
-        for offset in 1..=300 {
-            let mut messages = Vec::new();
-            list.as_widget_mut().update(
-                &mut tree,
-                &Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
-                }),
-                Layout::new(&node),
-                mouse::Cursor::Available(bounds.center()),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &bounds,
-            );
-            let room = tree.state.downcast_ref::<OverflowState>().header_room;
-            assert_eq!(room, Some(expected(offset as f32)), "at {offset}");
-        }
-    }
-
-    /// The fade recedes with the content still hidden past an edge, so the
-    /// last stretch of travel ends at no fade instead of dropping a full one
-    /// over the rows that just arrived.
-    #[test]
-    fn overflow_fades_shrink_over_the_last_stretch_of_travel() {
-        assert_eq!(overflow_fades(190.0, 200.0, 400.0), (OVERFLOW_FADE, 10.0));
-        assert_eq!(overflow_fades(6.0, 200.0, 400.0), (6.0, OVERFLOW_FADE));
-    }
-
-    /// Whole frames of a real context menu, driven the way the runtime drives
-    /// them: build (which diffs and lays out), then update (which builds the
-    /// overlay, lays it out and feeds it the events). Menu state, overlays and
-    /// reconciliation therefore interleave exactly as they do in the app.
-    mod context_menus {
-        use super::*;
-        use cosmic::iced::advanced::clipboard;
-        use cosmic::iced::event::Status;
-        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        enum Act {
-            Item(usize),
-        }
-
-        impl widget::menu::Action for Act {
-            type Message = Act;
-            fn message(&self) -> Self::Message {
-                *self
-            }
-        }
-
-        /// A flat menu of `items` buttons, the shape every menu in this app has.
-        fn menu(items: usize) -> Vec<widget::menu::Tree<Act>> {
-            let entries = (0..items)
-                .map(|index| {
-                    widget::menu::Item::Button(format!("Item {index}"), None, Act::Item(index))
-                })
-                .collect();
-            widget::menu::items(&std::collections::HashMap::new(), entries)
-        }
-
-        fn row(items: usize) -> Element<'static, Act> {
-            context_menu(bare_row(), menu(items))
-        }
-
-        fn bare_row() -> Element<'static, Act> {
-            cosmic::iced::widget::Space::new()
-                .width(Length::Fill)
-                .height(ROW_HEIGHT)
-                .into()
-        }
-
-        #[test]
-        fn named_button_can_move_across_an_unnamed_spacer() {
-            let row = |swapped: bool| -> Element<'static, Act> {
-                let button: Element<'static, Act> = crate::ui_controls::button::secondary("Move")
-                    .id(Id::new("test.moving.named-button"))
-                    .on_press(Act::Item(7))
-                    .into();
-                let spacer: Element<'static, Act> = cosmic::iced::widget::Space::new()
-                    .width(100)
-                    .height(ROW_HEIGHT)
-                    .into();
-                widget::row::with_children(if swapped {
-                    vec![spacer, button]
-                } else {
-                    vec![button, spacer]
-                })
-                .into()
-            };
-            let mut frames = Frames::new();
-            for swapped in [false, true, false, true] {
-                frames.frame(row(swapped), &[], ANCHOR);
-            }
-        }
-
-        #[test]
-        fn unchanged_lazy_named_buttons_keep_pressed_state_across_native_rebuilds() {
-            let builds = std::rc::Rc::new(std::cell::Cell::new(0));
-            let cached_button = || -> Element<'static, Act> {
-                let builds = builds.clone();
-                cosmic::iced::widget::lazy(0_u64, move |_| {
-                    builds.set(builds.get() + 1);
-                    // Exercise named descendants beneath both a named parent
-                    // and unnamed decorators, as in cached project rows.
-                    let content: Element<'static, Act> = widget::container(hover(
-                        crate::ui_controls::button::secondary("Cached action")
-                            .id(Id::new("test.cached.named-button"))
-                            .on_press(Act::Item(7)),
-                    ))
-                    .id(Id::new("test.cached.named-container"))
-                    .width(200)
-                    .height(ROW_HEIGHT)
-                    .into();
-                    content
-                })
-                .into()
-            };
-            let mut frames = Frames::new();
-            frames.frame(cached_button(), &[], ANCHOR);
-            frames.frame(
-                cached_button(),
-                &[Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            frames.frame(
-                cached_button(),
-                &[Event::Mouse(mouse::Event::ButtonReleased(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            assert_eq!(frames.messages, vec![Act::Item(7)]);
-            assert_eq!(
-                builds.get(),
-                1,
-                "native rebuilds must restore state without rebuilding cached widgets"
-            );
-            // Removing the cached subtree must discard its named states.
-            frames.frame(
-                cached_button(),
-                &[Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            frames.frame(bare_row(), &[], ANCHOR);
-            frames.frame(
-                cached_button(),
-                &[Event::Mouse(mouse::Event::ButtonReleased(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            assert_eq!(
-                frames.messages,
-                vec![Act::Item(7)],
-                "a new button must not inherit an old press"
-            );
-        }
-
-        const ROW_HEIGHT: f32 = 32.0;
-
-        #[test]
-        fn reusing_a_named_button_id_for_stateless_content_discards_the_button_state() {
-            let mut frames = Frames::new();
-            let button = || -> Element<'static, Act> {
-                widget::button::standard("Old action")
-                    .id(Id::new("test.reused.named-control"))
-                    .on_press(Act::Item(9))
-                    .width(200)
-                    .height(ROW_HEIGHT)
-                    .into()
-            };
-            frames.frame(
-                button(),
-                &[Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            let replacement = || -> Element<'static, Act> {
-                widget::container(widget::text("Replacement"))
-                    .id(Id::new("test.reused.named-control"))
-                    .width(200)
-                    .height(ROW_HEIGHT)
-                    .into()
-            };
-            frames.frame(replacement(), &[], ANCHOR);
-            frames.frame(
-                button(),
-                &[Event::Mouse(mouse::Event::ButtonReleased(
-                    mouse::Button::Left,
-                ))],
-                ANCHOR,
-            );
-            assert!(
-                frames.messages.is_empty(),
-                "a type change must not revive an old button press"
-            );
-        }
-        const WINDOW: Size = Size {
-            width: 400.0,
-            height: 400.0,
-        };
-        /// Inside the first row, so a right click here opens that row's menu.
-        const ANCHOR: Point = Point { x: 20.0, y: 16.0 };
-        /// Inside the menu the anchor opens, so an open menu captures motion
-        /// here and a dismissed one does not.
-        const OVER_MENU: Point = Point { x: 60.0, y: 60.0 };
-
-        fn headless_renderer() -> Renderer {
-            use cosmic::iced::advanced::renderer::Headless;
-            use cosmic::iced::{Font, Pixels};
-
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("executor")
-                .block_on(Renderer::new(
-                    Font::default(),
-                    Pixels(14.0),
-                    Some("tiny-skia"),
-                ))
-                .expect("a headless renderer")
-        }
-
-        struct Frames {
-            renderer: Renderer,
-            cache: Cache,
-            messages: Vec<Act>,
-        }
-
-        impl Frames {
-            fn new() -> Self {
-                Self {
-                    renderer: headless_renderer(),
-                    cache: Cache::new(),
-                    messages: Vec::new(),
-                }
-            }
-
-            fn frame(
-                &mut self,
-                element: Element<'static, Act>,
-                events: &[Event],
-                cursor: Point,
-            ) -> Vec<Status> {
-                let mut ui = UserInterface::build(
-                    element,
-                    WINDOW,
-                    std::mem::replace(&mut self.cache, Cache::new()),
-                    &mut self.renderer,
-                );
-                let (_, statuses) = ui.update(
-                    events,
-                    mouse::Cursor::Available(cursor),
-                    &mut self.renderer,
-                    &mut clipboard::Null,
-                    &mut self.messages,
-                );
-                self.cache = ui.into_cache();
-                statuses
-            }
-
-            /// Whether the menu anchored at [`ANCHOR`] is on screen, asked the
-            /// way a user asks: only an open menu swallows the pointer.
-            fn menu_is_open(&mut self, element: Element<'static, Act>) -> bool {
-                self.frame(element, &[moved(OVER_MENU)], OVER_MENU)
-                    .contains(&Status::Captured)
-            }
-
-            /// Mounts the row, right-clicks it and lets the requested frame
-            /// arrive, which is when the native widget measures the menu.
-            fn open_menu(&mut self, items: usize) {
-                let _ = self.frame(row(items), &[], ANCHOR);
-                let _ = self.frame(row(items), &right_click(), ANCHOR);
-                let _ = self.frame(row(items), &[redraw()], ANCHOR);
-                assert!(
-                    self.menu_is_open(row(items)),
-                    "a right click on the row should have opened its {items}-item menu"
-                );
-            }
-        }
-
-        fn moved(position: Point) -> Event {
-            Event::Mouse(mouse::Event::CursorMoved { position })
-        }
-
-        /// The frame the opening right click asks for. The native widget only
-        /// measures its menu while the pointer is still over the row, so this
-        /// is the event that puts the menu on screen.
-        fn redraw() -> Event {
-            Event::Window(window::Event::RedrawRequested(Instant::now()))
-        }
-
-        fn right_click() -> Vec<Event> {
-            vec![
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
-            ]
-        }
-
-        /// An open menu keeps the motions over it from everything beneath it,
-        /// and the window's input trace records them all the same.
-        #[test]
-        fn an_open_menu_does_not_hide_motion_from_the_input_trace() {
-            use crate::input_trace::{InputTrace, observe};
-
-            let input = InputTrace::default();
-            let traced = || observe(row(3), &input);
-            let mut frames = Frames::new();
-            let _ = frames.frame(traced(), &[moved(ANCHOR)], ANCHOR);
-            let _ = frames.frame(traced(), &right_click(), ANCHOR);
-            let _ = frames.frame(traced(), &[redraw()], ANCHOR);
-            let further = Point::new(OVER_MENU.x + 1.0, OVER_MENU.y);
-            let statuses = frames.frame(traced(), &[moved(OVER_MENU), moved(further)], further);
-            assert_eq!(statuses, [Status::Captured, Status::Captured]);
-            assert_eq!(input.previous_position(), Some(OVER_MENU));
-        }
-
-        #[test]
-        fn a_single_item_context_menu_activates_its_visible_item() {
-            for move_before_press in [false, true] {
-                let mut frames = Frames::new();
-                // The popup stays inside the window even when the clicked
-                // row fills its width; this point is inside its visible item.
-                let point = Point::new(220.0, 32.0);
-                let _ = frames.frame(row(1), &[], ANCHOR);
-                let _ = frames.frame(row(1), &right_click(), ANCHOR);
-                let _ = frames.frame(row(1), &[redraw()], ANCHOR);
-                if move_before_press {
-                    let _ = frames.frame(row(1), &[moved(point)], point);
-                }
-                let _ = frames.frame(
-                    row(1),
-                    &[Event::Mouse(mouse::Event::ButtonPressed(
-                        mouse::Button::Left,
-                    ))],
-                    point,
-                );
-                let _ = frames.frame(
-                    row(1),
-                    &[Event::Mouse(mouse::Event::ButtonReleased(
-                        mouse::Button::Left,
-                    ))],
-                    point,
-                );
-                assert_eq!(frames.messages, vec![Act::Item(0)]);
-            }
-        }
-
-        #[test]
-        fn a_menu_initializes_before_the_pointer_leaves_its_anchor() {
-            let mut frames = Frames::new();
-            frames.frame(row(3), &[], ANCHOR);
-            frames.frame(row(3), &right_click(), ANCHOR);
-            // Cursor motion may arrive before the requested redraw. The menu
-            // must measure at the opening click before handling that motion.
-            frames.frame(row(3), &[moved(OVER_MENU)], OVER_MENU);
-            assert!(frames.menu_is_open(row(3)));
-        }
-
-        #[test]
-        fn an_open_menu_outlives_frames_that_leave_its_items_alone() {
-            // The dismissal below must cost something, or it would be no fix at
-            // all: a menu that closes on the next frame regardless is useless.
-            let mut frames = Frames::new();
-            frames.open_menu(6);
-            for _ in 0..3 {
-                assert!(
-                    frames.menu_is_open(row(6)),
-                    "an unchanged menu should stay open across frames"
-                );
-            }
-        }
-
-        #[test]
-        fn an_open_menu_losing_items_dismisses_itself() {
-            // The native widget measures a position and a size per item once,
-            // when the menu opens, and then reads that geometry against every
-            // later frame's item list. Shrinking the list used to leave the
-            // overlay indexing the new list by the old geometry.
-            let mut frames = Frames::new();
-            frames.open_menu(6);
-            assert!(
-                !frames.menu_is_open(row(4)),
-                "a menu missing two of its items is not the menu that was opened"
-            );
-            for items in [3, 1] {
-                assert!(!frames.menu_is_open(row(items)));
-            }
-        }
-
-        #[test]
-        fn an_open_menu_gaining_items_dismisses_itself() {
-            let mut frames = Frames::new();
-            frames.open_menu(2);
-            assert!(!frames.menu_is_open(row(9)));
-        }
-
-        #[test]
-        fn a_row_that_loses_its_menu_entirely_can_get_it_back() {
-            // Sidebar and file rows drop the whole wrapper when a modal opens
-            // or the host forbids the commands, so the menu leaves and returns.
-            let mut frames = Frames::new();
-            frames.open_menu(5);
-            assert!(!frames.menu_is_open(bare_row()));
-            let _ = frames.frame(row(5), &right_click(), ANCHOR);
-            let _ = frames.frame(row(5), &[redraw()], ANCHOR);
-            assert!(
-                frames.menu_is_open(row(5)),
-                "the row should open a fresh menu once its wrapper is back"
-            );
-        }
-
-        #[test]
-        fn a_dismissed_menu_leaves_the_row_able_to_open_another() {
-            let mut frames = Frames::new();
-            frames.open_menu(6);
-            assert!(!frames.menu_is_open(row(3)));
-            let _ = frames.frame(row(3), &right_click(), ANCHOR);
-            let _ = frames.frame(row(3), &[redraw()], ANCHOR);
-            assert!(
-                frames.menu_is_open(row(3)),
-                "the surface should still open the menu it now has"
-            );
-        }
-
-        /// `rows` rows in a scrollable, the one at `anchored` carrying `items`.
-        fn scrolled(rows: usize, anchored: usize, items: usize) -> Element<'static, Act> {
-            let children = (0..rows)
-                .map(|index| {
-                    if index == anchored {
-                        row(items)
-                    } else {
-                        row(items + 1)
-                    }
-                })
-                .collect::<Vec<_>>();
-            widget::scrollable(widget::column::with_children(children))
-                .height(Length::Fixed(WINDOW.height))
-                .into()
-        }
-
-        #[test]
-        fn a_menu_in_a_scrollable_survives_its_row_moving_and_leaving() {
-            // A row can scroll away, or be replaced at its index by a row whose
-            // menu is a different length, while its menu is still up.
-            let mut frames = Frames::new();
-            let _ = frames.frame(scrolled(40, 0, 5), &[], ANCHOR);
-            let _ = frames.frame(scrolled(40, 0, 5), &right_click(), ANCHOR);
-            let _ = frames.frame(scrolled(40, 0, 5), &[redraw()], ANCHOR);
-            for events in [
-                vec![Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -240.0 },
-                })],
-                vec![moved(OVER_MENU)],
-            ] {
-                let _ = frames.frame(scrolled(40, 0, 5), &events, OVER_MENU);
-            }
-            // The anchored row's menu grows, then the row is gone altogether.
-            let _ = frames.frame(scrolled(40, 0, 8), &[moved(OVER_MENU)], OVER_MENU);
-            let _ = frames.frame(scrolled(3, 2, 8), &[moved(OVER_MENU)], OVER_MENU);
-            assert!(
-                !frames.menu_is_open(scrolled(3, 9, 5)),
-                "no menu should survive its row being replaced"
-            );
-        }
-    }
-}
+mod tests;

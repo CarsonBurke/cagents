@@ -1,17 +1,37 @@
 #!/usr/bin/env bash
 # Prepares a GitHub-hosted Ubuntu 24.04 runner for scripts/build-release-linux
 # and the offline smoke install: bubblewrap, unprivileged user namespaces
-# (Ubuntu restricts them through AppArmor), disk space for a cold release
-# build under /mnt/cagents, and swap for its largest links.
+# (Ubuntu restricts them through AppArmor), and a work root under /mnt/cagents.
+# Full builds also purge unused preinstalled toolchains and add swap; pass
+# --smoke-only when only the offline smoke install will run (e.g. publish).
 set -euo pipefail
+
+smoke_only=0
+while (($#)); do
+    case $1 in
+        --smoke-only) smoke_only=1; shift ;;
+        *) printf 'release-runner-setup: unknown argument: %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+
 sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
 sudo apt-get -qq update
 sudo apt-get -qq install -y bubblewrap >/dev/null
-# Toolchains this workflow never uses take most of the root disk.
-sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost \
-    /usr/local/share/powershell /usr/share/swift
-# The larger disk, when the runner has one, holds the build.
-if mountpoint -q /mnt && (($(df --output=avail -k /mnt | tail -n1) > $(df --output=avail -k / | tail -n1))); then
+mnt_avail=0
+if mountpoint -q /mnt; then
+    mnt_avail=$(df --output=avail -k /mnt | tail -n1 | tr -d '[:space:]')
+fi
+root_avail=$(df --output=avail -k / | tail -n1 | tr -d '[:space:]')
+# Toolchains this workflow never uses take most of the root disk. Full builds
+# always purge them; --smoke-only skips the purge when either disk already has
+# at least 20 GiB available.
+if (( ! smoke_only || (mnt_avail < 20971520 && root_avail < 20971520) )); then
+    sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost \
+        /usr/local/share/powershell /usr/share/swift
+    root_avail=$(df --output=avail -k / | tail -n1 | tr -d '[:space:]')
+fi
+# The larger disk, when the runner has one, holds the work root.
+if ((mnt_avail > root_avail)); then
     work=/mnt/cagents
 else
     work=/var/cagents
@@ -19,7 +39,10 @@ else
 fi
 sudo mkdir -p "$work/tmp"
 sudo chown -R "$(id -u):$(id -g)" "$work"
-if [[ ! -e $work.swap ]]; then
+if [[ -n ${GITHUB_ENV:-} ]]; then
+    printf 'CAGENTS_WORK_ROOT=%s\n' "$work" >> "$GITHUB_ENV"
+fi
+if (( ! smoke_only )) && [[ ! -e $work.swap ]]; then
     sudo fallocate -l 8G "$work.swap" && sudo chmod 600 "$work.swap" && sudo mkswap -q "$work.swap" && sudo swapon "$work.swap"
 fi
 df -h / /mnt 2>/dev/null || :

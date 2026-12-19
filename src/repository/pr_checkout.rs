@@ -474,7 +474,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             if repair {
                 let storage = read("extensions.refstorage")?;
                 if storage.len() > 1 || storage.first().is_some_and(|value| value != "files") {
-                    return Err("Automatic tracking repair requires Git's files ref storage; configure the upstream explicitly and refresh".into());
+                    return Err("Automatic tracking repair requires Git's files ref storage; configure the upstream explicitly and try again".into());
                 }
                 if !read("extensions.worktreeconfig")?.is_empty()
                     || git_dir.path.join("config.worktree").exists()
@@ -498,7 +498,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .run(&command, cancellation)
                     .map_err(|error| error.reported_detail())?;
                 if output.exit_code != Some(1) {
-                    return Err("Included configuration cannot be repaired atomically here; configure the upstream explicitly and refresh".into());
+                    return Err("Included configuration cannot be repaired atomically here; configure the upstream explicitly and try again".into());
                 }
                 let fetch = read(&format!("remote.{}.fetch", request.remote))?;
                 let wildcard = format!("refs/heads/*:refs/remotes/{}/*", request.remote);

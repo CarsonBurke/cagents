@@ -2476,6 +2476,73 @@ fn turn_generation_retains_boundaries_across_coalesced_publications() {
 }
 
 #[test]
+fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
+    use crate::chat::{PlanState, PlanStep};
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    let step = |text: &str, status| PlanStep {
+        text: text.into(),
+        status,
+    };
+
+    assert_eq!(state.plan_turn, None);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Active)],
+        },
+    );
+    assert_eq!(state.turn_generation, 1);
+    assert_eq!(state.plan_turn, Some(1));
+
+    // A later turn that re-emits the unchanged plan does not move plan_turn.
+    apply_event(&mut state, &mut indices, Event::TurnSettled);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Active)],
+        },
+    );
+    assert_eq!(state.turn_generation, 2);
+    assert_eq!(state.plan_turn, Some(1));
+
+    // Changing the plan moves plan_turn to the current turn.
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Done)],
+        },
+    );
+    assert_eq!(state.plan_turn, Some(2));
+
+    // Clearing the plan or resetting the conversation clears plan_turn.
+    apply_event(&mut state, &mut indices, Event::Plan { steps: Vec::new() });
+    assert_eq!(state.plan_turn, None);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("Second", PlanState::Pending)],
+        },
+    );
+    assert_eq!(state.plan_turn, Some(2));
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Reset {
+            reason: "reset".into(),
+        },
+    );
+    assert!(state.plan.is_empty());
+    assert_eq!(state.plan_turn, None);
+}
+
+#[test]
 fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();
@@ -4168,6 +4235,172 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
     assert_eq!(window.error.as_deref(), Some("history refused"));
     handle.close().unwrap();
 }
+
+#[test]
+fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
+    struct EdgeFixture {
+        has_earlier: bool,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Adapter for EdgeFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::History {
+                        items: vec![text("older", "older"), text("newer", "newer")],
+                        has_earlier: self.has_earlier,
+                        unfetched: None,
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            match command {
+                Command::LoadEarlier if self.has_earlier => {
+                    self.has_earlier = false;
+                    Ok(Step {
+                        events: vec![Event::History {
+                            items: vec![text("oldest", "oldest")],
+                            has_earlier: false,
+                            unfetched: None,
+                        }],
+                        ..Step::default()
+                    })
+                }
+                Command::LoadLater => Err("Newer history is served by the transcript cache".into()),
+                _ => Err(format!("unexpected provider command: {command:?}")),
+            }
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    for exited in [false, true] {
+        // Already at both edges (has_earlier = false, has_later = false):
+        // LoadLater and LoadEarlier both succeed idempotently without replacing
+        // the window, setting an error, or asking the provider adapter.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter: Box<dyn Adapter> = Box::new(EdgeFixture {
+            has_earlier: false,
+            asked: Arc::clone(&asked),
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let notified = Arc::clone(&notifications);
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+            if matches!(update, Update::Presentation) {
+                notified.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        handle.set_visible(true);
+        if exited {
+            until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+        } else {
+            until(&handle, |snapshot| snapshot.ready);
+        }
+        let before = handle.snapshot(None).unwrap();
+        assert!(!before.has_earlier);
+        assert!(!before.has_later);
+        assert!(before.error.is_none());
+
+        for command in [Command::LoadLater, Command::LoadEarlier] {
+            let prev = handle.snapshot(None).unwrap();
+            let before_notifications = notifications.load(Ordering::SeqCst);
+            handle
+                .command(command.clone())
+                .unwrap_or_else(|error| panic!("exited={exited} {command:?} failed: {error}"));
+            let after = handle.snapshot(None).unwrap();
+            assert!(
+                after.generation > prev.generation,
+                "exited={exited} {command:?} must bump generation so stale UI snapshots refresh"
+            );
+            assert_eq!(after.items, prev.items);
+            assert!(after.error.is_none());
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                0,
+                "exited={exited} {command:?} at edge must never ask the provider adapter"
+            );
+            if exited {
+                assert!(
+                    notifications.load(Ordering::SeqCst) > before_notifications,
+                    "exited {command:?} at edge must notify presentation"
+                );
+            }
+        }
+        handle.close().unwrap();
+
+        // With provider_earlier = true: live actor still asks the provider
+        // adapter once, then becomes an idempotent no-op once exhausted;
+        // exited actor still refuses LoadEarlier so the user is asked to resume.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter: Box<dyn Adapter> = Box::new(EdgeFixture {
+            has_earlier: true,
+            asked: Arc::clone(&asked),
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        if exited {
+            until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+            // LoadLater at the live end is still a no-op even when earlier
+            // history exists on the provider.
+            handle.command(Command::LoadLater).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            // LoadEarlier with uncached provider history still asks to resume.
+            assert!(handle.command(Command::LoadEarlier).is_err());
+        } else {
+            until(&handle, |snapshot| snapshot.ready);
+            // Prime the window so store.cached_earlier is computed.
+            let initial_snapshot = handle.snapshot(None).unwrap();
+            assert!(initial_snapshot.has_earlier);
+            // LoadLater at the live end never falls through to the adapter.
+            handle.command(Command::LoadLater).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            // LoadEarlier asks the provider when provider_earlier is true.
+            handle.command(Command::LoadEarlier).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            let loaded = handle.snapshot(None).unwrap();
+            assert!(!loaded.has_earlier);
+            assert_eq!(loaded.items[0].id, "oldest");
+            // Now at the very start: a racing LoadEarlier is a clean no-op.
+            handle.command(Command::LoadEarlier).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert!(handle.snapshot(None).unwrap().error.is_none());
+        }
+        handle.close().unwrap();
+    }
+}
 impl Adapter for Echo {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step {
@@ -4365,6 +4598,7 @@ fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_do
                 lineage: None,
                 session: Some(crate::model::TerminalId::new()),
                 title: Some("tester".into()),
+                device: None,
             },
             to: Party::user(),
             reply_to: None,
@@ -5662,6 +5896,7 @@ fn shared_websocket_disconnect_preserves_unfinished_steps_and_edits() {
                     path: "a.rs".into(),
                     kind: crate::chat::ChangeKind::Updated,
                     diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    patch_too_large: false,
                 }],
                 status: ToolStatus::Running,
             },
@@ -6963,6 +7198,121 @@ fn an_antigravity_steer_waits_in_the_queue_until_the_agent_reads_it() {
     assert!(handle.failure().is_none());
 }
 
+/// A message sent while Antigravity writes a reply, after a working
+/// subagent's usage arrived mid-reply, joins the transcript only after the
+/// whole reply: the reply stays one message, its code spans intact.
+#[test]
+fn an_antigravity_steer_never_splits_the_reply_it_was_sent_during() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    directory
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ("FAKE_ACP_STATUS_CHUNK_SECONDS".into(), "0".into()),
+                // The reply waits mid-code-span for the message.
+                ("FAKE_ACP_STATUS_HOLD_SECONDS".into(), "60".into()),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let send = |text: &str, mode| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap()
+    };
+    const STEER: &str = "How long until the tag?";
+    let replying = |item: &Item| {
+        item.role == super::super::Role::Assistant
+            && matches!(&item.content, ItemContent::Text { text, thinking: false, .. }
+                if text.starts_with("Status update:"))
+    };
+    let user_says = |item: &Item| {
+        item.role == super::super::Role::User
+            && matches!(&item.content, ItemContent::Text { text, .. } if text == STEER)
+    };
+    send("Give me a status report.", super::super::PromptMode::Send);
+    until(&handle, |snapshot| {
+        snapshot.items.iter().any(|item| {
+            replying(item)
+                && matches!(&item.content, ItemContent::Text { text, .. }
+                    if text.ends_with("folding `uint8"))
+        })
+    });
+    send(STEER, super::super::PromptMode::Steer);
+    let done = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.queued_messages.is_empty()
+    });
+    let replies = done
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.role == super::super::Role::Assistant)
+        .filter_map(|(index, item)| match &item.content {
+            ItemContent::Text {
+                text,
+                thinking: false,
+                ..
+            } => Some((index, text.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(reply, text), (answer, answered)] = replies.as_slice() else {
+        panic!("one reply, then one answer: {:?}", done.items);
+    };
+    assert!(
+        text.contains("folding `uint8` `unpack_bits`")
+            && text.ends_with("once the checks report back."),
+        "{text:?}"
+    );
+    assert_eq!(*answered, format!("Fake answer to: {STEER}"));
+    let steer = done
+        .items
+        .iter()
+        .position(|item| user_says(item))
+        .unwrap_or_else(|| panic!("missing steer: {:?}", done.items));
+    assert!(reply < &steer && &steer < answer, "{:?}", done.items);
+    assert!(done.items.iter().filter(|item| replying(item)).count() == 1);
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
+}
+
 #[test]
 fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     use std::os::unix::fs::PermissionsExt;
@@ -7213,7 +7563,7 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
 
 #[test]
 fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
-    use crate::permission_review::{Decision, NOTE_ID_PREFIX, Outcome, note};
+    use crate::automations::prompts::{Decision, NOTE_ID_PREFIX, Outcome, note};
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     prepare_python_provider_fixture(directory.path());
@@ -7278,6 +7628,8 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         at_ms: 1,
         reviewer: None,
         summary: String::new(),
+        automation: None,
+        firing: None,
     };
     let review = |expected: super::super::Request, reason: &str| crate::chat::ReviewedAnswer {
         answer: Some(Command::Answer {
@@ -7287,7 +7639,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         }),
         expected,
         declines: false,
-        note: note(&decision(reason)),
+        note: note(&decision(reason), "Permission reviewer"),
         expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
     };
     let notes = |snapshot: &Snapshot| {
@@ -10078,6 +10430,7 @@ fn file_changes_cache_queries_remain_available_after_provider_exit() {
                             path: "a.rs".into(),
                             kind: super::super::ChangeKind::Updated,
                             diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                            patch_too_large: false,
                         }],
                         status: ToolStatus::Succeeded,
                     },
@@ -10357,11 +10710,12 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
         Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
     );
     release.send(()).unwrap();
-    assert!(
+    assert_eq!(
         response
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap()
+            .unwrap(),
+        IdleCloseOutcome::Granted
     );
     // Keep the provider quiet and leave the handle open until teardown finishes.
     let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
@@ -10406,7 +10760,7 @@ fn queue_idle_close(
     handle: &LocalHandle,
     mode: IdleClose,
     deadline: Instant,
-) -> crossbeam_channel::Receiver<Result<bool, Rejection>> {
+) -> crossbeam_channel::Receiver<Result<IdleCloseOutcome, Rejection>> {
     let (reply, response) = crossbeam_channel::bounded(1);
     handle
         .0
@@ -10527,15 +10881,26 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             snapshot.generation
         };
         if grant {
-            handle
-                .close_if_idle_for_resume(generation, DetachedWork::Spare)
-                .unwrap();
-        } else {
             assert_eq!(
                 handle
-                    .close_if_idle_for_resume(generation.wrapping_add(1), DetachedWork::Spare)
+                    .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+                    .unwrap(),
+                IdleCloseOutcome::Granted
+            );
+        } else {
+            let stale = generation.wrapping_add(1);
+            assert_eq!(
+                handle
+                    .close_if_idle_for_resume(stale, DetachedWork::Spare)
                     .unwrap_err(),
-                "Provider state changed before conditional idle close"
+                IDLE_CLOSE_CHANGED
+            );
+            // A generation change is the retryable refusal, not an error.
+            assert_eq!(
+                handle
+                    .try_close_if_idle_for_resume(stale, DetachedWork::Spare)
+                    .unwrap(),
+                IdleCloseOutcome::Changed
             );
             assert!(!handle.is_completed());
             handle.close().unwrap();
@@ -10545,4 +10910,70 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             grant
         );
     }
+}
+
+#[test]
+fn idle_close_reports_unready_when_transient_work_is_in_flight() {
+    struct Compacting;
+    impl Adapter for Compacting {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn compaction_pending(&self) -> bool {
+            true
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Compacting.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Compacting), initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+    assert_eq!(
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap(),
+        IdleCloseOutcome::Unready
+    );
+    assert_eq!(
+        handle
+            .close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap_err(),
+        IDLE_CLOSE_UNREADY
+    );
+    assert!(!handle.is_completed());
+    handle.close().unwrap();
 }

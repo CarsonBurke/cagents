@@ -44,6 +44,22 @@ issues, or `dependencies`, a weekly dependency check. Their times come from
 AUTOMATIONS; it refuses one due within an hour of now, so neither runs
 during a capture.
 
+    website-scene.py hero-projects ROOT
+
+creates the hero's five projects under HOME/projects, each a small
+repository of its own with a dated history, a github.com remote and its
+owner's avatar for the offline forge, and acme-api's two worktrees, whose
+pull requests #143 and #148 it seeds.
+
+    website-scene.py hero-homes ROOT
+    website-scene.py hero-turn ROOT STAGE
+
+set what each provider home answers in the hero: Personal fixes the token
+race, Work stays busy on webhook retries, Side project waits for its plan's
+approval, and Codex finishes a card-retry turn. `hero-turn ROOT pr` has
+Personal's next turn open the pull request; `hero-turn ROOT regression
+WORKTREE` has Codex's next turn stay busy in WORKTREE, running the suite.
+
 Nothing here reaches the network or a real provider home.
 """
 
@@ -367,6 +383,190 @@ def board(root):
     write_json(root / "home" / ".config" / "fixture-forge-prs.json", seeds)
 
 
+# The hero: five projects with their owners' avatars, drawn here so the scene
+# needs no image tools. Each owner's mark is a shape on a solid color.
+HERO = DATA / "hero"
+HERO_PROJECTS = {
+    "acme-api": ("acmecorp", (79, 70, 229), "peak", {
+        "Cargo.toml": '[package]\nname = "acme-api"\nversion = "0.4.2"\nedition = "2024"\n\n'
+                      '[dependencies]\naxum = "0.8"\ntokio = { version = "1", features = ["full"] }\n',
+        "src/lib.rs": "pub mod api;\npub mod auth;\npub mod webhooks;\n",
+        "src/auth/mod.rs": "pub mod client;\npub mod middleware;\npub mod refresh;\n",
+        "src/auth/refresh.rs": "/// Keeps one access token fresh for every request handler.\npub struct Refresher;\n",
+        "src/webhooks/retry.rs": "pub const MAX_ATTEMPTS: u32 = 3;\n",
+        "README.md": "# acme-api\n\nThe public Acme API.\n",
+    }),
+    "web-dashboard": ("northwind-ui", (2, 132, 199), "tiles", {
+        "package.json": '{\n  "name": "web-dashboard",\n  "private": true,\n  "scripts": {"dev": "vite"}\n}\n',
+        "src/charts/LineChart.tsx": "export function LineChart() {\n  return null;\n}\n",
+        "src/theme/tokens.ts": "export const chart = { line: '#2563eb' };\n",
+        "README.md": "# web-dashboard\n",
+    }),
+    "billing-service": ("ledgerline", (5, 150, 105), "ledger", {
+        "go.mod": "module ledgerline/billing\n\ngo 1.24\n",
+        "charges.go": "package billing\n\n// Charge bills a customer once.\nfunc Charge() error { return nil }\n",
+        "README.md": "# billing-service\n",
+    }),
+    "infra": ("acmecorp", (79, 70, 229), "peak", {
+        "staging/certificates.tf": 'resource "acme_certificate" "staging" {\n  common_name = "staging.acme.test"\n}\n',
+        "README.md": "# infra\n",
+    }),
+    "ml-pipeline": ("kestrel-ml", (217, 119, 6), "eye", {
+        "pyproject.toml": '[project]\nname = "ml-pipeline"\nversion = "0.9.0"\n',
+        "pipeline/split.py": "def split(rows, held_out=0.1):\n    return rows, []\n",
+        "README.md": "# ml-pipeline\n",
+    }),
+}
+# acme-api's worktrees and their pull requests: (number, title, draft,
+# approved, checks as (name, status, conclusion)).
+HERO_WORKTREES = {
+    "fix-token-refresh-race": ("fix/token-refresh-race", (
+        148, "Fix the token refresh race", False, False,
+        (("lint", "COMPLETED", "SUCCESS"), ("test", "IN_PROGRESS", None)))),
+    "feat-webhook-retries": ("feat/webhook-retries", (
+        143, "Retry failed webhooks with backoff", False, True,
+        (("lint", "COMPLETED", "SUCCESS"), ("test", "COMPLETED", "SUCCESS")))),
+}
+
+
+def mark(shape, x, y):
+    """Whether (x, y), in a unit square, is inside an owner's white mark."""
+    if shape == "peak":  # An A-like chevron.
+        outer = y > 0.22 and y < 0.80 and abs(x - 0.5) < (y - 0.22) * 0.62
+        inner = y > 0.52 and abs(x - 0.5) < (y - 0.52) * 0.62
+        return outer and not inner
+    if shape == "tiles":  # A dashboard of four tiles, one wide.
+        return any(left <= x <= right and top <= y <= bottom for left, top, right, bottom in (
+            (0.22, 0.22, 0.47, 0.47), (0.53, 0.22, 0.78, 0.47), (0.22, 0.53, 0.78, 0.78)))
+    if shape == "ledger":  # Three ruled lines, shortening.
+        return any(0.22 <= x <= right and abs(y - middle) <= 0.06 for right, middle in (
+            (0.78, 0.30), (0.66, 0.50), (0.52, 0.70)))
+    if shape == "eye":  # A ring around a pupil.
+        distance = ((x - 0.5) ** 2 + (y - 0.5) ** 2) ** 0.5
+        return 0.20 <= distance <= 0.30 or distance <= 0.10
+    raise ValueError(shape)
+
+
+def avatar(color, shape, size=96, samples=4):
+    """A PNG of the mark in white on color, antialiased by supersampling."""
+    import struct
+    import zlib
+    rows = []
+    for row in range(size):
+        line = bytearray(b"\0")
+        for column in range(size):
+            covered = sum(mark(shape, (column + (i + 0.5) / samples) / size, (row + (j + 0.5) / samples) / size)
+                          for i in range(samples) for j in range(samples)) / samples ** 2
+            line += bytes(round(channel + (255 - channel) * covered) for channel in color)
+        rows.append(bytes(line))
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+def hero_projects(root):
+    root = Path(root)
+    now = int(time.time())
+    projects = require_fixture_home("HOME", root / "home") / "projects"
+    avatars = require_fixture_home("fixture avatars", root / "avatars")
+    seeds = []
+    for name, (owner, color, shape, files) in HERO_PROJECTS.items():
+        (avatars / f"{owner}.image").write_bytes(avatar(color, shape))
+        checkout = projects / name
+        if not (checkout / ".git").exists():
+            checkout.mkdir(parents=True, exist_ok=True)
+            git(checkout, "init", "--quiet", "--initial-branch=main")
+            git(checkout, "remote", "add", "origin", f"https://github.com/{owner}/{name}")
+            write(checkout / ".gitignore", ".worktrees/\ntarget/\nnode_modules/\n")
+            paths = sorted(files)
+            # A short history, a few days apart.
+            for index, chunk in enumerate((paths[:len(paths) // 2], paths[len(paths) // 2:])):
+                for path in chunk:
+                    write(checkout / path, files[path])
+                git(checkout, "add", "--all")
+                git(checkout, "commit", "--quiet", "--message",
+                    ("Start " + name) if index == 0 else "Lay out the modules",
+                    at=now - (9 - 4 * index) * DAY)
+        if name != "acme-api":
+            continue
+        for slug, (branch, (number, title, draft, approved, checks)) in HERO_WORKTREES.items():
+            worktree = checkout / ".worktrees" / slug
+            if not worktree.exists():
+                git(checkout, "worktree", "add", "--quiet", "-b", branch, str(worktree))
+                note = worktree / "notes" / f"{slug}.md"
+                write(note, f"# {title}\n")
+                git(worktree, "add", "--all")
+                git(worktree, "commit", "--quiet", "--message", title, at=now - 3 * HOUR)
+            updated = stamp(now - 20 * MINUTE)
+            repository = f"{owner}/{name}"
+            seeds.append({
+                "id": f"PR_{name}{number}", "number": number, "title": title, "body": "",
+                "state": "OPEN", "isDraft": draft, "headRefName": branch,
+                "headRefOid": git(worktree, "rev-parse", "HEAD"), "baseRefName": "main",
+                "headRepositoryOwner": {"login": owner}, "headRepository": {"name": name},
+                "author": {"login": "fixture"}, "createdAt": updated, "updatedAt": updated,
+                "url": f"https://github.com/{repository}/pull/{number}", "labels": [],
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",
+                "statusCheckRollup": [{
+                    "__typename": "CheckRun", "name": check, "workflowName": "CI",
+                    "status": status, "conclusion": conclusion, "startedAt": updated,
+                    "completedAt": updated if conclusion else None,
+                    "detailsUrl": f"https://github.com/{repository}/actions"}
+                    for check, status, conclusion in checks],
+                "additions": 18 + number % 40, "deletions": 4 + number % 9, "changedFiles": 2})
+    write_json(root / "home" / ".config" / "fixture-forge-prs.json", seeds)
+
+
+def claude_answers(home, tools=None, reply=None, **switches):
+    """Sets what a Claude Code home's next turns do: their tool calls, their
+    answer, and fixture switches such as turn_seconds or plan."""
+    for source, target in ((tools, "fixture-tools.jsonl"), (reply, "fixture-reply.md")):
+        if source:
+            write(home / target, (HERO / source).read_text())
+        else:
+            (home / target).unlink(missing_ok=True)
+    for switch in ("first_turn_seconds", "turn_seconds", "plan"):
+        target = home / ("fixture-plan.md" if switch == "plan" else f"fixture-{switch.replace('_', '-')}")
+        value = switches.get(switch)
+        if value is None:
+            target.unlink(missing_ok=True)
+        else:
+            write(target, (HERO / value).read_text() if switch == "plan" else f"{value}\n")
+
+
+def codex_turn(root, name, worktree):
+    codex = require_fixture_home("CODEX_HOME", Path(root) / "home/.codex")
+    turn = json.loads((HERO / name).read_text())
+    for item in [*turn["items"], *turn.get("running", {}).get("items", [])]:
+        if item.get("cwd") == "@WORKTREE@":
+            item["cwd"] = str(worktree)
+    write_json(codex / "fixture-turn.json", turn)
+
+
+def hero_homes(root):
+    root = Path(root)
+    base = require_fixture_home("HOME", root / "home")
+    claude_answers(require_fixture_home("CLAUDE_CONFIG_DIR", base / ".claude"),
+                   "token-fix-tools.jsonl", "token-fix-reply.md", first_turn_seconds=FIRST_TURN_SECONDS)
+    claude_answers(require_fixture_home("CLAUDE_CONFIG_DIR", base / "claude-work"),
+                   "webhook-tools.jsonl", "webhook-reply.md", turn_seconds=3000)
+    claude_answers(require_fixture_home("CLAUDE_CONFIG_DIR", base / "claude-side"), plan="dark-mode-plan.md")
+    codex_turn(root, "card-retries-turn.json", base / "projects/billing-service")
+
+
+def hero_turn(root, stage, worktree=None):
+    root = Path(root)
+    if stage == "pr":
+        home = require_fixture_home("CLAUDE_CONFIG_DIR", root / "home/.claude")
+        claude_answers(home, "open-pr-tools.jsonl", "open-pr-reply.md")
+    elif stage == "regression" and worktree:
+        codex_turn(root, "regression-test-running.json", require_fixture_home("fixture project", Path(worktree)))
+    else:
+        raise SystemExit("website-scene.py: hero-turn takes pr, or regression WORKTREE")
+
+
 def automation(root, project, name):
     require_fixture_home("fixture project", Path(project))
     title, prompt, pattern, timezone = AUTOMATIONS[name]
@@ -398,6 +598,12 @@ def main():
             code(root)
         case ["labels", root]:
             labels(root)
+        case ["hero-projects", root]:
+            hero_projects(root)
+        case ["hero-homes", root]:
+            hero_homes(root)
+        case ["hero-turn", root, stage, *worktree] if len(worktree) <= 1:
+            hero_turn(root, stage, *worktree)
         case ["automation", root, project, name] if name in AUTOMATIONS:
             automation(root, project, name)
         case _:

@@ -454,12 +454,9 @@ fn locate<'a>(
     }
     let session = match (pane, mover) {
         (Some(id), _) => TerminalId::from_uuid(id.as_uuid()),
-        (None, terminals::Mover::Agent { session, .. }) => *session,
-        (None, terminals::Mover::Person) => {
-            return Err(refused(
-                "Name the pane to move: `cagents channel move PANE --to CHANNEL`",
-            ));
-        }
+        (None, mover) => mover.own_session().ok_or_else(|| {
+            refused("Name the pane to move: `cagents channel move PANE --to CHANNEL`")
+        })?,
     };
     let mut showing = panes().filter(|(_, pane)| shows(pane, session));
     if let Some((view, pane)) = showing.next() {
@@ -536,9 +533,9 @@ fn view_changed() -> ProtocolError {
 }
 
 fn live_chat(record: &crate::host::chat::Record) -> bool {
-    !record.returning_terminal
-        && !record.handle.is_completed()
-        && !record.handle.is_read_only_history()
+    !record.returning_terminal()
+        && !record.handle().is_completed()
+        && !record.handle().is_read_only_history()
 }
 
 /// An explicit card ID resolves ambiguity between saved predecessors. Use
@@ -571,23 +568,12 @@ fn successor_for_pane(
     if let Some(binding) = registry.pane_chat_start(pane.id).map_err(unavailable)? {
         candidates.insert(binding.current);
     }
-    let live = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        candidates
-            .into_iter()
-            .filter(|&id| id != old.id)
-            .filter_map(|id| {
-                state
-                    .chats
-                    .get(&id)
-                    .filter(|record| live_chat(record))
-                    .map(|record| (id, record.current_session()))
-            })
-            .collect::<Vec<_>>()
-    };
+    let live = host
+        .chat_presentation()
+        .live_chat_sessions(candidates, old.id);
     let mut found = None;
-    for (id, source) in live {
-        let placement = registry.chat_placement(id).map_err(unavailable)?;
+    for source in live {
+        let placement = registry.chat_placement(source.id).map_err(unavailable)?;
         if placement.predecessor && placement.panes.contains(&pane.id) {
             if found.is_some() {
                 return Err(refused(
@@ -632,12 +618,12 @@ fn unshown(
                 "Session {session} has ended; resume its conversation from a window instead"
             )));
         }
-        if !record.subscribers.is_empty() {
+        if record.has_subscribers() {
             return Err(refused(format!(
                 "Another client is showing session {session} right now, such as a window in a pane it has not saved or the phone app. Move it from that window, or close it there and run the move again"
             )));
         }
-        (record.current_session(), record.handle.title())
+        (record.current_session(), record.handle().title())
     };
     let directory = &source.launch.recipe.working_directory;
     let placement = crate::project_location::place(directory, model);
@@ -655,6 +641,7 @@ fn unshown(
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| source.launch.provider.chat_title().into()),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: default_pane_width(),
         // The checkout the conversation works in, as an agent's pane names

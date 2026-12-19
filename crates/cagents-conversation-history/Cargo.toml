@@ -24,6 +24,7 @@ cagents = { path = "../..", default-features = false }
 libc = "0.2.189"
 memchr = "2.8"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 tempfile = "3.21"

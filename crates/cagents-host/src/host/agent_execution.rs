@@ -31,6 +31,7 @@ pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
+pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -56,10 +57,8 @@ pub(super) const NEW_WORK_HELD: &str =
 pub(super) type SharedRegistry = Arc<Mutex<Registry>>;
 
 pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone()
+    host.services()
+        .execution_registry()
         .ok_or_else(|| "The agent execution registry is unavailable".into())
 }
 
@@ -97,20 +96,10 @@ pub(super) fn checked_caller(
     };
     let session = source.as_ref().map(HostedSession::id);
     if let Some(source) = source {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let live = match source {
-            HostedSession::Chat(source) => state.chats.get(&source.id).is_some_and(|record| {
-                !record.handle.is_completed()
-                    && record.session.proof == source.proof
-                    && record.session.launch.recipe == source.launch.recipe
-                    && record.session.launch.provider == source.launch.provider
-            }),
+            HostedSession::Chat(source) => host.chat_presentation().has_live_chat_source(&source),
             HostedSession::Terminal(source) => {
-                state.terminals.get(&source.id).is_some_and(|record| {
-                    !record.handle.is_completed()
-                        && record.session.launch == source.launch
-                        && source.continuity.live_proof().as_ref() == Some(state.proof())
-                })
+                host.presentation().has_live_terminal_source(&source)
             }
         };
         if !live {
@@ -123,14 +112,14 @@ pub(super) fn checked_caller(
 }
 
 /// The permission ceiling on the agents `authority`'s caller starts: its live
-/// session's mode, or `None` for a person's own connection, which has none.
-/// A native conversation's mode is the one its provider confirmed; a
-/// terminal's is the one it launched in.
+/// session's mode, or `None` for the person, who has none: on their own
+/// connection, or typing in a shell they opened. A native conversation's mode
+/// is the one its provider confirmed; a terminal's, the one it launched in,
+/// held within its starter's and that of each agent CLI the caller runs under.
 pub(super) fn caller_ceiling(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
-    use crate::agent_execution::permission::Ceiling;
     // A linked computer's session is held to the ceiling its own daemon
     // vouched for when its connection proved it.
     if let Some(ceiling) = super::device_trust::peer_ceiling(host, authority) {
@@ -141,42 +130,258 @@ pub(super) fn caller_ceiling(
         .unwrap_or_else(|p| p.into_inner())
         .checked_agent_authority_source(authority)
         .map_err(|error| error.to_string())?;
-    source.map(|source| match source {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if let HostedSession::Terminal(terminal) = &source
+        && presenter::person_in(authority, terminal.id)
+    {
+        return Ok(None);
+    }
+    session_ceiling(
+        host,
+        source,
+        authority.presenter(),
+        crate::agent_execution::MAX_PARENT_DEPTH,
+    )
+    .map(Some)
+}
+
+/// The ceiling of the live session `source`, for a caller `presenter`
+/// describes. `depth` bounds how many terminals' starters it follows.
+fn session_ceiling(
+    host: &SharedHost,
+    source: HostedSession,
+    presenter: Option<&crate::agent_execution::Presenter>,
+    depth: usize,
+) -> Result<crate::agent_execution::permission::Ceiling, String> {
+    use crate::agent_execution::permission::Ceiling;
+    match source {
         HostedSession::Chat(source) => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .get(&source.id)
-                .filter(|record| {
-                    record.session.proof == source.proof
-                        && record.session.launch.provider == source.launch.provider
-                        && record.session.launch.recipe == source.launch.recipe
-                })
-                .map(|record| record.handle.clone());
+            let (handle, launched_sandbox) = match host
+                .chat_presentation()
+                .chat_ceiling_context_for_source(&source)
+            {
+                Some((handle, launched_sandbox)) => (Some(handle), launched_sandbox),
+                None => (None, None),
+            };
             let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
-            if let Some(restriction) = handle.and_then(|handle| handle.delegation_restriction()) {
-                return Err(format!(
-                    "This Antigravity agent runs {restriction}. Ask the person to start the child."
-                ));
-            }
-            Ok(Ceiling::conversation(
+            let ceiling = Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
-            ))
+            );
+            let ceiling = launched_sandbox
+                .into_iter()
+                .fold(ceiling, Ceiling::restricted);
+            // What the provider's reported mode omits, such as Antigravity
+            // settings' sandbox or rules, caps it rather than refusing every
+            // child and the session's own terminals (#7859, #7872).
+            let restrictions = handle
+                .map(|handle| handle.delegation_restrictions())
+                .unwrap_or_default();
+            Ok(restrictions.into_iter().fold(ceiling, Ceiling::restricted))
         }
         HostedSession::Terminal(source) => {
-            let recipe = &source.launch;
-            if crate::agent::Provider::launched(recipe).is_some_and(|(provider, arguments)| {
-                provider == crate::agent::Provider::Antigravity
-                    && crate::agent::antigravity::terminal_permission_override(arguments).is_some()
-            }) {
-                return Err("This Antigravity terminal runs with a session review policy. Ask the person to start the child.".into());
-            }
-            Ok(Ceiling::launched(recipe))
+            // An Antigravity or Claude terminal's settings-derived mode and
+            // restrictions are snapshotted at launch, and each request takes
+            // the stricter of that snapshot and the current read (#7875).
+            let session = source.id.to_string();
+            let current = Ceiling::terminal(&source.launch, &session);
+            let snapshot = host.presentation().launched_ceiling_for(&source);
+            let launched = match snapshot {
+                Some(snapshot) => snapshot.within(current),
+                None => current,
+            };
+            // Without the kernel's word on which agent CLIs the caller runs
+            // under, a terminal keeps the mode it launched in: a process that
+            // left the terminal's process tree may have left a stricter
+            // agent's. A direct Claude terminal still follows transcript
+            // tightening (never loosening) so a detached child cannot bypass
+            // a Shift+Tab downgrade, and any agent-started terminal still stays
+            // within its starter's live ceiling.
+            let launched_provider =
+                crate::agent::Provider::launched(&source.launch).map(|(provider, _)| provider);
+            let claude_root_process = || {
+                host.presentation()
+                    .live_worker_handle(source.id)
+                    .and_then(|handle| {
+                        // Prefer the terminal's actual root process identity
+                        // over a foreground child agent process so a child
+                        // Claude cannot mask a downgraded root Claude.
+                        handle
+                            .holder_identity()
+                            .map(|identity| (identity.root.pid, identity.root.start))
+                            .or_else(|| {
+                                handle
+                                    .cached_agent_process()
+                                    .filter(|process| {
+                                        process.provider == crate::agent::Provider::Claude
+                                    })
+                                    .map(|process| (process.pid, process.start))
+                            })
+                    })
+            };
+            let starter = terminal_starter_ceiling(host, source.id, depth)?;
+            let Some(presenter) = presenter.filter(|presenter| presenter.terminal == source.id)
+            else {
+                let effective = if launched_provider == Some(crate::agent::Provider::Claude) {
+                    Ceiling::claude_terminal_live(
+                        &source.launch,
+                        claude_root_process(),
+                        launched,
+                        false,
+                    )
+                } else {
+                    launched
+                };
+                return Ok(match starter {
+                    Some(starter) => effective.within(starter),
+                    None => effective,
+                });
+            };
+            let last_agent = presenter.agents.len().checked_sub(1);
+            let root_is_snapshotted_claude = launched_provider
+                == Some(crate::agent::Provider::Claude)
+                && presenter.root_is_agent
+                && last_agent.is_some_and(|last| {
+                    crate::agent::Provider::launched(&presenter.agents[last].launch)
+                        .map(|(provider, _)| provider)
+                        == Some(crate::agent::Provider::Claude)
+                });
+            let standing = if root_is_snapshotted_claude {
+                // The root Claude entry in `presenter.agents` below takes
+                // `launched` as its live baseline so Shift+Tab loosening works
+                // when safe; chaining raw static `launched` here would clamp it.
+                starter
+            } else if launched_provider.is_some() {
+                // Even when the root Claude process is not in `presenter.agents`
+                // (for example, when `terminal_starter_ceiling` inspects a
+                // direct Claude terminal whose foreground process is `bash`),
+                // apply transcript tightening so a Shift+Tab downgrade on the
+                // starter propagates to its children.
+                let root = if launched_provider == Some(crate::agent::Provider::Claude) {
+                    Ceiling::claude_terminal_live(
+                        &source.launch,
+                        claude_root_process(),
+                        launched.clone(),
+                        false,
+                    )
+                } else {
+                    launched.clone()
+                };
+                Some(match starter {
+                    Some(starter) => root.within(starter),
+                    None => root,
+                })
+            } else {
+                starter
+            };
+            Ok(standing
+                .into_iter()
+                .chain(presenter.agents.iter().enumerate().map(|(index, agent)| {
+                    // Only the terminal's own launched root process (still
+                    // running the same provider) is already bounded by
+                    // `launched_ceiling` above; any observed shell/child agent
+                    // CLI caps settings-derived Claude modes at asking (#7870).
+                    let agent_provider =
+                        crate::agent::Provider::launched(&agent.launch).map(|(p, _)| p);
+                    let is_snapshotted_root = presenter.root_is_agent
+                        && Some(index) == last_agent
+                        && launched_provider.is_some()
+                        && agent_provider == launched_provider;
+                    let baseline = if is_snapshotted_root {
+                        launched.clone()
+                    } else {
+                        Ceiling::observed_terminal(&agent.launch, &session)
+                    };
+                    if agent_provider == Some(crate::agent::Provider::Claude) {
+                        Ceiling::claude_terminal_live(&agent.launch, agent.process, baseline, true)
+                    } else {
+                        baseline
+                    }
+                }))
+                .reduce(Ceiling::within)
+                .unwrap_or_else(Ceiling::unknown))
         }
-    }).transpose()
+    }
+}
+
+/// The ceiling of the agent that started the terminal `terminal`, as that
+/// agent's live session has it now, or `None` when the person started it. A
+/// starter no longer running, or whose ceiling can't be read, counts as
+/// asking.
+fn terminal_starter_ceiling(
+    host: &SharedHost,
+    terminal: TerminalId,
+    depth: usize,
+) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
+    use crate::agent_execution::permission::Ceiling;
+    let sources = {
+        let registry = registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(owner) = registry.terminal_owner(Lineage(terminal))? else {
+            return Ok(None);
+        };
+        let mut sessions = registry.lineage_succession(owner)?;
+        if !sessions.contains(&owner.0) {
+            sessions.push(owner.0);
+        }
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .into_iter()
+            .filter(|session| state.is_live(session))
+            .filter_map(|session| {
+                let source = registry.retained_agent_authority_source(session).ok()??;
+                // Which agent CLI in a terminal started it isn't recorded:
+                // the one in its foreground now stands for it.
+                let foreground = state.terminals.get(&session).and_then(|record| {
+                    let process = record.handle.cached_agent_process()?;
+                    let is_root = record.handle.holder_identity().is_some_and(|identity| {
+                        identity.root.pid == process.pid && identity.root.start == process.start
+                    });
+                    Some((process, is_root))
+                });
+                Some((source, foreground))
+            })
+            .collect::<Vec<_>>()
+    };
+    let Some(depth) = depth.checked_sub(1) else {
+        return Ok(Some(Ceiling::unknown()));
+    };
+    Ok(Some(
+        sources
+            .into_iter()
+            .map(|(source, foreground)| {
+                let (agents, root_is_agent) = match foreground {
+                    Some((process, is_root)) => {
+                        use crate::model::agent_recovery::{ObservedProgram, observed_program};
+                        match observed_program(process.pid, process.start) {
+                            Some(ObservedProgram::Agent(launch)) => (
+                                vec![crate::agent_execution::PresentedAgent {
+                                    launch,
+                                    process: Some((process.pid, process.start)),
+                                }],
+                                is_root,
+                            ),
+                            Some(ObservedProgram::Other) => (Vec::new(), false),
+                            None => return Ceiling::unknown(),
+                        }
+                    }
+                    None => (Vec::new(), false),
+                };
+                let presenter = crate::agent_execution::Presenter {
+                    terminal: source.id(),
+                    agents,
+                    root_is_agent,
+                    person: false,
+                };
+                session_ceiling(host, source, Some(&presenter), depth)
+                    .unwrap_or_else(|_| Ceiling::unknown())
+            })
+            .reduce(Ceiling::within)
+            .unwrap_or_else(Ceiling::unknown),
+    ))
 }
 
 pub(super) fn submit(
@@ -186,7 +391,9 @@ pub(super) fn submit(
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
     if let Destination::New(spec) = &request.destination {
         return spawn(host, authority, &request, spec, |refresh| {
-            refresh.run().map_err(AcceptanceError::from)
+            refresh
+                .run(host)
+                .map_err(|error| AcceptanceError::from(error.message))
         });
     }
     // An older caller learns of a failed start from the run, as before.
@@ -205,7 +412,7 @@ fn spawn_spec(
     registry: &SharedRegistry,
     authority: &Authority,
     spec: &Spec,
-) -> Result<(Spec, Arc<std::fs::File>), String> {
+) -> Result<(Spec, Arc<std::fs::File>, bool), String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     selected.target.repository =
@@ -222,16 +429,18 @@ fn spawn_spec(
         &selected.target.repository,
         &model.projects,
     )?;
+    let mut inherit_sandbox = false;
     if let Some(ceiling) = caller_ceiling(host, authority)? {
         selected.permission_mode =
             Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
+        inherit_sandbox = ceiling.requires_sandbox(spec.provider);
     }
     if let Some(crate::agent_execution::Placement::Worktree { repository, .. }) =
         &mut selected.target.placement
     {
         *repository = selected.target.repository.clone();
     }
-    Ok((selected, directory))
+    Ok((selected, directory, inherit_sandbox))
 }
 
 fn previous_spawn(
@@ -263,13 +472,22 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         return Ok(previous);
     }
 
-    let (mut selected, directory) =
+    let (mut selected, directory, inherit_sandbox) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
+    // Choosing and reserving an account is one step, so launches made
+    // together see each other's reservations. Even an explicit account is
+    // reserved: its work counts against the account's other launches.
+    let reservations = Arc::clone(host.account_reservations());
     let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
+    let mut routing = account_selection::Routing::lock(&reservations);
+    let accounts = accounts.with_load(host, &mut routing);
     let account = accounts.select(&selected).map_err(invalid)?;
-    let account = if let Some(refresh) = accounts.prepare_routing_refresh(host, &selected, &account)
+    let (account, routing) = if let Some(refresh) =
+        accounts.prepare_routing_refresh(host, &selected, &account)
     {
+        // Other launches may route while the provider is read.
+        drop(routing);
         refresh_usage(refresh)?;
         // The same key may have been accepted during the read. Use its receipt
         // before recomputing launch settings, and keep the original directory.
@@ -283,7 +501,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous);
         }
-        let (current, current_directory) =
+        let (current, current_directory, current_sandbox) =
             spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
         if current.target.repository != selected.target.repository
             || current.target.directory != selected.target.directory
@@ -293,13 +511,21 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 "The agent working directory changed during the usage check".into(),
             ));
         }
-        if current.permission_mode != selected.permission_mode {
+        if current.permission_mode != selected.permission_mode || current_sandbox != inherit_sandbox
+        {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
-        selected_account(&selected).map_err(invalid)?
+        let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
+        let mut routing = account_selection::Routing::lock(&reservations);
+        let account = installation
+            .with_load(host, &mut routing)
+            .select(&selected)
+            .map_err(invalid)?;
+        (account, routing)
     } else {
-        account
+        (account, routing)
     };
+    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
     selected.account = Some(account.id());
     let accepted = execution_registry
         .lock()
@@ -313,8 +539,10 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             now(),
         )?;
     if accepted.created {
+        reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
-        dispatch_accepted_in_directory(host, accepted.clone(), directory).map_err(invalid)?;
+        dispatch_accepted_with_options(host, accepted.clone(), Some(directory), inherit_sandbox)
+            .map_err(invalid)?;
     }
     Ok(accepted)
 }
@@ -360,12 +588,25 @@ fn accept(
     accept_with_acknowledgment(host, authority, request, interrupt, None, None)
 }
 
+/// The key a follow-up's run is kept under. One an agent session wrote is
+/// that session's message, so its run keeps which session, and is delivered
+/// as one ([`crate::agent_execution::owner_run_key`]). The person, on their
+/// own connection or in a shell they opened, has no session, and a sign-in
+/// retry gives the agent's first task again, not new words: their keys stay
+/// as they came.
+fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) -> String {
+    match session {
+        Some(session) if !login_retry => crate::agent_execution::owner_run_key(session, &key),
+        _ => key,
+    }
+}
+
 /// Accepts `request` and starts it. A follow-up that could not start is
 /// still accepted, and its run records why; the error says so too.
 fn accept_with_acknowledgment(
     host: &SharedHost,
     authority: &Authority,
-    request: Submit,
+    mut request: Submit,
     interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
     login_retry: Option<&resume::InitialLoginRetry>,
@@ -374,7 +615,12 @@ fn accept_with_acknowledgment(
     let Destination::Existing(agent) = request.destination else {
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
-    let origin = origin(host, authority)?;
+    let (origin, session) = caller(host, authority)?;
+    // The person typing in a shell they opened acts under its authority, but
+    // writes their own words, as on their own connection.
+    let session = session.filter(|session| !presenter::person_in(authority, *session));
+    request.idempotency_key =
+        follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
     // agent waits for it like any queued prompt. Once it installs, refuse it.
     if mailbox::refuses_for_update(host) {
@@ -466,15 +712,7 @@ enum Provider {
 }
 
 fn live_chat(host: &SharedHost, session: &chat::Session) -> Option<chat::runtime::Handle> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&session.id)
-        .filter(|record| {
-            record.provider_running()
-                && crate::agent_execution::same_chat_process(&record.session, session)
-        })
-        .map(|record| record.handle.clone())
+    host.chat_presentation().live_chat_handle(session)
 }
 
 fn provider(
@@ -626,11 +864,7 @@ fn start_with_interrupt(
                 .unwrap_or_else(|| format!("{RUN_ENDED}{:?}", run.state))),
             _ => Ok((
                 Start::Sent {
-                    resumed: host
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .reopened_runs
-                        .contains(&id),
+                    resumed: host.execution().is_reopened_run(id),
                 },
                 None,
             )),
@@ -691,11 +925,7 @@ fn start_with_interrupt(
                 .unwrap_or_else(|p| p.into_inner())
                 .agent(agent.id)?;
             dispatch_accepted(host, current(agent))?;
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.reopened_runs.len() == REOPENED_KEPT {
-                state.reopened_runs.pop_front();
-            }
-            state.reopened_runs.push_back(id);
+            host.execution().remember_reopened_run(id, REOPENED_KEPT);
             Ok((Start::Sent { resumed: true }, None))
         }
     }
@@ -819,7 +1049,7 @@ pub(super) fn reopen_parked(
             || expected.provider_parked(),
             |record| {
                 state.chat_availability(id) == Availability::Parked
-                    && record.handle.same_attachment(expected)
+                    && record.handle().same_attachment(expected)
             },
         )
     };
@@ -827,6 +1057,9 @@ pub(super) fn reopen_parked(
         return Ok(None);
     }
     let successor = resume(host, &registry, &agent, source)?;
+    if successor.id != id {
+        super::state::forget_deliberate_close(host, id);
+    }
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
     Ok(Some((successor.id, handle)))
@@ -881,8 +1114,8 @@ fn reopen_parked_pane(
             return Ok(None);
         }
         match state.chat_availability(id) {
-            super::chat::Availability::Running => return Ok(Some((id, record.handle.clone()))),
-            super::chat::Availability::Parked if record.handle.same_attachment(expected) => (
+            super::chat::Availability::Running => return Ok(Some((id, record.handle()))),
+            super::chat::Availability::Parked if record.handle().same_attachment(expected) => (
                 source,
                 crate::terminal_ipc::PaneResumeOrigin {
                     registry: identity,
@@ -1024,8 +1257,8 @@ fn usage_limit(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session.id)
-        .filter(|record| !record.handle.is_completed())
-        .map(|record| (record.session.launch.provider, record.handle.clone()))
+        .filter(|record| !record.handle().is_completed())
+        .map(|record| (record.session().launch.provider, record.handle()))
     else {
         return Ok(None);
     };
@@ -1073,7 +1306,7 @@ fn refuse_limited(
 /// commits before the worker can spawn a process or submit a provider prompt.
 /// Schedulers call this after committing their atomic firing/acceptance row.
 pub(super) fn dispatch_accepted(host: &SharedHost, accepted: Accepted) -> Result<(), String> {
-    dispatch_accepted_with_directory(host, accepted, None)
+    dispatch_accepted_with_options(host, accepted, None, false)
 }
 
 pub(super) fn dispatch_accepted_in_directory(
@@ -1081,20 +1314,23 @@ pub(super) fn dispatch_accepted_in_directory(
     accepted: Accepted,
     directory: Arc<std::fs::File>,
 ) -> Result<(), String> {
-    dispatch_accepted_with_directory(host, accepted, Some(directory))
+    dispatch_accepted_with_options(host, accepted, Some(directory), false)
 }
 
-fn dispatch_accepted_with_directory(
+fn dispatch_accepted_with_options(
     host: &SharedHost,
     accepted: Accepted,
     directory: Option<Arc<std::fs::File>>,
+    inherit_sandbox: bool,
 ) -> Result<(), String> {
-    let registry = registry(host)?;
-    if !registry
+    let registry =
+        registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
+    let claimed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_agent_dispatch(&accepted, now())?
-    {
+        .claim_agent_dispatch(&accepted, now());
+    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id))? {
+        account_selection::release_run(host, accepted.run.id);
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -1107,11 +1343,16 @@ fn dispatch_accepted_with_directory(
     std::thread::Builder::new()
         .name("agent-dispatch".into())
         .spawn(move || {
-            if let Err((state, diagnostic)) = dispatch(&worker, &accepted, directory) {
+            let dispatched = dispatch(&worker, &accepted, directory, inherit_sandbox);
+            // The conversation is hosted and counts for itself now, or it
+            // never started.
+            account_selection::release_run(&worker, run);
+            if let Err((state, diagnostic)) = dispatched {
                 finish_failure(&worker, run, state, diagnostic);
             }
         })
         .map_err(|error| {
+            account_selection::release_run(host, run);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
             if finish_failure_registry(&registry, run, State::Failed, message.clone()) {
@@ -1120,6 +1361,13 @@ fn dispatch_accepted_with_directory(
             message
         })?;
     Ok(())
+}
+
+/// Whether `spec` names Antigravity's bypass, which its launch takes as a
+/// switch rather than a mode value.
+fn launches_by_switch(spec: &crate::agent_execution::Spec) -> bool {
+    spec.provider == crate::agent::Provider::Antigravity
+        && spec.permission_mode.as_deref() == Some(crate::chat::ANTIGRAVITY_BYPASS)
 }
 
 /// The provider's own launch arguments for a new agent's settings, in the
@@ -1134,7 +1382,12 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
     // An ACP agent's terminal command line names its own modes, which the
     // spec names by what they mean.
     let acp = spec.provider.acp();
-    if let Some(mode) = &spec.permission_mode {
+    // Antigravity's bypass is a switch the launch places, not a mode value.
+    if let Some(mode) = spec
+        .permission_mode
+        .as_ref()
+        .filter(|_| !launches_by_switch(spec))
+    {
         let flag = match spec.provider {
             Provider::Claude => "--permission-mode",
             Provider::Omp => "--approval-mode",
@@ -1349,7 +1602,7 @@ fn automatic_dispatch_is_authorized(
     if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
-            crate::agent_execution::same_chat_process(&record.session, source)
+            crate::agent_execution::same_chat_process(&record.session(), source)
         }) {
             return Ok(false);
         }
@@ -1366,13 +1619,10 @@ fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
     directory: Option<Arc<std::fs::File>>,
+    inherit_sandbox: bool,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
-    let control = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .control_gate
-        .clone();
+    let control = Arc::clone(host.control_gate());
     let admission = control.shared();
     super::client::ensure_control_open(host).map_err(|error| before(error.message))?;
     let gate = agent_gate(host, accepted.agent.id);
@@ -1420,21 +1670,14 @@ fn dispatch(
                 "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent".into()
             }));
         }
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                record.provider_running()
-                    && crate::agent_execution::same_chat_process(&record.session, session)
-            })
+        host.chat_presentation()
+            .running_chat_for_process(session)
             .ok_or_else(|| {
                 before(
                     "The exact hosted conversation is unavailable; its prompt was not resent"
                         .into(),
                 )
-            })?;
-        (record.session.clone(), record.handle.clone())
+            })?
     } else {
         let account = selected_account(&accepted.agent.spec).map_err(before)?;
         let mut session = chat::fresh_session(
@@ -1452,14 +1695,27 @@ fn dispatch(
             .recipe
             .arguments
             .extend(launch_options(&accepted.agent.spec));
+        if launches_by_switch(&accepted.agent.spec) {
+            chat::apply_native_permission_mode(
+                &mut session.launch.recipe,
+                accepted.agent.spec.provider,
+                crate::chat::ANTIGRAVITY_BYPASS,
+            );
+        }
+        // A sandboxed Antigravity parent passes `--sandbox` to its Antigravity
+        // child so the child stays inside the same sandbox (#7872).
+        if inherit_sandbox
+            && accepted.agent.spec.provider == crate::agent::Provider::Antigravity
+            && !crate::agent::antigravity::names_sandbox(&session.launch.recipe.arguments)
+        {
+            session.launch.recipe.arguments.push("--sandbox".into());
+        }
         #[cfg(target_os = "linux")]
         super::chat::record_agent_search_path(&mut session.launch);
         #[cfg(target_os = "macos")]
         super::chat::record_agent_login_path(&mut session.launch).map_err(|e| before(e.message))?;
-        let (proof, listeners) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (state.proof().clone(), state.codex_listeners.clone())
-        };
+        let proof = host.proof().clone();
+        let listeners = host.codex_listeners();
         listeners.claim(&mut session, &proof);
         session.proof = Some(proof);
         registry
@@ -1475,7 +1731,7 @@ fn dispatch(
                 if context.startup_cancel_requested() {
                     // Ordinary exit owns the exact cleanup wait and commits
                     // the launch-intent update once the helper settles.
-                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                    host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
                     finish_failure(host, accepted.run.id, State::Interrupted, error.message.clone());
                     return (State::Interrupted, error.message);
@@ -1489,13 +1745,13 @@ fn dispatch(
                     match cleared {
                         Ok(()) => before(error.message),
                         Err(clear) => {
-                            host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                            host.execution_startups()
                                 .insert(accepted.agent.id, (intent.clone(), context.clone()));
                             (State::Interrupted, format!("{}; cannot clear proved-quiescent launch intent: {clear}. Close the agent to retry the durable update.", error.message))
                         },
                     }
                 } else {
-                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                    host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
                     (State::Interrupted, format!("Provider startup did not establish confirmed ownership: {}; cleanup: {cleanup:?}. The exact cleanup owner is retained; close the agent to retry teardown. No prompt was resent.", error.message))
                 }
@@ -1523,7 +1779,7 @@ fn dispatch(
                         .into(),
                 )
             })?
-            .handle
+            .handle()
             .clone();
         let binding = registry
             .lock()
@@ -1584,7 +1840,7 @@ fn dispatch(
             run: accepted.run.id,
         };
         await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
-            host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+            host.shutting_down()
         })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -1647,7 +1903,7 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session.id)
-        .is_some_and(|record| record.handle.same_actor(&handle))
+        .is_some_and(|record| record.handle().same_actor(&handle))
     {
         return Err(before(
             "The exact provider changed before prompt dispatch".into(),
@@ -1729,6 +1985,8 @@ fn dispatch(
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
+    } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
+        mailbox::deliver_run(host, session.id, run, &handle, prompt)
     } else {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
@@ -1755,6 +2013,34 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
+}
+
+/// The prompt of a run an agent session gave an agent it started, framed
+/// as that session's message; `None` keeps the prompt as it came.
+///
+/// Which session asked was decided when the run was accepted, where the
+/// caller is known, and kept in its key ([`owner_run_key`]): console input,
+/// a sign-in retry, a saved command's run and the person's own follow-ups
+/// carry no session and keep their words as they are. A conversation whose
+/// helper predates the frame would show it whole, as the person's message,
+/// so it is given the words alone.
+///
+/// [`owner_run_key`]: crate::agent_execution::owner_run_key
+fn owner_run_prompt(
+    host: &SharedHost,
+    accepted: &Accepted,
+    request: &Submit,
+    handle: &chat::runtime::Handle,
+) -> Option<String> {
+    let session = crate::agent_execution::owner_run_session(&request.idempotency_key)?;
+    if !matches!(request.destination, Destination::Existing(_)) || !handle.accepts_owner_frames() {
+        return None;
+    }
+    let lineage = match accepted.agent.origin {
+        Origin::Child { parent } => Some(parent),
+        _ => None,
+    };
+    mailbox::owner_run_prompt(host, session, lineage, &request.prompt)
 }
 
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID
@@ -1955,14 +2241,12 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     match registry.execution_delta() {
         Ok((sequence, effects)) if !effects.is_empty() => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .announce_model_edit(
-                    EXECUTION_CLIENT,
-                    sequence,
-                    &crate::workspace_model::ModelEdit::AgentsChanged,
-                    &effects,
-                );
+            host.announce_model_edit(
+                EXECUTION_CLIENT,
+                sequence,
+                &crate::workspace_model::ModelEdit::AgentsChanged,
+                &effects,
+            );
         }
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "cannot publish agent execution changes"),
@@ -2000,17 +2284,9 @@ pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), 
 /// authority and unfinished runs end, but the agent keeps its pane, placement
 /// and channel so the conversation resumes in place after restart.
 pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
-    let completed_instance = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                record.handle.is_completed()
-                    && crate::agent_execution::same_chat_process(&record.session, session)
-            })
-            .map(|record| record.execution_instance)
-    };
+    let completed_instance = host
+        .chat_presentation()
+        .completed_execution_instance_for_process(session);
     if let Some(instance) = completed_instance {
         flush_observations(host, session.id, instance)?;
     }
@@ -2150,8 +2426,8 @@ fn begin_work_locked(
     let record = state
         .chats
         .get(&chat)
-        .filter(|record| record.handle.same_attachment(handle))?;
-    let instance = record.execution_instance;
+        .filter(|record| record.handle().same_attachment(handle))?;
+    let instance = record.execution_instance();
     let work = state.chat_work(chat, instance);
     work.0.lock().unwrap_or_else(|p| p.into_inner()).pending += 1;
     Some(WorkAttempt(Some(work)))
@@ -2188,7 +2464,7 @@ impl<'a> RestartAttachment<'a> {
         let record = state.chats.get(&started.id)?;
         let restart = Self {
             session: started.clone(),
-            instance: record.execution_instance,
+            instance: record.execution_instance(),
             client,
             published,
         };
@@ -2200,21 +2476,21 @@ impl<'a> RestartAttachment<'a> {
         self.session.proof.as_ref() == Some(state.proof())
             && !state.native_closing.contains_key(&id)
             && state.chats.get(&id).is_some_and(|record| {
-                record.execution_instance == self.instance
+                record.execution_instance() == self.instance
                     && record.provider_running()
-                    && !record.handle.is_close_only()
-                    && !record.returning_terminal
+                    && !record.handle().is_close_only()
+                    && !record.returning_terminal()
                     && self.published.map_or_else(
                         || !state.chat_spawning.contains_key(&id),
                         |published| published.permits_adoption(state, record),
                     )
-                    && record.session.terminal.as_ref().is_none_or(|terminal| {
+                    && record.session().terminal.as_ref().is_none_or(|terminal| {
                         state.ensure_retention_available(&[terminal.id]).is_ok()
                     })
                     && self
                         .client
-                        .is_none_or(|client| record.subscribers.contains_key(&client))
-                    && crate::agent_execution::same_chat_process(&record.session, &self.session)
+                        .is_none_or(|client| record.has_subscriber(client))
+                    && crate::agent_execution::same_chat_process(&record.session(), &self.session)
             })
     }
 
@@ -2360,8 +2636,8 @@ fn adopt_successor(
             if predecessor.id != successor.id
                 && !state.chat_spawning.contains_key(&predecessor.id)
                 && state.chats.get(&predecessor.id).is_some_and(|record| {
-                    record.handle.provider_parked()
-                        && crate::agent_execution::same_chat_process(&record.session, predecessor)
+                    record.handle().provider_parked()
+                        && crate::agent_execution::same_chat_process(&record.session(), predecessor)
                 })
             {
                 parked = state.remove_chat(predecessor.id);
@@ -2370,7 +2646,7 @@ fn adopt_successor(
             if can_reattach
                 && restart.is_current(&state)
                 && successor.launch.session_id.is_some()
-                && state.chats[&successor.id].handle.confirmed_session_id()
+                && state.chats[&successor.id].handle().confirmed_session_id()
                     == successor.launch.session_id
             {
                 // A window still on the previous proof may attach to the
@@ -2446,15 +2722,12 @@ fn ended_with_its_daemon(
     else {
         return Ok(false);
     };
+    let current = host.proof();
+    if proof.boot_id != current.boot_id
+        || proof == current
+        || host.execution_startups().contains_key(&agent.id)
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let current = state.proof();
-        if proof.boot_id != current.boot_id || proof == current {
-            return Ok(false);
-        }
-        if state.execution_startups.contains_key(&agent.id) {
-            return Ok(false);
-        }
+        return Ok(false);
     }
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2495,12 +2768,7 @@ fn fence_lost_agent(
     agent: &Agent,
     session: &chat::Session,
 ) -> Result<super::chat::LostHolderFence, String> {
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .contains_key(&agent.id)
-    {
+    if host.execution_startups().contains_key(&agent.id) {
         return Err(
             "Startup teardown remains unconfirmed; its exact cleanup owner was retained".into(),
         );
@@ -2642,46 +2910,18 @@ pub(super) fn preflight_retirement(
 /// released the gate to await provider readiness: until that dispatcher
 /// takes it back, the provider has not received the run's prompt.
 pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Undelivered>>> {
-    shared_gate(
-        &mut host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_gates,
-        id,
-    )
+    host.execution().agent_gate(id)
 }
 
 /// Serializes starting an agent's waiting prompts; see `start`. Making room
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
-    shared_gate(
-        &mut host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_starts,
-        id,
-    )
-}
-
-fn shared_gate<T: Default>(
-    gates: &mut std::collections::BTreeMap<AgentId, std::sync::Weak<Mutex<T>>>,
-    id: AgentId,
-) -> Arc<Mutex<T>> {
-    // A holder or waiter keeps its Arc alive, so pruning cannot split an
-    // active agent's serialization. Failed and repeated closes need no
-    // special cleanup, and unused entries survive only until the next lookup.
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
-        return gate;
-    }
-    let gate = Arc::new(Mutex::new(T::default()));
-    gates.insert(id, Arc::downgrade(&gate));
-    gate
+    host.execution().start_gate(id)
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
     if let Some(session) = session
-        && let Some(notifications) = &host.lock().unwrap_or_else(|p| p.into_inner()).notifications
+        && let Some(notifications) = host.services().notifications()
     {
         notifications.retire(session.id());
     }
@@ -2797,12 +3037,7 @@ pub(super) fn close_owned(
                     // reason about, and stays with the refusal below.
                     lost_holder_fence = Some(fence_lost_agent(host, &agent, session)?);
                 } else {
-                    let startup = host
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .execution_startups
-                        .get(&id)
-                        .cloned();
+                    let startup = host.execution_startups().get(&id);
                     if let Some((expected, context)) = startup {
                         if &expected != source {
                             return Err(
@@ -2825,10 +3060,7 @@ pub(super) fn close_owned(
                             }
                         }
                     } else if session.closes_without_hosted_actor()
-                        || matches!(
-                            session.native_continuity,
-                            chat::NativeContinuity::RetainedClaudeActor { .. }
-                        )
+                        || session.native_continuity.is_retained_actor()
                     {
                         // Missing history can prevent actor restoration while
                         // its authenticated provider holder is still alive.
@@ -2862,10 +3094,7 @@ pub(super) fn close_owned(
     let result = store.close_agent(&origin, id)?;
     drop(store);
     drop(lost_holder_fence);
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .remove(&id);
+    host.execution_startups().remove(&id);
     retire_closed_agent_attention(host, agent.session.as_ref().or(pending.as_ref()));
     announce(host, &registry);
     Ok(result)
@@ -2948,6 +3177,18 @@ pub(super) fn process_request(
         }
         other => process(host, authority, other).map_err(Into::into),
     }
+}
+
+/// A session listing that says how many sessions of automations that answer
+/// permission prompts it left out; see
+/// [`crate::terminal_ipc::named::SessionListing`].
+pub(in crate::host) fn session_listing(
+    host: &SharedHost,
+    authority: &Authority,
+    listed: crate::agent_execution::directory::Listed,
+    answerers: bool,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
+    directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
 pub(super) fn process(
@@ -3093,15 +3334,10 @@ fn suspend_for_update(
     if !mailbox::defers_for_update(host) {
         return Err("No confirmed update holds new turns; nothing was stopped".into());
     }
-    let (session, handle) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&chat)
-            .filter(|record| !record.handle.is_completed())
-            .map(|record| (record.session.clone(), record.handle.clone()))
-            .ok_or("The conversation's provider is no longer live")?
-    };
+    let (session, handle) = host
+        .chat_presentation()
+        .non_completed_chat(chat)
+        .ok_or("The conversation's provider is no longer live")?;
     let registry = registry(host)?;
     // The agent whose live provider this is, if any. A record naming another
     // process of the same conversation has no turn under way here.
@@ -3174,19 +3410,10 @@ fn owned_provider(
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return Err("The agent has no live provider to control".into());
     };
-    let handle = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                !record.handle.is_completed()
-                    && HostedSession::Chat(session.clone())
-                        .same_process(&HostedSession::Chat(record.session.clone()))
-            })
-            .map(|record| record.handle.clone())
-            .ok_or(NO_LIVE_PROVIDER)?
-    };
+    let handle = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        .ok_or(NO_LIVE_PROVIDER)?;
     Ok((agent, run, handle))
 }
 
@@ -3536,7 +3763,7 @@ fn create_console(
         let record = state
             .chats
             .get_mut(&session.id)
-            .filter(|record| record.handle.same_actor(handle))
+            .filter(|record| record.handle().same_actor(handle))
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
@@ -3579,7 +3806,7 @@ fn create_console(
             if !state
                 .chats
                 .get(&session.id)
-                .is_some_and(|record| record.handle.same_actor(handle))
+                .is_some_and(|record| record.handle().same_actor(handle))
                 || !state
                     .terminals
                     .get(&session.id)
@@ -3588,7 +3815,7 @@ fn create_console(
                 return Err("The exact provider or console changed before pairing".into());
             }
             let record = state.chats.get_mut(&session.id).expect("checked actor");
-            record.session.terminal = Some(Box::new(descriptor.session.clone()));
+            record.set_terminal(Some(Box::new(descriptor.session.clone())));
             record.paired_terminal = Some(console_handle.clone());
         }
         let mut retained = retained_before.clone();
@@ -3610,9 +3837,9 @@ fn create_console(
             let record = state
                 .chats
                 .get_mut(&session.id)
-                .filter(|record| record.handle.same_actor(handle))
+                .filter(|record| record.handle().same_actor(handle))
                 .ok_or("The provider closed while publishing its console")?;
-            record.session.terminal = Some(Box::new(descriptor.session.clone()));
+            record.set_terminal(Some(Box::new(descriptor.session.clone())));
             record.paired_terminal = Some(console_handle.clone());
         }
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -3657,9 +3884,9 @@ fn create_console(
             if let Some(record) = state
                 .chats
                 .get_mut(&session.id)
-                .filter(|record| record.handle.same_actor(handle))
+                .filter(|record| record.handle().same_actor(handle))
             {
-                record.session.terminal = None;
+                record.set_terminal(None);
                 record.console_recipe = None;
                 record.paired_terminal = None;
             }
@@ -3707,7 +3934,7 @@ fn console(
             .get(&terminal.id)
             .filter(|record| record.owns_execution_console())
             .ok_or("The exact paired provider console is unavailable")?;
-        record.handle.clone()
+        record.handle()
     };
     // Older console clients expressed interruption as a generic control.
     // Normalize it before claiming interactive ownership so a refused request
@@ -3802,13 +4029,13 @@ fn console(
             if matches!(agent.origin, Origin::Automation { .. })
                 && after_run == Some((run.id, run.revision))
             {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 if state.chats.get(&terminal.id).is_some_and(|record| {
-                    record.owns_execution_console() && record.handle.same_attachment(&handle)
+                    record.owns_execution_console() && record.handle().same_attachment(&handle)
                 }) {
                     state
-                        .console_run_reads
-                        .insert(terminal.id, (run.id, run.revision));
+                        .execution
+                        .set_console_run_read(terminal.id, (run.id, run.revision));
                 }
             }
             // The durable outcome can arrive after the last transcript update.

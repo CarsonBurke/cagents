@@ -186,6 +186,31 @@ struct Resolution {
     token: CancellationToken,
 }
 
+/// What `.cagents/worktree.toml` resolved to when the dialog opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedWorktreeSetup {
+    pub primary: PathBuf,
+    pub plan: crate::worktree_setup::SetupPlan,
+    pub trusted: bool,
+}
+
+/// Worktree setup state shown inside the creation dialog when a repository
+/// defines `.cagents/worktree.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WorktreeSetupView {
+    #[default]
+    Absent,
+    Ready {
+        primary: PathBuf,
+        plan: crate::worktree_setup::SetupPlan,
+        trusted: bool,
+        skip: bool,
+        trusting: bool,
+        trust_error: Option<String>,
+    },
+    Invalid(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeDialog {
     project_id: ProjectId,
@@ -194,6 +219,8 @@ pub struct WorktreeDialog {
     advanced: bool,
     checkout_notice: Option<String>,
     resolving: Option<Resolution>,
+    setup_probe: Option<CancellationToken>,
+    setup: WorktreeSetupView,
     error: Option<WorktreeInputError>,
     /// The failed creation this dialog reopened. Its row stays until this
     /// input resolves, so cancelling the dialog loses nothing.
@@ -218,6 +245,8 @@ impl WorktreeDialog {
                 .map(|origin| origin.notice.clone()),
             draft,
             resolving: None,
+            setup_probe: None,
+            setup: WorktreeSetupView::Absent,
             error: None,
             replaces: None,
         }
@@ -261,6 +290,36 @@ impl WorktreeDialog {
         }
     }
 
+    pub fn toggle_setup_skip(&mut self) {
+        if self.resolving.is_some() {
+            return;
+        }
+        if let WorktreeSetupView::Ready { skip, trusting, .. } = &mut self.setup
+            && !*trusting
+        {
+            *skip = !*skip;
+        }
+    }
+
+    fn setup_intent(&self) -> Option<crate::repository::WorktreeSetupIntent> {
+        let WorktreeSetupView::Ready {
+            primary,
+            plan,
+            skip,
+            ..
+        } = &self.setup
+        else {
+            return None;
+        };
+        Some(crate::repository::WorktreeSetupIntent {
+            primary: Some(primary.clone()),
+            plan: Some(plan.clone()),
+            skip: *skip,
+            run_id: None,
+            copy_done: false,
+        })
+    }
+
     /// What can be checked without Git: that there is a branch, and that it
     /// is one Git would accept.
     fn validate(&self) -> Result<(), WorktreeInputError> {
@@ -289,10 +348,13 @@ impl WorktreeDialog {
         self.resolving.is_none() && !self.draft.branch.trim().is_empty()
     }
 
-    /// Stops a resolution the user no longer wants.
+    /// Stops a resolution or background setup probe the user no longer wants.
     pub fn cancel(&self) {
         if let Some(resolution) = &self.resolving {
             resolution.token.cancel();
+        }
+        if let Some(probe) = &self.setup_probe {
+            probe.cancel();
         }
     }
 }
@@ -311,15 +373,202 @@ impl Cagents {
         if self.refuse_project_elsewhere(project_id) {
             return Task::none();
         }
-        if let Some(replaced) = self.worktree_dialog.take() {
+        if let Some(replaced) = self.dialogs.worktree.take() {
             replaced.cancel();
         }
+        let probe_token = CancellationToken::new();
+        let probe_repo = repository.clone();
         let dialog = self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .insert(WorktreeDialog::new(project_id, repository, draft));
-        match error {
+        dialog.setup_probe = Some(probe_token.clone());
+        let focus = match error {
             Some(error) => dialog.show_error(error),
             None => WorktreeField::Branch.focus(),
+        };
+        let probe = load_worktree_setup_task(project_id, probe_repo, probe_token);
+        Task::batch([focus, probe])
+    }
+
+    pub(super) fn finish_worktree_setup_load(
+        &mut self,
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Option<Box<LoadedWorktreeSetup>>, String>,
+    ) {
+        let Some(dialog) =
+            self.dialogs.worktree.as_mut().filter(|dialog| {
+                dialog.project_id == project_id && dialog.repository == repository
+            })
+        else {
+            return;
+        };
+        dialog.setup_probe = None;
+        dialog.setup = match result {
+            Ok(Some(loaded)) => WorktreeSetupView::Ready {
+                primary: loaded.primary,
+                plan: loaded.plan,
+                trusted: loaded.trusted,
+                skip: false,
+                trusting: false,
+                trust_error: None,
+            },
+            Ok(None) => WorktreeSetupView::Absent,
+            Err(message) => WorktreeSetupView::Invalid(message),
+        };
+    }
+
+    pub(super) fn trust_worktree_setup(&mut self) -> Task<Message> {
+        let Some(dialog) = self.dialogs.worktree.as_mut() else {
+            return Task::none();
+        };
+        if dialog.resolving.is_some() {
+            return Task::none();
+        }
+        let project_id = dialog.project_id;
+        let WorktreeSetupView::Ready {
+            primary,
+            plan,
+            trusted,
+            trusting,
+            trust_error,
+            ..
+        } = &mut dialog.setup
+        else {
+            return Task::none();
+        };
+        if *trusted || *trusting {
+            return Task::none();
+        }
+        *trusting = true;
+        *trust_error = None;
+        let primary = primary.clone();
+        let plan = plan.clone();
+        let fingerprint = plan.fingerprint.clone();
+        let token = CancellationToken::new();
+        dialog.setup_probe = Some(token.clone());
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::worktree_setup::trust(&primary, &plan, &token)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::WorktreeSetupTrusted {
+                project_id,
+                fingerprint,
+                result,
+            }
+        })
+    }
+
+    pub(super) fn finish_worktree_setup_trust(
+        &mut self,
+        project_id: ProjectId,
+        fingerprint: String,
+        result: Result<(), String>,
+    ) {
+        let Some(dialog) = self
+            .dialogs
+            .worktree
+            .as_mut()
+            .filter(|dialog| dialog.project_id == project_id)
+        else {
+            return;
+        };
+        dialog.setup_probe = None;
+        if let WorktreeSetupView::Ready {
+            plan,
+            trusted,
+            skip,
+            trusting,
+            trust_error,
+            ..
+        } = &mut dialog.setup
+            && plan.fingerprint == fingerprint
+        {
+            *trusting = false;
+            match result {
+                Ok(()) => {
+                    *trusted = true;
+                    *skip = false;
+                    *trust_error = None;
+                }
+                Err(error) => {
+                    *trust_error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub(super) fn prepare_worktree_setup_task(
+        &self,
+        worktree: PathBuf,
+        intent: &crate::repository::WorktreeSetupIntent,
+    ) -> Task<Message> {
+        if intent.skip {
+            return Task::none();
+        }
+        let (Some(primary), Some(plan)) = (intent.primary.clone(), intent.plan.clone()) else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let target = worktree.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let token = CancellationToken::new();
+                crate::worktree_setup::prepare(&primary, &target, &plan, false, &token)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::WorktreeSetupPrepared {
+                worktree,
+                result: result.map(Box::new),
+            }
+        })
+    }
+
+    pub(super) fn finish_worktree_setup_prepare(
+        &mut self,
+        worktree: PathBuf,
+        result: Result<crate::worktree_setup::SetupPreparation, String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(prepared) => {
+                if prepared.skipped {
+                    return Task::none();
+                }
+                if !prepared.copied.is_empty() || !prepared.skipped_paths.is_empty() {
+                    let copied = prepared.copied.len();
+                    let skipped = prepared.skipped_paths.len();
+                    let summary = if skipped > 0 {
+                        format!(
+                            "Worktree setup copied {copied} file(s) and skipped {skipped} existing or excluded path(s)."
+                        )
+                    } else {
+                        format!("Worktree setup copied {copied} file(s).")
+                    };
+                    self.status = Some(if skipped > 0 {
+                        TransientNotice::warning(summary)
+                    } else {
+                        TransientNotice::success(summary)
+                    });
+                }
+                if let Some(command) = prepared.command {
+                    return self
+                        .add_terminal_recipe(worktree_setup_launch_recipe(worktree, command));
+                }
+                Task::none()
+            }
+            Err(error) => {
+                self.status = Some(TransientNotice::warning(format!(
+                    "Worktree created; {error}"
+                )));
+                Task::none()
+            }
         }
     }
 
@@ -329,7 +578,8 @@ impl Cagents {
             return Task::none();
         }
         if let Some(project) = self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .map(|dialog| dialog.project_id)
             && self.refuse_project_elsewhere(project)
@@ -337,7 +587,7 @@ impl Cagents {
             return Task::none();
         }
         if self.session.is_none() {
-            if let Some(dialog) = &mut self.worktree_dialog {
+            if let Some(dialog) = &mut self.dialogs.worktree {
                 dialog.error = Some(WorktreeInputError::general(
                     "Worktree creation requires an available durable journal.",
                 ));
@@ -345,21 +595,20 @@ impl Cagents {
             return Task::none();
         }
         if self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .and_then(|dialog| dialog.draft.pr_checkout.as_ref())
             .is_some_and(|origin| !self.pr_creation_origin_is_current(origin))
         {
-            return self
-                .worktree_dialog
-                .as_mut()
-                .unwrap()
-                .show_error(WorktreeInputError::general(
+            return self.dialogs.worktree.as_mut().unwrap().show_error(
+                WorktreeInputError::general(
                     "The owning PR changed or closed. Prepare checkout again from its review.",
-                ));
+                ),
+            );
         }
         let managed_directory = self.settings.managed_worktree_directory.clone();
-        let Some(dialog) = &mut self.worktree_dialog else {
+        let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
         if dialog.resolving.is_some() {
@@ -387,14 +636,12 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
-                let resolved = match draft.pr_checkout.as_ref() {
-                    Some(origin) => {
-                        service.resolve_worktree_request_for_pr(&input, &origin.consent, &token)
-                    }
-                    None => service.resolve_worktree_request(&input, &token),
-                };
-                resolved.map_err(|error| WorktreeInputError::from_resolution(&error, &draft))
+                pull_request_review::checkout::resolve_request(
+                    &input,
+                    draft.pr_checkout.as_ref().map(|origin| &origin.consent),
+                    &token,
+                )
+                .map_err(|error| WorktreeInputError::from_resolution(&error, &draft))
             })
             .await
             .map_err(|error| WorktreeInputError::general(error.to_string()))
@@ -402,7 +649,7 @@ impl Cagents {
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,
-                result,
+                result: result.map(Box::new),
             }
         })
     }
@@ -418,7 +665,7 @@ impl Cagents {
     ) -> Task<Message> {
         if self.workspace_write_held()
             && result.is_ok()
-            && let Some(dialog) = self.worktree_dialog.as_mut().filter(|dialog| {
+            && let Some(dialog) = self.dialogs.worktree.as_mut().filter(|dialog| {
                 dialog.project_id == project_id
                     && dialog
                         .resolving
@@ -430,7 +677,8 @@ impl Cagents {
             return dialog.show_error(WorktreeInputError::general(chat_ui::WAITING_FOR_WORKSPACE));
         }
         if self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .filter(|dialog| {
                 dialog.project_id == project_id
@@ -442,13 +690,13 @@ impl Cagents {
             .and_then(|dialog| dialog.draft.pr_checkout.as_ref())
             .is_some_and(|origin| !self.pr_creation_origin_is_current(origin))
         {
-            let dialog = self.worktree_dialog.as_mut().unwrap();
+            let dialog = self.dialogs.worktree.as_mut().unwrap();
             dialog.resolving = None;
             return dialog.show_error(WorktreeInputError::general(
                 "The owning PR changed while resolving. Prepare checkout again from its review.",
             ));
         }
-        let Some(dialog) = self.worktree_dialog.as_mut().filter(|dialog| {
+        let Some(dialog) = self.dialogs.worktree.as_mut().filter(|dialog| {
             dialog.project_id == project_id
                 && dialog
                     .resolving
@@ -459,10 +707,11 @@ impl Cagents {
         };
         dialog.resolving = None;
         match result {
-            Ok(request) => {
+            Ok(mut request) => {
                 let draft = dialog.draft.clone();
                 let replaces = dialog.replaces;
-                self.worktree_dialog = None;
+                request.setup_intent = dialog.setup_intent();
+                self.dialogs.worktree = None;
                 if let Some(replaced) = replaces {
                     let _ = self.dismiss_worktree_operation(replaced);
                 }
@@ -485,7 +734,7 @@ impl Cagents {
         id: OperationId,
         submit: bool,
     ) -> Task<Message> {
-        if self.worktree_dialog.is_some() {
+        if self.dialogs.worktree.is_some() {
             return Task::none();
         }
         let Some((project_id, repository, draft, failure)) =
@@ -513,7 +762,7 @@ impl Cagents {
         };
         let error = failure.filter(|_| !submit);
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
-        if let Some(dialog) = &mut self.worktree_dialog {
+        if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
         }
         if submit {
@@ -526,7 +775,7 @@ impl Cagents {
     /// The dialog's surface, and what a click on the backdrop does: nothing
     /// while a resolution is running, so a stray click cannot throw it away.
     pub(super) fn worktree_dialog_view(&self) -> Option<(Element<'_, Message>, Option<Message>)> {
-        let dialog = self.worktree_dialog.as_ref()?;
+        let dialog = self.dialogs.worktree.as_ref()?;
         let editable = dialog.resolving.is_none();
         let field_error = |field| {
             dialog
@@ -648,6 +897,9 @@ impl Cagents {
                 )),
             ));
         }
+        if let Some(setup_section) = worktree_setup_section(&dialog.setup, editable) {
+            rows.push(setup_section);
+        }
         // An error about the request as a whole leads the body, beside the
         // Branch field that takes the cursor, so it is in view even when
         // the open options fill the dialog.
@@ -738,6 +990,243 @@ pub(super) fn worktree_dialog_focus_id() -> widget::Id {
     widget::Id::new("dialog.worktree.branch")
 }
 
+fn load_worktree_setup_task(
+    project_id: ProjectId,
+    repository: PathBuf,
+    token: CancellationToken,
+) -> Task<Message> {
+    if crate::device::is_remote() || !repository.exists() {
+        return Task::none();
+    }
+    let repo_for_msg = repository.clone();
+    cosmic::task::future(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let primary = match crate::worktree_setup::primary_checkout(&repository, &token) {
+                Ok(primary) => primary,
+                Err(_) => return Ok(None),
+            };
+            let Some(plan) =
+                crate::worktree_setup::load(&primary).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let trusted = if plan.requires_trust() {
+                crate::worktree_setup::is_trusted(&primary, &plan, &token)
+                    .map_err(|error| error.to_string())?
+            } else {
+                true
+            };
+            Ok(Some(Box::new(LoadedWorktreeSetup {
+                primary,
+                plan,
+                trusted,
+            })))
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        Message::WorktreeSetupLoaded {
+            project_id,
+            repository: repo_for_msg,
+            result,
+        }
+    })
+}
+
+/// Builds the canonical setup terminal recipe marked with
+/// `CAGENTS_WORKTREE_SETUP=1` so upgrade/recovery never replays it automatically.
+pub(super) fn worktree_setup_launch_recipe(
+    working_directory: PathBuf,
+    command: String,
+) -> LaunchRecipe {
+    let mut environment = BTreeMap::new();
+    environment.insert("CAGENTS_WORKTREE_SETUP".to_owned(), "1".to_owned());
+    let unset_environment = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    LaunchRecipe {
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), command],
+        working_directory,
+        environment,
+        unset_environment,
+    }
+}
+
+fn worktree_setup_summary(plan: &crate::worktree_setup::SetupPlan) -> String {
+    let mut parts = Vec::new();
+    if !plan.copy.is_empty() {
+        let n = plan.copy.len();
+        parts.push(format!(
+            "Copies {n} {}",
+            if n == 1 { "path" } else { "paths" }
+        ));
+    }
+    if !plan.commands.is_empty() {
+        let n = plan.commands.len();
+        parts.push(format!(
+            "Runs {n} {}",
+            if n == 1 { "command" } else { "commands" }
+        ));
+    }
+    if parts.is_empty() {
+        "No copy paths or commands configured".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn worktree_setup_section<'a>(
+    setup: &'a WorktreeSetupView,
+    editable: bool,
+) -> Option<Element<'a, Message>> {
+    match setup {
+        WorktreeSetupView::Absent => None,
+        WorktreeSetupView::Invalid(message) => Some(
+            widget::container(
+                widget::column::with_children(vec![
+                    design::heading("Worktree setup (.cagents/worktree.toml)").into(),
+                    widget::text::caption(format!(
+                        "Config is invalid and will be skipped: {message}"
+                    ))
+                    .size(design::TEXT_CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
+                ])
+                .spacing(space::XS),
+            )
+            .padding(space::S)
+            .width(Length::Fill)
+            .class(design::surface(
+                Some(design::control_surface_fill),
+                [design::RADIUS_S; 4],
+                true,
+            ))
+            .id(widget::Id::new("dialog.worktree.setup"))
+            .into(),
+        ),
+        WorktreeSetupView::Ready {
+            plan,
+            trusted,
+            skip,
+            trusting,
+            trust_error,
+            ..
+        } => {
+            let mut items: Vec<Element<'a, Message>> = vec![
+                widget::row::with_children(vec![
+                    design::heading("Worktree setup").into(),
+                    iced::widget::Space::new().width(Length::Fill).into(),
+                    design::caption(".cagents/worktree.toml").into(),
+                ])
+                .align_y(Alignment::Center)
+                .into(),
+                design::caption(worktree_setup_summary(plan)).into(),
+            ];
+            if !skip {
+                if !plan.copy.is_empty() {
+                    let shown: Vec<&str> = plan.copy.iter().take(3).map(String::as_str).collect();
+                    let extra = plan.copy.len().saturating_sub(shown.len());
+                    let copy_line = if extra > 0 {
+                        format!("Copy: {} (+{extra} more)", shown.join(", "))
+                    } else {
+                        format!("Copy: {}", shown.join(", "))
+                    };
+                    items.push(design::caption(copy_line).into());
+                }
+                if !plan.commands.is_empty() {
+                    let shown: Vec<&str> =
+                        plan.commands.iter().take(3).map(String::as_str).collect();
+                    let extra = plan.commands.len().saturating_sub(shown.len());
+                    let mut preview = shown.join("\n");
+                    if extra > 0 {
+                        preview.push_str(&format!("\n(+{extra} more)"));
+                    }
+                    items.push(
+                        widget::text::caption(preview)
+                            .font(iced::Font::MONOSPACE)
+                            .size(design::TEXT_CAPTION)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .into(),
+                    );
+                }
+            }
+            if let Some(error) = trust_error {
+                items.push(error_note(error));
+            }
+            let status_note: Element<'a, Message> = if *skip {
+                design::caption("Skipped for this worktree.").into()
+            } else if plan.requires_trust() && !trusted {
+                widget::text::caption("Commands are not trusted yet.")
+                    .size(design::TEXT_CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into()
+            } else if plan.requires_trust() {
+                widget::text::caption("Trusted — runs in a setup terminal after creation.")
+                    .size(design::TEXT_CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(design::success_text))
+                    .into()
+            } else {
+                design::caption("Copies files automatically after creation.").into()
+            };
+            let mut action_row: Vec<Element<'a, Message>> = vec![
+                status_note,
+                iced::widget::Space::new().width(Length::Fill).into(),
+            ];
+            if !skip && plan.requires_trust() && !trusted {
+                action_row.push(
+                    crate::ui_controls::button::secondary("Trust commands")
+                        .instead("Trusting…", *trusting)
+                        .id(widget::Id::new("dialog.worktree.setup.trust"))
+                        .on_press_maybe(
+                            (editable && !*trusting).then_some(Message::TrustWorktreeSetup),
+                        )
+                        .into(),
+                );
+            }
+            action_row.push(
+                crate::ui_controls::button::quiet("Skip setup")
+                    .instead("Run setup", *skip)
+                    .id(widget::Id::new("dialog.worktree.setup.skip"))
+                    .on_press_maybe(
+                        (editable && !*trusting).then_some(Message::ToggleWorktreeSetupSkip),
+                    )
+                    .into(),
+            );
+            items.push(
+                widget::row::with_children(action_row)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+            Some(
+                widget::container(widget::column::with_children(items).spacing(space::XS))
+                    .padding(space::S)
+                    .width(Length::Fill)
+                    .class(design::surface(
+                        Some(design::control_surface_fill),
+                        [design::RADIUS_S; 4],
+                        true,
+                    ))
+                    .id(widget::Id::new("dialog.worktree.setup"))
+                    .into(),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,7 +1271,7 @@ mod tests {
     }
 
     fn dialog(app: &Cagents) -> &WorktreeDialog {
-        app.worktree_dialog.as_ref().expect("the dialog is open")
+        app.dialogs.worktree.as_ref().expect("the dialog is open")
     }
 
     fn resolution(app: &Cagents) -> OperationId {
@@ -899,7 +1388,7 @@ mod tests {
                 drop(app.update(Message::WorktreeInputResolved {
                     project_id: project,
                     operation_id: id,
-                    result: Ok(request.clone()),
+                    result: Ok(Box::new(request.clone())),
                 }));
                 assert!(app.worktree_operations[&id].pr_creation_running(card));
                 assert_eq!(app.worktree_operations[&id].pr_origin(), Some(&origin));
@@ -926,7 +1415,7 @@ mod tests {
                     drop(app.update(Message::WorktreeInputResolved {
                         project_id: project,
                         operation_id: id,
-                        result: Ok(request.clone()),
+                        result: Ok(Box::new(request.clone())),
                     }));
                     assert!(dialog(&app).error.is_some());
                 }
@@ -975,7 +1464,7 @@ mod tests {
                     unreachable!();
                 };
                 drop(app.update(Message::PrWorktreeCreated {
-                    origin,
+                    origin: Box::new(origin),
                     repository: request.repository,
                     worktree,
                     warnings,
@@ -1096,7 +1585,7 @@ mod tests {
         let id = resolution(&app);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
         let _ = app.update(Message::CancelDialog);
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
 
         // A new dialog is not answered by the old resolution.
@@ -1137,7 +1626,7 @@ mod tests {
         let Fixture {
             mut app, _state, ..
         } = fixture();
-        let dialog = app.worktree_dialog.as_mut().unwrap();
+        let dialog = app.dialogs.worktree.as_mut().unwrap();
         dialog.draft.branch = "feature/topic".into();
         dialog.advanced = true;
         dialog.error = Some(WorktreeInputError {
@@ -1161,7 +1650,7 @@ mod tests {
         let Fixture {
             mut app, _state, ..
         } = fixture();
-        let dialog = app.worktree_dialog.as_mut().unwrap();
+        let dialog = app.dialogs.worktree.as_mut().unwrap();
         dialog.draft.branch = "feature/topic".into();
         dialog.advanced = true;
         dialog.error = Some(WorktreeInputError {
@@ -1189,16 +1678,16 @@ mod tests {
     fn escape_from_a_focused_field_closes_the_dialog() {
         let Fixture { mut app, .. } = fixture();
         // Under a dialog mounted above the form, the key is not the form's.
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
         let _ = app.update(escape(true));
-        assert!(app.worktree_dialog.is_some());
-        app.settings_reset_confirm = false;
+        assert!(app.dialogs.worktree.is_some());
+        app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::SubmitWorktree);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
         let _ = app.update(escape(true));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
     }
 
@@ -1252,9 +1741,9 @@ mod tests {
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
             operation_id: id,
-            result: Ok(request(id)),
+            result: Ok(Box::new(request(id))),
         });
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(app.worktree_operations[&id].reopenable_draft().is_none());
 
         not_created(
@@ -1286,7 +1775,7 @@ mod tests {
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
             operation_id: retry,
-            result: Ok(request(retry)),
+            result: Ok(Box::new(request(retry))),
         });
         assert!(!app.worktree_operations.contains_key(&id));
         assert!(app.worktree_operations.contains_key(&retry));
@@ -1309,7 +1798,7 @@ mod tests {
         let _ = app.finish_worktree_operation(id, 1, Err("worker lost".into()));
         assert!(!app.sidebar_model.projects[0].operations[0].reopenable);
         let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
     }
 
     #[test]
@@ -1540,10 +2029,11 @@ mod tests {
                 CancellationToken::new(),
             )
             .unwrap();
-            fixture.app.repository_load_sequence = 1;
+            fixture.app.repository_load.sequence = 1;
             fixture
                 .app
-                .repository_generations
+                .repository_load
+                .generations
                 .insert(fixture.project, 1);
             drop(fixture.app.update(Message::RepositoryLoaded {
                 open_cards: false,
@@ -1954,5 +2444,109 @@ mod tests {
             );
             assert!(git(&root, &["status", "--porcelain=v1", "--untracked-files=no"]).is_empty());
         }
+    }
+
+    #[test]
+    fn worktree_dialog_surfaces_setup_plan_trust_and_skip_choices() {
+        let mut fixture = fixture();
+        let repo = PathBuf::from("/tmp/repo");
+        let _ = fixture.app.open_worktree_dialog(
+            fixture.project,
+            repo.clone(),
+            WorktreeDraft::branch("feat/setup"),
+            None,
+        );
+        let plan = crate::worktree_setup::SetupPlan {
+            copy: vec![".env".into(), ".env.local".into()],
+            commands: vec!["mise trust".into(), "cargo check".into()],
+            fingerprint: "abc123".into(),
+        };
+        assert_eq!(
+            worktree_setup_summary(&plan),
+            "Copies 2 paths · Runs 2 commands"
+        );
+        let _ = fixture.app.update(Message::WorktreeSetupLoaded {
+            project_id: fixture.project,
+            repository: repo.clone(),
+            result: Ok(Some(Box::new(LoadedWorktreeSetup {
+                primary: repo.clone(),
+                plan: plan.clone(),
+                trusted: false,
+            }))),
+        });
+        let intent = fixture
+            .app
+            .dialogs
+            .worktree
+            .as_ref()
+            .unwrap()
+            .setup_intent()
+            .expect("setup intent populated once loaded");
+        assert_eq!(intent.primary.as_deref(), Some(repo.as_path()));
+        assert_eq!(intent.plan.as_ref(), Some(&plan));
+        assert!(!intent.skip);
+
+        // Skipping toggles the intent without discarding the loaded plan.
+        let _ = fixture.app.update(Message::ToggleWorktreeSetupSkip);
+        assert!(
+            fixture
+                .app
+                .dialogs
+                .worktree
+                .as_ref()
+                .unwrap()
+                .setup_intent()
+                .unwrap()
+                .skip
+        );
+
+        // Trusting clears skip and marks the setup trusted.
+        let _ = fixture.app.update(Message::WorktreeSetupTrusted {
+            project_id: fixture.project,
+            fingerprint: "abc123".into(),
+            result: Ok(()),
+        });
+        let dialog = fixture.app.dialogs.worktree.as_ref().unwrap();
+        assert!(matches!(
+            dialog.setup,
+            WorktreeSetupView::Ready {
+                trusted: true,
+                skip: false,
+                ..
+            }
+        ));
+        assert!(fixture.app.worktree_dialog_view().is_some());
+    }
+
+    #[test]
+    fn invalid_worktree_setup_config_is_non_blocking_and_setup_recipe_is_marked() {
+        let mut fixture = fixture();
+        let repo = PathBuf::from("/tmp/repo");
+        let _ = fixture.app.open_worktree_dialog(
+            fixture.project,
+            repo.clone(),
+            WorktreeDraft::branch("feat/broken-config"),
+            None,
+        );
+        let _ = fixture.app.update(Message::WorktreeSetupLoaded {
+            project_id: fixture.project,
+            repository: repo,
+            result: Err("invalid TOML".into()),
+        });
+        let dialog = fixture.app.dialogs.worktree.as_ref().unwrap();
+        assert!(
+            dialog.can_submit(),
+            "invalid setup config must not block creation"
+        );
+        assert!(dialog.setup_intent().is_none());
+        assert!(fixture.app.worktree_dialog_view().is_some());
+
+        let recipe = worktree_setup_launch_recipe(
+            PathBuf::from("/tmp/worktree"),
+            "mise trust && npm ci".into(),
+        );
+        assert!(crate::upgrade::is_worktree_setup_recipe(&recipe));
+        assert_eq!(recipe.program, "/bin/sh");
+        assert_eq!(recipe.arguments, vec!["-c", "mise trust && npm ci"]);
     }
 }

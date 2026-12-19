@@ -19,15 +19,64 @@ const LIST_POLL: Duration = Duration::from_secs(15);
 const PAGE_POLL: Duration = Duration::from_secs(5);
 
 impl Cagents {
+    /// Whether the window offers candidates. While it does not, it neither
+    /// shows nor reads them: every way in below does nothing, and an answer
+    /// to a read from before they were turned off is dropped. An answer to
+    /// a change, such as a dismissal, still finishes what it began.
+    pub(super) fn candidates_enabled(&self) -> bool {
+        self.settings.candidates_enabled
+    }
+
+    /// Brings the window in line with whether candidates are offered, after
+    /// the settings changed here or in another window. Turned off, the
+    /// candidates are forgotten, so no worktree or conversation links to
+    /// one, and a Work pane showing them shows the worktrees instead.
+    /// Turned back on, a Work pane on screen showing the worktrees reads
+    /// them for its links.
+    pub(super) fn sync_candidates_enabled(&mut self) -> Task<Message> {
+        let enabled = self.candidates_enabled();
+        if self.work_ui.offers_candidates() == enabled {
+            return Task::none();
+        }
+        self.work_ui.offer_candidates(enabled);
+        self.worktrees_ui.offer_candidates(enabled);
+        self.agents_ui.offer_candidates(enabled);
+        if enabled {
+            return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+                && self.work_pane_visible()
+            {
+                self.candidates_shown()
+            } else {
+                Task::none()
+            };
+        }
+        let dismissed = if self.candidates_selection_ui.dialog.is_some() {
+            self.update_candidates_selection(super::candidates_selection_ui::Action::Dismiss)
+        } else {
+            Task::none()
+        };
+        self.candidates_ui.reset();
+        self.sync_worktree_candidates();
+        let layout = if self.work_ui.shows_candidates() {
+            self.update_work_ui(crate::work_ui::Action::Layout(
+                crate::work_ui::Layout::Worktrees,
+            ))
+        } else {
+            Task::none()
+        };
+        Task::batch([dismissed, layout])
+    }
+
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return self.finish_candidates_change(action);
+        }
         // Only an answer changes what is listed, so only one is carried to
         // the Worktrees view's rows.
         let answered = action.is_reply();
         // A page colours its diffs in the window's syntax theme, whichever
         // it was when the page opened.
-        let mut effects = self
-            .candidates_ui
-            .set_theme(self.settings.editor_syntax_theme);
+        let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
         effects.extend(self.candidates_ui.update(action));
@@ -42,9 +91,38 @@ impl Cagents {
         )
     }
 
+    /// Carries out, while candidates are off, what an answer to a change
+    /// asked for before they were turned off still owes the person: deleting
+    /// the worktrees a dismissal named, and saying how it went. Nothing is
+    /// read or shown, and what the answer listed is forgotten again.
+    fn finish_candidates_change(&mut self, action: Action) -> Task<Message> {
+        if !action.answers_change() {
+            return Task::none();
+        }
+        let effects = self.candidates_ui.update(action);
+        self.candidates_ui.reset();
+        Task::batch(
+            effects
+                .into_iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Notice { .. }
+                            | Effect::DeleteWorktrees { .. }
+                            | Effect::Page(PageEffect::DeleteWorktree(_))
+                    )
+                })
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// Shows the Work pane on the candidates, opening `id`'s page when
     /// given, from a link elsewhere in the window.
     pub(super) fn open_candidates(&mut self, id: Option<CandidateId>) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         let layout = self.update_work_ui(crate::work_ui::Action::Layout(
             crate::work_ui::Layout::Candidates,
         ));
@@ -67,10 +145,11 @@ impl Cagents {
 
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         self.refresh_candidates_pane();
-        let mut effects = self
-            .candidates_ui
-            .set_theme(self.settings.editor_syntax_theme);
+        let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         effects.extend(self.candidates_ui.shown_again());
         Task::batch(
             effects
@@ -86,12 +165,14 @@ impl Cagents {
         let filter = self.settings.work_pull_request_filter;
         self.candidates_ui.set_pull_request_filter(filter);
         self.worktrees_ui.set_pull_request_filter(filter);
-        if !self.work_ui.shows_other() {
+        if !(self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+            || !self.candidates_enabled()
+        {
             return;
         }
         self.candidates_ui
             .set_local(self.sidebar_model.device.is_none());
-        let revision = sidebar::Revisioned::revision(&self.sidebar_model.projects);
+        let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.candidates_ui
             .refresh(revision, &self.sidebar_model.projects);
     }
@@ -100,6 +181,9 @@ impl Cagents {
     /// a conversation's Work rows that link to candidates while the view
     /// is not on screen.
     pub(super) fn freshen_candidates(&mut self) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         match self.candidates_ui.freshen(LIST_POLL) {
             Some(effect) => self.candidates_effect(effect),
             None => Task::none(),
@@ -115,17 +199,51 @@ impl Cagents {
             ));
     }
 
-    /// Reads the list or the open page again while the view is on screen in
-    /// the focused window.
-    pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
-        let visible = self.durable.cards.iter().any(|card| {
+    /// Catches the view up when it comes back in front of the reader, as
+    /// the window regains focus or the pane comes into view: the list when
+    /// it is older than its poll, and the open page when older than its
+    /// own, rather than at the poll's first tick, which starts over then.
+    pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
+        if !self.candidates_on_screen() || self.modal_is_open() {
+            return Task::none();
+        }
+        self.refresh_candidates_pane();
+        let mut effects: Vec<Effect> = self.candidates_ui.freshen(LIST_POLL).into_iter().collect();
+        if self.work_ui.shows_candidates() {
+            effects.extend(self.candidates_ui.freshen_page(PAGE_POLL));
+        }
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Whether candidates are read for a Work pane on screen: listed, or
+    /// linked from its Worktrees view.
+    pub(super) fn candidates_on_screen(&self) -> bool {
+        self.candidates_enabled()
+            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+            && self.work_pane_visible()
+    }
+
+    /// Whether an open Work pane is on screen, the only place that lists
+    /// candidates or links worktrees to them.
+    fn work_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        });
+        })
+    }
+
+    /// Reads the list or the open page again while the view is on screen in
+    /// the focused window.
+    pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.refresh_ui.focused || !visible || !self.work_ui.shows_other() {
+        if !self.refresh_ui.watching() || !self.candidates_on_screen() {
             return Subscription::none();
         }
         let list =
@@ -401,7 +519,7 @@ impl Cagents {
             project_id,
             worktree: Some(candidate.worktree.clone()),
         }));
-        if let Some(dialog) = &mut self.pull_request_dialog
+        if let Some(dialog) = &mut self.dialogs.pull_request
             && dialog.project_id == project_id
             && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
         {

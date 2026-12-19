@@ -73,9 +73,9 @@ class Profile:
     avatars: int = 0  # Projects with a GitHub remote and a cached avatar.
     dirty_worktrees: int = 0  # Live worktrees with uncommitted changes.
     unread: tuple = ()  # Open chats with unread agent updates, per channel.
-    # Projects in HOME/projects rather than beside it, so the app shows their
-    # paths from ~ instead of the fixture's absolute location.
-    projects_in_home: bool = False
+    # Projects live in HOME/projects by default so the app shows their paths
+    # from ~ instead of leaking the fixture's absolute location on the host.
+    projects_in_home: bool = True
     # A long-lived project's busy main checkout: worktrees added to the first
     # project, and open chats in its main checkout, each in a channel of its
     # own or sharing one, some titled only by a placeholder.

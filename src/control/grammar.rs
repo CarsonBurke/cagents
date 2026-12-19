@@ -17,7 +17,6 @@ pub mod gh;
 pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
-pub mod permission_review;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
@@ -34,12 +33,11 @@ pub use commands::CommandCommand;
 pub use gh::GhCommand;
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
-pub use permission_review::PermissionReviewerCommand;
 pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
-pub use work::{WorkCommand, WorkListArgs};
+pub use work::{WorkCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
 
@@ -394,11 +392,6 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CommandCommand,
     },
-    /// Turn the built-in Permission reviewer on or off, and read its decisions.
-    PermissionReviewer {
-        #[command(subcommand)]
-        command: PermissionReviewerCommand,
-    },
     /// Start, message, inspect, wait for, and close owned provider agents.
     Agent {
         #[command(subcommand)]
@@ -439,9 +432,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChannelCommand,
     },
+    /// Name the panes every window shares.
+    #[command(
+        after_help = "From an agent session a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the pane's automatic title, unless the person has named it. From the person's own shell, name the pane or its session with --pane; `cagents ls` lists sessions."
+    )]
+    Pane {
+        #[command(subcommand)]
+        command: PaneCommand,
+    },
     /// Open, list and close browser panes beside an agent session's pane.
     #[command(
-        after_help = "An agent session with full permissions opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
+        after_help = "An agent session no sandbox confines opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
     )]
     Browser {
         #[command(subcommand)]
@@ -552,6 +553,13 @@ pub enum DaemonCommand {
         /// Serve the stable mobile API instead, as JSON lines (docs/mobile-api.md).
         #[arg(long, conflicts_with = "pair")]
         mobile: bool,
+        /// Let the phone start work: new channels, worktrees and agents.
+        /// Pairing writes it into a phone's forced command when the person
+        /// allows that (docs/mobile-api.md).
+        // Clap takes a requirement that conflicts with a given flag as met,
+        // so the other modes are refused outright.
+        #[arg(long, requires = "mobile", conflicts_with_all = ["pair", "multiplex"])]
+        start_work: bool,
         /// Take one phone's pairing request for the pairing in this directory:
         /// the forced command of a one-time pairing key (docs/mobile-api.md).
         #[arg(long, value_name = "DIRECTORY")]
@@ -835,12 +843,13 @@ pub enum ProjectCommand {
 pub enum ChannelCommand {
     /// Move a live pane, hosted session or agent into another channel of any
     /// open project, or into a new channel made for it. The pane keeps
-    /// working in its own checkout; only where it is shown changes. From an
-    /// agent session, with no pane named, this moves the session's own pane.
+    /// working in its own checkout; only where it is shown changes. From a
+    /// cagents terminal, with no pane named, this moves that terminal's own
+    /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
         /// Full pane/session ID, agent ID or unique prefix, or unique agent
-        /// name. An agent session leaves it out to move its own pane.
+        /// name. A cagents terminal leaves it out to move its own pane.
         target: Option<String>,
         /// Destination channel, in any open project (`channel list` shows
         /// them).
@@ -884,24 +893,69 @@ pub enum ChannelCommand {
         /// The shared channel ID.
         channel_id: ChannelId,
     },
+    /// Name a channel in every window. From an agent session the name is
+    /// the agent's: it shows unless the person names the channel, and never
+    /// replaces the person's name. From a cagents terminal with no channel
+    /// named, this names the channel that shows that terminal's own pane.
+    Rename {
+        /// The new name. Leave it out with `--clear`.
+        #[arg(
+            required_unless_present = "clear",
+            conflicts_with = "clear",
+            value_parser = parse_given_name
+        )]
+        name: Option<String>,
+        /// The shared channel ID (`channel list` shows them).
+        #[arg(long)]
+        channel: Option<ChannelId>,
+        /// Remove the name you gave. The channel then shows any other name
+        /// it was given, or else its automatic title.
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+#[command(defer = true)]
+pub enum PaneCommand {
+    /// Name a pane in every window. From a cagents terminal with no pane
+    /// named, this names that terminal's own pane.
+    Rename {
+        /// The new name. Leave it out with `--clear`.
+        #[arg(
+            required_unless_present = "clear",
+            conflicts_with = "clear",
+            value_parser = parse_given_name
+        )]
+        name: Option<String>,
+        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// name. A cagents terminal leaves it out to name its own pane.
+        #[arg(long)]
+        pane: Option<String>,
+        /// Remove the name you gave. The pane then shows any other name it
+        /// was given, or else its automatic title.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum BrowserCommand {
     /// Open a browser pane right of this session's pane and the browser
-    /// panes it already opened there, without focusing it. Needs full
-    /// permissions.
+    /// panes it already opened there, without focusing it. Refused to a
+    /// session a sandbox may confine.
     Open {
-        /// An http or https address, or a host such as `localhost:3000`
-        /// (defaults to a blank page).
+        /// An http or https address, a host such as `localhost:3000`, or a
+        /// local file such as `./report.html` (defaults to a blank page).
         url: Option<String>,
     },
     /// List the browser panes this session controls: its own, and those of
     /// the terminals and agents it started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
-    /// Close a browser pane this session controls. Needs full permissions.
+    /// Close a browser pane this session controls. Refused to a session a
+    /// sandbox may confine.
     Close {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,
@@ -910,7 +964,8 @@ pub enum BrowserCommand {
     /// browser panes this session controls, for a CDP client such as
     /// browser-harness: `BU_CDP_WS=$(cagents browser endpoint) browser-harness`.
     /// The URL admits one connection within a minute; mint a new one for
-    /// each run rather than saving it. Needs full permissions.
+    /// each run rather than saving it. Refused to a session a sandbox may
+    /// confine.
     Endpoint,
 }
 
@@ -934,6 +989,15 @@ pub enum ArtifactCommand {
         /// The full ID printed by artifact show.
         id: uuid::Uuid,
     },
+}
+
+/// A pane or channel name: removing one is `--clear`, so a blank name is a
+/// mistake rather than a quiet clear.
+fn parse_given_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("the name is blank; pass --clear to remove the name you gave".to_owned());
+    }
+    Ok(value.to_owned())
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open
@@ -1025,6 +1089,31 @@ mod tests {
             BrowserCommand::Close { id } if id == "3f2a"
         ));
         assert!(Cli::try_parse_from(["cagents", "browser", "close"]).is_err());
+    }
+
+    #[test]
+    fn a_bridge_starts_work_only_for_a_phone() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(
+                ["cagents", "daemon", "bridge"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            )
+            .map(|cli| match cli.command {
+                TopCommand::Daemon {
+                    command:
+                        DaemonCommand::Bridge {
+                            mobile, start_work, ..
+                        },
+                } => (mobile, start_work),
+                command => panic!("expected a bridge, not {command:?}"),
+            })
+        };
+        assert_eq!(parse(&["--mobile"]).unwrap(), (true, false));
+        assert_eq!(parse(&["--mobile", "--start-work"]).unwrap(), (true, true));
+        assert!(parse(&["--start-work"]).is_err());
+        assert!(parse(&["--multiplex", "--start-work"]).is_err());
+        assert!(parse(&["--pair", "/run/pairing", "--start-work"]).is_err());
     }
 
     /// A deferred command applies its arguments' own metadata once it is

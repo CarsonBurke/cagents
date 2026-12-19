@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -89,8 +90,10 @@ internal fun ComposerSheet(
     connected: Boolean,
     watch: ConversationWatch,
     from: SheetFrom,
-    /** Opens the photo picker, which lives with the screen so its answer outlasts the sheet. */
-    pickPhoto: () -> Unit,
+    /** The camera and the photo picker, which live with the screen so their answer outlasts the sheet. */
+    photos: PhotoSources,
+    /** How many photos one message takes here. */
+    photoLimit: Int,
 ) {
     val state = conversation.state
     val catalog = conversation.catalog
@@ -102,9 +105,25 @@ internal fun ComposerSheet(
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             if (composing && offer.photo) {
-                Action(Icons.Outlined.Image, "Photo", "Attach one to the next message", enabled = !watch.sending) {
+                // Where one photo fits, a new one takes its place.
+                val full = photoLimit > 1 && watch.images.size + watch.preparing >= photoLimit
+                val enabled = !watch.sending && !full
+                Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled) {
                     close()
-                    pickPhoto()
+                    photos.takePhoto()
+                }
+                Action(
+                    Icons.Outlined.Image,
+                    if (photoLimit > 1) "Choose photos" else "Choose a photo",
+                    when {
+                        full -> photoLimitNote(photoLimit)
+                        photoLimit > 1 -> "Up to $photoLimit with one message"
+                        else -> "From this phone"
+                    },
+                    enabled = enabled,
+                ) {
+                    close()
+                    photos.choosePhotos()
                 }
             }
             if (composing && offer.typed) {
@@ -137,11 +156,11 @@ internal fun ComposerSheet(
             }
 
             if (settings && catalog.models.isNotEmpty()) {
-                Section("Model")
+                SheetSection("Model")
                 Column(Modifier.selectableGroup()) {
                     catalog.models.forEach { model ->
                         val current = model.id == state.model
-                        Choice(model.label, null, current, connected) {
+                        SheetChoice(model.label, null, current, connected) {
                             // Without a level the provider returns to its default; keep the current one where the new model has it.
                             if (!current) vm.setModel(session, model.id, reasoningFor(model, state.reasoning))
                         }
@@ -165,11 +184,11 @@ internal fun ComposerSheet(
             }
 
             if (settings && catalog.permissionModes.isNotEmpty()) {
-                Section("Permissions")
+                SheetSection("Permissions")
                 Column(Modifier.selectableGroup()) {
                     catalog.permissionModes.forEach { mode ->
                         val current = mode.id == state.permissionMode
-                        Choice(mode.label, mode.description.ifEmpty { null }, current, connected) {
+                        SheetChoice(mode.label, mode.description.ifEmpty { null }, current, connected) {
                             if (!current) vm.setPermissionMode(session, mode.id)
                         }
                     }
@@ -193,9 +212,9 @@ internal fun ComposerSheet(
             }
 
             caps.updateFor(Feature.ChatSettings)?.let { computer ->
-                Hint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
+                SheetHint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
             }
-            offer.photosOn?.takeIf { composing }?.let { Hint(photoHint(it)) }
+            offer.photosOn?.takeIf { composing }?.let { SheetHint(photoHint(it)) }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -216,7 +235,7 @@ private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title:
 }
 
 @Composable
-private fun Hint(text: String) {
+internal fun SheetHint(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodySmall,
@@ -226,7 +245,7 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun Section(title: String) {
+internal fun SheetSection(title: String) {
     HorizontalDivider(Modifier.padding(vertical = 8.dp))
     Text(
         title,
@@ -237,10 +256,19 @@ private fun Section(title: String) {
 }
 
 @Composable
-private fun Choice(title: String, detail: String?, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun SheetChoice(
+    title: String,
+    detail: String?,
+    selected: Boolean,
+    enabled: Boolean,
+    /** A mark at the choice's end, such as a provider's. */
+    mark: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = detail?.let { { Text(it) } },
+        trailingContent = mark,
         leadingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
         modifier = Modifier.selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick),
     )

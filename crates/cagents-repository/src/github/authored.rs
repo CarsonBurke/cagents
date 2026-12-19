@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url additions deletions";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
@@ -17,7 +17,7 @@ macro_rules! context {
 /// rollup lists a hundred checks at a time; its own state and count say what
 /// all of them come to.
 const REVIEW: &str = concat!(
-    "reviewDecision additions deletions commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
+    "reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
     context!(),
     "}}}}}}"
 );
@@ -103,10 +103,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 failed_check_pages.extend(number);
             }
         }
+        let open = decode_authored(open, true, repository)?;
+        let all = decode_authored(all, false, repository)?;
+        super::record_discovered_pull_requests(
+            repository,
+            open.iter().chain(all.iter()),
+            cancellation,
+        );
         Ok(AuthoredPullRequests {
             viewer,
-            open: decode_authored(open, true, repository)?,
-            all: decode_authored(all, false, repository)?,
+            open,
+            all,
             failed_check_pages,
         })
     }
@@ -382,6 +389,8 @@ mod tests {
         let mut merged = node(1, "MERGED");
         merged["mergedAt"] = "2026-11-12T00:00:00Z".into();
         merged["closedAt"] = "2026-11-12T00:00:00Z".into();
+        merged["additions"] = 14.into();
+        merged["deletions"] = 5.into();
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
             "open": open_page_with_nodes(vec![checked, unchecked], None),
@@ -420,6 +429,10 @@ mod tests {
             [2, 1]
         );
         assert_eq!(listing.all[0].status_check_rollup, None);
+        assert_eq!(
+            (listing.all[1].additions, listing.all[1].deletions),
+            (Some(14), Some(5))
+        );
         assert_eq!(
             (
                 listing.all[0].merged_at.as_deref(),

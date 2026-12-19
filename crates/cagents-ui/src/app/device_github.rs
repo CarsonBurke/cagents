@@ -42,9 +42,9 @@ const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 fn outdated(device: Option<&str>) -> String {
     match device {
         Some(device) => format!(
-            "{device} has an older cagents that can't show its pull requests here. Update {device}, then refresh the project."
+            "{device} has an older cagents that can't show its pull requests here. Update {device} to see them."
         ),
-        None => "This device has an older cagents that can't show its pull requests here. Update it, then refresh the project.".into(),
+        None => "This device has an older cagents that can't show its pull requests here. Update it to see them.".into(),
     }
 }
 
@@ -121,7 +121,7 @@ impl Cagents {
             return Task::none();
         }
         if let Some(GitHubAvailability::RateLimited { limit }) =
-            self.github_availability.get(&project_id)
+            self.repository_load.github_availability.get(&project_id)
             && crate::github::polling::now() < limit.retry_at
         {
             return Task::none();
@@ -184,7 +184,7 @@ impl Cagents {
                 let reason = outdated(crate::device::selected().map(|device| device.name.as_str()));
                 state.outdated = Some((reason.clone(), Instant::now()));
                 state.heads.clear();
-                self.github_availability.remove(&project_id);
+                self.repository_load.github_availability.remove(&project_id);
                 if let Some(row) = self
                     .sidebar_model
                     .projects
@@ -233,7 +233,9 @@ impl Cagents {
         }
         self.show_device_github(project_id);
         self.show_listed_pull_requests(project_id, &availability);
-        self.github_availability.insert(project_id, availability);
+        self.repository_load
+            .github_availability
+            .insert(project_id, availability);
         if again {
             return self.read_device_github(project_id, false);
         }
@@ -265,6 +267,7 @@ impl Cagents {
     /// Opens a device project's repository on GitHub, or says why it can't.
     pub(super) fn open_device_github(&mut self, project_id: ProjectId) -> Task<Message> {
         let Some(key) = self
+            .repository_load
             .github_availability
             .get(&project_id)
             .and_then(GitHubAvailability::repository_key)
@@ -333,7 +336,7 @@ impl Cagents {
         {
             return reason;
         }
-        match self.github_availability.get(&project_id) {
+        match self.repository_load.github_availability.get(&project_id) {
             Some(availability) => availability.guidance(),
             None => "GitHub hasn't been read for this project yet. Try again in a moment.".into(),
         }

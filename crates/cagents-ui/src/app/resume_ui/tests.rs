@@ -1,0 +1,4140 @@
+use super::*;
+use view::{resume_reaches, resume_warning};
+
+/// As a scan finds conversations, the counts climb, and the segments
+/// keep their place rather than shuffling along the bar.
+#[test]
+fn climbing_counts_keep_the_reach_segments_in_place() {
+    use cosmic::iced::advanced::{layout, widget::Tree};
+    let scope = Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: Vec::new(),
+        worktree: Some(WorktreeScope {
+            label: "fix-auth".into(),
+            roots: Vec::new(),
+            nested: Vec::new(),
+        }),
+    };
+    let segments = |counts: [usize; 3]| {
+        let mut bar = resume_reaches(&scope, &counts);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(bar.as_widget());
+        let node = bar.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 80.0)),
+        );
+        // The bar and each segment in it; a segment's label and count
+        // center in the room it keeps, so they may move within it.
+        let segments: Vec<iced::Rectangle> = node
+            .children()
+            .iter()
+            .flat_map(|bar| bar.children().iter().map(layout::Node::bounds))
+            .collect();
+        assert_eq!(segments.len(), 3, "{counts:?}");
+        (node.size(), segments)
+    };
+    let first = segments([1, 4, 9]);
+    for counts in [[12, 40, 98], [120, 400, 999]] {
+        assert_eq!(segments(counts), first, "{counts:?}");
+    }
+}
+
+/// A conversation saved while cagents exported Claude's default home and
+/// the same conversation found under a launch that leaves the CLI to
+/// resolve it are one listing, kept in one history.
+#[test]
+fn exporting_the_default_home_or_not_lists_one_conversation() {
+    let mut exported = LaunchRecipe::shell("/w".into()).unwrap();
+    exported.environment.insert("HOME".into(), "/home/a".into());
+    let mut resolved = exported.clone();
+    exported
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "/home/a/.claude".into());
+    resolved.environment.remove("CLAUDE_CONFIG_DIR");
+    assert_eq!(
+        identity(Provider::Claude, Some("id"), &exported),
+        identity(Provider::Claude, Some("id"), &resolved)
+    );
+    let mut other = exported.clone();
+    other
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "/home/a/work".into());
+    assert_ne!(
+        identity(Provider::Claude, Some("id"), &other),
+        identity(Provider::Claude, Some("id"), &resolved)
+    );
+}
+
+fn saved(directory: &Path) -> SavedConversation {
+    let mut session = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        directory.into(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    session.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
+    // A saved conversation that ran carries the proof of its last start.
+    session.proof = Some(crate::model::HostSessionProof {
+        host_session_id: "saved-owner".into(),
+        boot_id: "fixture-boot".into(),
+        host_incarnation: "saved-incarnation".into(),
+    });
+    SavedConversation {
+        card: CardId::new(),
+        title: "Review peripheral Rust modules".into(),
+        session,
+        open: false,
+        updated_at_unix_ms: 1,
+    }
+}
+
+/// A picker listing one Claude conversation discovered at a real path and
+/// one saved conversation, as indexing would leave them.
+fn discovered_claude_picker() -> (Cagents, tempfile::TempDir, PathBuf, CardId, CardId) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("discovered.jsonl");
+    std::fs::write(&path, "fixture transcript").unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let row = Row::found(
+        catalog::Found {
+            seed: 0,
+            path: path.clone(),
+            title: "Discovered conversation".into(),
+            summary: Arc::new(scan::Summary {
+                directory: directory.path().into(),
+                ..Default::default()
+            }),
+            bytes: 10,
+            titled: true,
+            named: true,
+            updated_at_unix_ms: 2,
+        },
+        Provider::Claude,
+        "Fixture".into(),
+        "Project".into(),
+    );
+    let discovered = row.card;
+    let saved = Row::saved(saved(directory.path()), "Fixture".into(), "Project".into());
+    let retained = saved.card;
+    app.resume_ui.rows = vec![row, saved];
+    app.refilter_resume();
+    (app, directory, path, discovered, retained)
+}
+
+/// Chooses `card` and returns the transcript check's receipt.
+async fn check_transcript(app: &mut Cagents, card: CardId) -> Action {
+    let check = app.update_resume(Action::Resume(card));
+    assert!(app.resume_ui.loading);
+    let mut replies = iced::runtime::task::into_stream(check).unwrap();
+    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+        reply @ Action::TranscriptChecked { .. },
+    )))) = replies.next().await
+    else {
+        panic!("choosing a discovered Claude row checks its transcript");
+    };
+    reply
+}
+
+#[tokio::test]
+async fn a_present_claude_transcript_resumes_its_row() {
+    let (mut app, _directory, _path, discovered, _) = discovered_claude_picker();
+    let reply = check_transcript(&mut app, discovered).await;
+    assert!(matches!(
+        reply,
+        Action::TranscriptChecked { missing: false, .. }
+    ));
+    drop(app.update_resume(reply));
+    assert!(app.resume_ui.transcript_check.is_none());
+    assert!(app.resume_ui.withdrawn.is_none());
+    assert!(
+        app.resume_ui.rows.iter().any(|row| row.card == discovered),
+        "a present transcript keeps its row"
+    );
+    assert!(
+        app.resume_ui
+            .error
+            .as_deref()
+            .is_none_or(|error| !error.contains("transcript is missing")),
+        "{:?}",
+        app.resume_ui.error
+    );
+}
+
+#[tokio::test]
+async fn a_removed_claude_transcript_withdraws_only_its_discovered_row() {
+    let (mut app, _directory, path, discovered, retained) = discovered_claude_picker();
+    std::fs::remove_file(&path).unwrap();
+    let reply = check_transcript(&mut app, discovered).await;
+    assert!(matches!(
+        reply,
+        Action::TranscriptChecked { missing: true, .. }
+    ));
+    let old = reply.clone();
+    drop(app.update_resume(reply));
+    assert!(app.resume_ui.open);
+    assert!(!app.resume_ui.loading);
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert_eq!(app.resume_ui.rows[0].card, retained);
+    assert_eq!(
+        app.resume_ui.error.as_deref(),
+        Some(missing_transcript_withdrawn("Discovered conversation").as_str())
+    );
+    assert_eq!(app.resume_ui.withdrawn.as_ref(), Some(&path));
+    assert!(app.card_state(discovered).is_none());
+
+    drop(app.update_resume(Action::Close));
+    app.resume_ui.open = true;
+    app.resume_ui.error = None;
+    drop(app.update_resume(old));
+    assert!(
+        app.resume_ui.error.is_none(),
+        "a closed picker does not accept an old receipt"
+    );
+}
+
+/// Delivers `entries` to an open picker as indexing would.
+fn list(app: &mut Cagents, generation: u64, entries: Vec<SavedConversation>) {
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(entries, Vec::new()),
+    ));
+    let _ = app.update_resume(Action::Indexed(generation, Progress::Counted(0)));
+}
+
+/// A saved conversation the service must prepare: its retained actor
+/// either still runs or has ended.
+fn retained(directory: &Path) -> SavedConversation {
+    let mut entry = saved(directory);
+    entry.session.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    assert!(entry.session.has_valid_native_continuity());
+    entry
+}
+
+/// The reconnect-only successor the daemon allocates for the ended actor
+/// of `source`, never another retained actor.
+fn successor(source: &chat::Session) -> chat::Session {
+    let mut prepared = source.clone();
+    prepared.reset_owned_codex_listener();
+    prepared.id = TerminalId::new();
+    prepared.proof = None;
+    prepared.terminal = None;
+    prepared.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    prepared
+}
+
+fn exited_queue(messages: impl Into<Vec<chat::QueuedMessage>>) -> Arc<chat::ExitedQueue> {
+    Arc::new(chat::ExitedQueue {
+        messages: messages.into(),
+        account_scope: Some([7; 32]),
+        confirmed_session: Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into()),
+    })
+}
+
+fn answer_queue_scope(app: &mut Cagents, card: CardId, account: Option<[u8; 32]>) {
+    let CardKind::Chat(session) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the receiver is a native chat");
+    };
+    let attempt = app.resume_ui.queue_queries[&card];
+    drop(app.update_resume(Action::QueueRecipientScope(
+        card,
+        attempt,
+        Box::new(session),
+        account,
+        Vec::new(),
+    )));
+}
+
+fn prepared_answer(
+    card: CardId,
+    attempt: u64,
+    result: Result<Option<Box<chat::Session>>, String>,
+) -> Action {
+    Action::Prepared(card, attempt, result, None)
+}
+
+#[test]
+fn a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination() {
+    const CHILD: &str = "CAGENTS_TEST_REMOVED_DEVICE_DRAFT";
+    const TEST: &str = "app::resume_ui::tests::a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "draft-device".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("draft-device")).unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = saved(directory.path());
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: source.card,
+        generation: durable.generation,
+        title: source.title.clone(),
+        width_fraction: 0.5,
+        existence: project_ui::removed_existence(project_ui::WORKTREE_REMOVED),
+        kind: CardKind::Chat(source.session.clone()),
+    });
+    let draft = crate::model::KeptChatDraft {
+        text: "Recover the draft from the deleted checkout".into(),
+        attachments: vec![chat::Attachment::file("/device/shared-note.txt")],
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    durable.kept_chat_drafts.insert(source.card, draft.clone());
+    let snapshot = app.persistent_workspace();
+    let database = directory.path().join("device-window.sqlite");
+    let boot = crate::model::BootId::new("fixture-boot");
+    let store = crate::persistence::StateStore::open(&database, boot.clone()).unwrap();
+    store
+        .save_workspace(
+            &snapshot,
+            crate::persistence::SnapshotBase {
+                workspace: 0,
+                cards: &std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(&database, boot).unwrap();
+    let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace = Cagents::rebuild_workspace(&read);
+    app.chat_ui = chat_ui::State::for_workspace(&read);
+    app.durable = Arc::new(read);
+    let reopen = |app: &mut Cagents| {
+        drop(app.run_workspace_command(
+            crate::workspace_widget::GlobalShortcut::ReopenPane,
+            keyboard::Modifiers::empty(),
+        ));
+        let recovery = app.resume_ui.kept_draft_recovery.as_ref().unwrap();
+        assert_eq!(recovery.entry.card, source.card);
+        assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+        recovery.attempt
+    };
+
+    let local_only = directory.path().join("local-only");
+    std::fs::create_dir(&local_only).unwrap();
+    app.active_workspace = Some(local_only);
+    let first = reopen(&mut app);
+    drop(app.update_resume(Action::KeptDraftDirectory(
+        first,
+        Err("the device directory does not exist".into()),
+    )));
+    assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+
+    let remote_only = directory.path().join("device-only");
+    app.active_workspace = Some(remote_only.clone());
+    let second = reopen(&mut app);
+    app.workspace_view_generation = app.workspace_view_generation.wrapping_add(1);
+    drop(app.update_resume(Action::KeptDraftDirectory(second, Ok(remote_only.clone()))));
+    assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+
+    let third = reopen(&mut app);
+    drop(app.update_resume(Action::KeptDraftDirectory(second, Ok(remote_only.clone()))));
+    assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+    drop(app.update_resume(Action::KeptDraftDirectory(third, Ok(remote_only.clone()))));
+
+    let recovered = app.workspace.focused().unwrap();
+    assert_ne!(recovered, source.card);
+    let CardKind::Chat(session) = &app.card_state(recovered).unwrap().kind else {
+        panic!("the recovered pane is a chat draft");
+    };
+    assert!(session.is_unstarted());
+    assert_eq!(session.launch.recipe.working_directory, remote_only);
+    assert!(!remote_only.exists());
+    assert!(!app.chat_start_pending(recovered));
+    assert_eq!(
+        app.chat_composer_text(recovered).as_deref(),
+        Some(draft.text.as_str())
+    );
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_drafts[&recovered], draft.text);
+    assert_eq!(saved.chat_draft_attachments[&recovered], draft.attachments);
+    assert!(!saved.kept_chat_drafts.contains_key(&source.card));
+    assert_eq!(
+        app.card_state(source.card).unwrap().kind,
+        CardKind::Chat(source.session)
+    );
+}
+
+/// The pane put in place for a reopen, and the attempt it waits on.
+fn reopening(app: &Cagents) -> (CardId, u64) {
+    let card = app.workspace.focused().expect("the reopened pane");
+    (card, app.resume_ui.reopening[&card].attempt)
+}
+
+fn hold_workspace(app: &mut Cagents) {
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+}
+
+#[test]
+fn a_resume_selection_waits_without_replacing_or_closing_a_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![entry.clone()]);
+    hold_workspace(&mut app);
+    let cards = app.durable.cards.len();
+    let focused = app.workspace.focused();
+    app.resume_ui.replace = focused;
+    assert!(!app.resume_row_admitted(&app.resume_ui.rows[0]));
+    for action in [Action::Resume(entry.card), Action::Submit] {
+        assert_eq!(app.update_resume(action).units(), 0);
+        assert!(app.resume_ui.open);
+        assert_eq!(app.resume_ui.replace, focused);
+        assert_eq!(app.workspace.focused(), focused);
+        assert_eq!(app.durable.cards.len(), cards);
+        assert!(app.resume_ui.reopening.is_empty());
+    }
+}
+
+#[test]
+fn a_resume_selection_can_reveal_the_existing_reader_while_held() {
+    use super::super::chat_ui::tests::live_chat_in;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        Some("f0e49307-af96-4edd-b23f-60b185fe4fea"),
+    );
+    let mut entry = saved(directory.path());
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the reader is a chat");
+    };
+    entry.session = session.clone();
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![entry]);
+    hold_workspace(&mut app);
+    let count = app.durable.cards.len();
+    assert!(app.resume_row_admitted(&app.resume_ui.rows[0]));
+    assert!(app.update_resume(Action::Submit).units() > 0);
+    assert!(!app.resume_ui.open);
+    assert_eq!(app.durable.cards.len(), count);
+    assert!(app.resume_ui.reopening.is_empty());
+    assert!(!app.chat_start_began(card));
+}
+
+#[test]
+fn a_preparation_receipt_preserves_the_saved_pane_and_queue_until_writable() {
+    use super::super::chat_ui::tests::chat_runtime_attempt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let prepared = successor(&entry.session);
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    hold_workspace(&mut app);
+    let receipt = Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+        Some(ReopeningQueue::Retained(exited_queue([
+            chat::QueuedMessage::new("held".into(), "Run the tests".into()),
+        ]))),
+    );
+    for action in [receipt.clone(), receipt.clone()] {
+        assert_eq!(app.update_resume(action).units(), 0);
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(entry.session.clone())
+        );
+        assert!(!app.durable.kept_chat_drafts.contains_key(&entry.card));
+        assert!(app.reopen_preparing(card));
+        assert!(!app.chat_start_began(card));
+    }
+    assert_eq!(app.resume_ui.held_completions.len(), 1);
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_resume_actions());
+    assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(prepared));
+    assert!(app.durable.kept_chat_drafts.contains_key(&entry.card));
+    let started = chat_runtime_attempt(&app, card);
+    assert_eq!(app.resume_workspace_resume_actions().units(), 0);
+    assert_eq!(app.update_resume(receipt).units(), 0);
+    assert_eq!(chat_runtime_attempt(&app, card), started);
+}
+
+#[test]
+fn a_preparation_receipt_cannot_commit_into_a_different_registry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    hold_workspace(&mut app);
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+    )));
+
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.set_workspace_reopening(None);
+    assert_eq!(app.resume_workspace_resume_actions().units(), 0);
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(entry.session)
+    );
+    assert!(app.reopen_failed(card));
+    assert!(!app.chat_start_began(card));
+}
+
+#[test]
+fn a_stop_receipt_waits_for_the_workspace_before_preparing_a_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let (card, placed) = app.reopen_after_stop(entry.clone(), false);
+    let card = card.unwrap();
+    drop(placed);
+    hold_workspace(&mut app);
+    assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
+    assert!(app.reopen_awaits_stop(card));
+
+    app.set_workspace_reopening(None);
+    assert!(app.resume_workspace_resume_actions().units() > 0);
+    assert!(app.reopen_preparing(card));
+    assert!(!app.reopen_awaits_stop(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(entry.session)
+    );
+    assert!(!app.chat_start_began(card));
+    assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
+    assert_eq!(app.resume_workspace_resume_actions().units(), 0);
+}
+
+#[test]
+fn a_queue_check_waits_for_writable_before_placing_the_reopening_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    app.resume_ui.open = true;
+    app.resume_ui.loading = true;
+    app.resume_ui.queued_draft_check = Some(1);
+    hold_workspace(&mut app);
+    let reply = Action::QueuedDraftChecked(1, Box::new(entry.clone()), None, false);
+    assert_eq!(app.update_resume(reply.clone()).units(), 0);
+    assert!(app.resume_ui.open && app.resume_ui.loading);
+    assert!(app.resume_ui.reopening.is_empty());
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_resume_actions());
+    let (card, _) = reopening(&app);
+    assert_eq!(app.resume_ui.reopening[&card].entry.card, entry.card);
+    assert!(!app.resume_ui.open && !app.resume_ui.loading);
+    assert_eq!(app.update_resume(reply).units(), 0);
+    assert_eq!(app.resume_ui.reopening.len(), 1);
+}
+
+#[test]
+fn an_attested_queue_receipt_waits_without_retiring_its_attempt() {
+    use super::super::chat_ui::tests::live_chat_in;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        Some("f0e49307-af96-4edd-b23f-60b185fe4fea"),
+    );
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the recipient is a chat");
+    };
+    let answer = Action::QueueRecipientScope(card, 1, Box::new(session.clone()), None, Vec::new());
+    app.resume_ui.queue_queries.insert(card, 1);
+    hold_workspace(&mut app);
+    drop(app.update_resume(answer.clone()));
+    assert_eq!(app.resume_ui.queue_queries.get(&card), Some(&1));
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_resume_actions());
+    assert!(!app.resume_ui.queue_queries.contains_key(&card));
+    assert!(app.resume_ui.held_completions.is_empty());
+    assert_eq!(app.update_resume(answer).units(), 0);
+}
+
+#[test]
+fn a_channel_retirement_receipt_waits_before_reopening_its_conversation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let generation = app.resume_ui.generation;
+    app.resume_ui.loading = true;
+    hold_workspace(&mut app);
+    assert_eq!(
+        app.finish_deferred_conversation(entry.clone(), generation, None, true, false)
+            .units(),
+        0
+    );
+    assert!(app.resume_ui.loading);
+    assert!(app.resume_ui.reopening.is_empty());
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_resume_actions());
+    let (card, _) = reopening(&app);
+    assert_eq!(app.resume_ui.reopening[&card].entry.card, entry.card);
+    assert!(!app.resume_ui.loading);
+    assert_eq!(app.resume_workspace_resume_actions().units(), 0);
+}
+
+#[test]
+fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = retained(directory.path());
+    let mut second = saved(directory.path());
+    second.session.launch.session_id = Some("5aec1039-41d2-4f85-88e8-8240e123811a".into());
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![second.clone()]);
+    app.resume_ui.loading = true;
+    app.resume_ui.queued_draft_check = Some(1);
+
+    for action in [Action::Resume(second.card), Action::Submit] {
+        app.resume_ui.error = None;
+        drop(app.update(Message::ResumeConversation(action)));
+        assert_eq!(
+            app.resume_ui.error.as_deref(),
+            Some("A conversation is already opening. Wait for it to open, then try again.")
+        );
+        assert!(app.resume_ui.open && app.resume_ui.loading);
+        assert_eq!(app.resume_ui.queued_draft_check, Some(1));
+        assert!(app.resume_ui.reopening.is_empty());
+    }
+
+    drop(
+        app.update(Message::ResumeConversation(Action::QueuedDraftChecked(
+            1,
+            Box::new(first.clone()),
+            None,
+            false,
+        ))),
+    );
+    let (card, _) = reopening(&app);
+    assert_eq!(app.resume_ui.reopening[&card].entry.card, first.card);
+    assert!(!app.resume_ui.open && !app.resume_ui.loading);
+    assert!(app.notices.recent().any(|entry| {
+        entry.notice
+            == TransientNotice::error(
+                "A conversation is already opening. Wait for it to open, then try again.",
+            )
+            && entry.repeats == 2
+    }));
+}
+
+#[test]
+fn retained_claude_reopen_places_its_pane_before_preparation_answers() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let source = entry.session.clone();
+    // Do not execute this UI task: HOST preparation/retirement is covered
+    // by the real-helper tests. This tests placement and reply admission.
+    drop(app.resume_saved_conversation(entry.clone()));
+
+    // The pane is there before any answer, holding the saved
+    // conversation, and nothing has started in it.
+    let (card, attempt) = reopening(&app);
+    assert!(app.workspace.order().any(|id| id == card));
+    let state = app.card_state(card).unwrap();
+    assert!(state.existence.is_open());
+    assert_eq!(state.kind, CardKind::Chat(source.clone()));
+    assert_eq!(state.title, "Review peripheral Rust modules");
+    assert!(!app.cards.contains_key(&card), "drawn as starting");
+    assert!(!app.chat_start_began(card));
+    assert!(app.chat_start_pending(card));
+    assert!(!app.resume_ui.loading, "other conversations stay resumable");
+    // Returning it to a terminal now would retire the actor being prepared.
+    assert!(app.chat_switch_blocker(card).unwrap().contains("reopening"));
+    // Its identity is not known yet, so it is neither saved nor shared.
+    let saved = app.persistent_workspace();
+    assert!(saved.cards.iter().all(|saved| saved.id != card));
+    assert_ne!(saved.focused, Some(card));
+
+    let prepared = successor(&source);
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+    )));
+    // The same pane starts the exact allocation the daemon answered with.
+    assert_eq!(app.workspace.focused(), Some(card));
+    let state = app.card_state(card).unwrap();
+    assert_eq!(state.kind, CardKind::Chat(prepared));
+    assert_eq!(state.title, "Review peripheral Rust modules");
+    assert!(!app.reopen_pending(card));
+    assert!(app.chat_start_began(card), "its start began");
+    assert!(
+        app.persistent_workspace()
+            .cards
+            .iter()
+            .any(|saved| saved.id == card)
+    );
+    assert_eq!(app.durable.cards.len(), 1);
+}
+
+/// The offer to resume work an update stopped can be taken while the
+/// conversation is still reopening. Its message waits for the
+/// conversation, and until then is saved like any held message, so
+/// closing the app first keeps it as the draft.
+#[test]
+fn a_resume_message_held_while_reopening_is_kept_as_its_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+    )));
+    assert!(app.chat_start_began(card));
+    assert!(!app.cards.contains_key(&card), "nothing has attached yet");
+
+    assert!(
+        app.resume_lost_work(card, "Carry on".into(), None)
+            .is_some(),
+        "a reopening conversation takes the message"
+    );
+    assert_eq!(app.persistent_workspace().chat_drafts[&card], "Carry on");
+}
+
+/// Until it is prepared, a reopening pane is not saved, so a message
+/// held there would not outlive the window. It refuses the resume, which
+/// stays on offer.
+#[test]
+fn a_pane_still_being_prepared_refuses_a_resume_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    drop(app.resume_saved_conversation(entry));
+    let (card, _) = reopening(&app);
+    assert!(app.reopen_preparing(card));
+    assert!(!app.chat_takes_resume(card));
+    assert!(
+        app.resume_lost_work(card, "Carry on".into(), None)
+            .is_none()
+    );
+}
+
+#[test]
+fn reopening_a_closed_chat_puts_its_pane_back_before_any_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.select_worktree(directory.path().to_path_buf(), false));
+    let entry = retained(directory.path());
+    let closed = CardState {
+        id: entry.card,
+        generation: app.durable.generation,
+        title: entry.title.clone(),
+        width_fraction: app.settings.default_column_fraction,
+        existence: Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("closed by user".into()),
+            },
+        },
+        kind: CardKind::Chat(entry.session.clone()),
+    };
+    app.recently_closed
+        .push((closed, app.active_workspace_destination()));
+
+    drop(app.reopen_closed_pane(entry.card));
+
+    let (card, _) = reopening(&app);
+    assert!(app.workspace.order().any(|id| id == card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(entry.session.clone())
+    );
+    assert!(app.recently_closed.is_empty());
+    // Asked again meanwhile, it shows the pane already reopening.
+    drop(app.resume_saved_conversation(entry));
+    assert_eq!(app.durable.cards.len(), 1);
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+#[test]
+fn prepared_resume_transfers_a_manual_title_before_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let mut entry = retained(directory.path());
+    entry.title = "Parser recovery".into();
+    app.chrome_ui
+        .user_titles
+        .insert(entry.card, entry.title.clone());
+    let prepared = successor(&entry.session);
+    let before_settings = app.settings_persistence.save_generation;
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    // The pane carries its manual name while it waits.
+    assert_eq!(app.card_state(card).unwrap().title, "Parser recovery");
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+    )));
+
+    let card = app.card_state(card).unwrap().clone();
+    assert_eq!(card.kind, CardKind::Chat(prepared));
+    assert_eq!(card.title, "Parser recovery");
+    assert_eq!(app.chrome_ui.user_titles[&card.id], "Parser recovery");
+    assert!(app.settings_persistence.save_generation > before_settings);
+    app.apply_reported_title(card.id, "Original provider prompt".into());
+    assert_eq!(
+        app.card_display_title(app.card_state(card.id).unwrap()),
+        "Parser recovery"
+    );
+    assert_eq!(
+        app.capture_settings_save().unwrap().view.user_titles[&card.id],
+        "Parser recovery"
+    );
+
+    // The saved list keeps the resumed card's own title, and the row
+    // shows the manual name over it, whatever provider indexing finds.
+    let current = app.card_state(card.id).unwrap();
+    let CardKind::Chat(session) = &current.kind else {
+        panic!("a resumed chat");
+    };
+    let saved = SavedConversation {
+        card: card.id,
+        title: current.title.clone(),
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 2,
+    };
+    let generation = app.resume_ui.generation;
+    app.resume_ui.open = true;
+    list(&mut app, generation, vec![saved]);
+    drop(app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: Vec::new(),
+            titles: vec![(card.id, "Original provider prompt".into())],
+            matched: Vec::new(),
+            read: 1,
+        },
+    )));
+    let row = app
+        .resume_ui
+        .rows
+        .iter()
+        .find(|row| row.card == card.id)
+        .unwrap();
+    assert_eq!(row.title, "Parser recovery");
+    assert!(
+        matches!(&row.source, Source::Saved(saved) if saved.title == "Original provider prompt")
+    );
+}
+
+#[test]
+fn history_shows_cross_window_name_and_resuming_preserves_own_title_beneath_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = retained(directory.path());
+    entry.title = "Own conversation title".into();
+    // Another window named this pane in the shared workspace model, without
+    // this window holding the name in its local `chrome_ui.user_titles`.
+    let scope = crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new());
+    app.workspace_model
+        .views
+        .push(crate::workspace_model::views::View {
+            scope: scope.clone(),
+            revision: 1,
+            panes: vec![crate::workspace_model::views::Pane {
+                id: entry.card,
+                kind: CardKind::Chat(entry.session.clone()),
+                title: entry.title.clone(),
+                user_title: Some("Named elsewhere".into()),
+                agent_title: None,
+                scope: None,
+                width_fraction: 0.5,
+                pending_terminal_start: false,
+            }],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
+    assert!(!app.chrome_ui.user_titles.contains_key(&entry.card));
+
+    let generation = app.resume_ui.generation;
+    app.resume_ui.open = true;
+    list(&mut app, generation, vec![entry.clone()]);
+    // Transcript indexing must not overwrite the cross-window given name.
+    drop(app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: Vec::new(),
+            titles: vec![(entry.card, "Later transcript title".into())],
+            matched: Vec::new(),
+            read: 1,
+        },
+    )));
+    let row = app
+        .resume_ui
+        .rows
+        .iter()
+        .find(|row| row.card == entry.card)
+        .unwrap();
+    assert_eq!(row.title, "Named elsewhere");
+
+    // Resuming from History keeps the conversation's own title in `entry.title`
+    // (not the user's name) while installing the user's name in `user_titles`.
+    let resumed_entry = app.resume_row_entry(row).unwrap();
+    assert_eq!(resumed_entry.title, "Own conversation title");
+    drop(app.resume_saved_conversation(resumed_entry));
+    let (new_card, _) = reopening(&app);
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&new_card).map(String::as_str),
+        Some("Named elsewhere")
+    );
+    assert_eq!(
+        app.card_state(new_card).unwrap().title,
+        "Own conversation title"
+    );
+    assert_eq!(
+        app.card_display_title(app.card_state(new_card).unwrap()),
+        "Named elsewhere"
+    );
+}
+
+#[test]
+fn unstarted_successor_resumes_through_the_daemon_which_may_refuse_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    // A prepared successor the card closed before it ever started.
+    let mut entry = saved(directory.path());
+    entry.session.proof = None;
+    assert!(chat::is_unstarted_resume_successor(&entry.session));
+    let source = entry.session.clone();
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    assert!(app.chat_start_pending(card), "the daemon keeps its lineage");
+    let mut prepared = source.clone();
+    prepared.id = TerminalId::new();
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+    )));
+    assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(prepared));
+
+    // With no daemon to vouch for it or refuse it, it resumes on its own.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+    drop(app.update_resume(prepared_answer(card, attempt, Ok(None))));
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the conversation resumes as a chat");
+    };
+    assert_ne!(session.id, source.id);
+    assert_eq!(session.launch, source.launch);
+    assert!(app.chat_start_began(card));
+}
+
+#[test]
+fn a_refused_preparation_says_so_in_the_pane_and_retry_asks_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let source = entry.session.clone();
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+    // A refusal, such as the daemon not answering in time, is shown where
+    // the pane is, as a sentence, and starts nothing.
+    let refusal = "the daemon did not answer within 5 s";
+    drop(app.update_resume(prepared_answer(card, attempt, Err(refusal.into()))));
+    assert!(matches!(app.cards.get(&card),
+        Some(CardRuntime::Failed(failure))
+            if failure.message() == "The daemon did not answer within 5 s."));
+    // Switching it to a terminal would reopen what was refused.
+    assert!(app.chat_switch_blocker(card).unwrap().contains("Retry"));
+    assert!(app.reopen_failed(card));
+    assert!(!app.chat_start_pending(card), "Retry is offered");
+    assert!(!app.chat_start_began(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(source.clone())
+    );
+    assert!(
+        app.persistent_workspace()
+            .cards
+            .iter()
+            .all(|saved| saved.id != card)
+    );
+    // The same answer arriving twice changes nothing more.
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&source)))),
+    )));
+    assert!(app.reopen_failed(card));
+
+    // Retry waits for a new answer, and only that one applies.
+    drop(app.update(Message::RetryCard(card)));
+    assert!(!app.cards.contains_key(&card));
+    assert!(app.chat_start_pending(card));
+    let retried = app.resume_ui.reopening[&card].attempt;
+    assert_ne!(retried, attempt);
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&source)))),
+    )));
+    assert!(app.reopen_preparing(card), "a stale answer is ignored");
+    let prepared = successor(&source);
+    drop(app.update_resume(prepared_answer(
+        card,
+        retried,
+        Ok(Some(Box::new(prepared.clone()))),
+    )));
+    assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(prepared));
+    assert!(app.chat_start_began(card));
+
+    // A reply that is not this exact conversation is refused in place too.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    let mut altered = successor(&entry.session);
+    altered.launch.session_id = Some("another-thread".into());
+    drop(app.update_resume(prepared_answer(card, attempt, Ok(Some(Box::new(altered))))));
+    assert!(app.reopen_failed(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(entry.session)
+    );
+
+    // Close removes the failed pane, asking nothing of the service, and
+    // it can be reopened again.
+    drop(app.update(Message::CloseCard(card)));
+    drop(app.update(Message::CommitClose(card)));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.reopen_pending(card));
+    assert!(!app.chat_ui.transition_pending());
+    assert!(
+        app.recently_closed
+            .iter()
+            .any(|(closed, _)| closed.id == card)
+    );
+}
+
+#[test]
+fn preparation_cannot_change_the_saved_thread_account_or_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = saved(directory.path()).session;
+    let mut prepared = source.clone();
+    prepared.id = TerminalId::new();
+    prepared.proof = None;
+    assert!(chat::is_prepared_resume(&source, &prepared));
+    for mutation in 0..4 {
+        let mut altered = prepared.clone();
+        match mutation {
+            0 => altered.launch.session_id = Some("another-thread".into()),
+            1 => {
+                altered
+                    .launch
+                    .recipe
+                    .environment
+                    .insert("CLAUDE_CONFIG_DIR".into(), "/other-account".into());
+            }
+            2 => altered.launch.recipe.arguments.push("--different".into()),
+            _ => altered.launch.provider = Provider::Codex,
+        }
+        assert!(!chat::is_prepared_resume(&source, &altered));
+    }
+}
+
+#[test]
+fn closed_conversation_resumes_exact_identity_in_its_original_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(root.as_path());
+    let original = entry.session.clone();
+    let _ = app.resume_saved_conversation(entry);
+    let card = app.card_state(app.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &card.kind else {
+        panic!("native conversation")
+    };
+    assert_ne!(session.id, original.id);
+    assert_eq!(session.launch, original.launch);
+    assert!(session.proof.is_none());
+    assert!(session.terminal.is_none());
+    assert_eq!(app.active_workspace.as_deref(), Some(root.as_path()));
+    assert_eq!(card.title, "Review peripheral Rust modules");
+    // An already-open conversation focuses its original pane instead of
+    // creating another provider writer.
+    let entry = SavedConversation {
+        card: card.id,
+        title: card.title.clone(),
+        session: session.clone(),
+        open: true,
+        updated_at_unix_ms: 1,
+    };
+    let before = app.durable.cards.len();
+    let _ = app.resume_saved_conversation(entry);
+    assert_eq!(app.durable.cards.len(), before);
+}
+
+#[test]
+fn a_read_only_reopen_stays_read_only_until_the_conversation_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let checkout = root.join("returned");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(root.join("runtime"));
+    std::fs::create_dir(root.join("runtime")).unwrap();
+    let entry = retained(&checkout);
+    app.resume_ui.missing.insert(checkout.clone());
+
+    // The picker still offers History while the directory comes back
+    // and the provider's Stop receipt is pending.
+    std::fs::create_dir(&checkout).unwrap();
+    let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+    let card = card.unwrap();
+    drop(placed);
+    assert!(app.reopen_awaits_stop(card));
+    assert!(!app.chat_start_began(card));
+
+    drop(app.reopen_once_stopped(card, None));
+    let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+        panic!("expected a detached transcript reader");
+    };
+    let reader = reader.clone();
+    assert_ne!(reader.id, entry.session.id);
+    assert_eq!(reader.launch, entry.session.launch);
+    assert_eq!(
+        reader.native_continuity,
+        chat::NativeContinuity::ReconnectOnly
+    );
+    assert!(app.chat_start_began(card));
+    app.cards
+        .insert(card, CardRuntime::Failed("missing reply".into()));
+    assert_eq!(
+        app.chat_retry_intent(card, &reader),
+        chat::Intent::OpenHistory
+    );
+}
+
+#[test]
+fn a_read_only_stop_waiter_opens_history_when_its_unregistered_checkout_stays_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let checkout = root.join("unregistered-checkout");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    app.worktree_protections.use_fixture_runtime(runtime);
+    let entry = retained(&checkout);
+
+    let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+    let card = card.expect("History can wait in a missing checkout");
+    drop(placed);
+    assert_eq!(app.history_workspace(), Some(checkout.as_path()));
+    assert!(app.reopen_awaits_stop(card));
+    assert!(!app.chat_start_began(card));
+    assert!(
+        !app.persistent_workspace()
+            .cards
+            .iter()
+            .any(|pane| pane.id == card)
+    );
+    let CardKind::Chat(reader) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the pending pane should hold its detached transcript reader");
+    };
+    assert_ne!(reader.id, entry.session.id);
+    assert_eq!(reader.launch, entry.session.launch);
+    assert!(reader.proof.is_none());
+    assert_eq!(
+        reader.native_continuity,
+        chat::NativeContinuity::ReconnectOnly
+    );
+    assert_eq!(app.resume_ui.reopening[&card].entry.session, entry.session);
+
+    // Navigating away and opening the same selection still finds the
+    // placeholder, including when the picker names the old actor.
+    let alternate = root.join("other");
+    std::fs::create_dir(&alternate).unwrap();
+    assert!(app.select_worktree_checked(alternate, false).0);
+    assert!(!app.workspace.order().any(|pane| pane == card));
+    let (revealed, task) = app.reveal_conversation_card(card, &entry.session);
+    drop(task);
+    assert!(revealed);
+    assert_eq!(app.history_workspace(), Some(checkout.as_path()));
+    assert!(!app.chat_start_began(card));
+
+    drop(app.reopen_once_stopped(card, None));
+    assert!(!checkout.exists());
+    assert!(!app.reopen_pending(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(reader.clone())
+    );
+    assert!(app.durable.local_only_cards.contains(&card));
+    assert!(app.chat_start_began(card));
+    assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
+    app.cards
+        .insert(card, CardRuntime::Failed("missing reply".into()));
+    assert_eq!(
+        app.chat_retry_intent(card, &reader),
+        chat::Intent::OpenHistory
+    );
+}
+
+fn saved_chat(app: &Cagents, card: CardId) -> Option<chat::Session> {
+    match &app.card_state(card)?.kind {
+        CardKind::Chat(session) => Some(session.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn reselecting_history_after_stop_refusal_preserves_the_actor_and_exact_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let checkout = root.join("returned-checkout");
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&runtime).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections.use_fixture_runtime(runtime);
+    let original = super::super::chat_ui::tests::live_chat_in(
+        &mut app,
+        Provider::Claude,
+        &checkout,
+        Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+    );
+    let source = saved_chat(&app, original).unwrap();
+    drop(app.update(Message::CloseCard(original)));
+    let stop = app.background_close_for_test(original).unwrap();
+
+    let entry = SavedConversation {
+        card: original,
+        title: "First account's conversation".into(),
+        session: source.clone(),
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+    let mut other = entry.clone();
+    other.card = CardId::new();
+    other.session.id = TerminalId::new();
+    other.session.launch.recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        root.join("other-account").to_string_lossy().into_owned(),
+    );
+    let select_history = |app: &mut Cagents, card| {
+        app.resume_ui.open = true;
+        let generation = app.resume_ui.generation;
+        list(app, generation, vec![entry.clone(), other.clone()]);
+        app.resume_ui.missing.insert(checkout.clone());
+        drop(app.update_resume(Action::Resume(card)));
+    };
+
+    // The checkout came back before the user activated the indexed History row.
+    select_history(&mut app, entry.card);
+    let card = app.workspace.focused().unwrap();
+    let reader = saved_chat(&app, card).unwrap();
+    assert!(app.reopen_awaits_stop_for_history(card));
+    assert!(app.durable.local_only_cards.contains(&card));
+    assert!(app.history_workspace().is_none());
+
+    drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+        stop,
+        Err("Stop was refused".into()),
+    ))));
+    assert!(!app.reopen_pending(card));
+    assert_eq!(saved_chat(&app, card), Some(reader.clone()));
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+    select_history(&mut app, entry.card);
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(saved_chat(&app, card), Some(reader));
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+    select_history(&mut app, other.card);
+    let other_card = app.workspace.focused().unwrap();
+    assert_ne!(other_card, card);
+    let other_reader = saved_chat(&app, other_card).unwrap();
+    assert_ne!(other_reader.id, other.session.id);
+    assert_eq!(other_reader.launch, other.session.launch);
+    assert!(app.durable.local_only_cards.contains(&other_card));
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+    drop(
+        app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+            source.id,
+        ))),
+    );
+    let reopened = app.workspace.focused().unwrap();
+    assert_ne!(reopened, card);
+    assert_ne!(reopened, other_card);
+    assert_eq!(saved_chat(&app, reopened), Some(source.clone()));
+    assert!(app.chat_start_began(reopened));
+    assert!(app.refused_close_of(&source).is_none());
+}
+
+#[test]
+fn a_failed_read_only_stop_waiter_retries_as_a_transcript_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let kept = crate::model::KeptChatDraft {
+        text: "Keep the refused actor's unsent prompt".into(),
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .insert(entry.card, kept.clone());
+    let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+    let card = card.unwrap();
+    drop(placed);
+    hold_workspace(&mut app);
+    assert_eq!(
+        app.reopen_once_stopped(card, Some(entry.session.clone()))
+            .units(),
+        0
+    );
+
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_resume_actions());
+    assert!(app.reopen_failed(card));
+    assert!(!app.chat_start_began(card));
+
+    drop(app.retry_reopening(card));
+    assert!(!app.reopen_pending(card));
+    let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+        panic!("expected the saved transcript reader");
+    };
+    let reader = reader.clone();
+    assert_ne!(reader.id, entry.session.id);
+    assert_eq!(reader.launch, entry.session.launch);
+    assert!(app.chat_start_began(card));
+    assert_eq!(app.durable.kept_chat_drafts.get(&entry.card), Some(&kept));
+    assert!(app.held_chat_draft(card).is_none());
+    app.cards
+        .insert(card, CardRuntime::Failed("missing reply".into()));
+    assert_eq!(
+        app.chat_retry_intent(card, &reader),
+        chat::Intent::OpenHistory
+    );
+}
+
+#[test]
+fn closing_and_reopening_history_leave_the_unsent_prompt_with_the_refused_actor() {
+    use super::super::chat_ui::tests::{live_chat_in, write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let runtime = root.join("runtime");
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections.use_fixture_runtime(runtime);
+    let original = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        &checkout,
+        Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+    );
+    let CardKind::Chat(source) = &app.card_state(original).unwrap().kind else {
+        panic!("expected the live conversation");
+    };
+    let source = source.clone();
+    let draft = "Keep this unsent prompt for the running conversation";
+    write(&mut app, original, draft);
+    drop(app.update(Message::CloseCard(original)));
+    let stop = app.background_close_for_test(original).unwrap();
+    let kept = app.durable.kept_chat_drafts[&original].clone();
+    assert_eq!(kept.text.trim(), draft);
+
+    let entry = SavedConversation {
+        card: original,
+        title: "Saved conversation".into(),
+        session: source.clone(),
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+    let _ = app.resume_saved_conversation_with_intent(entry.clone(), true);
+    let pending = app.workspace.focused().unwrap();
+    assert!(app.reopen_awaits_stop_for_history(pending));
+    drop(app.update(Message::CloseCard(pending)));
+    assert!(!app.reopen_pending(pending));
+    assert_eq!(app.durable.kept_chat_drafts.get(&original), Some(&kept));
+    assert!(!app.durable.kept_chat_drafts.contains_key(&pending));
+
+    drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+        stop,
+        Err("Stop was refused".into()),
+    ))));
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+    let _ = app.resume_saved_conversation_with_intent(entry, true);
+    let history = app.workspace.focused().unwrap();
+    assert_ne!(history, pending);
+    assert!(app.durable.local_only_cards.contains(&history));
+    assert!(app.held_chat_draft(history).is_none());
+    assert_eq!(app.durable.kept_chat_drafts.get(&original), Some(&kept));
+
+    drop(
+        app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+            source.id,
+        ))),
+    );
+    let resumed = app.workspace.focused().unwrap();
+    let CardKind::Chat(resumed_session) = &app.card_state(resumed).unwrap().kind else {
+        panic!("expected the actor's conversation");
+    };
+    assert_eq!(resumed_session.id, source.id);
+    assert_eq!(resumed_session.launch, source.launch);
+    assert_eq!(app.held_chat_draft(resumed).map(str::trim), Some(draft));
+    assert!(app.held_chat_draft(history).is_none());
+}
+
+#[test]
+fn a_saved_history_reader_restores_without_taking_the_refused_actor() {
+    use super::super::chat_ui::tests::{live_chat_in, write};
+    use crate::persistence::{SnapshotBase, StateStore};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&runtime).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(runtime.clone());
+    let original = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        &checkout,
+        Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+    );
+    let source = saved_chat(&app, original).unwrap();
+    let draft = "This draft still belongs to the refused actor";
+    write(&mut app, original, draft);
+    drop(app.update(Message::CloseCard(original)));
+    let stop = app.background_close_for_test(original).unwrap();
+
+    std::fs::remove_dir(&checkout).unwrap();
+    let entry = app.kept_chat_entry(original).unwrap();
+    drop(app.resume_saved_conversation_with_intent(entry, true));
+    let history = app.workspace.focused().unwrap();
+    let reader = saved_chat(&app, history).unwrap();
+    drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+        stop,
+        Err("Stop was refused".into()),
+    ))));
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+    let snapshot = app.persistent_workspace();
+    let database = root.join("history.sqlite");
+    let boot = crate::model::BootId::new("fixture-boot");
+    let store = StateStore::open(&database, boot.clone()).unwrap();
+    store
+        .save_workspace(
+            &snapshot,
+            SnapshotBase {
+                workspace: 0,
+                cards: &std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+    std::fs::create_dir(&checkout).unwrap();
+
+    let store = StateStore::open(&database, boot).unwrap();
+    let restored = store.load_workspace(snapshot.id, None).unwrap().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections.use_fixture_runtime(runtime);
+    app.workspace = Cagents::rebuild_workspace(&restored);
+    app.chat_ui = chat_ui::State::for_workspace(&restored);
+    app.durable = Arc::new(restored);
+
+    assert!(!app.awaits_stop(history, &reader));
+    let mut other_account = source.clone();
+    other_account.id = TerminalId::new();
+    other_account.launch.recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        root.join("other-account").to_str().unwrap().to_owned(),
+    );
+    assert_eq!(app.refused_close_of(&other_account), None);
+    assert!(app.awaits_stop(original, &source));
+    // The saved Stop may reconcile before the History worker publishes
+    // any read-only metadata. It cannot consume the reader's pane.
+    drop(app.resume_stopping_chats());
+    assert_eq!(app.refused_close_of(&source), Some(source.id));
+    assert_eq!(saved_chat(&app, history), Some(reader.clone()));
+    drop(app.initialize_runtimes());
+    assert!(app.chat_start_began(history));
+    assert_eq!(
+        app.chat_retry_intent(history, &reader),
+        chat::Intent::OpenHistory
+    );
+    assert_eq!(app.held_chat_draft(history), None);
+
+    drop(
+        app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+            source.id,
+        ))),
+    );
+    let actor = app.workspace.focused().unwrap();
+    assert_ne!(actor, history);
+    assert_eq!(saved_chat(&app, actor).unwrap().id, source.id);
+    assert_eq!(app.held_chat_draft(actor).map(str::trim), Some(draft));
+    assert_eq!(saved_chat(&app, history), Some(reader));
+}
+
+#[test]
+fn reopening_a_stopped_panes_draft_does_not_focus_a_detached_reader() {
+    use super::super::chat_ui::tests::{live_chat_in, write};
+
+    for keep_recently_closed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections.use_fixture_runtime(runtime);
+        let original = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            &checkout,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let draft = "Recover the unsent prompt when the checkout returns";
+        write(&mut app, original, draft);
+        drop(app.update(Message::CloseCard(original)));
+        let stop = app.background_close_for_test(original).unwrap();
+        assert_eq!(app.durable.kept_chat_drafts[&original].text.trim(), draft);
+
+        std::fs::remove_dir(&checkout).unwrap();
+        let entry = app.kept_chat_entry(original).unwrap();
+        drop(app.resume_saved_conversation_with_intent(entry.clone(), true));
+        let history = app.workspace.focused().unwrap();
+        let reader = saved_chat(&app, history).unwrap();
+        assert!(app.reopen_awaits_stop_for_history(history));
+        drop(app.update(Message::ChatUi(chat_ui::Action::Retired(stop, Ok(())))));
+        assert!(!app.reopen_pending(history));
+        assert!(app.chat_only_holds_history(history, &reader));
+        assert!(app.held_chat_draft(history).is_none());
+
+        std::fs::create_dir(&checkout).unwrap();
+        if !keep_recently_closed {
+            app.recently_closed.retain(|(card, _)| card.id != original);
+        }
+        drop(app.reopen_closed_pane(original));
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, original);
+        assert_ne!(reopened, history);
+        assert_eq!(app.held_chat_draft(reopened).map(str::trim), Some(draft));
+        assert_eq!(saved_chat(&app, history), Some(reader));
+        assert!(app.held_chat_draft(history).is_none());
+        assert!(app.kept_chat_entry(original).is_none());
+    }
+}
+
+#[test]
+fn a_picker_row_keeps_its_read_only_promise_when_the_checkout_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().canonicalize().unwrap().join("returned");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(temp.path().join("runtime"));
+    std::fs::create_dir(temp.path().join("runtime")).unwrap();
+    app.resume_ui.open = true;
+    let entry = saved(&checkout);
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![entry.clone()]);
+    app.resume_ui.missing.insert(checkout.clone());
+
+    std::fs::create_dir(&checkout).unwrap();
+    drop(app.update_resume(Action::Resume(entry.card)));
+    let card = app.workspace.focused().unwrap();
+    let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+        panic!("expected the saved reader");
+    };
+    let reader = reader.clone();
+    assert_eq!(reader.launch, entry.session.launch);
+    assert_ne!(reader.id, entry.session.id);
+    assert!(app.chat_start_began(card));
+    app.cards
+        .insert(card, CardRuntime::Failed("missing reply".into()));
+    assert_eq!(
+        app.chat_retry_intent(card, &reader),
+        chat::Intent::OpenHistory
+    );
+}
+
+#[test]
+fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
+    let instance = tempfile::tempdir().unwrap();
+    let root = instance.path().canonicalize().unwrap();
+    let live = root.join("other");
+    let missing = root.join("former");
+    let directory = missing.join("nested");
+    std::fs::create_dir_all(&live).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(root.join("runtime"));
+    std::fs::create_dir(root.join("runtime")).unwrap();
+    let project = ProjectId::new();
+    let mut sidebar = SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Other workspace".into(),
+        live.clone(),
+        Vec::new(),
+        Vec::new(),
+    );
+    sidebar.kind = crate::model::ProjectKind::Folder;
+    app.sidebar_model.projects.push(sidebar);
+    let channel = app
+        .create_channel(
+            project,
+            "Open in the other workspace".into(),
+            crate::model::ChannelTitleSource::Manual,
+            None,
+        )
+        .unwrap();
+    drop(app.select_channel(channel));
+    assert_eq!(app.durable.active_channel, Some(channel));
+    app.known_worktree_roots.insert(missing.clone());
+    let entry = saved(&directory);
+    let mut terminal_recipe = entry.session.launch.recipe.clone();
+    terminal_recipe.arguments.extend([
+        Provider::Claude.resume_flag().into(),
+        entry.session.launch.session_id.clone().unwrap(),
+    ]);
+    let terminal = CardId::new();
+    Arc::make_mut(&mut app.durable).cards.push(CardState {
+        id: terminal,
+        generation: 0,
+        title: "Terminal in the removed worktree".into(),
+        kind: CardKind::Terminal(crate::app::terminal_session_with_id(
+            terminal_recipe,
+            TerminalId::new(),
+        )),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+    });
+    assert_eq!(
+        app.existing_conversation_card(&entry.session, None),
+        Some(terminal),
+        "an exact terminal without an observed exit still owns the conversation"
+    );
+    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
+        unreachable!();
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    app.resume_ui.open = true;
+    drop(app.resume_saved_conversation(entry.clone()));
+    let history = app.workspace.focused().expect("the history is focused");
+    assert_ne!(history, terminal);
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [history]);
+    let CardKind::Chat(session) = &app.card_state(history).unwrap().kind else {
+        panic!("native history")
+    };
+    assert_eq!(session.launch, entry.session.launch);
+    assert!(!app.resume_ui.open);
+    assert_eq!(app.history_workspace(), Some(missing.as_path()));
+    assert_eq!(app.durable.active_channel, None);
+    assert!(!app.worktree_protections.protects_path(&missing, &missing));
+    assert!(app.durable.local_only_cards.contains(&history));
+
+    drop(app.update(Message::NewTerminal));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [history]);
+
+    let workspace = app.persistent_workspace();
+    assert_eq!(
+        workspace.active_worktree.as_deref(),
+        Some(missing.as_path())
+    );
+    let mut reopened = crate::app::tests::context_inspector_test_app(false);
+    reopened
+        .worktree_protections
+        .use_fixture_runtime(root.join("runtime"));
+    reopened.durable = workspace;
+    drop(reopened.restore_workspace_scope(true, None));
+    assert_eq!(reopened.history_workspace(), Some(missing.as_path()));
+    assert_eq!(reopened.workspace.order().collect::<Vec<_>>(), [history]);
+    assert!(reopened.card_state(terminal).unwrap().existence.is_open());
+
+    let existing = SavedConversation {
+        card: history,
+        open: true,
+        session: match &reopened.card_state(history).unwrap().kind {
+            CardKind::Chat(session) => session.clone(),
+            _ => panic!("retained native history"),
+        },
+        ..entry
+    };
+    assert!(reopened.select_worktree_checked(live, false).0);
+    reopened.resume_ui.open = true;
+    drop(reopened.resume_saved_conversation(existing));
+    assert_eq!(reopened.history_workspace(), Some(missing.as_path()));
+    assert_eq!(reopened.workspace.order().collect::<Vec<_>>(), [history]);
+    assert!(!reopened.resume_ui.open);
+}
+
+#[test]
+fn resume_keeps_the_picker_when_the_existing_checkout_refuses_protection() {
+    let instance = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let checkout = instance.path().canonicalize().unwrap();
+    let exclusive =
+        crate::worktree_cleanup::fixture_protection(runtime.path(), &checkout, true).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(runtime.path().into());
+    app.resume_ui.open = true;
+    let before = app.workspace.order().collect::<Vec<_>>();
+    let entry = saved(&checkout);
+    drop(app.resume_saved_conversation(entry.clone()));
+    assert!(app.resume_ui.open);
+    assert!(
+        app.resume_ui
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Cannot open this worktree"))
+    );
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
+    drop(exclusive);
+
+    drop(app.resume_saved_conversation(entry));
+    assert!(!app.resume_ui.open);
+    assert_eq!(app.active_workspace.as_deref(), Some(checkout.as_path()));
+    assert!(app.workspace.focused().is_some());
+}
+
+#[test]
+fn resume_footer_remains_inside_short_and_scaled_window_layouts() {
+    use iced::advanced::{
+        layout,
+        widget::{Operation, Tree, operation},
+    };
+    #[derive(Default)]
+    struct Bounds {
+        list: Option<iced::Rectangle>,
+        cancel: Option<iced::Rectangle>,
+    }
+    impl Operation for Bounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&widget::Id::new("conversation-resume.results")) {
+                self.list = Some(bounds);
+            }
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn operation::Focusable,
+        ) {
+            if id == Some(&widget::Id::new("conversation-resume.cancel")) {
+                self.cancel = Some(bounds);
+            }
+        }
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    for _ in 0..20 {
+        app.resume_ui.rows.push(Row::saved(
+            saved(std::path::Path::new("/fixture")),
+            "Fixture".into(),
+            "fixture".into(),
+        ));
+    }
+    app.resume_ui.visible = (0..20).collect();
+    let renderer = crate::app::tests::headless_renderer();
+    for size in [
+        iced::Size::new(1100.0, 900.0),
+        iced::Size::new(1100.0, 600.0),
+        iced::Size::new(880.0, 480.0),
+    ] {
+        (app.window_geometry.width, app.window_geometry.height) = (size.width, size.height);
+        let mut element = app.resume_dialog().unwrap();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let mut bounds = Bounds::default();
+        element.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut bounds,
+        );
+        let cancel = bounds.cancel.expect("Cancel remains mounted");
+        let list = bounds.list.expect("results viewport remains mounted");
+        assert!(list.height > 96.0, "{size:?}: {list:?}");
+        assert!(
+            list.y + list.height <= cancel.y,
+            "list cannot displace footer"
+        );
+        assert!(
+            cancel.y + cancel.height <= size.height,
+            "{size:?}: {cancel:?}"
+        );
+    }
+}
+
+/// The panel's height is worked out before it is laid out, from the
+/// header's expected height: that must be the height it is laid out at,
+/// or the list would start lower or higher than the panel allowed for.
+#[test]
+fn the_header_is_as_tall_as_the_panel_allows_for() {
+    use iced::advanced::{
+        layout,
+        widget::{Operation, Tree, operation},
+    };
+    struct List(Option<iced::Rectangle>);
+    impl Operation for List {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&view::results_id()) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let root = PathBuf::from("/fixture");
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "fixture".into(),
+        roots: vec![root.clone()],
+        worktree: Some(WorktreeScope {
+            label: "feature".into(),
+            roots: vec![root.join(".worktrees/feature")],
+            nested: Vec::new(),
+        }),
+    });
+    for _ in 0..40 {
+        app.resume_ui
+            .rows
+            .push(Row::saved(saved(&root), "Fixture".into(), "fixture".into()));
+    }
+    app.resume_ui.visible = (0..40).collect();
+    let size = iced::Size::new(1_600.0, 1_000.0);
+    (app.window_geometry.width, app.window_geometry.height) = (size.width, size.height);
+    let renderer = crate::app::tests::headless_renderer();
+    let header = |app: &Cagents| {
+        let mut element = app.resume_dialog().unwrap();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let mut list = List(None);
+        element.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut list,
+        );
+        list.0.expect("the list is mounted").y - (size.height - 720.0) / 2.0
+    };
+    let with_places = header(&app);
+    app.resume_ui.scope = None;
+    let without = header(&app);
+    assert_eq!(
+        (with_places, without),
+        (view::header_height(true), view::header_height(false)),
+        "the header's height, with and without the places to look"
+    );
+}
+
+#[test]
+fn resume_selection_uses_the_actual_viewport_and_preserves_visible_rows() {
+    // Rows are 52 px with 2 px between, inside 8 px: the fourth ends at
+    // 8 + 3 * 54 + 52 = 222, and is revealed with the 24 px fade beneath.
+    let reveal = |selected, view, current| view::ROWS.reveal(selected, view, 20, current);
+    assert_eq!(reveal(3, 160.0, 0.0), 222.0 + 24.0 - 160.0);
+    assert_eq!(reveal(3, 420.0, 0.0), 0.0);
+    assert_eq!(reveal(0, 160.0, 248.0), 0.0);
+    // The last row sits flush with the end: nothing fades past it.
+    assert_eq!(reveal(19, 160.0, 248.0), view::ROWS.content(20) - 160.0);
+}
+
+/// The keyboard reveals the row it moves to in the frame it moves, from
+/// the view the list last reported, so the rows it scrolls to are built.
+#[test]
+fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(
+        &mut app,
+        generation,
+        (0..600).map(|_| saved(directory.path())).collect(),
+    );
+    let viewport = 400.0;
+    drop(app.update_resume(Action::Scrolled {
+        offset: 0.0,
+        viewport,
+    }));
+    for _ in 0..40 {
+        press(&mut app, keyboard::key::Named::PageDown);
+    }
+    let selected = app.resume_ui.selected_index();
+    assert_eq!(selected, 320);
+    let scroll = app.resume_ui.results.offset();
+    let top = view::ROWS.top(selected);
+    assert!(
+        top >= scroll && top + view::ROWS.height <= scroll + viewport,
+        "row {selected} at {top} is outside {scroll}..{}",
+        scroll + viewport
+    );
+    let built = view::ROWS.built(scroll, viewport, 600);
+    assert!(built.contains(&selected), "{built:?}");
+    assert!(built.len() < 40, "only the rows near view: {built:?}");
+    // A new search starts from the top again.
+    drop(app.update_resume(Action::Query(String::new())));
+    assert_eq!(app.resume_ui.results.offset(), 0.0);
+}
+
+#[test]
+fn resume_picker_preserves_the_exact_final_queue_across_a_refusal_and_retry() {
+    use super::super::chat_ui::tests::{answer_start, chat_runtime_attempt, fixture_handle};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let old_card = entry.card;
+    let source = entry.session.clone();
+    let already_returned = chat::QueuedMessage::new("seen".into(), "Review the changes".into());
+    let mut unseen = chat::QueuedMessage::new("unseen".into(), "Run the tests".into());
+    unseen.attachments = vec![chat::Attachment::file(directory.path().join("notes.txt"))];
+    let stale = chat::QueuedMessage::new("stale".into(), "Already processed".into());
+    let kept = crate::model::KeptChatDraft {
+        text: "Review the changes\nTyped afterwards".into(),
+        waiting: vec![stale.clone()],
+        restored_queue: Some(crate::model::RestoredQueue {
+            source: source.id,
+            ids: vec![already_returned.id.clone()],
+        }),
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .insert(old_card, kept);
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+
+    // The old actor's receipt is independent of the failed preparation.
+    drop(app.update_resume(Action::Prepared(
+        card,
+        attempt,
+        Err("Could not prepare the successor".into()),
+        Some(ReopeningQueue::Retained(exited_queue([
+            already_returned,
+            unseen.clone(),
+        ]))),
+    )));
+    assert!(app.reopen_failed(card));
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.kept_chat_drafts[&old_card].waiting, [unseen.clone()]);
+    assert_eq!(
+        saved.kept_chat_drafts[&old_card].text,
+        "Review the changes\nTyped afterwards"
+    );
+
+    drop(app.retry_reopening(card));
+    let retry = app.resume_ui.reopening[&card].attempt;
+    let prepared = successor(&source);
+    // A late result from the old attempt cannot overwrite the queue
+    // or consume the closed draft.
+    drop(app.update_resume(Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+        Some(ReopeningQueue::Retained(exited_queue([stale]))),
+    )));
+    assert_eq!(
+        app.durable.kept_chat_drafts[&old_card].waiting,
+        [unseen.clone()]
+    );
+    // The retry can still use the saved evidence if no receipt arrives.
+    drop(app.update_resume(prepared_answer(card, retry, Ok(Some(Box::new(prepared))))));
+    assert_eq!(
+        app.durable.kept_chat_drafts[&old_card].waiting,
+        [unseen.clone()]
+    );
+    assert!(app.chat_waiting_to_save(card).messages.is_empty());
+
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, source.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    answer_queue_scope(&mut app, card, Some([7; 32]));
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Run the tests\nReview the changes\nTyped afterwards"
+    );
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_draft_attachments[&card], unseen.attachments);
+    assert!(saved.chat_waiting_messages[&card].messages.is_empty());
+}
+
+#[test]
+fn a_pane_closed_while_reopening_takes_nothing_from_a_late_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let kept = crate::model::KeptChatDraft {
+        text: "Unsent question".into(),
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .insert(entry.card, kept);
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    drop(app.update(Message::CloseCard(card)));
+    drop(app.update(Message::CommitClose(card)));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.reopen_pending(card));
+    // Its close asked nothing of the service: nothing closes, and no
+    // start is left to give up.
+    assert!(!app.chat_ui.transition_pending());
+
+    let late_queue = Some(ReopeningQueue::Retained(exited_queue([
+        chat::QueuedMessage::new("late".into(), "Held text".into()),
+    ])));
+    drop(app.update_resume(Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+        late_queue,
+    )));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.chat_start_began(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(entry.session.clone())
+    );
+    assert!(
+        app.durable
+            .cards
+            .iter()
+            .all(|card| !card.existence.is_open())
+    );
+    // It can be reopened again, with the draft its first pane kept.
+    assert!(
+        app.recently_closed
+            .iter()
+            .any(|(closed, _)| closed.id == card)
+    );
+    assert_eq!(app.durable.kept_chat_drafts[&card].text, "Unsent question");
+    assert!(app.durable.kept_chat_drafts[&card].waiting.is_empty());
+    drop(app.reopen_closed_pane(card));
+    let (reopened, attempt) = reopening(&app);
+    assert_ne!(reopened, card);
+    drop(app.update_resume(prepared_answer(
+        reopened,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+    )));
+    assert_eq!(app.held_chat_draft(reopened), Some("Unsent question"));
+}
+
+#[test]
+fn a_pane_given_another_conversation_while_reopening_keeps_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    let other = saved(directory.path()).session;
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(other.clone());
+    drop(app.update_resume(prepared_answer(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+    )));
+    assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(other));
+    assert!(!app.reopen_pending(card));
+    assert!(!app.chat_start_began(card));
+}
+
+#[test]
+fn preparation_rechecks_a_conversation_opened_while_waiting() {
+    use super::super::chat_ui::tests::{answer_start, chat_runtime_attempt, fixture_handle, write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    // The conversation the daemon will answer with is opened in another
+    // pane while the reopen waits.
+    let entry = retained(directory.path());
+    let source = entry.card;
+    let seen = chat::QueuedMessage::new("seen".into(), "Unsent question".into());
+    let mut unseen = chat::QueuedMessage::new("unseen".into(), "Held text".into());
+    unseen.attachments = vec![chat::Attachment::file(directory.path().join("notes.txt"))];
+    let still_held = chat::QueuedMessage::new("current-provider".into(), "Held text".into());
+    let kept = crate::model::KeptChatDraft {
+        text: "Unsent question".into(),
+        restored_queue: Some(crate::model::RestoredQueue {
+            source: entry.session.id,
+            ids: vec![seen.id.clone()],
+        }),
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .insert(source, kept);
+    let prepared = successor(&entry.session);
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (card, attempt) = reopening(&app);
+    let (existing, _) =
+        app.insert_resumed_chat_card(prepared.clone(), None, None, None, None, false);
+    assert_ne!(card, existing);
+    let target = chat_runtime_attempt(&app, existing);
+    let handle = fixture_handle(&app, existing, prepared.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle.clone()));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.queued_messages = vec![still_held.clone()];
+    handle.publish_snapshot_for_test(snapshot);
+    write(&mut app, existing, "Already working here");
+    let queue = exited_queue([seen, unseen.clone()]);
+    let receipt = Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+        Some(ReopeningQueue::Retained(queue.clone())),
+    );
+    drop(app.update_resume(receipt.clone()));
+    drop(app.update_resume(receipt));
+    answer_queue_scope(&mut app, existing, Some([7; 32]));
+    // The placeholder gives way to the pane already holding it, and its
+    // close stops nothing that pane holds.
+    assert!(!app.chat_start_began(card));
+    drop(app.update(Message::CommitClose(card)));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.reopen_pending(card));
+    assert!(app.card_state(existing).unwrap().existence.is_open());
+    assert!(!app.chat_start_began(card));
+    assert!(!app.chat_close_owned(existing));
+    // The placeholder was never the conversation's pane: there is nothing
+    // of it to reopen, and the kept draft stays where it was.
+    assert!(
+        app.recently_closed
+            .iter()
+            .all(|(closed, _)| closed.id != card)
+    );
+    assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    let saved = app.persistent_workspace();
+    assert!(saved.kept_chat_drafts[&source].waiting.is_empty());
+    assert_eq!(
+        saved.kept_chat_drafts[&source]
+            .restored_queue
+            .as_ref()
+            .unwrap()
+            .ids,
+        ["seen", "unseen"]
+    );
+
+    // A second independently admitted preparation can replay the same
+    // exact receipt after the first placeholder has already gone.
+    drop(app.reopen_before_preparation(entry, false));
+    let (repeated, attempt) = reopening(&app);
+    drop(app.update_resume(Action::Prepared(
+        repeated,
+        attempt,
+        Ok(Some(Box::new(prepared))),
+        Some(ReopeningQueue::Retained(queue)),
+    )));
+    drop(app.update(Message::CommitClose(repeated)));
+    assert_eq!(app.chat_waiting_to_save(existing).messages, [still_held]);
+    assert_eq!(
+        app.chat_composer_text(existing).unwrap().trim(),
+        "Held text\nAlready working here"
+    );
+    assert_eq!(
+        app.persistent_workspace().chat_draft_attachments[&existing],
+        unseen.attachments
+    );
+    assert_eq!(
+        app.durable.kept_chat_drafts[&source].text,
+        "Unsent question"
+    );
+}
+
+#[test]
+fn a_terminal_winner_keeps_the_queue_reachable_after_close() {
+    use super::super::chat_ui::tests::{answer_start, chat_runtime_attempt, fixture_handle};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let template = app.workspace.focused().unwrap();
+    let CardKind::Terminal(mut opened) = app.card_state(template).unwrap().kind.clone() else {
+        panic!("the fixture started with a terminal");
+    };
+    let entry = retained(directory.path());
+    let old_card = entry.card;
+    let source = entry.session.clone();
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+
+    // This terminal acquired the exact conversation while preparation
+    // was in flight. The replay must never become part of its input.
+    let recipe = source.launch.terminal_recipe().unwrap();
+    opened.id = TerminalId::new();
+    opened.launch = recipe.clone();
+    opened.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe,
+        last_exit: Some(crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        }),
+    };
+    drop(app.insert_terminal_card(opened.clone(), None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    let queued = chat::QueuedMessage::new("late".into(), "Return to the queue".into());
+    let prepared = successor(&source);
+    drop(app.update_resume(Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(prepared.clone()))),
+        Some(ReopeningQueue::Retained(exited_queue([queued.clone()]))),
+    )));
+    assert!(app.reopen_failed(card));
+    assert!(app.held_chat_draft(terminal).is_none());
+    assert_eq!(
+        app.persistent_workspace().kept_chat_drafts[&old_card].waiting,
+        [queued]
+    );
+
+    drop(app.update(Message::CloseCard(terminal)));
+    drop(app.update(Message::CompletedTerminalClosed {
+        card: terminal,
+        session: Box::new(opened),
+        allow_active: true,
+        result: Ok(Box::new(
+            super::super::terminal_close::CompletedCloseOutcome::Closed,
+        )),
+    }));
+    drop(app.update(Message::CommitClose(terminal)));
+    assert!(!app.card_state(terminal).unwrap().existence.is_open());
+    drop(app.retry_reopening(card));
+    let retry = app.resume_ui.reopening[&card].attempt;
+    drop(app.update_resume(prepared_answer(card, retry, Ok(Some(Box::new(prepared))))));
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, source.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    answer_queue_scope(&mut app, card, Some([7; 32]));
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Return to the queue"
+    );
+    assert!(app.durable.kept_chat_drafts[&old_card].waiting.is_empty());
+}
+
+#[test]
+fn ordinary_resume_recovers_the_confirmed_queue_of_a_previous_pane_after_restart() {
+    use super::super::chat_ui::tests::{answer_start, chat_runtime_attempt, fixture_handle, write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = retained(directory.path());
+    let final_thread = source.session.launch.session_id.clone();
+    source.session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    // A remote provider path need not exist on this desktop. Only the
+    // capture received on the daemon connection can identify the account.
+    let remote_home = directory.path().join("remote-only-account");
+    source
+        .session
+        .launch
+        .recipe
+        .unset_environment
+        .remove("CLAUDE_CONFIG_DIR");
+    source.session.launch.recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        remote_home.to_string_lossy().into_owned(),
+    );
+    assert!(!remote_home.exists());
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let kept = crate::model::KeptChatDraft {
+        text: "The old draft stays separate".into(),
+        closed_at_unix_ms: unix_millis(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .insert(source.card, kept);
+    let mut queued = chat::QueuedMessage::new("exact".into(), "Recover the queued prompt".into());
+    queued.attachments = vec![chat::Attachment::file(directory.path().join("notes.txt"))];
+    assert!(app.keep_reopened_queue(
+        source.card,
+        &source.session,
+        &exited_queue([queued.clone()]),
+    ));
+
+    assert!(!app.has_attested_queue_candidate(&source.session));
+    let mut current = successor(&source.session);
+    current.launch.session_id = final_thread;
+    let (winner, _) = app.insert_resumed_chat_card(current.clone(), None, None, None, None, false);
+    let target = chat_runtime_attempt(&app, winner);
+    let handle = fixture_handle(&app, winner, current.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    write(&mut app, winner, "The winning draft");
+
+    let durable = app.persistent_workspace();
+    let boot = crate::model::BootId::new("fixture-boot");
+    let path = directory.path().join("state.sqlite3");
+    let store = crate::persistence::StateStore::open(&path, boot.clone()).unwrap();
+    store
+        .save_workspace(
+            &durable,
+            crate::persistence::SnapshotBase {
+                workspace: 0,
+                cards: &std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(&path, boot).unwrap();
+    let read = store.load_workspace(durable.id, None).unwrap().unwrap();
+    let latest = |card| {
+        store
+            .saved_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.card == card)
+            .unwrap()
+    };
+    let current = latest(winner);
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace = Cagents::rebuild_workspace(&read);
+    app.chat_ui = chat_ui::State::for_workspace(&read);
+    app.durable = Arc::new(read);
+    assert!(app.resume_ui.reopening.is_empty());
+
+    drop(app.open_placed_chat(winner, current.session.clone()));
+    let target = chat_runtime_attempt(&app, winner);
+    let handle = fixture_handle(&app, winner, current.session.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    // The live recipient captured a different account inode even though
+    // its saved recipe still spells the same account path.
+    drop(app.resume_saved_conversation(current.clone()));
+    answer_queue_scope(&mut app, winner, Some([9; 32]));
+    assert_eq!(
+        app.chat_composer_text(winner).unwrap().trim(),
+        "The winning draft"
+    );
+    assert_eq!(
+        app.durable.kept_chat_drafts[&source.card].waiting,
+        [queued.clone()]
+    );
+    // A reply for an earlier attempt cannot apply while the next checks.
+    drop(app.resume_saved_conversation(current.clone()));
+    let stale = app.resume_ui.queue_queries[&winner];
+    let CardKind::Chat(expected) = app.card_state(winner).unwrap().kind.clone() else {
+        panic!("the winner is a native chat");
+    };
+    drop(app.resume_saved_conversation(current.clone()));
+    drop(app.update_resume(Action::QueueRecipientScope(
+        winner,
+        stale,
+        Box::new(expected),
+        Some([7; 32]),
+        Vec::new(),
+    )));
+    assert_eq!(
+        app.chat_composer_text(winner).unwrap().trim(),
+        "The winning draft"
+    );
+    answer_queue_scope(&mut app, winner, Some([7; 32]));
+    drop(app.resume_saved_conversation(current));
+    assert_eq!(
+        app.chat_composer_text(winner).unwrap().trim(),
+        "Recover the queued prompt\nThe winning draft"
+    );
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_draft_attachments[&winner], queued.attachments);
+    let kept = &saved.kept_chat_drafts[&source.card];
+    assert_eq!(kept.text, "The old draft stays separate");
+    assert!(kept.waiting.is_empty());
+    assert!(kept.confirmed_waiting.is_none());
+    assert_eq!(kept.restored_queue.as_ref().unwrap().ids, ["exact"]);
+}
+
+#[test]
+fn an_unattested_queue_has_its_own_recovery_entry_even_with_an_open_conversation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let queued = chat::QueuedMessage::new("archived".into(), "Review the saved change".into());
+    assert!(app.keep_reopened_queue(
+        entry.card,
+        &entry.session,
+        &chat::ExitedQueue {
+            messages: vec![queued],
+            account_scope: None,
+            confirmed_session: entry.session.launch.session_id.clone(),
+        },
+    ));
+    let current = successor(&entry.session);
+    let (winner, _) = app.insert_resumed_chat_card(current.clone(), None, None, None, None, false);
+    let mut visible_history = None;
+    let mut winner_row = entry.clone();
+    winner_row.card = winner;
+    winner_row.session = current;
+    winner_row.open = true;
+    index(
+        Ok(vec![winner_row, entry.clone()]),
+        &HashSet::from([entry.card]),
+        Vec::new(),
+        Histories::Local(Default::default(), None),
+        Vec::new(),
+        &AtomicBool::new(false),
+        |progress| {
+            if let Progress::Saved { entries, .. } = progress {
+                visible_history = Some(entries);
+            }
+            false
+        },
+    );
+    let entry = visible_history
+        .unwrap()
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .find(|candidate| candidate.card == entry.card)
+        .expect("the original recovery entry is listed separately");
+    drop(app.resume_saved_conversation(entry.clone()));
+    let recovered = app.workspace.focused().unwrap();
+    assert_ne!(recovered, winner);
+    assert_eq!(
+        app.chat_composer_text(recovered).unwrap().trim(),
+        "Review the saved change"
+    );
+    assert!(
+        matches!(&app.card_state(recovered).unwrap().kind, CardKind::Chat(session) if session.is_unstarted())
+    );
+    assert!(!app.chat_start_began(recovered));
+    let origin = &app.durable.kept_chat_drafts[&entry.card];
+    assert!(origin.is_empty());
+    assert_eq!(origin.restored_queue.as_ref().unwrap().ids, ["archived"]);
+}
+
+#[test]
+fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
+    use super::super::chat_ui::tests::{
+        answer_start, chat_runtime_attempt, dismiss_restored_queue_notice, fixture_handle,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let cards = &mut Arc::make_mut(&mut app.durable).cards;
+    cards.push(CardState {
+        id: entry.card,
+        generation: 0,
+        title: entry.title.clone(),
+        width_fraction: 0.5,
+        existence: Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: unix_millis(),
+                reason: None,
+            },
+        },
+        kind: CardKind::Chat(entry.session.clone()),
+    });
+    let mut first = chat::QueuedMessage::new("held-1".into(), "Review the saved change".into());
+    first.attachments = vec![chat::Attachment::file(directory.path().join("old.txt"))];
+    let second = chat::QueuedMessage::new("held-2".into(), "Keep this follow-up".into());
+    let receipt = Arc::new(chat::ExitedQueue {
+        messages: vec![first.clone(), second],
+        account_scope: None,
+        confirmed_session: entry.session.launch.session_id.clone(),
+    });
+    let key = chat_ui::completed_queue_key(entry.session.id, &receipt.messages).unwrap();
+    assert!(app.keep_reopened_queue(entry.card, &entry.session, &receipt));
+    drop(app.resume_saved_conversation(entry.clone()));
+    let inert = app.workspace.focused().unwrap();
+    dismiss_restored_queue_notice(&mut app, inert);
+
+    assert_eq!(
+        app.durable.returned_chat_queues[&entry.card][&key],
+        Some(inert)
+    );
+    let now = unix_millis();
+    let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+    for index in 0..=crate::model::KeptChatDraft::LIMIT {
+        drafts.insert(
+            CardId::new(),
+            crate::model::KeptChatDraft {
+                text: format!("independent draft {index}"),
+                closed_at_unix_ms: now + index as i64,
+                ..Default::default()
+            },
+        );
+    }
+    let snapshot = app.persistent_workspace();
+    let boot = crate::model::BootId::new("fixture-boot");
+    let path = directory.path().join("state.sqlite3");
+    let store = crate::persistence::StateStore::open(&path, boot.clone()).unwrap();
+    store
+        .save_workspace(
+            &snapshot,
+            crate::persistence::SnapshotBase {
+                workspace: 0,
+                cards: &std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(&path, boot).unwrap();
+    let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
+    assert_eq!(
+        read.kept_chat_drafts.len(),
+        crate::model::KeptChatDraft::LIMIT
+    );
+    assert!(!read.kept_chat_drafts.contains_key(&entry.card));
+    assert_eq!(read.returned_chat_queues[&entry.card][&key], None);
+    let original = store
+        .saved_conversations()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.card == entry.card)
+        .expect("the original named history remains available");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace = Cagents::rebuild_workspace(&read);
+    app.chat_ui = chat_ui::State::for_workspace(&read);
+    app.durable = Arc::new(read);
+    let CardKind::Chat(inert_session) = app.card_state(inert).unwrap().kind.clone() else {
+        panic!("the saved recovery is an inert chat");
+    };
+    assert!(inert_session.is_unstarted());
+    drop(app.open_placed_chat(inert, inert_session));
+    assert_eq!(
+        app.chat_composer_text(inert).unwrap().trim(),
+        "Review the saved change\nKeep this follow-up"
+    );
+
+    let prepared = successor(&original.session);
+    let named = original.session.launch.session_id.clone();
+    drop(app.resume_saved_conversation(original));
+    let (current, attempt) = reopening(&app);
+    drop(app.update_resume(Action::Prepared(
+        current,
+        attempt,
+        Ok(Some(Box::new(prepared))),
+        Some(ReopeningQueue::Retained(receipt)),
+    )));
+    let target = chat_runtime_attempt(&app, current);
+    let handle = fixture_handle(&app, current, named.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    assert!(app.chat_composer_text(current).unwrap().trim().is_empty());
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_draft_attachments[&inert], first.attachments);
+    assert!(!saved.chat_draft_attachments.contains_key(&current));
+    assert_eq!(saved.chat_drafts[&inert].lines().count(), 2);
+    assert!(!saved.kept_chat_drafts.contains_key(&entry.card));
+    assert_eq!(saved.returned_chat_queues[&entry.card].len(), 1);
+}
+
+#[test]
+fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_stopped() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixListener;
+
+    for (case, stale_socket, held_lease, local, starts) in [
+        ("missing socket", false, false, true, true),
+        ("refused socket", true, false, true, true),
+        ("shutdown lease", true, true, true, false),
+        ("remote socket", false, false, false, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        if stale_socket {
+            drop(UnixListener::bind(&paths.socket).unwrap());
+        }
+        let _lease = held_lease.then(|| {
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&paths.lock)
+                .unwrap();
+            file.lock().unwrap();
+            file
+        });
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = saved(directory.path());
+        let source = entry.session.clone();
+        let (writer, _) = SessionRuntime::open(
+            directory.path().join("resume.sqlite3"),
+            crate::model::BootId::new("stopped-history-daemon"),
+        )
+        .unwrap();
+        app.session = Some(writer);
+        drop(app.resume_saved_conversation(entry));
+        let (card, _) = reopening(&app);
+        assert!(app.resume_ui.reopening[&card].direct_history);
+
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), local.then_some(paths))),
+            |_| panic!("a different boot cannot have a local receipt"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(action))) =
+            message
+        else {
+            panic!("expected the result of the stopped-daemon lookup");
+        };
+        drop(app.update_resume(action));
+        if starts {
+            assert!(app.chat_start_began(card), "{case}");
+            let CardKind::Chat(successor) = &app.card_state(card).unwrap().kind else {
+                panic!("{case}: expected the ordinary history successor");
+            };
+            assert_ne!(successor.id, source.id, "{case}");
+            assert_eq!(successor.launch, source.launch, "{case}");
+            assert!(successor.proof.is_none(), "{case}");
+        } else {
+            assert!(app.reopen_failed(card), "{case}");
+            assert!(!app.chat_start_began(card), "{case}");
+        }
+    }
+}
+
+#[test]
+fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
+    use crate::terminal::ipc::{
+        ClientEnvelope, ClientRequest, ExitedQueuePage, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+    };
+    use std::os::unix::net::UnixStream;
+
+    for legacy in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut entry = saved(directory.path());
+        let boot = crate::daemon::read_boot_id().unwrap();
+        entry.session.proof.as_mut().unwrap().boot_id = boot.clone();
+        let source = entry.session.clone();
+        let (writer, _) =
+            SessionRuntime::open(directory.path().join("history.sqlite3"), boot.clone()).unwrap();
+        app.session = Some(writer);
+        drop(app.resume_saved_conversation(entry));
+        let (card, _) = reopening(&app);
+
+        let (window, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let queue = exited_queue([chat::QueuedMessage::new(
+            "held".into(),
+            "Unsent text".into(),
+        )]);
+        let bytes = postcard::to_stdvec(&*queue).unwrap();
+        let peer = std::thread::spawn(move || {
+            let proof = crate::model::HostSessionProof {
+                host_session_id: "successor".into(),
+                boot_id: boot,
+                host_incarnation: "new-incarnation".into(),
+            };
+            let response = |id, message| ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(id),
+                proof: proof.clone(),
+                message,
+            };
+            let hello: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+            write_frame(
+                &mut daemon,
+                &response(
+                    hello.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: vec![],
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+            let request: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            assert_eq!(request.proof.as_ref(), Some(&proof));
+            assert_eq!(
+                request.request,
+                ClientRequest::ChatReadExitedQueue {
+                    source: source.clone(),
+                    execution: None,
+                }
+            );
+            let reply = if legacy {
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::ProofMismatch,
+                    "old owner's proof",
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::ChatExitedQueue {
+                        source: source.id,
+                        queued: Some(ExitedQueuePage {
+                            receipt: uuid::Uuid::new_v4(),
+                            total: bytes.len() as u32,
+                            offset: 0,
+                            bytes,
+                        }),
+                    },
+                }
+            };
+            write_frame(&mut daemon, &response(request.request_id, reply)).unwrap();
+        });
+        let socket = paths.socket.clone();
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), Some(paths))),
+            move |expected_socket| {
+                assert_eq!(expected_socket, socket.as_path());
+                crate::control::ControlClient::from_stream(window).map_err(|e| e.to_string())
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+            Action::Prepared(preparing, _, result, recovered),
+        ))) = message
+        else {
+            panic!("expected History preparation");
+        };
+        assert_eq!(preparing, card);
+        assert!(result.unwrap().is_some());
+        assert_eq!(
+            recovered.map(|receipt| receipt.receipt().clone()),
+            (!legacy).then_some((*queue).clone())
+        );
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn direct_history_queue_releases_from_the_original_row_after_escrow_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("direct-history.sqlite3");
+    let boot = crate::model::BootId::new("direct-history");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = retained(directory.path());
+    entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: entry.card,
+        generation: 0,
+        title: entry.title.clone(),
+        width_fraction: 0.5,
+        existence: Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: unix_millis(),
+                reason: None,
+            },
+        },
+        kind: CardKind::Chat(entry.session.clone()),
+    });
+    durable.kept_chat_drafts.insert(
+        entry.card,
+        crate::model::KeptChatDraft {
+            text: "An earlier queued message".into(),
+            restored_queue: Some(crate::model::RestoredQueue {
+                source: entry.session.id,
+                ids: vec!["first".into()],
+            }),
+            closed_at_unix_ms: unix_millis(),
+            ..Default::default()
+        },
+    );
+    let (writer, _) = SessionRuntime::open(&path, boot).unwrap();
+    app.session = Some(writer);
+    let first = chat::QueuedMessage::new("first".into(), "An earlier queued message".into());
+    let last = chat::QueuedMessage::new("last".into(), "The unseen queued message".into());
+    let receipt = exited_queue([first, last.clone()]);
+    let key = chat_ui::completed_queue_key(entry.session.id, &receipt.messages).unwrap();
+    drop(app.resume_saved_conversation(entry.clone()));
+    let (placeholder, attempt) = reopening(&app);
+    assert!(app.resume_ui.reopening[&placeholder].direct_history);
+    let failed = app.update_resume(Action::Prepared(
+        placeholder,
+        attempt,
+        Err("Preparation was refused".into()),
+        Some(ReopeningQueue::Direct(receipt)),
+    ));
+    assert_eq!(failed.units(), 0, "kept escrow cannot release the archive");
+    app.forget_reopening(placeholder);
+    app.persist();
+    let writer = app.session.take().unwrap();
+    writer.flush(Duration::from_secs(10)).unwrap();
+    let store = writer.operation_store();
+    let saved = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert!(!store.has_returned_chat_queue(entry.card, key).unwrap());
+    assert_eq!(saved.kept_chat_drafts[&entry.card].waiting, [last]);
+    assert!(!saved.kept_chat_drafts.contains_key(&placeholder));
+    drop(app);
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace = Cagents::rebuild_workspace(&saved);
+    app.chat_ui = chat_ui::State::for_workspace(&saved);
+    app.durable = Arc::new(saved);
+    app.session = Some(writer);
+    let release = app.direct_queue_release(entry.card).unwrap();
+    assert_eq!(release.source, entry.session);
+    assert_eq!(release.ids, ["first", "last"]);
+    assert_eq!(release.key, key);
+    let unrelated = CardId::new();
+    assert_eq!(
+        app.release_saved_direct_queue(unrelated, Some(release))
+            .units(),
+        0
+    );
+
+    // The background lookup found no returned checkpoint. Select the
+    // escrow as the pager would after that lookup.
+    let task = app.resume_saved_conversation_checked(entry.clone(), false);
+    let recipient = app.workspace.focused().unwrap();
+    assert_ne!(recipient, entry.card);
+    assert!(task.units() > 0);
+    drop(task);
+    app.session
+        .as_ref()
+        .unwrap()
+        .flush(Duration::from_secs(10))
+        .unwrap();
+    assert!(store.has_returned_chat_queue(entry.card, key).unwrap());
+    assert!(!store.has_returned_chat_queue(recipient, key).unwrap());
+    let saved = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert_eq!(
+        saved.chat_drafts[&recipient].trim(),
+        "The unseen queued message\nAn earlier queued message",
+    );
+}
+
+#[test]
+fn resume_preserves_an_independent_draft_beside_an_already_returned_queue() {
+    use super::super::chat_ui::tests::{answer_start, chat_runtime_attempt, fixture_handle};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let fingerprint = chat::exited_queue_fingerprint(["one"]);
+    let file = chat::Attachment::file(directory.path().join("typed.txt"));
+    Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+        entry.card,
+        crate::model::KeptChatDraft {
+            text: "independently typed".into(),
+            attachments: vec![file.clone()],
+            waiting: vec![chat::QueuedMessage::new(
+                "one".into(),
+                "already returned".into(),
+            )],
+            confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                source: entry.session.clone(),
+                account_scope: None,
+                confirmed_session: entry.session.launch.session_id.clone(),
+                fingerprint: Some(fingerprint),
+                direct_queue_ids: None,
+            })),
+            closed_at_unix_ms: unix_millis(),
+            ..Default::default()
+        },
+    );
+
+    // An older window still holds the escrow. The selected row's
+    // asynchronous store check has just confirmed it was returned.
+    let attempt = 1;
+    app.resume_ui.queued_draft_check = Some(attempt);
+    app.resume_ui.loading = true;
+    drop(app.update_resume(Action::QueuedDraftChecked(
+        attempt,
+        Box::new(entry.clone()),
+        Some((entry.session.id, fingerprint)),
+        false,
+    )));
+    let (card, attempt) = reopening(&app);
+    drop(app.update_resume(Action::Prepared(
+        card,
+        attempt,
+        Ok(Some(Box::new(successor(&entry.session)))),
+        None,
+    )));
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, entry.session.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle));
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_drafts[&card].trim(), "independently typed");
+    assert_eq!(saved.chat_draft_attachments[&card], [file]);
+    assert!(!saved.kept_chat_drafts.contains_key(&entry.card));
+}
+
+#[test]
+fn a_placeholder_superseded_from_another_channel_closes_with_the_switch() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = retained(directory.path());
+    let prepared = successor(&entry.session);
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+    // Another window put the conversation in a channel meanwhile.
+    let existing = CardId::new();
+    let channel = crate::model::ChannelId::new();
+    let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "project".into(),
+        directory.path().into(),
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            directory.path().into(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: existing,
+        generation: durable.generation,
+        title: "Review peripheral Rust modules".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Chat(prepared.clone()),
+    });
+    durable.channels.push(crate::model::ProjectChannel {
+        id: channel,
+        project_id: project,
+        title: "Parser".into(),
+        title_source: Default::default(),
+        ordinal: 1,
+        shared: false,
+        cards: vec![existing],
+        focused: Some(existing),
+        checkout: None,
+    });
+    app.refresh_sidebar_channels();
+
+    drop(app.update_resume(prepared_answer(card, attempt, Ok(Some(Box::new(prepared))))));
+    // The channel holding it is shown, and the placeholder is gone with
+    // the strip it was on, rather than left waiting off screen.
+    assert_eq!(app.durable.active_channel, Some(channel));
+    assert!(app.workspace.order().all(|id| id != card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.reopen_pending(card));
+    assert!(!app.chat_start_began(card));
+    assert!(
+        app.recently_closed
+            .iter()
+            .all(|(closed, _)| closed.id != card)
+    );
+}
+
+#[test]
+fn a_reopen_answered_after_its_folder_went_away_fails_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    // An unstarted successor with no saved transcript to show read-only
+    // in its place.
+    let mut entry = saved(directory.path());
+    entry.session.proof = None;
+    entry.session.launch.session_id = Some("unsaved-thread".into());
+    assert!(chat::is_unstarted_resume_successor(&entry.session));
+    assert!(!entry.session.launch.needs_read_only_history());
+    drop(app.resume_saved_conversation(entry));
+    let (card, attempt) = reopening(&app);
+    let path = directory.path().to_path_buf();
+    drop(directory);
+    // With no daemon to vouch for it, it would resume on its own.
+    drop(app.update_resume(prepared_answer(card, attempt, Ok(None))));
+    assert!(app.reopen_failed(card));
+    assert!(!app.chat_start_began(card));
+    assert!(matches!(app.cards.get(&card),
+        Some(CardRuntime::Failed(failure))
+            if failure.message().contains(&path.display().to_string())));
+}
+
+#[test]
+fn picker_search_and_stale_results_do_not_change_the_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.generation = 2;
+    list(&mut app, 1, vec![saved(directory.path())]);
+    assert!(app.resume_ui.rows.is_empty());
+    list(&mut app, 2, vec![saved(directory.path())]);
+    assert!(app.resume_ui.indexing.is_none());
+    let _ = app.update_resume(Action::Query("PERIPHERAL".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    let _ = app.update_resume(Action::Query("rust review".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    let _ = app.update_resume(Action::Query("not this conversation".into()));
+    assert!(app.resume_ui.visible.is_empty());
+    let _ = app.update_resume(Action::Submit);
+    assert!(app.durable.cards.is_empty());
+    let _ = app.update_resume(Action::Close);
+    list(&mut app, 2, vec![saved(directory.path())]);
+    assert!(!app.resume_ui.open);
+    assert!(app.durable.cards.is_empty());
+}
+
+/// Newer conversations found while the picker is open land above the
+/// selection, which stays on the newest until the reader moves it, and
+/// then stays with the row they moved to.
+#[test]
+fn the_selection_follows_the_reader_not_the_arrivals() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let older = saved(directory.path());
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![older.clone()], vec![older.session.clone()]),
+    ));
+    let found = |updated_at_unix_ms| found(directory.path(), "Newer", updated_at_unix_ms);
+    let arrive = |app: &mut Cagents, updated_at_unix_ms| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: vec![found(updated_at_unix_ms)],
+                titles: Vec::new(),
+                matched: Vec::new(),
+                read: 1,
+            },
+        ));
+    };
+    let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
+    arrive(&mut app, 2);
+    assert_ne!(selected(&app), older.card, "the newest is first");
+    let _ = app.resume_key_event(&keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert_eq!(selected(&app), older.card);
+    arrive(&mut app, 3);
+    assert_eq!(selected(&app), older.card, "the reader's choice holds");
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: (4..104).map(found).collect(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    assert_eq!(selected(&app), older.card);
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        102,
+        "it moves down past the hundred newer rows"
+    );
+}
+
+fn press(app: &mut Cagents, key: keyboard::key::Named) {
+    let _ = app.resume_key_event(&keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key),
+        modified_key: keyboard::Key::Named(key),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+}
+
+/// Every match is in the one list: the keyboard walks past what a
+/// screen holds without asking for more, and stops at the last.
+#[test]
+fn the_keyboard_reaches_every_row() {
+    use keyboard::key::Named;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(
+        &mut app,
+        generation,
+        (0..120).map(|_| saved(directory.path())).collect(),
+    );
+    assert_eq!(app.resume_ui.visible.len(), 120);
+    for _ in 0..12 {
+        press(&mut app, Named::PageDown);
+    }
+    assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+    while app.resume_ui.selected_index() < 110 {
+        press(&mut app, Named::ArrowDown);
+    }
+    for _ in 0..10 {
+        press(&mut app, Named::PageDown);
+    }
+    assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
+    press(&mut app, Named::PageUp);
+    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    press(&mut app, Named::ArrowDown);
+    press(&mut app, Named::ArrowUp);
+    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+}
+
+/// Focus stays in the search while the keys move the selection, so the
+/// search names the chosen conversation to a screen reader: an editable
+/// combo box over the matches' list box, whose active descendant is the
+/// chosen row, the one option marked selected. Only the rows in and near
+/// view are built, so each says where it is among all the matches.
+#[test]
+fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    use keyboard::key::Named;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(
+        &mut app,
+        generation,
+        (0..120).map(|_| saved(directory.path())).collect(),
+    );
+    // The list's view, as it reports it once drawn.
+    let offset = app.resume_ui.results.offset();
+    app.resume_ui.results.reported(offset, 400.0);
+    let check = |app: &Cagents| {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = app.resume_dialog().expect("the picker is open");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 900.0)),
+        );
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let nodes: Vec<_> = accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .collect();
+        let by_id = |id: NodeId| {
+            let id = A11yId::from(id);
+            nodes
+                .iter()
+                .find(|node| IdEq::eq(node.id(), &id))
+                .map(|node| node.node())
+                .expect("the node is in the tree")
+        };
+        let row = |card| NodeId::from(A11yId::from(view::row_id(card)));
+        let index = app.resume_ui.selected_index();
+        let chosen = app.resume_ui.selected_row().unwrap().card;
+        let field = nodes
+            .iter()
+            .map(|node| node.node())
+            .find(|node| node.role() == Role::EditableComboBox)
+            .expect("the search reads as a combo box");
+        assert_eq!(field.active_descendant(), Some(row(chosen)));
+        let [list] = field.controls() else {
+            panic!("the search controls one list: {:?}", field.controls());
+        };
+        let list = by_id(*list);
+        assert_eq!(list.role(), Role::ListBox);
+        assert!(list.children().contains(&row(chosen)));
+        let option = by_id(row(chosen));
+        assert_eq!(option.role(), Role::ListBoxOption);
+        assert_eq!(option.is_selected(), Some(true));
+        assert_eq!(option.position_in_set(), Some(index));
+        assert_eq!(option.size_of_set(), Some(120));
+        let others: Vec<_> = list
+            .children()
+            .iter()
+            .filter(|id| **id != row(chosen))
+            .map(|id| by_id(*id))
+            .collect();
+        assert!(!others.is_empty(), "the rows near it are built too");
+        for other in others {
+            assert_eq!(other.role(), Role::ListBoxOption);
+            assert_eq!(other.is_selected(), Some(false));
+        }
+    };
+    check(&app);
+    press(&mut app, Named::PageDown);
+    press(&mut app, Named::PageDown);
+    press(&mut app, Named::ArrowDown);
+    assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+    check(&app);
+}
+
+/// `/resume` lists conversations to go to, so the one it was typed in,
+/// where the reader already is, is not among them.
+#[test]
+fn resume_does_not_offer_the_conversation_it_was_typed_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let here = SavedConversation {
+        open: true,
+        updated_at_unix_ms: 2,
+        ..saved(directory.path())
+    };
+    let earlier = saved(directory.path());
+    app.resume_ui.asked_from = Some(here.card);
+    list(&mut app, generation, vec![here, earlier.clone()]);
+    let listed = app
+        .resume_ui
+        .visible
+        .iter()
+        .map(|&index| app.resume_ui.rows[index].card)
+        .collect::<Vec<_>>();
+    assert_eq!(listed, [earlier.card]);
+}
+
+/// The picker opens on its project, with its worktree and every
+/// project a keystroke away, each counted.
+/// Tab chooses where to look, so COSMIC's traversal is off while the
+/// picker is open: otherwise the keyboard leaves the search for a scope
+/// button, and Enter presses it instead of resuming.
+#[test]
+fn the_picker_owns_tab_while_open() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.core.set_keyboard_nav(true);
+    drop(app.update_resume(Action::Open));
+    assert!(app.resume_ui.open);
+    assert!(!app.core.keyboard_nav());
+    drop(app.update_resume(Action::Close));
+    assert!(app.core.keyboard_nav(), "the reader's setting comes back");
+
+    app.core.set_keyboard_nav(false);
+    drop(app.update_resume(Action::Open));
+    drop(app.update_resume(Action::Close));
+    assert!(!app.core.keyboard_nav(), "an existing choice is kept");
+}
+
+#[test]
+fn the_picker_looks_in_its_project_until_told_to_look_wider() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let worktree = project.path().join(".worktrees/fix-auth");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: vec![project.path().into()],
+        worktree: Some(WorktreeScope {
+            label: "fix-auth".into(),
+            roots: vec![worktree.clone()],
+            nested: Vec::new(),
+        }),
+    });
+    let entry = |directory: &Path| {
+        let mut entry = saved(directory);
+        entry.card = CardId::new();
+        entry.session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        entry
+    };
+    let inside = entry(&project.path().join("src"));
+    let branch = entry(&worktree);
+    let outside = entry(elsewhere.path());
+    let generation = app.resume_ui.generation;
+    list(
+        &mut app,
+        generation,
+        vec![inside.clone(), branch.clone(), outside.clone()],
+    );
+    let listed = |app: &Cagents| {
+        let mut cards = app
+            .resume_ui
+            .visible
+            .iter()
+            .map(|&index| app.resume_ui.rows[index].card)
+            .collect::<Vec<_>>();
+        cards.sort();
+        cards
+    };
+    let sorted = |mut cards: Vec<CardId>| {
+        cards.sort();
+        cards
+    };
+    assert_eq!(listed(&app), sorted(vec![inside.card, branch.card]));
+    assert_eq!(app.resume_ui.counts, [1, 2, 3]);
+    let tab = |app: &mut Cagents, shift: bool| {
+        let mut event = crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Tab);
+        if let keyboard::Event::KeyPressed { modifiers, .. } = &mut event {
+            *modifiers = if shift {
+                keyboard::Modifiers::SHIFT
+            } else {
+                keyboard::Modifiers::empty()
+            };
+        }
+        assert!(
+            app.resume_key_event(&event).is_some(),
+            "Tab chooses where to look"
+        );
+    };
+    tab(&mut app, false);
+    assert_eq!(listed(&app).len(), 3, "everywhere");
+    tab(&mut app, false);
+    assert_eq!(listed(&app), [branch.card], "wraps around to the worktree");
+    tab(&mut app, true);
+    assert_eq!(listed(&app).len(), 3, "Shift+Tab goes back");
+    let _ = app.update_resume(Action::Reach(Reach::Project));
+    let _ = app.update_resume(Action::Query("zzzz".into()));
+    assert!(listed(&app).is_empty());
+    assert_eq!(app.resume_ui.counts, [0, 0, 0]);
+}
+
+/// A word in the title ranks above the same word elsewhere in the
+/// conversation, which ranks above a loose match of the title.
+#[test]
+fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let row = |title: &str, asked: &str, updated_at_unix_ms| {
+        let mut found = found(directory.path(), title, updated_at_unix_ms);
+        found.summary = Arc::new(scan::Summary {
+            asked: asked.into(),
+            ..scan::Summary::clone(&found.summary)
+        });
+        Row::found(found, Provider::Claude, String::new(), "project".into())
+    };
+    let rows = vec![
+        row("Rename the parser", "", 4),
+        row("Sweep warnings", "the parser panics on empty input", 3),
+        row("Port a rewrite", "", 2),
+        row("Parser recovery", "", 1),
+        row("Unrelated", "", 0),
+    ];
+    let titles = |rows: &[Row], query: &str| {
+        let (visible, _) = resume_matches(rows, query, None);
+        visible
+            .into_iter()
+            .map(|index| rows[index].title.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        titles(&rows, "parser"),
+        ["Parser recovery", "Rename the parser", "Sweep warnings"]
+    );
+    assert_eq!(titles(&rows, "prt rwrt"), ["Port a rewrite"]);
+    assert_eq!(titles(&rows, "empty parser"), ["Sweep warnings"]);
+    assert_eq!(
+        titles(&rows, "").len(),
+        5,
+        "an empty search lists everything, newest first"
+    );
+
+    // A word that names only where conversations ran matches them all
+    // alike, so they stay newest first rather than shortest title first.
+    let place = |title: &str, place: &str, updated_at_unix_ms| {
+        let found = found(directory.path(), title, updated_at_unix_ms);
+        Row::found(found, Provider::Claude, String::new(), place.into())
+    };
+    let rows = vec![
+        place(
+            "Move the billing exports to the new queue",
+            "old-migration",
+            3,
+        ),
+        place("Profile", "old-migration", 2),
+        place("Draft the release notes", "main", 1),
+    ];
+    assert_eq!(
+        titles(&rows, "old-migration"),
+        ["Move the billing exports to the new queue", "Profile"]
+    );
+}
+
+#[test]
+fn ages_and_sizes_read_at_a_glance() {
+    let now = 1_800_000_000_000;
+    let minute = 60_000;
+    let age = |at| age(now, at).unwrap().text;
+    assert_eq!(age(now - 20_000), "Just now");
+    assert_eq!(age(now - 5 * minute), "5 min ago");
+    assert_eq!(age(now - 3 * 60 * minute), "3 hours ago");
+    assert_eq!(age(now + minute), "Just now", "a clock behind the file");
+    assert_eq!(chat::approximate_size(512), "512 B");
+    assert_eq!(chat::approximate_size(12_300), "12.3 KB");
+    assert_eq!(chat::approximate_size(220_000_000), "220 MB");
+    assert_eq!(messages(1), "1 message");
+    assert_eq!(messages(42), "42 messages");
+}
+
+/// Saved conversations are listed before any history is read; a found
+/// copy of one only lends it the provider's title; and the newest found
+/// arrive first and alone.
+#[test]
+fn indexing_lists_saved_conversations_first_and_found_ones_newest_first() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("claude");
+    let account = crate::account::Account {
+        provider: Provider::Claude,
+        home: crate::account::AccountHome::Linked {
+            key: uuid::Uuid::new_v4(),
+            path: home.clone(),
+        },
+    };
+    let seed = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        root.path().into(),
+        &account,
+    )
+    .unwrap();
+    let projects = provider_root(&seed).join("projects/project");
+    std::fs::create_dir_all(&projects).unwrap();
+    let ids = (0..FIRST_BATCH + 2)
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect::<Vec<_>>();
+    for (age, id) in ids.iter().enumerate() {
+        let path = projects.join(format!("{id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"user","sessionId":id,"cwd":root.path(),"message":{"content":format!("Review prompt {age}")}})
+            ),
+        )
+        .unwrap();
+        let modified = std::time::SystemTime::now() - Duration::from_secs(age as u64 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    let mut entry = saved(root.path());
+    entry.session = seed.clone();
+    entry.session.launch.session_id = Some(ids[1].clone());
+    entry.title = Provider::Claude.chat_title().into();
+    // One cagents already named keeps its name over a first message.
+    let mut named = saved(root.path());
+    named.session = seed.clone();
+    named.session.launch.session_id = Some(ids[3].clone());
+    named.title = "Flaky tests".into();
+    let mut progress = Vec::new();
+    index(
+        Ok(vec![entry.clone(), named]),
+        &HashSet::new(),
+        vec![(seed, account)],
+        Histories::Local(Default::default(), None),
+        Vec::new(),
+        &AtomicBool::new(false),
+        |step| {
+            progress.push(step);
+            true
+        },
+    );
+    let Progress::Saved { entries, .. } = &progress[0] else {
+        panic!("saved conversations come first")
+    };
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(progress[1], Progress::Counted(count) if count == ids.len()));
+    let Progress::Found {
+        conversations,
+        titles,
+        matched,
+        read,
+    } = &progress[2]
+    else {
+        panic!("the newest conversations come next")
+    };
+    assert_eq!(*read, FIRST_BATCH);
+    assert_eq!(conversations.len(), FIRST_BATCH - 2);
+    assert_eq!(conversations[0].id(), ids[0]);
+    assert_eq!(conversations[1].id(), ids[2]);
+    assert_eq!(titles, &[(entry.card, "Review prompt 1".to_owned())]);
+    // Both saved conversations learn what their transcripts say.
+    assert_eq!(matched.len(), 2);
+    let Progress::Found { read, .. } = &progress[3] else {
+        panic!("the rest follow")
+    };
+    assert_eq!(*read, ids.len());
+    // Nobody listening stops indexing at once.
+    let mut steps = 0;
+    index(
+        Ok(Vec::new()),
+        &HashSet::new(),
+        Vec::new(),
+        Histories::Local(Default::default(), None),
+        Vec::new(),
+        &AtomicBool::new(false),
+        |_| {
+            steps += 1;
+            false
+        },
+    );
+    assert_eq!(steps, 1);
+}
+
+const OUTSIDE: &str = "61d4342c-6107-4eeb-9f69-bd7ce741ea0d";
+const KNOWN: &str = "0b5f3c1e-2d4a-4f6b-8c7d-9e0f1a2b3c4d";
+const ANOTHER: &str = "1c6a4d2f-3e5b-4a7c-9d8e-0f1a2b3c4d5e";
+const LATER: &str = "2d7b5e3a-4f6c-4b8d-8e9f-1a2b3c4d5e6f";
+const KEPT: &str = "3e8c6f4b-5a7d-4c9e-9f0a-2b3c4d5e6f7a";
+
+/// What Antigravity answers when asked for its conversations.
+fn listened(app: &mut Cagents, listed: Option<Vec<Listed>>, held: &[&str]) {
+    answered(app, listed.map(|listed| Ok(Some(listed))), held);
+}
+
+fn answered(
+    app: &mut Cagents,
+    listed: Option<Result<Option<Vec<Listed>>, Unlisted>>,
+    held: &[&str],
+) {
+    let account = crate::account::Account::system(Provider::Antigravity).id();
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account,
+        listed,
+        held: held.iter().map(|id| (*id).to_owned()).collect(),
+        missing: Vec::new(),
+        unreached: None,
+    })));
+}
+
+fn conversation(id: &str, directory: &Path, title: &str, updated_at_unix_ms: i64) -> Listed {
+    Listed {
+        id: id.into(),
+        directory: directory.into(),
+        title: Some(title.into()),
+        updated_at_unix_ms: Some(updated_at_unix_ms),
+    }
+}
+
+fn antigravity_seed(directory: &Path) -> chat::Session {
+    chat::fresh_session(
+        Provider::Antigravity,
+        TerminalId::new(),
+        directory.into(),
+        &crate::account::Account::system(Provider::Antigravity),
+    )
+    .unwrap()
+}
+
+/// Opens the picker afresh, as `open_resume` does, without its indexer.
+fn reopen(app: &mut Cagents) -> u64 {
+    let state = &mut app.resume_ui;
+    state.open = true;
+    state.generation += 1;
+    state.rows.clear();
+    state.visible.clear();
+    state.selected = None;
+    state.asking.clear();
+    state.seed_homes.clear();
+    state.hidden = None;
+    state.generation
+}
+
+fn listed_titles(app: &Cagents) -> Vec<(&str, bool)> {
+    let state = &app.resume_ui;
+    state
+        .visible
+        .iter()
+        .map(|&index| (state.rows[index].title.as_str(), state.rows[index].held))
+        .collect()
+}
+
+fn picker_with_stale_listing(directory: &Path) -> (Cagents, Vec<Listed>, SavedConversation) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let seed = antigravity_seed(directory);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed.clone()]),
+    ));
+    let listing = vec![
+        conversation(OUTSIDE, directory, "Newest", 40),
+        conversation(ANOTHER, directory, "Earlier", 20),
+        conversation(KEPT, directory, "Oldest", 10),
+    ];
+    listened(&mut app, Some(listing.clone()), &[]);
+    let account = Account::system(Provider::Antigravity).id();
+    app.resume_ui.listings.get_mut(&account).unwrap().at =
+        Some(std::time::Instant::now() - LISTING_FRESH);
+
+    let other = SavedConversation {
+        title: "Claude conversation".into(),
+        updated_at_unix_ms: 30,
+        ..saved(directory)
+    };
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![other.clone()], vec![seed]),
+    ));
+    assert_eq!(app.resume_ui.asking, [0]);
+    assert_eq!(
+        listed_titles(&app),
+        [
+            ("Newest", false),
+            ("Claude conversation", false),
+            ("Earlier", false),
+            ("Oldest", false),
+        ]
+    );
+    (app, listing, other)
+}
+
+#[test]
+fn refresh_keeps_the_selected_conversation_as_the_submit_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, listing, other) = picker_with_stale_listing(directory.path());
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
+    assert_eq!(selected(&app), other.card);
+
+    listened(&mut app, Some(listing), &[]);
+
+    assert_eq!(selected(&app), other.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+    let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &opened.kind else {
+        panic!("submitting opens a conversation");
+    };
+    assert_eq!(session.launch.provider, Provider::Claude);
+    assert_eq!(session.launch.session_id, other.session.launch.session_id);
+}
+
+#[test]
+fn refresh_keeps_the_first_conversation_chosen_with_the_keyboard() {
+    use keyboard::key::Named::{ArrowDown, ArrowUp};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, mut listing, other) = picker_with_stale_listing(directory.path());
+    let newer = listing.remove(0);
+    listened(&mut app, Some(listing.clone()), &[]);
+    assert_eq!(app.resume_ui.row_at(0).unwrap().card, other.card);
+    press(&mut app, ArrowDown);
+    press(&mut app, ArrowUp);
+
+    listing.push(newer);
+    listened(&mut app, Some(listing), &[]);
+
+    assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Newest");
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, other.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+    let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &opened.kind else {
+        panic!("submitting opens a conversation");
+    };
+    assert_eq!(session.launch.session_id, other.session.launch.session_id);
+}
+
+#[test]
+fn refresh_keeps_the_pointed_conversation_when_it_is_saved() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+    let listed_card = app.resume_ui.row_at(0).unwrap().card;
+    let _ = app.update_resume(Action::Point(0, listed_card));
+
+    listing.push(conversation(LATER, directory.path(), "Later", 50));
+    listened(&mut app, Some(listing), &[]);
+
+    assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, listed_card);
+
+    let seed = app.resume_ui.seeds[0].clone();
+    let mut session = seed.clone();
+    session.launch.session_id = Some(OUTSIDE.into());
+    let entry = SavedConversation {
+        card: CardId::new(),
+        title: "Saved conversation".into(),
+        session,
+        open: false,
+        updated_at_unix_ms: 40,
+    };
+    let generation = app.resume_ui.generation;
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![entry.clone()], vec![seed]),
+    ));
+
+    assert!(app.resume_ui.rows.iter().all(|row| row.card != listed_card));
+    assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, entry.card);
+}
+
+#[test]
+fn refresh_selects_the_best_match_when_the_selected_conversation_disappears() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    assert_eq!(app.resume_ui.selected_row().unwrap().title, "Earlier");
+
+    listing.retain(|conversation| conversation.id != ANOTHER);
+    listened(&mut app, Some(listing), &[]);
+
+    assert_eq!(
+        listed_titles(&app),
+        [
+            ("Newest", false),
+            ("Claude conversation", false),
+            ("Oldest", false)
+        ]
+    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().title, "Newest");
+}
+
+/// Antigravity's conversations are listed as it lists them, those
+/// started outside cagents too; one cagents saved goes by the name the
+/// agent gives it; and only one something holds is said to run, however
+/// recently any was active.
+#[test]
+fn an_agent_lists_its_conversations_and_says_which_are_held() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let seed = antigravity_seed(directory.path());
+    let mut known = SavedConversation {
+        card: CardId::new(),
+        title: Provider::Antigravity.chat_title().into(),
+        session: seed.clone(),
+        open: false,
+        updated_at_unix_ms: 1_000,
+    };
+    known.session.launch.session_id = Some(KNOWN.into());
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![known.clone()], vec![seed.clone()]),
+    ));
+    assert_eq!(app.resume_ui.asking, [0]);
+    assert_eq!(app.resume_asking().as_deref(), Some("Antigravity"));
+
+    let now = chat::now_ms().unwrap() as i64;
+    listened(
+        &mut app,
+        Some(vec![
+            conversation(OUTSIDE, directory.path(), "From the terminal", now),
+            conversation(
+                KNOWN,
+                directory.path(),
+                "Filter environment variables",
+                now - 1,
+            ),
+        ]),
+        &[OUTSIDE],
+    );
+    assert!(app.resume_ui.asking.is_empty());
+    assert_eq!(
+        listed_titles(&app),
+        [
+            ("From the terminal", true),
+            ("Filter environment variables", false),
+        ]
+    );
+    let state = &app.resume_ui;
+    assert!(matches!(state.rows[1].source, Source::Saved(_)));
+    assert_eq!(state.rows[1].updated_at_unix_ms, now - 1);
+    // Active this very moment, but held by nothing: no warning.
+    assert_eq!(
+        resume_warning(&state.rows[0], now, false).as_deref(),
+        Some("Antigravity has it open in another window or terminal now.")
+    );
+    assert_eq!(resume_warning(&state.rows[1], now, false), None);
+    let outside = state.rows[0].card;
+
+    // Asked again, the agent no longer lists one; the one it still
+    // lists keeps its row.
+    listened(
+        &mut app,
+        Some(vec![
+            conversation(OUTSIDE, directory.path(), "From the terminal", now),
+            conversation(ANOTHER, directory.path(), "Another", 500),
+        ]),
+        &[],
+    );
+    let state = &app.resume_ui;
+    assert_eq!(state.rows.len(), 3);
+    assert_eq!(state.rows[0].card, outside);
+    assert!(!state.rows[0].held);
+    let row = &state.rows[0];
+    let Source::Listed { seed: 0, id } = &row.source else {
+        panic!("a listed conversation resumes by its seed")
+    };
+    let session = catalog::resumed(&state.seeds[0], id, &row.directory, None).unwrap();
+    assert_eq!(session.launch.session_id.as_deref(), Some(OUTSIDE));
+    assert_eq!(session.launch.provider, Provider::Antigravity);
+}
+
+/// Opening the picker again while the agent is still being asked asks
+/// no second one, and lists its answer when it comes; opening it again
+/// soon after lists at once what it answered, asking only whether
+/// something holds those conversations.
+#[test]
+fn an_agent_is_asked_once_however_often_the_picker_opens() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let seed = antigravity_seed(directory.path());
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed.clone()]),
+    ));
+    assert_eq!(app.resume_ui.in_flight.len(), 1);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed.clone()]),
+    ));
+    assert_eq!(app.resume_ui.asking, [0]);
+    assert_eq!(app.resume_ui.in_flight.len(), 1);
+    listened(
+        &mut app,
+        Some(vec![conversation(LATER, directory.path(), "Later", 5_000)]),
+        &[],
+    );
+    assert!(app.resume_ui.in_flight.is_empty());
+    assert_eq!(listed_titles(&app), [("Later", false)]);
+
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed]),
+    ));
+    assert!(app.resume_ui.asking.is_empty());
+    assert!(app.resume_ui.in_flight.is_empty());
+    assert_eq!(listed_titles(&app), [("Later", false)]);
+    // Whether something holds them comes after.
+    listened(&mut app, None, &[LATER]);
+    assert_eq!(listed_titles(&app), [("Later", true)]);
+    // Closed, the picker lists nothing more.
+    app.resume_ui.open = false;
+    app.resume_ui.rows.clear();
+    listened(&mut app, None, &[]);
+    assert!(app.resume_ui.rows.is_empty());
+}
+
+/// The conversation `/resume` was typed in is not listed, and a name the
+/// reader gave one is not replaced by the agent's.
+#[test]
+fn a_listing_keeps_the_readers_conversation_and_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let seed = antigravity_seed(directory.path());
+    let saved = |id: &str, title: &str| {
+        let mut entry = SavedConversation {
+            card: CardId::new(),
+            title: title.into(),
+            session: seed.clone(),
+            open: false,
+            updated_at_unix_ms: 1,
+        };
+        entry.session.launch.session_id = Some(id.into());
+        entry
+    };
+    let here = saved(KNOWN, "Here");
+    let renamed = saved(KEPT, "My name for it");
+    app.chrome_ui
+        .user_titles
+        .insert(renamed.card, renamed.title.clone());
+    let generation = reopen(&mut app);
+    app.resume_ui.asked_from = Some(here.card);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![here, renamed], vec![seed]),
+    ));
+    listened(
+        &mut app,
+        Some(vec![
+            conversation(KNOWN, directory.path(), "The agent's name", 3),
+            conversation(KEPT, directory.path(), "The agent's other name", 2),
+        ]),
+        &[],
+    );
+    assert_eq!(listed_titles(&app), [("My name for it", false)]);
+}
+
+/// An agent that cannot answer says so beside the list, in the reader's
+/// terms, and keeps what it listed before; one not installed says
+/// nothing.
+#[test]
+fn an_agent_that_cannot_list_says_why() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![antigravity_seed(directory.path())]),
+    ));
+    answered(&mut app, Some(Ok(None)), &[]);
+    assert!(app.resume_unlisted().is_empty());
+    assert!(app.resume_ui.rows.is_empty());
+    listened(
+        &mut app,
+        Some(vec![conversation(KEPT, directory.path(), "Kept", 1)]),
+        &[],
+    );
+    answered(&mut app, Some(Err(Unlisted::Failed)), &[]);
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Antigravity did not list its conversations, so these are the ones it listed before."]
+    );
+    answered(&mut app, Some(Err(Unlisted::SignedOut)), &[]);
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Sign in to Antigravity to list its conversations here."]
+    );
+    // A device that could not be asked is not the agent's failure: it
+    // says so, keeps the rows and is asked again next time.
+    let unreached = "Lost the connection to build-server while listing its conversations.";
+    let account = crate::account::Account::system(Provider::Antigravity).id();
+    app.resume_ui.in_flight.insert(account.clone());
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account: account.clone(),
+        listed: None,
+        held: HashSet::new(),
+        missing: Vec::new(),
+        unreached: Some(unreached.into()),
+    })));
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert_eq!(app.resume_unlisted(), [unreached]);
+    assert!(!app.resume_ui.in_flight.contains(&account));
+    // Nor is it said twice when the listing failed the same way.
+    app.resume_ui.error = Some(unreached.into());
+    assert!(app.resume_unlisted().is_empty());
+}
+
+fn found(directory: &Path, title: &str, updated_at_unix_ms: i64) -> catalog::Found {
+    catalog::Found {
+        seed: 0,
+        path: directory.join("transcript.jsonl"),
+        summary: Arc::new(scan::Summary {
+            id: uuid::Uuid::new_v4().to_string(),
+            directory: directory.into(),
+            ..Default::default()
+        }),
+        title: title.into(),
+        bytes: 0,
+        titled: true,
+        named: true,
+        updated_at_unix_ms,
+    }
+}
+
+fn provider_root(seed: &chat::Session) -> PathBuf {
+    seed.launch
+        .provider
+        .session_root(&seed.launch.recipe)
+        .unwrap()
+}
+
+#[test]
+fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together() {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    for index in 0..20 {
+        let mut entry = saved(std::path::Path::new("/fixture"));
+        entry.title = format!("Row {index}");
+        app.resume_ui
+            .rows
+            .push(Row::saved(entry, "Fixture".into(), "fixture".into()));
+    }
+    app.resume_ui.visible = (0..20).collect();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let size = Size::new(1396.0, 873.0);
+    // Moves the real pointer to `to` over the mounted picker and applies
+    // what it reports, as the application would.
+    let mut point = |app: &mut Cagents, cache: Cache, to: Point| {
+        let mut ui = UserInterface::build(app.resume_dialog().unwrap(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::CursorMoved { position: to })],
+            mouse::Cursor::Available(to),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        let cache = ui.into_cache();
+        for message in messages {
+            if let Message::ResumeConversation(action) = message {
+                drop(app.update(Message::ResumeConversation(action)));
+            }
+        }
+        cache
+    };
+    let row = |app: &Cagents, title: &str| {
+        let ui = UserInterface::build(
+            app.resume_dialog().unwrap(),
+            size,
+            Cache::new(),
+            &mut crate::app::tests::headless_renderer(),
+        );
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let name = format!("Resume {title}");
+        let rect = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().label() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("mounted {name}"))
+            .node()
+            .bounds()
+            .unwrap();
+        Point::new(
+            ((rect.x0 + rect.x1) / 2.0) as f32,
+            ((rect.y0 + rect.y1) / 2.0) as f32,
+        )
+    };
+    let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
+    // The pointer crossing rows reaches only the picker, so no update
+    // it makes rebuilds the workspace's projection.
+    let projections = crate::app::terminal_output_tests::projections();
+    let mut cache = Cache::new();
+    let second = row(&app, "Row 2");
+    cache = point(&mut app, cache, second);
+    assert_eq!(selected(&app), "Row 2");
+    // Leaving by any side, including below the dialog where the list
+    // hears nothing, leaves the selection where it was.
+    for outside in [
+        Point::new(1300.0, 860.0),
+        Point::new(1300.0, 500.0),
+        Point::new(600.0, 30.0),
+    ] {
+        cache = point(&mut app, cache, outside);
+        assert_eq!(selected(&app), "Row 2", "{outside:?}");
+    }
+    let fourth = row(&app, "Row 4");
+    cache = point(&mut app, cache, fourth);
+    assert_eq!(selected(&app), "Row 4");
+    drop(cache);
+    // A row reported after the matches changed under it selects nothing.
+    let stale = app.resume_ui.rows[app.resume_ui.visible[7]].card;
+    drop(app.update(Message::ResumeConversation(Action::Point(3, stale))));
+    assert_eq!(selected(&app), "Row 4");
+    assert_eq!(
+        crate::app::terminal_output_tests::projections(),
+        projections
+    );
+}

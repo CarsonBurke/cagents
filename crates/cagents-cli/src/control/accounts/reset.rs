@@ -15,7 +15,7 @@ pub(super) fn execute(
 ) -> Result<CommandOutput, AppError> {
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     require_confirmation(yes, interactive)?;
-    let authority = Authority::from_environment();
+    let authority = effective_authority();
     let recovery = idempotency_key.is_some();
     let key = idempotency_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     validate_key(&key)?;
@@ -52,7 +52,10 @@ pub(super) fn execute(
     let now = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
     let selection =
         prepare_selection(resets, scope.as_deref(), reset_id.as_deref(), recovery, now)?;
-    require_verified_hosted_scope(&selection, authority.token().is_some())?;
+    let hosted_agent = authority.token().is_some()
+        && (cagents::device::is_remote()
+            || !client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding));
+    require_verified_hosted_scope(&selection, hosted_agent)?;
     let name = super::display_name(info);
     let shown = format!(
         "{} {}",

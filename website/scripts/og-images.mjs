@@ -1,6 +1,7 @@
 // Draws each feature page's and the download page's link preview into public/og/NAME.png (see
 // lib/og.js). Run it after changing a page's name, summary or first
-// screenshot, and commit the images; the tests fail until you do:
+// screenshot, or the hero renders (scripts/hero-renders.mjs), and commit the
+// images; the tests fail until you do:
 //
 //   npm run og-images
 //

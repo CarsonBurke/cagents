@@ -210,7 +210,7 @@ impl<'a, Message: 'a> From<SnapshotPreview> for Element<'a, Message> {
     }
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use cagents::terminal::{CellSnapshot, CellText, CursorSnapshot, Rgb, RowSnapshot};

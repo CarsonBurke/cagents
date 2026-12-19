@@ -341,7 +341,8 @@ fn assert_successor(successor: Successor) {
             .unwrap();
         assert_eq!(
             rows,
-            if reject_removal { 4 } else { 2 },
+            // The held draft's file is an item of its own.
+            if reject_removal { 5 } else { 2 },
             "the retraction must delete every undelivered row or leave the transaction intact"
         );
         // An untouched savepoint can hide its rows from this connection
@@ -426,6 +427,13 @@ fn assert_successor(successor: Successor) {
         };
         assert_eq!([*original, *reply, *second], [PROMPT, REPLY, SECOND_DRAFT]);
         assert!(first.starts_with(&expected[0].text));
+        assert!(
+            final_snapshot.items.iter().any(|item| item
+                .content
+                .attached_file()
+                .is_some_and(|path| path.ends_with("/notes.txt"))),
+            "the held draft's file shows as the file"
+        );
     }
     if accepted {
         assert!(final_snapshot.ready && !final_snapshot.exited);

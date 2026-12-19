@@ -1,9 +1,9 @@
 //! Editable leaf semantics around the existing COSMIC input. Normal input,
 //! shaping, IME, clipboard and context menus remain owned by that widget.
 mod editor;
-pub use editor::TextEditor;
 #[cfg(any(test, feature = "test-support"))]
 pub use editor::padding_fade_geometry;
+pub use editor::{InlineChip, TextEditor};
 
 use std::{borrow::Cow, cell::Cell, rc::Rc};
 

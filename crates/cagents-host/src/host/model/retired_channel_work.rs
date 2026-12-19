@@ -116,6 +116,7 @@ mod tests {
             id: CardId::new(),
             title: "Preserved browser".into(),
             user_title: Some("User's title".into()),
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.75,
             scope: Some("/repo/0/worktree".into()),
@@ -314,21 +315,39 @@ mod tests {
     /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
     /// Schema 43 adds a nullable courier claim to each message. Schema 49
     /// records the sequence of each active project close. Schema 51 marks a
-    /// channel internal, which none of these is.
+    /// channel internal, which none of these is. Schema 55 records whether a
+    /// firing opened its run's pane and which run panes it opened, and schema
+    /// 56 the conversations taken over from automations and whether each
+    /// agent shows in the workspace, as every older agent does. Schema 59
+    /// adds the name an agent gave a channel or pane, which none has.
     fn schema_26_rows(
         mut rows: BTreeMap<String, Vec<Vec<Value>>>,
     ) -> BTreeMap<String, Vec<Vec<Value>>> {
         for channel in rows.get_mut("channels").unwrap() {
+            assert_eq!(channel.pop(), Some(Value::Null));
             assert_eq!(channel.pop(), Some(Value::Integer(0)));
             assert_eq!(channel.pop(), Some(Value::Null));
         }
+        // Schema 58 adds the computer a relayed message came from and the
+        // one a carried message came from.
         for message in rows.get_mut("messages").unwrap() {
             assert_eq!(message.pop(), Some(Value::Null));
+            assert_eq!(message.pop(), Some(Value::Null));
+            assert_eq!(message.pop(), Some(Value::Null));
+        }
+        for pane in rows.get_mut("panes").unwrap() {
+            assert_eq!(pane.pop(), Some(Value::Null));
         }
         // Schema 50's generated census columns; the fixture's ownership is
         // not JSON, so it names no allocation or boot.
         for ownership in rows.get_mut("native_actor_ownerships").unwrap() {
             assert_eq!(ownership.split_off(2), [Value::Null, Value::Null]);
+        }
+        for firing in rows.get_mut("automation_firings").unwrap() {
+            assert_eq!(firing.pop(), Some(Value::Null));
+        }
+        for agent in rows.get_mut("agents").unwrap() {
+            assert_eq!(agent.pop(), Some(Value::Integer(1)));
         }
         rows.remove("project_close_sequences").unwrap();
         rows.remove("scope_retired_panes").unwrap();
@@ -346,6 +365,14 @@ mod tests {
             "agent_run_update_suspensions",
             "agent_run_update_resumptions",
             "agent_run_update_forgone",
+            "automation_auto_panes",
+            "automation_detached_agents",
+            "device_peer_lineages",
+            "device_lineages",
+            "automation_prompt_decisions",
+            "automation_prompt_settled",
+            "automation_prompt_opt_outs",
+            "automation_builtins_added",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

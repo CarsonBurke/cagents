@@ -133,6 +133,10 @@ data class Link(
     val sidebar: Boolean,
     /** The name the computer reports for itself. */
     val host: String?,
+    /** Whether the person can start work here: the computer serves it, and names its projects. */
+    val startWork: Boolean,
+    /** Whether the computer could start work but this phone's pairing doesn't allow it; pairing again does. */
+    val startWorkWithheld: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -142,6 +146,8 @@ data class Link(
         remote.projects,
         remote.welcome?.supports(Feature.Sidebar) ?: true,
         remote.welcome?.host,
+        remote.supports(Feature.StartWork) && remote.projects != null,
+        remote.withholds(Feature.StartWork),
     )
 }
 
@@ -160,7 +166,14 @@ fun rememberNow(): Long {
 
 /** What an empty destination says: what would be here, and where it comes from. */
 @Composable
-fun EmptyState(icon: ImageVector, title: String, body: String, modifier: Modifier = Modifier) {
+fun EmptyState(
+    icon: ImageVector,
+    title: String,
+    body: String,
+    modifier: Modifier = Modifier,
+    /** What the person can do about it, beneath the body. */
+    action: (@Composable () -> Unit)? = null,
+) {
     Column(
         modifier.fillMaxSize().padding(32.dp),
         verticalArrangement = Arrangement.Center,
@@ -182,6 +195,10 @@ fun EmptyState(icon: ImageVector, title: String, body: String, modifier: Modifie
             textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 420.dp),
         )
+        if (action != null) {
+            Spacer(Modifier.height(24.dp))
+            action()
+        }
     }
 }
 

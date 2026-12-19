@@ -13,10 +13,31 @@ use cosmic::iced::futures::StreamExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 const CHILD: &str = "ADE_PROJECT_CLOSE_TEST_CHILD";
-const WAIT: Duration = Duration::from_secs(5);
 const CHILD_TIMEOUT: Duration = Duration::from_secs(40);
 const BASELINE: &str = "baseline\n";
 const FIXTURE_ORDINAL: u32 = 7;
+
+/// Waits for `future` until the isolated child's shared `deadline`, reporting
+/// stage and total elapsed timings if a worker-bound step (such as `fsync`
+/// under concurrent test-suite I/O) exceeds the full child budget (#8042).
+async fn wait_stage<F: std::future::Future>(
+    started: Instant,
+    deadline: tokio::time::Instant,
+    stage: &str,
+    future: F,
+) -> F::Output {
+    let stage_started = Instant::now();
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out at stage `{stage}` after {:?} (total child elapsed {:?}, budget {:?})",
+                stage_started.elapsed(),
+                started.elapsed(),
+                CHILD_TIMEOUT
+            )
+        })
+}
 
 /// The project rows the daemon publishes with each edit this peer streams,
 /// as `public_effects` records them, so the window acts on real effects. A
@@ -266,8 +287,8 @@ fn proof() -> HostSessionProof {
 }
 
 fn handshake(stream: &mut UnixStream) {
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    stream.set_write_timeout(Some(WAIT)).unwrap();
+    stream.set_read_timeout(Some(CHILD_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(CHILD_TIMEOUT)).unwrap();
     let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
     assert!(matches!(&request.request, ClientRequest::Connect { .. }));
     respond(
@@ -520,7 +541,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             if index == 0 {
                 cleanup_entered.take().unwrap().send(()).unwrap();
                 cleanup_release
-                    .recv_timeout(WAIT)
+                    .recv_timeout(CHILD_TIMEOUT)
                     .expect("release the real inventory response");
             }
             completed_cleanups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -539,7 +560,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.settings.editor_auto_save = false;
     app.settings.language_servers.clear();
-    app.lsp = LspManager::new(Vec::new());
+    app.lsp_ui.manager = LspManager::new(Vec::new());
     app.sidebar_model.projects.push(
         SidebarProject::new(
             project,
@@ -551,14 +572,14 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         )
         .with_kind(ProjectKind::Folder),
     );
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + CHILD_TIMEOUT;
     // Load the real file so later Save owns its original read root. Every
     // edit below is emitted by the mounted editor; no dirty flag is patched.
     let mut runtime = RepositoryRuntime::new_directory(descriptor.clone());
     runtime.set_auto_save(false);
     let load = runtime.initial_load(card);
-    let loaded = tokio::time::timeout(WAIT, repository_output(load))
-        .await
-        .unwrap();
+    let loaded = wait_stage(started, deadline, "initial_load", repository_output(load)).await;
     let RepositoryAction::FileLoadedAt { identity, .. } = &loaded else {
         panic!("the selected file must load through retained read");
     };
@@ -586,19 +607,22 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         updates,
         None,
     );
-    let connected = tokio::time::timeout(WAIT, observed.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let connected = wait_stage(
+        started,
+        deadline,
+        "workspace_model_connect",
+        observed.recv(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         connected,
         super::super::workspace_model_sync::ModelUpdate::ConnectedClosed { .. }
     ));
-    drop(app.update(Message::WorkspaceModelObserved(connected)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(connected))));
     edits.send(close).unwrap();
-    let closed = tokio::time::timeout(WAIT, observed.recv())
+    let closed = wait_stage(started, deadline, "workspace_model_close", observed.recv())
         .await
-        .unwrap()
         .unwrap();
     assert!(matches!(
         &closed,
@@ -607,7 +631,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             ..
         }
     ));
-    let task = app.update(Message::WorkspaceModelObserved(closed));
+    let task = app.update(Message::WorkspaceModelObserved(Box::new(closed)));
     let generation = app.project_ui.close_generation[&project];
     assert!(app.project_ui.close_in_flight.contains(&project));
     assert!(app.cards.contains_key(&card));
@@ -629,11 +653,14 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
     tokio::select! {
         value = entered => value.expect("worker reached the gated final inventory"),
         _ = &mut callback => panic!("cleanup finished before its inventory was released"),
-        _ = tokio::time::sleep(WAIT) => panic!("cleanup never reached the fixture socket"),
+        _ = tokio::time::sleep_until(deadline) => panic!(
+            "cleanup never reached the fixture socket (total child elapsed {:?})",
+            started.elapsed()
+        ),
     }
 
     let mut edited_text = None;
-    let mut pending_save = None;
+    let mut pending_save: Option<(Task<Message>, Instant)> = None;
     let mut recovery = None;
     match case {
         Case::EditDuringCleanup | Case::SaveDuringCleanup | Case::DurabilityDuringCleanup => {
@@ -663,7 +690,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                 assert!(!editor(&app, card).is_dirty());
                 assert!(editor(&app, card).is_saving());
                 assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
-                pending_save = Some(save);
+                pending_save = Some((save, Instant::now()));
             } else if matches!(case, Case::DurabilityDuringCleanup) {
                 assert!(app.prepare_editor_save(card));
                 let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
@@ -672,9 +699,13 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                 // Existing failure hook performs the real save and injects
                 // only source-directory fsync failure, with no recovery owner.
                 let save = runtime.request_save_with_sync_warning_for_test(card);
-                let saved = tokio::time::timeout(WAIT, repository_output(save))
-                    .await
-                    .unwrap();
+                let saved = wait_stage(
+                    started,
+                    deadline,
+                    "durability_save_with_sync_warning",
+                    repository_output(save),
+                )
+                .await;
                 assert!(matches!(&saved,
                     RepositoryAction::RetainedSaveFinished { result: Ok(outcome), .. }
                         if outcome.recovery_authority().is_none()));
@@ -727,9 +758,8 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     kind: ProjectKind::Folder,
                 })
                 .unwrap();
-            let reopened = tokio::time::timeout(WAIT, observed.recv())
+            let reopened = wait_stage(started, deadline, "workspace_model_reopen", observed.recv())
                 .await
-                .unwrap()
                 .unwrap();
             assert!(matches!(
                 &reopened,
@@ -738,13 +768,13 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     ..
                 }
             ));
-            drop(app.update(Message::WorkspaceModelObserved(reopened)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(reopened))));
             assert!(!app.project_ui.close_generation.contains_key(&project));
         }
         Case::NoEdit => {}
     }
     release_cleanup.send(()).unwrap();
-    let message = tokio::time::timeout(WAIT, &mut callback).await.unwrap();
+    let message = wait_stage(started, deadline, "initial_cleanup_callback", &mut callback).await;
     assert!(
         matches!(&message, Message::ProjectUi(Action::ProjectSessionsClosed(
         id, completed_generation, Ok(_)
@@ -801,9 +831,11 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
     }
 
     if case.resumes() {
-        let resume = if let Some(save) = pending_save {
+        let resume = if let Some((save, save_queued_at)) = pending_save {
             let mut stream = iced::runtime::task::into_stream(save).unwrap();
-            let saved = tokio::time::timeout(WAIT, async {
+            let poll_started = Instant::now();
+            let mut non_matching_actions = 0usize;
+            let saved = tokio::time::timeout_at(deadline, async {
                 while let Some(action) = stream.next().await {
                     if let iced::runtime::Action::Output(cosmic::Action::App(
                         message @ Message::Repository(RepositoryAction::RetainedSaveFinished {
@@ -813,11 +845,22 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     {
                         return message;
                     }
+                    non_matching_actions += 1;
                 }
                 panic!("the held save must emit its real completion");
             })
             .await
-            .unwrap();
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for RetainedSaveFinished after polling {:?} \
+                     (queued {:?} ago, non-matching actions seen: {non_matching_actions}, \
+                     total child elapsed {:?}, budget {:?})",
+                    poll_started.elapsed(),
+                    save_queued_at.elapsed(),
+                    started.elapsed(),
+                    CHILD_TIMEOUT
+                )
+            });
             drop(app.update(saved));
             assert!(!editor(&app, card).is_saving());
             assert!(editor(&app, card).is_dirty());
@@ -835,9 +878,13 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             assert!(editor(&app, card).has_editor_recovery());
             assert!(!editor(&app, card).is_dirty());
             assert!(!app.project_ui.close_in_flight.contains(&project));
-            let failed = tokio::time::timeout(WAIT, recovery_output(retry))
-                .await
-                .unwrap();
+            let failed = wait_stage(
+                started,
+                deadline,
+                "recovery_retry_pending",
+                recovery_output(retry),
+            )
+            .await;
             assert!(matches!(&failed,
                 Message::OperationRecovery(crate::operation_recovery::Action::Finished {
                     result: Err(error), ..
@@ -865,9 +912,13 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             ));
             assert!(editor(&app, card).blocks_navigation());
             assert!(!app.project_ui.close_in_flight.contains(&project));
-            let resolved = tokio::time::timeout(WAIT, recovery_output(retry))
-                .await
-                .unwrap();
+            let resolved = wait_stage(
+                started,
+                deadline,
+                "recovery_retry_resolved",
+                recovery_output(retry),
+            )
+            .await;
             assert!(matches!(
                 &resolved,
                 Message::OperationRecovery(crate::operation_recovery::Action::Finished {
@@ -892,7 +943,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             assert!(editor(&app, card).blocks_navigation());
             assert!(!app.project_ui.close_in_flight.contains(&project));
             let mut stream = iced::runtime::task::into_stream(reload).unwrap();
-            let loaded = tokio::time::timeout(WAIT, async {
+            let loaded = wait_stage(started, deadline, "reload_file_loaded_at", async {
                 while let Some(action) = stream.next().await {
                     if let iced::runtime::Action::Output(cosmic::Action::App(
                         message @ Message::Repository(RepositoryAction::FileLoadedAt { .. }),
@@ -903,8 +954,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                 }
                 panic!("Reload must emit its actual read result");
             })
-            .await
-            .unwrap();
+            .await;
             app.update(loaded)
         };
         assert!(!editor(&app, card).blocks_navigation());
@@ -913,9 +963,13 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             app.project_ui.close_generation.get(&project),
             Some(&generation)
         );
-        let completed = tokio::time::timeout(WAIT, close_output(resume))
-            .await
-            .unwrap();
+        let completed = wait_stage(
+            started,
+            deadline,
+            "resumed_close_output",
+            close_output(resume),
+        )
+        .await;
         assert!(matches!(&completed,
             Message::ProjectUi(Action::ProjectSessionsClosed(id, same_generation, Ok(_)))
                 if *id == project && *same_generation == generation));

@@ -538,7 +538,7 @@ fn conversation_status_is_reused_across_frames_and_text_only_publications() {
         runtime.conversation_status(false).1,
         "Responding · 32 subagents working"
     );
-    assert_eq!(runtime.inspector_status().1, "Responding");
+    assert_eq!(runtime.own_conversation_status().1, "Responding");
     assert_eq!(
         runtime.parent_tab_state(),
         Some((Icon::AgentWorking, "Responding".to_owned()))
@@ -551,7 +551,7 @@ fn conversation_status_is_reused_across_frames_and_text_only_publications() {
         pane.publish();
         pane.prepare_publication();
         pane.frame();
-        assert_eq!(pane.runtime.inspector_status().1, "Responding");
+        assert_eq!(pane.runtime.own_conversation_status().1, "Responding");
         assert_eq!(pane.runtime.status.borrow().builds, builds);
     }
 
@@ -573,24 +573,33 @@ fn conversation_status_is_reused_across_frames_and_text_only_publications() {
         pane.runtime.conversation_status(true).1,
         "Switching session"
     );
-    assert_eq!(pane.runtime.inspector_status().1, "Responding");
+    assert_eq!(pane.runtime.own_conversation_status().1, "Responding");
 
     pane.runtime.error = Some(format!(
         "{} systemd-oomd ended it.",
         chat::failure::PROVIDER_OUT_OF_MEMORY
     ));
-    assert_eq!(pane.runtime.inspector_status().1, "Stopped: out of memory");
+    assert_eq!(
+        pane.runtime.own_conversation_status().1,
+        "Stopped: out of memory"
+    );
     let prefix = chat::failure::PROVIDER_OUT_OF_MEMORY;
     pane.runtime.error = Some(format!("{prefix} {}", "ë".repeat(40_000)));
-    assert_eq!(pane.runtime.inspector_status().1, "Stopped: out of memory");
+    assert_eq!(
+        pane.runtime.own_conversation_status().1,
+        "Stopped: out of memory"
+    );
     let builds = pane.runtime.status.borrow().builds;
     // Changing the body beyond the part that classifies the failure cannot
     // invalidate a status or require keeping the whole diagnostic.
     pane.runtime.error.as_mut().unwrap().push('x');
-    assert_eq!(pane.runtime.inspector_status().1, "Stopped: out of memory");
+    assert_eq!(
+        pane.runtime.own_conversation_status().1,
+        "Stopped: out of memory"
+    );
     assert_eq!(pane.runtime.status.borrow().builds, builds);
     pane.runtime.disconnected = true;
-    assert_eq!(pane.runtime.inspector_status().1, "Disconnected");
+    assert_eq!(pane.runtime.own_conversation_status().1, "Disconnected");
 }
 
 #[test]
@@ -642,7 +651,7 @@ fn cold_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     (runtime, handle)
 }
@@ -727,10 +736,7 @@ impl Pane {
                 &self.shortcuts,
                 720.0,
                 0.0,
-                Place {
-                    branch: None,
-                    works_in: None,
-                },
+                Place::default(),
                 true,
                 None,
                 Vec::new(),
@@ -891,10 +897,7 @@ impl Pane {
             &self.shortcuts,
             720.0,
             0.0,
-            Place {
-                branch: None,
-                works_in: None,
-            },
+            Place::default(),
             true,
             None,
             Vec::new(),
@@ -1079,10 +1082,11 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
     // One row: what was done to whom, and how it stands. Its tool call and
     // the agent's transcript are reached from the row, not a footer.
     assert!(
-        initial.iter().any(|label| label == "Started"),
+        initial
+            .iter()
+            .any(|label| label.starts_with("Started Scout")),
         "{initial:?}"
     );
-    assert!(initial.iter().any(|label| label == "Scout"), "{initial:?}");
     assert!(
         !initial
             .iter()

@@ -97,6 +97,12 @@ pub struct Party {
     /// The session that sent, or the one that received, if known.
     pub session: Option<TerminalId>,
     pub title: Option<String>,
+    /// The linked computer or device the party is on, as the receiving
+    /// daemon's link names it, when that is not the receiving daemon's own.
+    /// The receiving daemon records it and writes it into the frame; it
+    /// never crosses the wire, so a device never names itself.
+    #[serde(skip)]
+    pub device: Option<String>,
 }
 
 impl Party {
@@ -105,6 +111,7 @@ impl Party {
             lineage: None,
             session: None,
             title: None,
+            device: None,
         }
     }
 
@@ -411,6 +418,18 @@ const REPLY: &str = "[Reply in a shell: ";
 /// The last line's start in frames from before it said so, which saved
 /// histories keep.
 const EARLIER_REPLY: &str = "[Reply: ";
+/// The whole last line of a prompt the session that started an agent sent
+/// it as its next run, before the final bracket. That session reads the
+/// run's last answer as its result, so there is no command to reply with.
+const OWNER_REPLY: &str = "[Your final answer this turn is the result they read";
+/// What a frame from the session that started the agent says of it after
+/// naming it.
+const STARTED_YOU: &str = "; it started you as its agent";
+/// Retained helpers with this capability open the frame an agent's owner
+/// sends it ([`owner_frame`]); an earlier one would show it as the person's
+/// own prompt, frame and all, so it is sent only the owner's words.
+#[cfg(feature = "host")]
+pub const OWNER_FRAMES_CAPABILITY: &str = "owner-frames-1";
 
 /// The prompt a message becomes at `now`, before the final bracket. The first line says
 /// who sent it, the last how to answer; the body between them is the sender's
@@ -438,6 +457,10 @@ fn framed(message: &Message, waiting: bool) -> String {
     if let Some(original) = message.reply_to {
         heading.push_str(&format!(" to your message {}", short(original)));
     }
+    if let Some(device) = &message.from.device {
+        // After the party, which a window reads up to the first `; `.
+        heading.push_str(&format!("; sent from {}", title(device)));
+    }
     if waiting {
         heading.push_str("; they are waiting for your reply");
     }
@@ -445,6 +468,19 @@ fn framed(message: &Message, waiting: bool) -> String {
         "{heading}]\n{}\n{REPLY}cagents reply {} \"…\"",
         message.body.trim_end(),
         short(message.id)
+    )
+}
+
+/// The prompt `body` becomes when `from`, the session that started an agent
+/// with `cagents agent spawn`, gives it another run with `cagents agent
+/// send`, before the final bracket. The agent learns that the session, not
+/// the person, wrote it, and a window shows it as that session's message:
+/// shown as the person's own, it read as words they never typed.
+pub fn owner_frame(from: &Party, body: &str) -> String {
+    format!(
+        "{OPENING}message from {}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
+        from.label(),
+        body.trim_end()
     )
 }
 
@@ -523,6 +559,9 @@ pub(crate) fn looks_like_delivery(text: &str) -> bool {
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
+            if line.strip_suffix(']') == Some(OWNER_REPLY) {
+                return true;
+            }
             let Some(reply) = line.strip_prefix(REPLY) else {
                 return false;
             };
@@ -542,8 +581,9 @@ pub struct Opened {
     /// The sender's title, `agent` and its short ID when it has none, or
     /// `you` for the user.
     pub from: String,
-    /// A titled sender's short session ID, which tells two of one title
-    /// apart; otherwise empty.
+    /// A session's short ID, which tells two of one title apart, followed
+    /// by ` on ` and the computer it is on when that is another one: a
+    /// window opens only a session of its own computer. Empty for the user.
     pub sender: String,
     pub summary: String,
     pub body: String,
@@ -569,10 +609,15 @@ fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
     // The later of the two is the frame's own last line; the other, if
     // present at all, is the sender's words.
-    let (body, _) = [REPLY, EARLIER_REPLY]
+    let owner = rest
+        .strip_suffix(OWNER_REPLY)
+        .and_then(|body| body.strip_suffix('\n'));
+    let body = [REPLY, EARLIER_REPLY]
         .into_iter()
         .filter_map(|reply| rest.rsplit_once(&*format!("\n{reply}")))
-        .max_by_key(|(body, _)| body.len())?;
+        .map(|(body, _)| body)
+        .chain(owner)
+        .max_by_key(|body| body.len())?;
     let (kind, rest) = heading.split_once(" from ")?;
     // A title holds no `;`, so the first one ends the party.
     let party = rest.split_once("; ").map_or(rest, |(party, _)| party);
@@ -590,10 +635,20 @@ fn parse(framed: &str) -> Option<Opened> {
         let party = party.strip_prefix("session ")?;
         // An untitled sender is named by its ID, which a window would
         // otherwise replace with the summary.
-        match party.split_once(' ') {
-            Some((id, title)) => (title.trim_matches('"').to_owned(), id.to_owned()),
-            None => (format!("agent {party}"), String::new()),
-        }
+        let (from, id) = match party.split_once(' ') {
+            Some((id, title)) => (title.trim_matches('"').to_owned(), id),
+            None => (format!("agent {party}"), party),
+        };
+        // The computer a sender is on, where it is not this one, follows
+        // the party; the frame's own words come after that.
+        let device = heading
+            .split("; ")
+            .find_map(|part| part.strip_prefix("sent from "));
+        let sender = match device {
+            Some(device) => format!("{id} on {device}"),
+            None => id.to_owned(),
+        };
+        (from, sender)
     };
     let summary = match (kind, original) {
         (_, Some(original)) => format!("Reply to {original}"),
@@ -730,7 +785,19 @@ fn delivery(mut opened: Vec<Opened>) -> crate::chat::ItemContent {
     for frame in &opened {
         let start = body.len();
         write!(body, "**{}**", markdown_literal(&frame.from)).unwrap();
-        if !frame.sender.is_empty() {
+        // An untitled sender is already named by its ID, which leaves only
+        // the computer it is on, if another.
+        let (id, device) = frame
+            .sender
+            .split_once(" on ")
+            .map_or((frame.sender.as_str(), None), |(id, device)| {
+                (id, Some(device))
+            });
+        if frame.from == format!("agent {id}") {
+            if let Some(device) = device {
+                write!(body, " (on {device})").unwrap();
+            }
+        } else if !frame.sender.is_empty() {
             write!(body, " ({})", frame.sender).unwrap();
         }
         if !frame.summary.is_empty() {
@@ -905,6 +972,12 @@ impl Seal {
     /// long after it is accepted, so it never says the sender is waiting.
     pub fn seal_run(&self, message: &Message) -> String {
         self.sealed(framed(message, false))
+    }
+
+    /// The prompt of the run `from`, the session that started the agent,
+    /// gives it with `body`, sealed as [`Self::seal_run`] seals a message's.
+    pub fn seal_owner_run(&self, from: &Party, body: &str) -> String {
+        self.sealed(owner_frame(from, body))
     }
 
     /// Queued message runs keep their legacy format on disk so an older
@@ -1354,6 +1427,7 @@ mod tests {
                 lineage: Some(Lineage(TerminalId::new())),
                 session: Some(TerminalId::new()),
                 title: Some("Fix \"login\"\n[bug]".into()),
+                device: None,
             },
             to: Party::user(),
             reply_to: None,
@@ -1387,6 +1461,28 @@ mod tests {
                 .starts_with("[cagents question from the user; they are waiting for your reply]\n")
         );
         assert!(frame(&question, 2).starts_with("[cagents question from the user]\n"));
+    }
+
+    #[test]
+    fn a_frame_names_the_computer_a_reply_came_from_and_still_reads_its_sender() {
+        let original = MessageId::new();
+        let mut reply = message();
+        reply.from.title = Some("Fix login bug".into());
+        reply.from.device = Some("nvidia \"desktop\"]".into());
+        reply.reply_to = Some(original);
+        reply.wait_until_ms = Some(2);
+        let session = short(reply.from.session.unwrap());
+        let framed = frame(&reply, 1);
+        assert!(framed.starts_with(&format!(
+            "[cagents reply from session {session} \"Fix login bug\" to your message {}; \
+             sent from nvidia desktop; they are waiting for your reply]\n",
+            short(original)
+        )));
+        let opened = parse(&framed).unwrap();
+        assert_eq!(opened.from, "Fix login bug");
+        assert_eq!(opened.sender, format!("{session} on nvidia desktop"));
+        assert_eq!(opened.summary, format!("Reply to {}", short(original)));
+        assert_eq!(opened.body, reply.body.trim_end());
     }
 
     #[test]
@@ -1432,6 +1528,88 @@ mod tests {
             recognizer
                 .open_all(&prompt.text.replace("🎉", "📝"))
                 .is_none()
+        );
+    }
+
+    /// A session that started an agent and gives it another run is named as
+    /// the run's sender, to the agent and to every window, and its prompt
+    /// opens as that session's message from the history the provider keeps,
+    /// as a window reads it again after a reload, a restart or a resume.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_owners_follow_up_reads_as_its_message_wherever_it_is_read() {
+        use crate::chat::{DeliveryKind, Item, ItemContent, Role};
+        let owner = message().from;
+        let session = short(owner.session.unwrap());
+        let body = "Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n";
+        assert_eq!(
+            owner_frame(&owner, body),
+            format!(
+                "[cagents message from session {session} \"Fix login bug\"; it started you as its agent]\n\
+                 Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n\
+                 [Your final answer this turn is the result they read"
+            )
+        );
+
+        let seal = Seal::new([7; 32]);
+        let stored = seal.seal_owner_run(&owner, body);
+        let opened = seal.recognizer().open(&stored).unwrap();
+        assert_eq!(
+            (
+                opened.from.as_str(),
+                opened.sender.as_str(),
+                opened.body.as_str()
+            ),
+            ("Fix login bug", session.as_str(), body.trim_end())
+        );
+        assert!(
+            seal.recognizer()
+                .open(&stored.replace("review", "plan"))
+                .is_none()
+        );
+
+        // What the provider is given, and keeps in its history, carries no
+        // seal; the daemon's record of it is what opens it.
+        let prompt = seal.unseal_run(&stored).unwrap();
+        assert!(!prompt.text.contains(SEAL), "{}", prompt.text);
+        assert!(looks_like_recorded(&prompt.text));
+        let recipient = TerminalId::new();
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("mailbox-frames.sqlite3");
+        std::fs::File::create(&db).unwrap();
+        let frames = std::sync::Arc::new(
+            DeliveredFrames::open(&db, std::time::Duration::from_secs(1)).unwrap(),
+        );
+        let recognizer = frames.recognizer(&seal, vec![recipient]);
+        let item = |text: &str| Item {
+            id: "follow-up".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Default::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let mut unrecorded = [item(&prompt.text)];
+        recognizer.recognize_history(&mut unrecorded);
+        assert!(matches!(unrecorded[0].content, ItemContent::Text { .. }));
+
+        frames
+            .record(recipient, &prompt.evidence(&seal, recipient))
+            .unwrap();
+        let mut page = [item(&format!("{}\n", prompt.text))];
+        assert!(recognizer.recognize_history(&mut page).succeeded);
+        assert_eq!(
+            page[0].content,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Message,
+                from: "Fix login bug".into(),
+                sender: session,
+                summary: String::new(),
+                body: body.trim_end().into(),
+            }
         );
     }
 
@@ -1595,13 +1773,13 @@ mod tests {
             lineage: None,
             session: Some(TerminalId::new()),
             title: None,
+            device: None,
         };
         let opened = seal.recognizer().open(&seal.seal(&message, 0)).unwrap();
-        assert_eq!(
-            opened.from,
-            format!("agent {}", short(message.from.session.unwrap()))
-        );
-        assert_eq!(opened.sender, "");
+        let id = short(message.from.session.unwrap());
+        assert_eq!(opened.from, format!("agent {id}"));
+        // Its ID still opens it, even with no title to name it by.
+        assert_eq!(opened.sender, id);
     }
 
     #[cfg(feature = "host")]
@@ -1763,6 +1941,30 @@ mod tests {
         // A window that reads seals only by their shape still sees a message.
         let one = open_all(&seal.seal(&messages[0], 0), &SealShaped).expect("frame-shaped");
         assert_eq!(one.len(), 1);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_delivery_of_several_names_an_untitled_sender_once() {
+        use crate::chat::ItemContent;
+        let opened = |sender: &str| Opened {
+            from: "agent 1a2b3c4d".into(),
+            sender: sender.into(),
+            summary: String::new(),
+            body: "Body".into(),
+        };
+        let ItemContent::Delivery { body, .. } = delivery(vec![
+            opened("1a2b3c4d"),
+            opened("1a2b3c4d on nvidia desktop"),
+        ]) else {
+            panic!("a delivery");
+        };
+        let sections: Vec<&str> = body.split(BATCH_SEPARATOR).collect();
+        assert!(sections[0].starts_with("**agent 1a2b3c4d**\n\n"), "{body}");
+        assert!(
+            sections[1].starts_with("**agent 1a2b3c4d** (on nvidia desktop)\n\n"),
+            "{body}"
+        );
     }
 
     #[cfg(feature = "host")]

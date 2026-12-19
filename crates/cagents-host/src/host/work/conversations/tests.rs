@@ -74,6 +74,7 @@ fn facts(directory: &str) -> Facts {
                 others: BTreeMap::new(),
                 read: None,
                 others_read: BTreeMap::new(),
+                validator: None,
             })),
             local: Some(Arc::new(local)),
             not_github: false,
@@ -1946,6 +1947,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
                         kind: ChangeKind::Updated,
                         diff: String::new(),
                         lines: crate::chat::LineOrigin::File,
+                        patch_too_large: false,
                     }],
                     status: ToolStatus::Succeeded,
                 },
@@ -2086,21 +2088,25 @@ fn host_chat(
         owned_codex_listener: None,
         native_continuity: Default::default(),
     };
-    state.chats.insert(
-        id,
+    state.chats.insert(id, {
+        let __exec_instance = execution_instance;
+        let __session = session;
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         crate::host::chat::Record {
-            execution_instance,
             console_recipe: None,
             paired_terminal: None,
-            session,
-            handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
-            returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     state.chat_added(id);
     id
 }
@@ -2342,7 +2348,8 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
             .changed
     );
     let host = crate::host::service::test_host();
-    host.lock().unwrap().execution_registry = Some(registry.clone());
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
     let mut store =
         super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
     let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
@@ -2450,7 +2457,8 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
     }
 
     let host = test_host();
-    host.lock().unwrap().execution_registry = Some(registry.clone());
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
     let work = Handle::load(Arc::downgrade(&host), Some(persisted), 7);
     let scanner = Scanner::default();
     assert!(scanner.refresh_projects(&work, &host));
@@ -2673,10 +2681,10 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     // Keep the fixture's record off the host until the start settles.
     let record = {
         let mut state = host.lock().unwrap();
-        state.work = Some(work.clone());
+        state.services.set_work(Some(work.clone()));
         state.register_client(1);
         let record = state.chats.remove(&id).unwrap();
-        state.chat_spawning.insert(id, record.session.clone());
+        state.chat_spawning.insert(id, record.session());
         record
     };
     let watch = |conversation| {
@@ -2695,7 +2703,11 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     assert!(!unknown.retryable);
     assert!(work.conversations().watched.is_empty());
 
-    assert!(host.lock().unwrap().clear_chat_reservation(&record.session));
+    assert!(
+        host.lock()
+            .unwrap()
+            .clear_chat_reservation(&record.session())
+    );
     assert!(!watch(id).unwrap_err().retryable);
     {
         let mut state = host.lock().unwrap();
@@ -2709,7 +2721,7 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     assert!(work.conversations().watched[&id].watchers.contains_key(&1));
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]
@@ -2724,7 +2736,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
         }),
     ));
     let work = Handle::idle(Arc::downgrade(&host));
-    host.lock().unwrap().work = Some(work.clone());
+    host.services().set_work(Some(work.clone()));
     let signal = &work.0.conversations.signal;
 
     let mut files = files::Watches::new(|| {});
@@ -2775,7 +2787,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     // A daemon-origin command writes a record without provider output or
     // visible presentation. The next record read is triggered by that write.
     let observed = signal.observe().unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     handle
         .command(crate::chat::Command::SetModel {
             model: "https://github.com/me/repo/pull/2".into(),
@@ -2790,7 +2802,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     assert_eq!(numbers(&work.conversations().watched[&id]), [1, 2]);
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]
@@ -2804,7 +2816,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
         }),
     ));
     let work = Handle::idle(Arc::downgrade(&host));
-    host.lock().unwrap().work = Some(work.clone());
+    host.services().set_work(Some(work.clone()));
     let signal = &work.0.conversations.signal;
     let home = tempfile::Builder::new()
         .prefix("cagents-conversations-claude-")
@@ -2886,7 +2898,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
     assert_eq!(signal.observe(), Some(observed));
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]

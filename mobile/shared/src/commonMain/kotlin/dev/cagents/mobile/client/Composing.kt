@@ -27,18 +27,25 @@ fun busyModes(controls: Controls?): List<SendMode> = when (controls) {
     }
 }
 
-/** What Send does with [mode] while a turn runs, said under the field. */
-fun busyModeCaption(mode: SendMode): String = when (mode) {
-    SendMode.Steer -> "Sends now, steering the agent"
-    SendMode.Queue -> "Waits until this turn ends"
-    SendMode.Send -> "Sends to the agent"
+/** What Send does in [mode], in the desktop's words: the empty field's hint, and the choice beside Send. */
+fun sendModeHint(mode: SendMode): String = when (mode) {
+    SendMode.Steer -> "Steer this turn"
+    SendMode.Queue -> "Queue for the next turn"
+    SendMode.Send -> "Message the agent"
 }
 
-/** The one-tap alternative to [mode], said as the action it takes. */
-fun busyModeSwitch(mode: SendMode): String = when (mode) {
-    SendMode.Steer -> "Steer instead"
-    SendMode.Queue -> "Queue instead"
-    SendMode.Send -> "Send instead"
+/** Send's label in [mode], as the desktop's button names it. */
+fun sendLabel(mode: SendMode): String = when (mode) {
+    SendMode.Steer -> "Steer the active turn"
+    SendMode.Queue -> "Queue for the next turn"
+    SendMode.Send -> "Send message"
+}
+
+/** When the message reaches the agent, sent in [mode], beneath its choice. */
+fun sendModeDetail(mode: SendMode): String = when (mode) {
+    SendMode.Steer -> "Sends now; the agent reads it at its next step"
+    SendMode.Queue -> "Sends when this turn ends"
+    SendMode.Send -> "Sends to the agent"
 }
 
 private const val COMPACT = "compact"

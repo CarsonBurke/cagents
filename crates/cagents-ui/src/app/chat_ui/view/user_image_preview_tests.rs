@@ -58,6 +58,20 @@ struct Clicked {
 /// click its actual image button using its rendered focusable bounds. The
 /// pinned Iced hover wrapper forwards operations/input, but not accessibility.
 fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Item) -> Clicked {
+    // The preview button hugs its rendered image. The message-copy footer is
+    // a compact icon button, smaller than any fixture image.
+    click_prompt_controls(renderer, runtime, item, |bounds| {
+        bounds.width > 48.0 && bounds.height > 48.0
+    })
+}
+
+/// [`click_prompt`] for the controls `clicked` picks out by their bounds.
+fn click_prompt_controls(
+    renderer: &cosmic::Renderer,
+    runtime: &Runtime,
+    item: &chat::Item,
+    clicked: impl Fn(&Rectangle) -> bool,
+) -> Clicked {
     #[derive(Default)]
     struct Prompt {
         texts: Vec<String>,
@@ -93,12 +107,10 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
     let prompt = operated(&mut element, &mut tree, &node, renderer, Prompt::default());
-    // The preview button hugs its rendered image. The message-copy footer is
-    // a compact icon button, smaller than any fixture image.
     let previews: Vec<_> = prompt
         .controls
         .iter()
-        .filter(|bounds| bounds.width > 48.0 && bounds.height > 48.0)
+        .filter(|bounds| clicked(bounds))
         .copied()
         .collect();
     let mut messages = Vec::new();
@@ -150,7 +162,7 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
 fn restored_user_image_opens_viewer_from_its_rendered_preview() {
     let item = image("restored-user-image", 17);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready(runtime.cache.get_mut(&item.id).unwrap());
+    ready(runtime.cache.edit().get_mut(&item.id).unwrap());
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         texts, messages, ..
@@ -205,7 +217,7 @@ fn unavailable_user_image_preserves_its_error_without_a_viewer_action() {
             .into();
     *reference = None;
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -247,7 +259,7 @@ fn claude_document_placeholder_keeps_its_title_without_image_actions() {
         at: None,
     };
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -273,12 +285,195 @@ fn claude_document_placeholder_keeps_its_title_without_image_actions() {
     )));
 }
 
+/// A file the provider was handed by its path, such as a spreadsheet, is
+/// that file in the transcript: its name and type, with nothing to preview
+/// and no image read scheduled for it.
+#[test]
+fn a_file_attached_by_its_path_shows_its_name_and_type() {
+    let item = chat::Item {
+        id: "attached-spreadsheet".into(),
+        role: chat::Role::User,
+        content: ItemContent::Image {
+            path: "/home/reader/Downloads/Q3 budget.xlsx".into(),
+            description: "Q3 budget.xlsx".into(),
+            reference: None,
+        },
+        started_at: None,
+        at: None,
+    };
+    assert!(!crate::app::chat_ui::is_picture(&item.content));
+    assert!(!crate::app::chat_ui::images::tiles::joins(&item));
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let cached = &runtime.cache[&item.id];
+    assert!(cached.image_source.is_none() && cached.image_item.is_none());
+    let renderer = crate::app::tests::headless_renderer();
+    // The chip is the control that opens the file: as wide as its name and
+    // as tall as a chip, unlike the message's compact Copy.
+    let Clicked {
+        texts,
+        messages,
+        previews: chips,
+        ..
+    } = click_prompt_controls(&renderer, &runtime, &item, |bounds| {
+        bounds.height >= ATTACHMENT_CHIP - 0.5 && bounds.width > ATTACHMENT_CHIP
+    });
+    assert_eq!(chips.len(), 1, "{chips:?}");
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::OpenAttachedFile(target, row))]
+                if *target == runtime.target && row.id == item.id
+        ),
+        "{messages:?}"
+    );
+    assert!(texts.iter().any(|text| text == "XLSX"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains("Q3 budget")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Preview")),
+        "{texts:?}"
+    );
+    assert_eq!(
+        file_name_and_type("Q3 budget.xlsx"),
+        ("Q3 budget", Some("XLSX".into()))
+    );
+    assert_eq!(file_name_and_type("Makefile"), ("Makefile", None));
+    assert_eq!(file_name_and_type(".env"), (".env", None));
+}
+
+#[test]
+fn consecutive_attached_files_group_into_one_wrapping_row_with_open_buttons() {
+    let attached = |id: &str, name: &str| chat::Item {
+        id: id.into(),
+        role: chat::Role::User,
+        content: ItemContent::Image {
+            path: format!("/home/reader/docs/{name}"),
+            description: name.into(),
+            reference: None,
+        },
+        started_at: None,
+        at: None,
+    };
+    let items = vec![
+        attached("f1", "Q1-budget.xlsx"),
+        attached("f2", "Q2-budget.xlsx"),
+        attached("f3", "Q3-budget.xlsx"),
+        attached("f4", "Q4-budget.xlsx"),
+        attached("f5", "summary.pdf"),
+        attached("f6", "notes.txt"),
+        chat::Item {
+            id: "prompt-text".into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: "Compare these six files.".into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        },
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    assert_eq!(runtime.turns.len(), 1);
+    let turn = &runtime.turns[0];
+    // Six consecutive attached files collapse into one wrapping row, plus the
+    // text prompt row — 2 rows instead of 7.
+    let mut parts = Vec::new();
+    runtime.for_each_turn_part(turn, |placement| {
+        if let Placement::Row(part, _) = placement {
+            parts.push(part);
+        }
+    });
+    assert_eq!(
+        parts,
+        vec![
+            TurnPart::AttachedFiles { start: 0, len: 6 },
+            TurnPart::Prompt(6),
+        ]
+    );
+
+    // Every chip in the group renders as its own button that opens its own
+    // file, and six chips wrap compactly (far shorter than 6 separate rows).
+    let renderer = crate::app::tests::headless_renderer();
+    let files: Vec<&chat::Item> = items[..6].iter().collect();
+    let mut group = runtime.attached_files_group(&files);
+    let mut tree = Tree::new(&group);
+    let node = group.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(640.0, 600.0)),
+    );
+    let size = node.size();
+    assert!(
+        size.height < 6.0 * (ATTACHMENT_CHIP + 20.0),
+        "six grouped chips should wrap instead of stacking six full rows: {size:?}"
+    );
+    let mut controls = Vec::new();
+    struct Buttons<'a>(&'a mut Vec<Rectangle>);
+    impl Operation<()> for Buttons<'_> {
+        fn focusable(
+            &mut self,
+            _id: Option<&iced::widget::Id>,
+            bounds: Rectangle,
+            _state: &mut dyn Focusable,
+        ) {
+            if bounds.height >= ATTACHMENT_CHIP - 0.5 && bounds.width > ATTACHMENT_CHIP {
+                self.0.push(bounds);
+            }
+        }
+        fn container(&mut self, _id: Option<&iced::widget::Id>, _bounds: Rectangle) {}
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+    }
+    group.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Buttons(&mut controls),
+    );
+    assert_eq!(controls.len(), 6, "every attached file stays a button");
+    let viewport = Rectangle::with_size(Size::new(640.0, 600.0));
+    let mut opened = Vec::new();
+    let mut clipboard = clipboard::Null;
+    for bounds in controls {
+        let mut messages = Vec::new();
+        let point = bounds.center();
+        let cursor = mouse::Cursor::Available(point);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: point }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            group.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        for message in messages {
+            if let Message::ChatUi(Action::OpenAttachedFile(target, row)) = message {
+                assert_eq!(target, runtime.target);
+                opened.push(row.id);
+            }
+        }
+    }
+    assert_eq!(opened, ["f1", "f2", "f3", "f4", "f5", "f6"]);
+}
+
 #[test]
 fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() {
     let parent = image("same-image-id", 31);
     let child = image(&parent.id, 47);
     let (mut runtime, handle) = frame_cost::live_runtime(std::slice::from_ref(&parent));
-    let cached = runtime.cache.get_mut(&parent.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&parent.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -336,7 +531,7 @@ fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() 
 fn uncached_managed_user_image_keeps_its_stable_label() {
     let item = image("uncached-user-image", 59);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    runtime.cache.remove(&item.id);
+    runtime.cache.edit().remove(&item.id);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         texts, messages, ..
@@ -358,7 +553,7 @@ fn uncached_managed_user_image_keeps_its_stable_label() {
 fn a_wide_short_attachment_hugs_its_picture_with_no_caption_beneath() {
     let item = image("wide-user-image", 5);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready_sized(runtime.cache.get_mut(&item.id).unwrap(), 2400, 300);
+    ready_sized(runtime.cache.edit().get_mut(&item.id).unwrap(), 2400, 300);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         labels,
@@ -395,7 +590,7 @@ fn a_wide_short_attachment_hugs_its_picture_with_no_caption_beneath() {
 fn a_tall_attachment_keeps_to_the_height_cap_at_its_own_ratio() {
     let item = image("tall-user-image", 6);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready_sized(runtime.cache.get_mut(&item.id).unwrap(), 400, 2000);
+    ready_sized(runtime.cache.edit().get_mut(&item.id).unwrap(), 400, 2000);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked { previews, .. } = click_prompt(&renderer, &runtime, &item);
     let [button] = previews.as_slice() else {
@@ -486,7 +681,15 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     assert_eq!(attachment_source(&file), None);
 
     let attachments = [pasted, file];
-    let mut row = queue_row(QueueTiming::NextTurn, "".into(), &attachments, Vec::new());
+    let mut row = queue_row(
+        QueueRow {
+            timing: QueueTiming::NextTurn,
+            text: "".into(),
+            attachments: &attachments,
+            controls: Vec::new(),
+        },
+        false,
+    );
     assert_eq!(
         texts(&mut row, Size::new(600.0, 200.0)),
         ["Image 243, notes.txt"]
@@ -551,7 +754,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     };
     let digest = reference.sha256.clone();
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -569,7 +772,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     );
 
     // Its stored copy couldn't be read: nothing to hand another app.
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image_unreadable = true;
     cached.image_error = Some("Can't show Image 29. Its stored copy is missing.".into());
     let Clicked { texts, .. } = click_prompt(&renderer, &runtime, &item);
@@ -581,7 +784,12 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     assert!(!texts.iter().any(|text| text == "Open in another app"));
 
     // Pressed, it reads the stored copy for another app.
-    runtime.cache.get_mut(&item.id).unwrap().image_unreadable = false;
+    runtime
+        .cache
+        .edit()
+        .get_mut(&item.id)
+        .unwrap()
+        .image_unreadable = false;
     let Message::ChatUi(open) = messages.into_iter().next().unwrap() else {
         unreachable!()
     };
@@ -590,7 +798,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.handle_chat_ui(open));
-    assert!(app.stored_image_opens.contains_key(&digest));
+    assert!(app.external_opens.stored_image_opens.contains_key(&digest));
 
     // The copy turned out to be gone: the preview stops offering it and
     // says why.

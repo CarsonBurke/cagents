@@ -44,32 +44,214 @@ pub enum BranchPullRequest {
     Unanswered,
 }
 
+/// How long shared cross-process branch-head resolutions remain fresh.
+/// Merged PRs at an exact head commit stay valid for a day; open PRs and
+/// missing lookups refresh every 5 minutes (and any local push moves
+/// `head_oid`, immediately missing the cache).
+const SHARED_BRANCH_HEAD_OPEN_TTL_SECS: u64 = 5 * 60;
+const SHARED_BRANCH_HEAD_CLOSED_TTL_SECS: u64 = 6 * 60 * 60;
+const SHARED_BRANCH_HEAD_MERGED_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn branch_head_ttl_secs(answer: &BranchPullRequest) -> Option<u64> {
+    match answer {
+        BranchPullRequest::Found(pr) => Some(pull_request_ttl_secs(pr)),
+        BranchPullRequest::Missing => Some(SHARED_BRANCH_HEAD_OPEN_TTL_SECS),
+        BranchPullRequest::Unanswered => None,
+    }
+}
+
+fn pull_request_ttl_secs(pr: &PullRequest) -> u64 {
+    match pr.work_state() {
+        crate::work::PullRequestState::Merged => SHARED_BRANCH_HEAD_MERGED_TTL_SECS,
+        crate::work::PullRequestState::Closed => SHARED_BRANCH_HEAD_CLOSED_TTL_SECS,
+        crate::work::PullRequestState::Open => SHARED_BRANCH_HEAD_OPEN_TTL_SECS,
+    }
+}
+
+/// Cross-populates the shared cross-process `branch-heads.json` disk cache from
+/// pull requests discovered by other listings (`authored_pull_requests`,
+/// `sidebar_listing`, `view_numbered`) so `cagentsd`, `cagents-ui`, `ceditor`,
+/// and `cagents-cli` reuse each other's GitHub reads without extra `gh` calls.
+///
+/// Entries are ordered richest-first: when the same PR number appears more than
+/// once (e.g. both `open` and `all` in `authored_pull_requests`), the first
+/// copy is kept. When two *distinct* PR numbers share the exact same
+/// `(head_repository, branch, head_oid)`, that key is treated as ambiguous and
+/// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly.
+pub(super) fn record_discovered_pull_requests<'a>(
+    repository: &GitHubRepoKey,
+    pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    cancellation: &CancellationToken,
+) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let Some(root) = polling::shared_root() else {
+        return;
+    };
+    let Ok(credential) = crate::github_status::credential_fingerprint() else {
+        return;
+    };
+    let mut by_key: HashMap<String, Option<&'a PullRequest>> = HashMap::new();
+    for pr in pull_requests {
+        if pr.head_ref_name.is_empty() || pr.head_ref_oid.is_empty() {
+            continue;
+        }
+        let Some(head_repo) = pr.head_repository_key() else {
+            continue;
+        };
+        let key = repo_cache::branch_head_fingerprint(
+            &credential,
+            repository,
+            &head_repo,
+            &pr.head_ref_name,
+            &pr.head_ref_oid,
+        );
+        match by_key.get_mut(&key) {
+            None => {
+                by_key.insert(key, Some(pr));
+            }
+            Some(Some(existing)) if existing.number == pr.number => {
+                // Same PR seen again (e.g. sparse `all` after rich `open`): keep first.
+            }
+            Some(slot) => {
+                // Distinct PR numbers at the exact same head commit: ambiguous, skip.
+                *slot = None;
+            }
+        }
+    }
+    let recorded_at = polling::now();
+    let updates: Vec<(String, repo_cache::CachedBranchHead)> = by_key
+        .into_iter()
+        .filter_map(|(key, pr)| {
+            let pr = pr?;
+            let ttl = pull_request_ttl_secs(pr);
+            Some((
+                key,
+                repo_cache::CachedBranchHead {
+                    recorded_at,
+                    expires_at: recorded_at.saturating_add(ttl),
+                    pull_request: Some(pr.clone()),
+                },
+            ))
+        })
+        .collect();
+    if !updates.is_empty() {
+        let _ = repo_cache::record_branch_heads(&root, updates, recorded_at);
+    }
+}
+
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Resolves each attached checkout's pull request, in the order given,
-    /// with one request per [`BRANCH_HEAD_BATCH`] branches. Once a request
-    /// fails, such as for a spent quota, the rest go unasked.
+    /// with one request per [`BRANCH_HEAD_BATCH`] uncached branches. Fresh
+    /// cross-process answers from `repo_cache` (`cagentsd` or another window)
+    /// are served without spawning `gh`. Once a request fails, such as for a
+    /// spent quota, the rest go unasked.
     pub fn resolve_branch_heads(
         &self,
         repository: &GitHubRepoKey,
         heads: &[BranchHead],
         cancellation: &CancellationToken,
     ) -> Vec<BranchPullRequest> {
-        let mut answers = Vec::with_capacity(heads.len());
+        if heads.is_empty() {
+            return Vec::new();
+        }
+        let shared_ctx = (!cancellation.is_cancelled())
+            .then(|| {
+                Some((
+                    polling::shared_root()?,
+                    crate::github_status::credential_fingerprint().ok()?,
+                ))
+            })
+            .flatten();
+        let disk_keys = shared_ctx.as_ref().map(|(_, credential)| {
+            heads
+                .iter()
+                .map(|head| {
+                    repo_cache::branch_head_fingerprint(
+                        credential,
+                        repository,
+                        &head.head_repository,
+                        &head.branch,
+                        &head.head_oid,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let now_unix = polling::now();
+        let mut answers: Vec<Option<BranchPullRequest>> = match (&shared_ctx, &disk_keys) {
+            (Some((root, _)), Some(keys)) => repo_cache::lookup_branch_heads(root, keys, now_unix)
+                .into_iter()
+                .map(|hit| {
+                    hit.map(|cached| match cached.pull_request {
+                        Some(pr) => BranchPullRequest::Found(Box::new(pr)),
+                        None => BranchPullRequest::Missing,
+                    })
+                })
+                .collect(),
+            _ => vec![None; heads.len()],
+        };
+        let miss_indices: Vec<usize> = answers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, answer)| answer.is_none().then_some(index))
+            .collect();
+        let mut updates = Vec::new();
         let mut failed = false;
-        for batch in heads.chunks(BRANCH_HEAD_BATCH) {
+        for chunk in miss_indices.chunks(BRANCH_HEAD_BATCH) {
             failed = failed || cancellation.is_cancelled();
-            match (!failed)
-                .then(|| self.branch_head_batch(repository, batch, cancellation))
+            let batch_heads: Vec<BranchHead> =
+                chunk.iter().map(|&index| heads[index].clone()).collect();
+            let batch_answers = match (!failed)
+                .then(|| self.branch_head_batch(repository, &batch_heads, cancellation))
                 .and_then(Result::ok)
             {
-                Some(batch) => answers.extend(batch),
+                Some(batch) => batch,
                 None => {
                     failed = true;
-                    answers.extend(batch.iter().map(|_| BranchPullRequest::Unanswered));
+                    vec![BranchPullRequest::Unanswered; chunk.len()]
                 }
+            };
+            let recorded_at = polling::now();
+            for (&index, answer) in chunk.iter().zip(batch_answers) {
+                if let (Some(keys), Some(ttl)) = (&disk_keys, branch_head_ttl_secs(&answer)) {
+                    let pull_request = match &answer {
+                        BranchPullRequest::Found(pr) => Some((**pr).clone()),
+                        BranchPullRequest::Missing => None,
+                        BranchPullRequest::Unanswered => unreachable!(),
+                    };
+                    updates.push((
+                        keys[index].clone(),
+                        repo_cache::CachedBranchHead {
+                            recorded_at,
+                            expires_at: recorded_at.saturating_add(ttl),
+                            pull_request,
+                        },
+                    ));
+                }
+                answers[index] = Some(answer);
             }
         }
+        if let Some((root, _)) = shared_ctx
+            && !updates.is_empty()
+        {
+            let discovered_prs: Vec<&PullRequest> = updates
+                .iter()
+                .filter_map(|(_, entry)| entry.pull_request.as_ref())
+                .collect();
+            if !discovered_prs.is_empty() {
+                super::numbered::record_discovered_pull_requests(
+                    repository,
+                    discovered_prs,
+                    cancellation,
+                );
+            }
+            let _ = repo_cache::record_branch_heads(&root, updates, polling::now());
+        }
         answers
+            .into_iter()
+            .map(|answer| answer.unwrap_or(BranchPullRequest::Unanswered))
+            .collect()
     }
 
     fn branch_head_batch(
@@ -389,5 +571,138 @@ mod tests {
                 .all(|answer| *answer == BranchPullRequest::Unanswered)
         );
         assert_eq!(forge.queries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_branch_head_cache_serves_hits_and_batches_only_misses() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let forge = Forge::new(vec![
+            pull_request(11, "cached-a", "sha-a", "MERGED"),
+            pull_request(12, "fresh-b", "sha-b", "OPEN"),
+        ]);
+        let service = GitHubService::new("gh", forge.clone());
+
+        // First process resolves cached-a and missing-c (1 GraphQL call).
+        let first = service.resolve_branch_heads(
+            &repository(),
+            &[head("cached-a", "sha-a"), head("missing-c", "sha-c")],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            first.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), None]
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+
+        // Second call for the same branches hits the shared disk cache with 0 gh calls.
+        let second = service.resolve_branch_heads(
+            &repository(),
+            &[head("cached-a", "sha-a"), head("missing-c", "sha-c")],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            second.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), None]
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+
+        // A mixed batch queries GitHub ONLY for the uncached branch (`fresh-b`).
+        let third = service.resolve_branch_heads(
+            &repository(),
+            &[
+                head("cached-a", "sha-a"),
+                head("fresh-b", "sha-b"),
+                head("missing-c", "sha-c"),
+            ],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            third.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), Some(12), None]
+        );
+        let queries = forge.queries.lock().unwrap();
+        assert_eq!(queries.len(), 2);
+        // Only the single uncached branch (`fresh-b`) should be queried ($b0, no $b1).
+        assert!(queries[1].contains("$b0:String!"), "query: {}", queries[1]);
+        assert!(!queries[1].contains("$b1:String!"), "query: {}", queries[1]);
+    }
+
+    #[test]
+    fn discovered_pull_requests_warm_shared_branch_head_cache_and_skip_ambiguous_heads() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let repo = repository();
+        let open_pr = |number, branch, sha, state| {
+            decode_branch_pull_request(pull_request(number, branch, sha, state), &repo).unwrap()
+        };
+        let open_rich = PullRequest {
+            review_decision: Some(RemoteValue("APPROVED".into())),
+            ..open_pr(21, "feat-a", "sha-a", "OPEN")
+        };
+        // Same PR number from a sparser listing must not overwrite the richer open copy.
+        let open_sparse = open_pr(21, "feat-a", "sha-a", "OPEN");
+        // Two distinct PR numbers sharing the exact same (head_repo, branch, head_oid)
+        // must be treated as ambiguous and not cached.
+        let ambig_one_val = pull_request(31, "shared-head", "sha-dup", "OPEN");
+        let ambig_two_val = pull_request(32, "shared-head", "sha-dup", "CLOSED");
+        let ambig_one = decode_branch_pull_request(ambig_one_val.clone(), &repo).unwrap();
+        let ambig_two = decode_branch_pull_request(ambig_two_val.clone(), &repo).unwrap();
+        let merged = open_pr(41, "done-b", "sha-b", "MERGED");
+
+        record_discovered_pull_requests(
+            &repo,
+            [&open_rich, &open_sparse, &ambig_one, &ambig_two, &merged],
+            &CancellationToken::new(),
+        );
+
+        let forge = Forge::new(vec![ambig_one_val, ambig_two_val]);
+        let service = GitHubService::new("gh", forge.clone());
+        let resolved = service.resolve_branch_heads(
+            &repo,
+            &[head("feat-a", "sha-a"), head("done-b", "sha-b")],
+            &CancellationToken::new(),
+        );
+        // Both unambiguous PRs are served from the shared disk cache with 0 gh calls,
+        // preserving the richer open copy's review_decision.
+        assert_eq!(forge.queries.lock().unwrap().len(), 0);
+        match &resolved[0] {
+            BranchPullRequest::Found(pr) => {
+                assert_eq!(pr.number, 21);
+                assert_eq!(
+                    pr.review_decision.as_ref().map(|v| v.0.as_str()),
+                    Some("APPROVED")
+                );
+            }
+            other => panic!("expected cached Found(#21), got {other:?}"),
+        }
+        assert_eq!(number(&resolved[1]), Some(41));
+
+        // The ambiguous head was not cached, so resolve_branch_heads queries GitHub for it.
+        let ambig = service.resolve_branch_heads(
+            &repo,
+            &[head("shared-head", "sha-dup")],
+            &CancellationToken::new(),
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+        assert_eq!(ambig, vec![BranchPullRequest::Missing]);
     }
 }

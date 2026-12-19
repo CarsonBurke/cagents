@@ -5,13 +5,13 @@ use crate::host::{agent_execution, model::Registry};
 
 pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
     let record = state.chats.get(&source.id)?;
-    let handle = &record.handle;
+    let handle = &record.handle();
     if !source.launch.provider.speaks_acp()
         || source.proof.as_ref() != Some(state.proof())
         || record.current_session() != *source
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
-        || record.returning_terminal
+        || record.returning_terminal()
         || !handle.is_completed()
         || handle.is_read_only_history()
         || handle.is_close_only()
@@ -42,7 +42,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     };
     Some(DirectResume {
         source: source.clone(),
-        execution: ResumeExecution::Stopped(record.execution_instance),
+        execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
         login_refusal: true,
         parked_settings: None,
@@ -55,24 +55,24 @@ pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Sess
     let resume = state.direct_chat_resumes.get(&id)?;
     if !resume.login_refusal
         || resume.source.launch.session_id.is_some()
-        || resume.execution != ResumeExecution::Reopened(record.execution_instance)
+        || resume.execution != ResumeExecution::Reopened(record.execution_instance())
         || !record.provider_running()
-        || !record.handle.is_ready()
-        || record.handle.failure().is_some()
+        || !record.handle().is_ready()
+        || record.handle().failure().is_some()
     {
         return None;
     }
     let session = record.current_session();
     if session.launch.provider == crate::agent::Provider::Antigravity
         && !record
-            .handle
+            .handle()
             .antigravity_startup_policy()
             .is_some_and(|policy| policy.preserves_tool_rules())
     {
         return None;
     }
     (session.launch.session_id.is_some()
-        && session.launch.session_id == record.handle.confirmed_session_id())
+        && session.launch.session_id == record.handle().confirmed_session_id())
     .then_some(session)
 }
 

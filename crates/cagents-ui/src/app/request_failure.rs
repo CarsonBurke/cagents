@@ -21,8 +21,6 @@ pub(super) enum Activity {
     ViewCommands,
     ChangeCommands,
     RunCommands,
-    /// Turning the Permission reviewer on or off, or reading its decisions.
-    ReviewPermissions,
 }
 
 impl Activity {
@@ -51,7 +49,9 @@ impl Activity {
             | Request::Show { .. }
             | Request::History { .. }
             | Request::ShowFiring { .. }
-            | Request::ShowRun { .. } => Self::ViewAutomations,
+            | Request::ShowRun { .. }
+            | Request::PromptAnswering
+            | Request::PromptDecisions { .. } => Self::ViewAutomations,
             Request::Proposal { .. } | Request::PendingProposals { .. } => Self::ViewApprovals,
             Request::ResolveProposal { .. } => Self::DecideApproval,
             Request::Audit { .. } => Self::ViewLifecycle,
@@ -61,7 +61,8 @@ impl Activity {
             | Request::Remove { .. }
             | Request::RunNow { .. }
             | Request::Cancel { .. }
-            | Request::Propose { .. } => Self::ChangeAutomations,
+            | Request::Propose { .. }
+            | Request::SetSessionPrompts { .. } => Self::ChangeAutomations,
         }
     }
 
@@ -80,7 +81,6 @@ impl Activity {
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",
-            Self::ReviewPermissions => "manage the Permission reviewer",
         }
     }
 
@@ -144,8 +144,7 @@ impl Failure {
                 | Activity::ControlBrowser
                 | Activity::ViewCommands
                 | Activity::ChangeCommands
-                | Activity::RunCommands
-                | Activity::ReviewPermissions => error.reason(),
+                | Activity::RunCommands => error.reason(),
                 _ => error.to_string(),
             };
             Self {

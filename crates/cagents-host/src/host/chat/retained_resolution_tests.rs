@@ -167,7 +167,7 @@ impl Fixture {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         let source = chat::fresh_session(
             Provider::Claude,
             TerminalId::new(),
@@ -183,7 +183,7 @@ impl Fixture {
             Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let identity = handle
             .actor_identity()
             .expect("actual remote helper required");
@@ -215,7 +215,7 @@ impl Fixture {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let original = host.lock().unwrap().chats[&id].session.clone();
+        let original = host.lock().unwrap().chats[&id].session();
         assert!(original.launch.session_id.is_none());
         assert!(matches!(
             original.native_continuity,
@@ -233,7 +233,7 @@ impl Fixture {
 
     fn handle(&self) -> Handle {
         self.host.lock().unwrap().chats[&self.original.id]
-            .handle
+            .handle()
             .clone()
     }
 
@@ -257,7 +257,9 @@ impl Fixture {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        self.host.lock().unwrap().notifications = Some(broker.handle());
+        self.host
+            .services()
+            .set_notifications(Some(broker.handle()));
         self.broker = Some(broker);
         assert_ne!(self.original.proof.as_ref(), Some(&proof));
         for client in [11, 12] {
@@ -411,7 +413,7 @@ impl Drop for Fixture {
             .unwrap()
             .chats
             .get(&self.original.id)
-            .map(|r| r.handle.clone());
+            .map(|r| r.handle());
         if let Some(handle) = handle
             && handle.close().is_ok()
             && handle.finish_retained_close().is_ok()
@@ -517,10 +519,10 @@ fn real_helper_resolution_adopts_an_unregistered_retained_owner_without_launchin
         let state = fixture.host.lock().unwrap();
         let record = &state.chats[&fixture.original.id];
         assert!(
-            record.subscribers.is_empty(),
+            !record.has_subscribers(),
             "Resolve authenticates but must not subscribe before Attach"
         );
-        assert!(record.observations.is_empty());
+        assert!(record.stream().observations.is_empty());
     }
     let response = fixture.attach(11, &resolved).unwrap();
     let ServerResponse::ChatAttached { session, snapshot } = response else {
@@ -569,7 +571,7 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         .chats
         .get_mut(&fixture.original.id)
         .unwrap()
-        .returning_terminal = true;
+        .set_returning_terminal(true);
     let mut other_account = fixture.original.clone();
     other_account.launch.recipe.environment.insert(
         "CLAUDE_CONFIG_DIR".into(),
@@ -589,7 +591,7 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
     assert_eq!(session, resolved);
     assert!(snapshot.ready);
     assert!(!fixture.handle().is_close_only());
-    assert!(!fixture.host.lock().unwrap().chats[&resolved.id].returning_terminal);
+    assert!(!fixture.host.lock().unwrap().chats[&resolved.id].returning_terminal());
     assert_eq!(
         fixture.handle().actor_identity(),
         Some(fixture.identity.clone())
@@ -629,8 +631,30 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         {
             let mut state = fixture.host.lock().unwrap();
             let cleanup = state.chats.get_mut(&resolved.id).unwrap();
-            cleanup.subscribers = previous.subscribers;
-            cleanup.observations = previous.observations;
+            let (prev_subscribers, prev_observations) = {
+                let prev = previous.stream();
+                (
+                    prev.subscribers.clone(),
+                    prev.observations
+                        .iter()
+                        .map(|(&k, v)| {
+                            (
+                                k,
+                                Observation {
+                                    epoch: v.epoch,
+                                    after_generation: v.after_generation,
+                                    notified: v.notified,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            {
+                let mut next = cleanup.stream();
+                next.subscribers = prev_subscribers;
+                next.observations = prev_observations;
+            }
         }
         assert!(fixture.handle().is_close_only());
         if preview {
@@ -649,7 +673,10 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         assert!(matches!(attached, ServerResponse::ChatAttached { .. }));
         assert!(!fixture.handle().is_close_only());
         assert_eq!(
-            fixture.host.lock().unwrap().chats[&resolved.id].observations[&12].epoch,
+            fixture.host.lock().unwrap().chats[&resolved.id]
+                .stream()
+                .observations[&12]
+                .epoch,
             7
         );
     }
@@ -683,8 +710,9 @@ fn real_retained_claude_update_preview_preserves_pre_id_and_active_turns() {
         .chats
         .get_mut(&fixture.original.id)
         .unwrap()
-        .session
-        .native_continuity = chat::NativeContinuity::ReconnectOnly;
+        .with_session_mut(|session| {
+            session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        });
     let unnamed = inspect(&fixture.host);
     assert!(unnamed.ready(), "pre-ID retained owner: {unnamed:?}");
     assert!(
@@ -908,6 +936,7 @@ fn real_helper_resolution_grant_is_single_use_and_connection_scoped() {
     assert!(fixture.spent(11));
     assert!(
         fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11),
         "failed grant must preserve a preexisting ordinary/successful subscription"
@@ -1010,6 +1039,7 @@ fn real_helper_epoch_rotation_between_resolve_and_attach_rejects_old_proxy() {
     assert!(fixture.attach(11, &resolved).is_err());
     assert!(
         !fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11),
         "failed hydration must roll back its provisional subscription"
@@ -1021,7 +1051,7 @@ fn real_helper_epoch_rotation_between_resolve_and_attach_rejects_old_proxy() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .handle = replacement;
+        .set_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1220,6 +1250,7 @@ fn real_helper_epoch_rotation_after_snapshot_rejects_cached_hydration() {
     assert!(fixture.spent(11));
     assert!(
         !fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11)
     );
@@ -1231,7 +1262,7 @@ fn real_helper_epoch_rotation_after_snapshot_rejects_cached_hydration() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .handle = replacement;
+        .set_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1264,7 +1295,7 @@ fn real_helper_explicit_reset_resolves_known_a_to_b_from_authenticated_lineage()
         fixture.publicly_attached_identity(None, "HOST never published actual identity A");
     assert!(
         fixture.host.lock().unwrap().chats[&fixture.original.id]
-            .session
+            .session()
             .launch
             .session_id
             .is_none(),
@@ -1355,9 +1386,9 @@ fn real_helper_snapshot_publication_rechecks_exact_host_binding() {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
             if let Some(handle) = replacement {
-                record.handle = handle;
+                record.set_handle_for_test(handle);
             } else {
-                record.execution_instance = uuid::Uuid::new_v4();
+                record.set_execution_instance_for_test(uuid::Uuid::new_v4());
             }
         });
         assert!(
@@ -1410,7 +1441,7 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
     let cleanup_handle = fixture.handle();
     assert!(cleanup_handle.is_close_only());
     let cleanup_source = fixture.host.lock().unwrap().chats[&fixture.original.id]
-        .session
+        .session()
         .clone();
     let registry = super::super::agent_execution::registry(&fixture.host).unwrap();
     let ownership = registry
@@ -1439,11 +1470,11 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
     {
         let state = fixture.host.lock().unwrap();
         let record = &state.chats[&fixture.original.id];
-        assert!(record.handle.same_attachment(&cleanup_handle));
-        assert!(record.handle.is_close_only());
-        assert_eq!(record.session, cleanup_source);
-        assert_eq!(record.execution_instance, fixture.identity.instance);
-        assert!(record.subscribers.is_empty());
+        assert!(record.handle().same_attachment(&cleanup_handle));
+        assert!(record.handle().is_close_only());
+        assert_eq!(record.session(), cleanup_source);
+        assert_eq!(record.execution_instance(), fixture.identity.instance);
+        assert!(!record.has_subscribers());
         assert!(state.chat_spawning.is_empty());
     }
     assert_eq!(

@@ -192,10 +192,12 @@ pub(super) fn cell<'a>(
     if layers.len() == 1 {
         layers.pop().expect("the glyph layer")
     } else {
-        cosmic::iced::widget::Stack::with_children(layers)
-            .width(Length::Fixed(CELL_WIDTH))
-            .height(Length::Fixed(CELL_HEIGHT))
-            .into()
+        // The tile's name already says what its badges show.
+        crate::ui_controls::decorative(
+            cosmic::iced::widget::Stack::with_children(layers)
+                .width(Length::Fixed(CELL_WIDTH))
+                .height(Length::Fixed(CELL_HEIGHT)),
+        )
     }
 }
 

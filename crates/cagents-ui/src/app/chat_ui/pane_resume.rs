@@ -103,7 +103,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn settle_pane_resumes(&mut self) -> Task<Message> {
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             self.chat_ui.deferred_pane_resumes.clear();
             return Task::none();
         }

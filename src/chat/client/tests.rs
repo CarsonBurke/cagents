@@ -924,7 +924,18 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         assert!(!crate::device::existing_daemon_missing());
 
         std::fs::write(&mode, "absent").unwrap();
-        let stopped = rejoin(Intent::RestoreExisting);
+        // A recent connection refusal holds automatic rejoins back. Until
+        // SSH actually runs again, only the earlier outage is known. Check
+        // the very first new dial so a lost absence report fails the test.
+        let previous = std::fs::metadata(&log).unwrap().len();
+        let stopped = loop {
+            let attempt = rejoin(Intent::RestoreExisting);
+            if std::fs::metadata(&log).unwrap().len() != previous {
+                break attempt;
+            }
+            assert_eq!(attempt.recovery, Recovery::Unreached, "{attempt:?}");
+            thread::sleep(Duration::from_millis(100));
+        };
         assert_eq!(stopped.recovery, Recovery::DaemonStopped, "{stopped:?}");
         assert!(
             stopped.message.contains("nothing was started"),
@@ -979,6 +990,7 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         &ssh,
         format!(
             r#"#!/bin/sh
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
 printf '%s\n' "$*" >> '{log}'
 case " $* " in *" -O "*) exit 0;; esac
 if [ "$(cat '{mode}')" = unreachable ]; then

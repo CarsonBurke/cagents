@@ -21,6 +21,7 @@ pub struct State {
     unknown_scope: bool,
     pending: Option<RetryReceipt>,
     message: String,
+    close_blocked: bool,
 }
 
 struct PendingOperation {
@@ -39,6 +40,100 @@ pub struct OperationTicket {
     state: Shared,
     id: Option<uuid::Uuid>,
 }
+/// Upper bound on distinct checkout roots recorded for save recovery.
+pub const MAX_CHECKOUT_ROOTS: usize = 256;
+
+const TOO_MANY_CHECKOUT_ROOTS_MESSAGE: &str =
+    "Too many known checkout roots to safely place file recovery; no save was started.";
+
+/// Collects the deduplicated set of checkout roots known to an editor host so
+/// save recovery can verify placement without exceeding [`MAX_CHECKOUT_ROOTS`].
+#[derive(Default)]
+pub struct CheckoutCensus {
+    paths: BTreeSet<PathBuf>,
+}
+
+impl CheckoutCensus {
+    pub fn add_path(&mut self, path: PathBuf) {
+        self.paths.insert(path);
+    }
+
+    pub fn add_projects(&mut self, projects: &[crate::sidebar::SidebarProject]) {
+        for project in projects {
+            self.paths.insert(project.repository.clone());
+            for worktree in &project.worktrees {
+                self.paths.insert(worktree.path.clone());
+            }
+        }
+    }
+
+    pub fn add_repository(&mut self, runtime: &crate::repository_widget::RepositoryRuntime) {
+        self.paths.insert(runtime.descriptor.worktree.clone());
+        if let Some(root) = runtime.retained_editor_root() {
+            self.paths.insert(root.path().to_owned());
+        }
+    }
+
+    pub fn finish(self) -> Result<Vec<PathBuf>, String> {
+        if self.paths.len() > MAX_CHECKOUT_ROOTS {
+            return Err(TOO_MANY_CHECKOUT_ROOTS_MESSAGE.into());
+        }
+        Ok(self.paths.into_iter().collect())
+    }
+}
+
+pub fn retain_shared(shared: &Shared, scope: Option<PathBuf>, authority: RecoveryAuthority) {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(scope, authority);
+}
+
+pub fn is_pending_shared(shared: &Shared) -> bool {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_pending()
+}
+
+/// Checks whether file operations or recovery still block closing the window,
+/// and if so marks that a close was attempted so the recovery strip explains
+/// why the window is waiting instead of flashing on routine saves.
+pub fn note_close_blocked_shared(shared: &Shared) -> bool {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_close_blocked()
+}
+
+pub fn retain_repository_action(
+    shared: &Shared,
+    action: &crate::repository_widget::RepositoryAction,
+) {
+    if let Some(authority) = action.recovery_authority() {
+        retain_shared(
+            shared,
+            action.recovery_scope().map(Path::to_owned),
+            authority.clone(),
+        );
+    }
+}
+
+/// Readies a repository pane's save recovery. A device pane's save is held to
+/// the file by the device and leaves no recovery copy on this computer, so its
+/// device paths are neither counted nor taken into custody here.
+pub fn prepare_repository_save(
+    shared: &Shared,
+    runtime: &mut crate::repository_widget::RepositoryRuntime,
+    census: impl FnOnce() -> Result<Vec<PathBuf>, String>,
+) -> Result<bool, String> {
+    if runtime.files_on_device() {
+        return Ok(true);
+    }
+    let paths = census()?;
+    Ok(runtime.configure_save_recovery(shared.clone(), paths))
+}
+
 pub fn begin_operation(
     state: &Shared,
     scope: PathBuf,
@@ -93,6 +188,9 @@ impl OperationTicket {
         {
             state.retain(Some(operation.scope), authority);
         }
+        if !state.is_pending() {
+            state.close_blocked = false;
+        }
     }
 }
 impl Drop for OperationTicket {
@@ -110,6 +208,9 @@ impl Drop for OperationTicket {
             } else {
                 state.operations.remove(&id);
             }
+        }
+        if !state.is_pending() {
+            state.close_blocked = false;
         }
     }
 }
@@ -174,6 +275,17 @@ impl State {
     pub fn is_pending(&self) -> bool {
         self.authority_pending() || !self.operations.is_empty()
     }
+    /// Marks that closing was blocked while operations or recovery are still
+    /// pending, returning whether closing is blocked.
+    pub fn note_close_blocked(&mut self) -> bool {
+        if self.is_pending() {
+            self.close_blocked = true;
+            true
+        } else {
+            self.close_blocked = false;
+            false
+        }
+    }
     pub fn blocks(&self, scope: &Path) -> bool {
         (self.authority_pending() && (self.unknown_scope || self.scopes.contains(scope)))
             || self
@@ -222,6 +334,9 @@ impl State {
                     self.scopes.clear();
                     self.unknown_scope = false;
                     self.message.clear();
+                    if self.operations.is_empty() {
+                        self.close_blocked = false;
+                    }
                 } else {
                     self.message = match result {
                         Ok(()) => "Another retained operation still needs recovery.".into(),
@@ -237,9 +352,22 @@ impl State {
             }
         }
     }
+    /// Whether the recovery strip has anything actionable to show the user:
+    /// pending recovery authority, an interrupted operation whose disk state is
+    /// unknown, or an in-flight operation after a close was attempted. Routine
+    /// saves that finish normally stay invisible so they never reflow the body.
+    pub fn strip_visible(&self) -> bool {
+        self.authority_pending()
+            || self
+                .operations
+                .values()
+                .any(|operation| operation.interrupted)
+            || (!self.operations.is_empty() && self.close_blocked)
+    }
+
     pub fn view(&self) -> Element<'static, Action> {
         let authority = self.authority.as_ref().filter(|_| self.authority_pending());
-        if authority.is_none() && self.operations.is_empty() {
+        if !self.strip_visible() {
             return widget::Space::new()
                 .height(cosmic::iced::Length::Shrink)
                 .into();
@@ -374,5 +502,68 @@ mod tests {
         let task = state.update(Action::Retry(authority.clone()));
         finish(&mut state, task).await;
         assert!(!state.is_pending());
+    }
+    #[test]
+    fn checkout_census_deduplicates_and_enforces_root_limit() {
+        let mut census = CheckoutCensus::default();
+        census.add_path(PathBuf::from("/repo/a"));
+        census.add_path(PathBuf::from("/repo/a"));
+        assert_eq!(census.finish().unwrap(), vec![PathBuf::from("/repo/a")]);
+
+        let mut capped = CheckoutCensus::default();
+        for index in 0..MAX_CHECKOUT_ROOTS {
+            capped.add_path(PathBuf::from(format!("/repo/{index}")));
+        }
+        assert_eq!(capped.finish().unwrap().len(), MAX_CHECKOUT_ROOTS);
+
+        let mut overflow = CheckoutCensus::default();
+        for index in 0..=MAX_CHECKOUT_ROOTS {
+            overflow.add_path(PathBuf::from(format!("/repo/{index}")));
+        }
+        assert_eq!(
+            overflow.finish().unwrap_err(),
+            TOO_MANY_CHECKOUT_ROOTS_MESSAGE
+        );
+    }
+    #[test]
+    fn shared_custody_helpers_retain_and_report_pending() {
+        let shared = Shared::default();
+        assert!(!is_pending_shared(&shared));
+        let ready = Arc::new(AtomicBool::new(false));
+        retain_shared(&shared, Some(PathBuf::from("/repo/a")), leaf(ready));
+        assert!(is_pending_shared(&shared));
+    }
+
+    #[test]
+    fn routine_in_flight_saves_do_not_flash_strip_until_close_or_interruption() {
+        let shared = Shared::default();
+        let directory = tempfile::tempdir().unwrap();
+        let root = Arc::new(crate::fs_safety::Root::open(directory.path()).unwrap());
+
+        // Routine save in flight: blocks close, but renders no layout-shifting strip.
+        let ticket = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
+        ticket.start();
+        assert!(is_pending_shared(&shared));
+        assert!(
+            !shared.lock().unwrap().strip_visible(),
+            "routine in-flight save must not flash the recovery strip"
+        );
+
+        // Attempting to close while a save is running reveals the strip.
+        assert!(note_close_blocked_shared(&shared));
+        assert!(shared.lock().unwrap().strip_visible());
+
+        // Finishing cleanly hides the strip and clears close_blocked so a later
+        // routine save stays quiet again.
+        ticket.finish(None);
+        assert!(!shared.lock().unwrap().strip_visible());
+        let next = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
+        next.start();
+        assert!(!shared.lock().unwrap().strip_visible());
+
+        // Dropping a started operation without finishing shows the interrupted strip
+        // immediately, without requiring a close attempt.
+        drop(next);
+        assert!(shared.lock().unwrap().strip_visible());
     }
 }

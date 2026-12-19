@@ -1,6 +1,6 @@
 [package]
 name = "ceditor"
-version = "0.2.10"
+version = "0.2.19"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-development = ["cagents/development"]
+development = ["cagents/development", "cagents-ui-kit/development"]
 
 [dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
@@ -32,6 +32,9 @@ tempfile = "3.21"
 [dev-dependencies]
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+# Writes and reads back the pictures Copy image tests copy; already in the
+# resolved graph through cagents-ui-kit.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Keep the standalone editor's Linux backends aligned with the ADE shell.
 [target.'cfg(target_os = "linux")'.dependencies]

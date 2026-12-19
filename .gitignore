@@ -11,7 +11,7 @@ compositor.log
 launch.sh
 nested.kdl
 observed.json
-shots/
+/shots/
 __pycache__/
 
 # The Android app's Gradle build (mobile/).

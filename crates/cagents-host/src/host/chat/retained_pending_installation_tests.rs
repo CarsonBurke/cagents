@@ -79,7 +79,8 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
@@ -114,10 +115,14 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
     // installation. Deliberately stop here: no commit request was applied.
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     spec.execution = Some(context.clone());
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let environment = spec.environment.clone();
     let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();
+        Handle::start_remote_owned(spec, source.clone(), Some(prepared), environment, |_| {})
+            .unwrap();
     let identity = pending.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {
@@ -165,8 +170,8 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
     let _lease = crate::daemon::HostLease::acquire(&paths, &next).unwrap();
     let (successor, _notifications) = host(&root, next.clone());
     super::native_recovery::restore(&successor, 0, &source).unwrap();
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
-    let hosted = successor.lock().unwrap().chats[&id].session.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    let hosted = successor.lock().unwrap().chats[&id].session();
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     assert!(matches!(
         hosted.native_continuity,

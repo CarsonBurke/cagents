@@ -88,7 +88,8 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
@@ -162,10 +163,14 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     spec.execution = Some(context.clone());
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let environment = spec.environment.clone();
     let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();
+        Handle::start_remote_owned(spec, source.clone(), Some(prepared), environment, |_| {})
+            .unwrap();
     let identity = pending.actor_identity().unwrap();
     cleanup.0.push(identity.record.clone());
     let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();

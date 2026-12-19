@@ -736,6 +736,7 @@ async fn check_live_projection_split(overflow: bool) {
             ordinal,
             checkout: None,
             internal: false,
+            agent_title: None,
         })
         .collect();
     let edit = ModelEdit::ChangeView {

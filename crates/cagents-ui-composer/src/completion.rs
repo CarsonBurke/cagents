@@ -12,6 +12,7 @@ use cagents_ui_kit::editor_history::{TextChange, native};
 use cagents_ui_kit::interaction::selection_offset;
 use cosmic::widget::text_editor::{self, Cursor, Position};
 use std::borrow::Cow;
+use std::cell::Cell;
 
 /// The word being completed: a sigil opening a word, up to the caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,8 +311,10 @@ where
     let mut ranked: Vec<(u8, Candidate<'a>)> = Vec::new();
     // A command is only a command at the head of a message; offered anywhere
     // else it would be sent as words the provider does not act on.
+    let mut commanded: Vec<&str> = Vec::new();
     if token.sigil == COMMAND_SIGIL && token.leading {
         for (name, description) in commands() {
+            commanded.push(name);
             if let Some(rank) = rank(name) {
                 ranked.push((
                     rank,
@@ -330,6 +333,22 @@ where
         // from any agent asks for one; the provider's own sigil reaches only
         // its own skills.
         if token.sigil != COMMAND_SIGIL && sigil_of(&skill.invocation) != Some(token.sigil) {
+            continue;
+        }
+        // A skill sharing its `/name` with a command, as Antigravity's
+        // `/browser` skill does its command, would run the command from the
+        // head of a message, so only the command is offered there.
+        if skill
+            .invocation
+            .strip_prefix(COMMAND_SIGIL)
+            .is_some_and(|name| {
+                commanded.iter().any(|command| {
+                    command
+                        .trim_start_matches(COMMAND_SIGIL)
+                        .eq_ignore_ascii_case(name)
+                })
+            })
+        {
             continue;
         }
         // A skill is also found by the provider's own spelling of it, so a
@@ -410,11 +429,32 @@ pub struct State {
     /// which makes Enter a choice even before anything follows the sigil.
     pub browsed: bool,
     /// How far the list is scrolled, so moving the highlight can keep its row
-    /// in view.
-    pub offset: f32,
+    /// in view. Updated directly by the scroll tracker without emitting
+    /// messages on every scroll step.
+    offset: Cell<f32>,
 }
 
 impl State {
+    /// How far the completion list is currently scrolled.
+    pub fn offset(&self) -> f32 {
+        self.offset.get()
+    }
+
+    /// Sets the tracked scroll offset directly.
+    pub fn set_offset(&self, offset: f32) {
+        self.offset.set(offset);
+    }
+
+    /// Replaces the tracked scroll offset and returns the previous value.
+    pub fn replace_offset(&self, offset: f32) -> f32 {
+        self.offset.replace(offset)
+    }
+
+    /// Shared cell written by [`cagents_ui_kit::interaction::track_scroll_y`].
+    pub fn offset_cell(&self) -> &Cell<f32> {
+        &self.offset
+    }
+
     /// Starts the list again from its first row, after a keystroke that may
     /// have changed the word at the caret. An edit also brings back a list
     /// Escape sent away. Returns whether the list has to scroll back up.
@@ -424,7 +464,7 @@ impl State {
         if edited {
             self.dismissed = None;
         }
-        std::mem::take(&mut self.offset) > 0.0
+        self.offset.replace(0.0) > 0.0
     }
 
     /// Whether Enter chooses `highlighted` for `token`, rather than doing
@@ -470,11 +510,12 @@ impl State {
         };
         let top = inset + self.highlighted as f32 * row;
         let content = count as f32 * row + 2.0 * inset;
-        let offset = selection_offset(top, row, viewport, content, self.offset);
-        if offset == self.offset {
+        let current_offset = self.offset.get();
+        let offset = selection_offset(top, row, viewport, content, current_offset);
+        if offset == current_offset {
             return None;
         }
-        self.offset = offset;
+        self.offset.set(offset);
         Some(offset)
     }
 }
@@ -738,6 +779,27 @@ mod tests {
         );
         // Mid-message a command would be sent as words; a skill still works.
         assert_eq!(insertions(&snapshot, "then /|"), ["/commits", "/pr-review"]);
+        // A second skill after a leading one, as in `/commits /pr-review`.
+        assert_eq!(
+            insertions(&snapshot, "/commits /|"),
+            ["/commits", "/pr-review"]
+        );
+        // A skill sharing a command's name would run the command at the head
+        // of a message, so it is offered only past the head.
+        let mut shared = snapshot.clone();
+        shared.skills[0].name = "review".into();
+        shared.skills[0].invocation = "/review".into();
+        let rows = |draft| {
+            let (draft, at) = marked(draft);
+            let token = token(&draft, at).expect("a token");
+            candidates(&shared, &token)
+                .into_iter()
+                .filter(|row| row.insertion == "/review")
+                .map(|row| row.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("/rev|"), [Kind::Command]);
+        assert_eq!(rows("then /rev|"), [Kind::Skill]);
         // A name the query opens ranks above one that merely contains it.
         assert_eq!(insertions(&snapshot, "/REV|"), ["/review", "/pr-review"]);
         // A name spelled out ranks above longer ones it opens, so Enter on it
@@ -1037,5 +1099,23 @@ mod tests {
             candidate.insertion,
             "[$review](/workspace/skills/review/SKILL.md)"
         );
+    }
+
+    #[test]
+    fn tracked_offset_cell_drives_step_from_wheeled_position() {
+        let mut state = State::default();
+        // Simulate wheel scroll writing directly into the shared cell with 0 messages.
+        state.offset_cell().set(140.0);
+        assert_eq!(state.offset(), 140.0);
+        // Stepping down from row 0 to row 1 must scroll back up from the wheeled
+        // offset 140.0 to bring row 1 into view, rather than assuming offset 0.0.
+        let revealed = state.step(true, 20, 28.0, 84.0, 4.0);
+        assert!(
+            revealed.is_some_and(|offset| offset < 140.0),
+            "expected step to reveal row 1 from wheeled offset 140.0, got {revealed:?}"
+        );
+        assert_eq!(state.offset(), revealed.unwrap());
+        assert!(state.restart(true));
+        assert_eq!(state.offset(), 0.0);
     }
 }

@@ -154,6 +154,29 @@ pub enum AutomationCommand {
         #[arg(help = "The firing ID reported by history.")]
         firing: Uuid,
     },
+    /// Let automations answer one session's permission prompts, or stop them.
+    #[command(
+        after_help = "Applies to every automation that starts when an agent asks for permission, and to the sessions that resume this one."
+    )]
+    Session {
+        /// The full session ID from `cagents sessions --json --fields id`.
+        session: super::TerminalId,
+        /// Use `on` to let automations answer its prompts again or `off` to stop them.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// List what automations decided about permission prompts, newest first.
+    Decisions {
+        /// Only show this automation's decisions.
+        #[arg(long)]
+        automation: Option<Uuid>,
+        /// Only show decisions for this full session ID.
+        #[arg(long)]
+        session: Option<super::TerminalId>,
+        /// Maximum number of decisions to show (1 through 200).
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
+        limit: u64,
+    },
 }
 
 fn parse_page_limit(value: &str) -> Result<usize, String> {

@@ -210,6 +210,8 @@ pub struct LayoutRunIter<'b> {
     layout_i: usize,
     total_height: f32,
     line_top: f32,
+    /// cagents: where the first line's top lies, see [`Buffer::origin`].
+    origin: f32,
 }
 
 impl<'b> LayoutRunIter<'b> {
@@ -221,6 +223,16 @@ impl<'b> LayoutRunIter<'b> {
             buffer.scroll.vertical,
             buffer.scroll.line,
         )
+        .starting_at(buffer.origin)
+    }
+
+    /// cagents: measures the runs from `origin`: the first run's top lies
+    /// there rather than at zero. The height and overscan still measure
+    /// from the first line.
+    const fn starting_at(mut self, origin: f32) -> Self {
+        self.line_top = origin;
+        self.origin = origin;
+        self
     }
 
     /// cagents: the runs of the viewport and of its overscan, see
@@ -256,7 +268,8 @@ impl<'b> LayoutRunIter<'b> {
             buffer.metrics.line_height,
             scroll,
             start,
-        );
+        )
+        .starting_at(buffer.origin);
         runs.above = above;
         runs
     }
@@ -278,6 +291,7 @@ impl<'b> LayoutRunIter<'b> {
             layout_i: 0,
             total_height: 0.0,
             line_top: 0.0,
+            origin: 0.0,
         }
     }
 }
@@ -300,12 +314,12 @@ impl<'b> Iterator for LayoutRunIter<'b> {
                 let centering_offset = (line_height - glyph_height) / 2.0;
                 let line_y = line_top + centering_offset + layout_line.max_ascent;
                 if let Some(height) = self.height_opt {
-                    if line_y - layout_line.max_ascent > height {
+                    if line_y - self.origin - layout_line.max_ascent > height {
                         return None;
                     }
                 }
                 self.line_top += line_height;
-                if line_y + layout_line.max_descent < -self.above {
+                if line_y - self.origin + layout_line.max_descent < -self.above {
                     continue;
                 }
 
@@ -382,6 +396,8 @@ pub struct Buffer {
     /// cagents: how far above and below the viewport lines are also laid
     /// out and drawn, see [`Buffer::set_overscan`].
     overscan: (f32, f32),
+    /// cagents: where the first line's top lies, see [`Buffer::origin`].
+    origin: f32,
     /// True if a redraw is requires. Set to false after processing
     redraw: bool,
     wrap: Wrap,
@@ -402,6 +418,7 @@ impl Clone for Buffer {
             height_opt: self.height_opt,
             scroll: self.scroll,
             overscan: self.overscan,
+            origin: self.origin,
             redraw: self.redraw,
             wrap: self.wrap,
             ellipsize: self.ellipsize,
@@ -438,17 +455,32 @@ impl Buffer {
         Ok(crate::LayoutSnapshot::new(lines, metrics, width))
     }
 
+    /// `lines` are visual lines whose first top lies at `origin` in the
+    /// layout they were copied from, see [`Buffer::origin`].
     pub(crate) fn from_visual_layout(
         metrics: Metrics,
         width: Option<f32>,
         height: f32,
+        origin: f32,
         lines: Vec<BufferLine>,
     ) -> Self {
         let mut buffer = Self::new_empty(metrics);
         buffer.width_opt = width;
         buffer.height_opt = Some(height);
+        buffer.origin = origin;
         buffer.lines = lines;
         buffer
+    }
+
+    /// cagents: where the first line's top lies in the coordinates of the
+    /// layout runs, [`Buffer::hit`] and drawing; zero except in a
+    /// [`crate::LayoutProjection`], whose runs keep the positions they have
+    /// in the full layout. A projection that started its lines at zero
+    /// would round each line's position differently from the full layout
+    /// whenever its first line changed, and its text would move by a device
+    /// pixel while scrolling.
+    pub const fn origin(&self) -> f32 {
+        self.origin
     }
 
     /// Create an empty [`Buffer`] with the provided [`Metrics`].
@@ -471,6 +503,7 @@ impl Buffer {
             height_opt: None,
             scroll: Scroll::default(),
             overscan: (0.0, 0.0),
+            origin: 0.0,
             redraw: false,
             wrap: Wrap::WordOrGlyph,
             ellipsize: Ellipsize::None,

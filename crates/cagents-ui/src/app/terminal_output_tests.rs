@@ -590,8 +590,6 @@ fn repaint_ticks_skip_the_projection_tail() {
     let durable = Arc::clone(&app.durable);
     for _ in 0..8 {
         drop(app.update(Message::ChatUi(super::chat_ui::Action::Tick)));
-        #[cfg(feature = "integrated-browser")]
-        drop(app.update(Message::BrowserProgressTick));
     }
     assert_eq!((counts(), CHROME_SYNCS.get()), ((0, 0), 0));
     assert!(Arc::ptr_eq(&durable, &app.durable));
@@ -886,7 +884,136 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
             clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request))
         });
         assert!(apply_clipboard_effects(reply).is_empty());
-        assert!(app.terminal_find[&card].pending_copy.is_none());
+        assert!(app.terminal_ui.find[&card].pending_copy.is_none());
+    }
+}
+
+#[test]
+fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns() {
+    use super::{
+        pane_inspector::tests::{pane_input, pane_keyboard},
+        tests::KeyPress,
+    };
+    use iced::{Event, Size, runtime::user_interface::Cache};
+
+    let (mut app, card, peer) = fixture();
+    let size = Size::new(1200.0, 800.0);
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(size.width),
+    }));
+    app.open_pane_inspector_now(card);
+    app.context_sections.workspace_view = context_sections::WorkspaceView::Files;
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let focus = app
+        .update_sidebar(SidebarAction::ToggleFilesFilter { key: key.clone() })
+        .continue_value()
+        .expect("the bound worktree accepts the filter action");
+    let mut cache = Cache::new();
+    // Start a key in the shell and give the inspector focus before key-up.
+    let down = keyboard::key::Named::ArrowDown;
+    let code = keyboard::key::Code::ArrowDown;
+    let _ = pane_keyboard(
+        &app,
+        card,
+        size,
+        &mut cache,
+        Task::none(),
+        &[Event::Keyboard(KeyPress::named(down).code(code).event())],
+    );
+    let release = |key: keyboard::Key, code| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    };
+    let mut typed = KeyPress::character("m")
+        .code(keyboard::key::Code::KeyM)
+        .event();
+    if let keyboard::Event::KeyPressed { text, .. } = &mut typed {
+        *text = Some("m".into());
+    }
+    let enter = Event::Keyboard(
+        KeyPress::named(keyboard::key::Named::Enter)
+            .code(keyboard::key::Code::Enter)
+            .event(),
+    );
+    let (messages, focused) = pane_keyboard(
+        &app,
+        card,
+        size,
+        &mut cache,
+        focus,
+        &[
+            release(keyboard::Key::Named(down), code),
+            Event::Keyboard(typed),
+            release(
+                keyboard::Key::Character("m".into()),
+                keyboard::key::Code::KeyM,
+            ),
+            enter,
+        ],
+    );
+    assert_eq!(
+        focused,
+        Some(sidebar::files_filter_focus_id_for(
+            sidebar::PanelScope::Pane(card),
+            &key
+        ))
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::InspectorSidebar(id, SidebarAction::FilesQueryChanged { query, .. })
+                if *id == card && query == "m"
+        )),
+        "{messages:?}"
+    );
+
+    // A later key on the same connection proves the shell still works
+    // and bounds the check for leaked input without a timing assumption.
+    let backspace = Event::Keyboard(
+        KeyPress::named(keyboard::key::Named::Backspace)
+            .code(keyboard::key::Code::Backspace)
+            .event(),
+    );
+    let _ = pane_input(
+        &app,
+        card,
+        size,
+        &mut cache,
+        Task::none(),
+        &[
+            Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            backspace,
+        ],
+        iced::mouse::Cursor::Available(iced::Point::new(150.0, 100.0)),
+    );
+    use crate::terminal::{KeyAction, TerminalKey};
+    for expected in [
+        (TerminalKey::ArrowDown, KeyAction::Press),
+        (TerminalKey::ArrowDown, KeyAction::Release),
+        (TerminalKey::Backspace, KeyAction::Press),
+    ] {
+        loop {
+            match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
+                ObservedInput::Connect => {}
+                ObservedInput::Key(key) => {
+                    assert_eq!((key.key, key.action), expected);
+                    break;
+                }
+                other => panic!("filter input reached the shell: {other:?}"),
+            }
+        }
     }
 }
 
@@ -942,14 +1069,14 @@ fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
     let task = reply_to_copy(&mut app, card, &mut peer, request);
     assert_eq!(counts(), (0, 0));
     assert_eq!(clipboard_writes(task), ["terminal output"]);
-    assert!(app.terminal_find[&card].pending_copy.is_none());
+    assert!(app.terminal_ui.find[&card].pending_copy.is_none());
 }
 
 #[tokio::test]
 async fn grid_output_still_schedules_live_find_refresh() {
     use cosmic::iced::futures::StreamExt;
     let (mut app, card, mut peer) = fixture();
-    app.terminal_find.entry(card).or_default().open = true;
+    app.terminal_ui.find.entry(card).or_default().open = true;
     drop(app.handle_terminal_find(terminal_ui::Action::Query(card, "needle".into())));
     reset();
     let generation = peer.publish(None);
@@ -1088,7 +1215,7 @@ fn terminal_copy_failure_clears_only_its_own_request() {
             reset();
             deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
             assert_eq!(
-                app.terminal_find[&card]
+                app.terminal_ui.find[&card]
                     .pending_copy
                     .as_ref()
                     .map(|pending| pending.request),
@@ -1108,11 +1235,16 @@ fn terminal_copy_failure_clears_only_its_own_request() {
 #[test]
 fn confirmed_host_proof_refreshes_uncertain_terminal_metadata() {
     let (mut app, card, mut peer) = fixture();
-    app.uncertain_terminal_proofs
+    app.terminal_close_state
+        .uncertain_proofs
         .insert(card, peer.handle.proof().unwrap());
     apply(&mut app, card, &mut peer, None);
     assert_eq!(counts(), (1, 1));
-    assert!(!app.uncertain_terminal_proofs.contains_key(&card));
+    assert!(
+        !app.terminal_close_state
+            .uncertain_proofs
+            .contains_key(&card)
+    );
     reset();
     apply(&mut app, card, &mut peer, None);
     assert_eq!(counts(), (0, 0));
@@ -1293,24 +1425,22 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
         views: vec![view.clone()],
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(model.clone()),
+    ))));
     reset();
     let durable = Arc::clone(&app.durable);
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(model.clone()),
-    )));
+    ))));
     assert_eq!(counts(), (1, 1), "equal models can repair local projection");
     assert_eq!(durable.channels, app.durable.channels);
     reset();
     let mut stale = model.clone();
     stale.sequence -= 1;
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(stale),
-    )));
+    ))));
     assert_eq!(counts(), (0, 0));
     let receipt = test_server::published(
         ModelEdit::ChangeView {
@@ -1330,7 +1460,7 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
         },
         vec![view],
     );
-    drop(app.update(Message::WorkspaceModelObserved(receipt)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt))));
     assert_eq!(
         counts(),
         (1, 1),
@@ -1364,11 +1494,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         }],
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(model.clone()),
+    ))));
     // The host announces compaction as an execution edge. It proves the
     // missing checkout view retired, without carrying a complete agent inventory.
     let edge = test_server::observed(
@@ -1384,7 +1512,7 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
             ..EditEffects::default()
         },
     );
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     assert_eq!(app.workspace_model.sequence, 4);
     assert!(app.workspace_model.agents.is_empty());
     assert!(app.workspace_model.views.is_empty());
@@ -1417,9 +1545,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         closed: true,
     });
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(full.clone()),
-    )));
+    ))));
     assert_eq!(app.workspace_model, full);
     assert_eq!(
         counts(),
@@ -1427,9 +1555,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         "the edge did not provide a complete inventory"
     );
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(full),
-    )));
+    ))));
     assert_eq!(
         counts(),
         (1, 1),
@@ -1451,11 +1579,9 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
         sequence: 3,
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            initial.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(initial.clone()),
+    ))));
     let project = ModelProject {
         repository: "/metadata-fixture".into(),
         name: "Metadata fixture".into(),
@@ -1475,16 +1601,16 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
             ..EditEffects::default()
         },
     );
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     let mut inventory = initial;
     inventory.sequence = 4;
     inventory
         .views
         .push(View::empty(Scope::Channel(crate::model::ChannelId::new())));
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(inventory.clone()),
-    )));
+    ))));
     assert_eq!(app.workspace_model.sequence, 5);
     assert_eq!(app.workspace_model.views, inventory.views);
     assert_eq!(app.workspace_model.projects, vec![project]);
@@ -1497,9 +1623,9 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
     reset();
     inventory.sequence = 3;
     inventory.views.clear();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(inventory),
-    )));
+    ))));
     assert_eq!(app.workspace_model.views.len(), 1);
     assert_eq!(
         counts(),
@@ -1582,6 +1708,7 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             }],
             views: vec![View {
                 scope: Scope::Channel(channel),
@@ -1614,9 +1741,9 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
         );
 
         reset();
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             workspace_model_sync::ModelUpdate::Read(authoritative.clone()),
-        )));
+        ))));
         assert_eq!(counts(), (1, 1), "equal Read must repair local optimism");
         assert_eq!(app.workspace_model, authoritative);
         assert_eq!(app.durable.channels[0].title, "Original prompt title");
@@ -1805,8 +1932,8 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     let (mut app, card, mut peer) = fixture();
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-    let recovery_attempts = app.terminal_recovery_attempts.clone();
-    let uncertain = app.uncertain_terminal_proofs.clone();
+    let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
+    let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.reject_next_paste.store(true, Ordering::Relaxed);
     app.settings.confirm_multiline_paste = false;
@@ -1831,8 +1958,8 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     assert_eq!(counts(), (0, 0), "rejection changes only a notice");
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
-    assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-    assert_eq!(app.uncertain_terminal_proofs, uncertain);
+    assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
+    assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(
         matches!(app.cards.get(&card), Some(CardRuntime::Terminal(surface))
         if surface.terminal_id() == peer.handle.terminal_id() && surface.host_proof() == Some(proof.clone()))
@@ -1959,8 +2086,8 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     let (mut app, card, mut peer) = fixture();
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-    let recovery_attempts = app.terminal_recovery_attempts.clone();
-    let uncertain = app.uncertain_terminal_proofs.clone();
+    let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
+    let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.handle.input(b"accepted prefix".to_vec()).unwrap();
     loop {
@@ -1987,8 +2114,8 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     assert_eq!(counts(), (0, 0), "input notice changes only presentation");
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
-    assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-    assert_eq!(app.uncertain_terminal_proofs, uncertain);
+    assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
+    assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(matches!(
         app.cards.get(&card),
         Some(CardRuntime::Terminal(surface))
@@ -2274,8 +2401,8 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
         let (mut app, card, mut peer) = fixture();
         let proof = peer.handle.proof().unwrap();
         let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-        let uncertain = app.uncertain_terminal_proofs.clone();
-        let recovery_attempts = app.terminal_recovery_attempts.clone();
+        let uncertain = app.terminal_close_state.uncertain_proofs.clone();
+        let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
         let mut observed = peer.observed.try_iter().collect::<Vec<_>>();
         *peer.reject_next_key.lock().unwrap() = Some(refusal);
         let key = crate::terminal::KeyInput {
@@ -2317,8 +2444,8 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
             app.ended_terminal(card).is_none(),
             "a refusal is not an exit receipt"
         );
-        assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-        assert_eq!(app.uncertain_terminal_proofs, uncertain);
+        assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
+        assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
         assert!(
             app.notices
                 .entries
@@ -2421,7 +2548,7 @@ fn passive_folder_loads_rebind_cached_attention_without_navigation_or_losing_exp
         .unwrap();
         assert!(loaded.worktrees.is_empty());
         let project = loaded.project.id;
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.update(Message::RepositoryLoaded {
             open_cards: false,
             project_id: project,

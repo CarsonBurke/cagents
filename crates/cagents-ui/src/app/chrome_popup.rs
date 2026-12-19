@@ -134,7 +134,23 @@ struct Shown {
     size: (u32, u32),
     focus_moved: bool,
     focused: Option<widget::Id>,
+    /// Whether the compositor last said the surface has the keyboard. Only
+    /// a surface that once had it can be said to have lost it.
+    keyboard: Option<bool>,
+    /// When the keyboard was last on its way to it: as it was asked for,
+    /// and as the window then gave up the keyboard. A surface not yet told
+    /// it has the keyboard waits for it [`KEYBOARD_HANDOFF`] from then.
+    handoff: std::time::Instant,
 }
+
+/// How long a surface, such as the palette's, may wait to be told it has the
+/// keyboard, from when it was asked for or the window gave the keyboard up,
+/// before the window's loss of it counts as leaving the application: a
+/// compositor that never gives the surface the keyboard leaves it with the
+/// window, and the window losing it long after means the reader went
+/// elsewhere. A surface slow to map, whose window gives the keyboard up only
+/// as it appears, still has the whole wait from then.
+pub(super) const KEYBOARD_HANDOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -388,7 +404,10 @@ impl Cagents {
     fn modal_size(&self) -> Option<(u32, u32)> {
         let ui_scale = self.settings.ui_scale;
         let px = |length: f32| (length * ui_scale).round();
-        let (width, height) = (px(self.window_width), px(self.window_height));
+        let (width, height) = (
+            px(self.window_geometry.width),
+            px(self.window_geometry.height),
+        );
         (width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0)
             .then_some((width as u32, height as u32))
     }
@@ -657,6 +676,8 @@ impl Cagents {
             size: modal_size.unwrap_or_default(),
             focus_moved: false,
             focused: None,
+            keyboard: None,
+            handoff: std::time::Instant::now(),
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -664,9 +685,6 @@ impl Cagents {
             Shows::Popup(Popup::NewTab) => design::COMMAND_POPOVER_WIDTH + 2.0 * space::XS,
             Shows::Popup(Popup::Notices | Popup::Update) => {
                 design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS
-            }
-            Shows::Popup(Popup::Attention) => {
-                (self.window_width - 16.0).clamp(160.0, 420.0) + 2.0 * space::XS
             }
             Shows::Popup(Popup::Device) => super::device_ui::POPOVER_WIDTH + 2.0 * space::XS,
             Shows::Popup(Popup::Phone) => {
@@ -936,7 +954,7 @@ impl Cagents {
                 if let Some(since) = self.chrome_ui.workspace_preview_since
                     && !self.modal_is_open()
                 {
-                    crate::performance::ui_trace::latency_to_next_frame(
+                    crate::ui_trace::latency_to_next_frame(
                         "workspace switcher surface opened",
                         since,
                     );
@@ -950,6 +968,54 @@ impl Cagents {
                     self.restore_workspace_switcher_scroll(),
                 ])
             }
+        }
+    }
+
+    /// The compositor says surface `window` has the keyboard, or lost it.
+    /// `Some` with whether it had the keyboard before, when it is the
+    /// overlay's surface, which the palette or a rename is drawn in.
+    pub(super) fn note_overlay_keyboard(
+        &mut self,
+        window: window::Id,
+        focused: bool,
+    ) -> Option<bool> {
+        let shown = self
+            .chrome_popup
+            .shown
+            .as_mut()
+            .filter(|shown| shown.surface == window && shown.shows == Shows::Overlay)?;
+        Some(shown.keyboard.replace(focused) == Some(true))
+    }
+
+    /// The window gave up the keyboard: a surface still waiting to be told
+    /// it has it may be about to, however long it took to appear.
+    pub(super) fn overlay_keyboard_on_its_way(&mut self) {
+        if let Some(shown) = self.chrome_popup.shown.as_mut()
+            && shown.shows == Shows::Overlay
+            && shown.keyboard.is_none()
+        {
+            shown.handoff = std::time::Instant::now();
+        }
+    }
+
+    /// Whether the overlay's surface has the keyboard: `Some(None)` while it
+    /// has, and `Some` of how much longer it may still be told it has, while
+    /// it was asked for a moment ago and has yet to be told either way. The
+    /// keyboard on its way to a surface just opened has not been lost; one
+    /// that never arrived stayed with the window.
+    pub(super) fn overlay_keyboard(&self) -> Option<Option<std::time::Duration>> {
+        let shown = self
+            .chrome_popup
+            .shown
+            .as_ref()
+            .filter(|shown| shown.shows == Shows::Overlay)?;
+        match shown.keyboard {
+            Some(true) => Some(None),
+            Some(false) => None,
+            None => KEYBOARD_HANDOFF
+                .checked_sub(shown.handoff.elapsed())
+                .filter(|left| !left.is_zero())
+                .map(Some),
         }
     }
 
@@ -1114,6 +1180,65 @@ pub(super) mod tests {
         assert!(app.palette.is_open());
     }
 
+    /// The palette in a surface of its own closes once the application
+    /// loses the keyboard, not as the keyboard moves from the window to
+    /// its surface, however late the surface is told it has it.
+    #[test]
+    fn the_palettes_surface_closes_it_only_once_the_keyboard_leaves_the_app() {
+        use crate::app::refresh_ui::Action as Refresh;
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        // The window lets the keyboard go before the surface is told.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open(), "the keyboard is on its way");
+        drop(app.update(Message::RefreshUi(Refresh::Focused(surface, true))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open());
+        // Gone to another application, it closes.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(surface, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(!app.palette.is_open());
+    }
+
+    /// The palette in a surface the compositor never gives the keyboard,
+    /// which stays with the window, closes once the reader leaves the
+    /// application: the window losing the keyboard long after the surface
+    /// was asked for is not the keyboard moving to it.
+    #[test]
+    fn the_palettes_surface_never_given_the_keyboard_closes_it_on_leaving() {
+        use crate::app::refresh_ui::Action as Refresh;
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        drop(app.update_palette(PaletteAction::Open));
+        show_overlay(&mut app);
+        // Just asked for, the surface may yet be told it has the keyboard.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open(), "the keyboard may be on its way");
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        // Long since, it never was: the window kept the keyboard, and its
+        // losing it again is the reader leaving.
+        let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
+        shown.handoff -= KEYBOARD_HANDOFF;
+        let left = || Message::Palette(PaletteAction::KeyboardLeft);
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(left()));
+        assert!(app.palette.is_open(), "the window's loss starts the wait");
+        let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
+        shown.handoff -= KEYBOARD_HANDOFF;
+        drop(app.update(left()));
+        assert!(!app.palette.is_open());
+    }
+
     /// A surface slow to open draws that one opening in the window; the
     /// next one tries a surface again.
     #[test]
@@ -1217,13 +1342,13 @@ pub(super) mod tests {
     /// A window sized as the window system sized it, at 1600x1000.
     fn sized_app() -> Cagents {
         let mut app = surface_app();
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app
     }
 
     fn open_dialog(app: &mut Cagents, open: bool) {
-        app.settings_reset_confirm = open;
+        app.settings_ui.reset_confirm = open;
         drop(app.reconcile_chrome_popup(Task::none()));
     }
 
@@ -1293,7 +1418,7 @@ pub(super) mod tests {
         )));
         assert!(app.chrome_popup.shown.as_ref().unwrap().focus_moved);
 
-        app.window_width = 1200.0;
+        app.window_geometry.width = 1200.0;
         drop(app.reconcile_chrome_popup(Task::none()));
         let shown = app.chrome_popup.shown.as_ref().unwrap();
         assert_eq!((shown.surface, shown.size), (surface, (1500, 1250)));
@@ -1311,8 +1436,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
@@ -1351,8 +1476,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         drop(app.update_chrome_popup(Action::SwitcherDrawn));
         let frames = |app: &Cagents| {
             cosmic::iced::advanced::subscription::into_recipes(app.chrome_popup_subscription())
@@ -1388,8 +1513,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.settings.show_status_bar = true;
         assert!(app.open_chrome_popup_by_itself(Popup::Phone));
         let opener = shown().anchor;
@@ -1416,8 +1541,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::on();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         assert!(!app.workspace_switcher_takes_surface());
         app.cycle_right();
         assert!(app.window_layer_open());
@@ -1452,8 +1577,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::on();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(shown_surface(&app).is_none());
@@ -1475,8 +1600,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
@@ -1498,8 +1623,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let (mut app, _) = crate::app::tests::alt_tab_test_app();
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let destinations = sidebar::workspace_cycle(&app.sidebar_model, &app.sidebar_state);
         for destination in &destinations {
             drop(app.update(Message::Sidebar(destination.clone())));
@@ -1536,8 +1661,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
@@ -1639,21 +1764,47 @@ pub(super) mod tests {
     }
 
     /// The switcher's surface opens on its selection, even when the list's
-    /// first frame there reported its top as the scroll before the opening
-    /// was handled.
+    /// first frame there drew its top, and said so, before the opening was
+    /// handled.
     #[test]
     fn the_workspace_switchers_surface_opens_on_its_selection() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, mouse};
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.cycle_right();
-        let since = app.chrome_ui.workspace_preview_since.unwrap();
         drop(app.select_workspace_preview(19));
-        assert!(app.chrome_ui.workspace_switcher_scroll > 0.0);
+        assert!(app.chrome_ui.workspace_switcher_scroll.current() > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
-        drop(app.update(Message::WorkspaceSwitcherScrolled { since, offset: 0.0 }));
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut published = Vec::new();
+        UserInterface::build(
+            app.chrome_popup_view(surface),
+            iced::Size::new(app.window_geometry.width, app.window_geometry.height),
+            Cache::new(),
+            &mut renderer,
+        )
+        .update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut published,
+        );
+        for message in published {
+            drop(app.update(message));
+        }
+        assert_eq!(
+            app.chrome_ui.workspace_switcher_scroll.current(),
+            0.0,
+            "the surface's list is mounted at its top"
+        );
         drop(app.chrome_popup_surface_opened(surface));
         assert!(app.workspace_switcher_row_clear_of_fades(19));
     }
@@ -1697,7 +1848,7 @@ pub(super) mod tests {
         drop(app.chrome_popup_surface_opened(surface));
         drop(app.chrome_popup_surface_closed(surface));
         assert!(app.chrome_popup.shown.is_none());
-        assert!(app.settings_reset_confirm, "the dialog stays open");
+        assert!(app.settings_ui.reset_confirm, "the dialog stays open");
         assert!(!app.modal_is_surface());
     }
 
@@ -1743,13 +1894,13 @@ pub(super) mod tests {
     #[test]
     fn an_open_dialog_has_a_view() {
         let opens: [(&str, fn(&mut Cagents)); 4] = [
-            ("settings reset", |app| app.settings_reset_confirm = true),
+            ("settings reset", |app| app.settings_ui.reset_confirm = true),
             ("device", |app| app.device_ui.open = true),
             ("daemon health", |app| {
                 app.daemon_health_ui.confirmation = true
             }),
             ("transient work close", |app| {
-                app.transient_work_close = Some(window::Id::unique());
+                app.dialogs.transient_work_close = Some(window::Id::unique());
             }),
         ];
         let app = sized_app();
@@ -1773,8 +1924,8 @@ pub(super) mod tests {
         // As `synchronize_appearance` adjusts it, in the window's own
         // coordinates.
         app.settings.ui_scale = 1.25;
-        app.window_width /= 1.25;
-        app.window_height /= 1.25;
+        app.window_geometry.width /= 1.25;
+        app.window_geometry.height /= 1.25;
         drop(app.reconcile_chrome_popup(Task::none()));
         let shown = app.chrome_popup.shown.as_ref().unwrap();
         assert_eq!(
@@ -1898,6 +2049,8 @@ pub(super) mod tests {
             size: (0, 0),
             focus_moved: false,
             focused: None,
+            keyboard: None,
+            handoff: std::time::Instant::now(),
         }
     }
 

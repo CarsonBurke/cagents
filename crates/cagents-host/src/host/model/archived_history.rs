@@ -60,23 +60,20 @@ impl Registry {
             || ownership.owner() != retirement.owner()
             || &ownership.owner().boot != boot
             || source != retirement.source()
-            || source.launch.provider != crate::agent::Provider::Claude
+            || !crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.id != ownership.source().id
             || source.launch != ownership.source().launch
             || source.terminal.is_some()
             || source.owned_codex_listener.is_some()
             || ownership.source().terminal.is_some()
             || ownership.source().owned_codex_listener.is_some()
-            || !matches!(
-                source.native_continuity,
-                NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !source.native_continuity.is_supported_retained_actor()
             || !source.has_valid_native_continuity()
-            || !matches!(
-                ownership.source().native_continuity,
-                NativeContinuity::ReconnectOnly
-                    | NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !(ownership.source().native_continuity == NativeContinuity::ReconnectOnly
+                || ownership
+                    .source()
+                    .native_continuity
+                    .is_supported_retained_actor())
             || ![source, ownership.source()].iter().all(|session| {
                 session
                     .proof
@@ -85,7 +82,7 @@ impl Registry {
             })
             || retirement.confirmed_session().is_none()
             || retirement.confirmed_session() != source.launch.session_id.as_deref()
-            || ownership.scope().is_err()
+            || (source.launch.provider != crate::agent::Provider::Omp && ownership.scope().is_err())
             || ownership.scope() != retirement.scope()
         {
             return Ok(None);

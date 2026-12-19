@@ -664,7 +664,7 @@ fn pull_request_label_upkeep_timing() {
         };
         let key = crate::github_identity::GitHubRepoKey::new("github.com", None, "acme", name)
             .expect("a repository");
-        app.github_availability.insert(
+        app.repository_load.github_availability.insert(
             project.id,
             crate::github::GitHubAvailability::Loading {
                 confirmed: Some(key),
@@ -842,7 +842,7 @@ fn projection_tail_timing() {
         app.prune_sidebar_row_selection()
     });
     timed("  worktree_panes", &mut app, &mut |app| {
-        app.refresh_sidebar_worktree_panes()
+        drop(app.refresh_sidebar_worktree_panes())
     });
     timed("  pane_inspectors", &mut app, &mut |app| {
         app.sync_pane_inspectors()
@@ -914,7 +914,7 @@ fn observed_edge_burst_timing() {
     for _ in 0..3 {
         for edge in agent_edges(&app, BURST) {
             let started = Instant::now();
-            drop(app.update(Message::WorkspaceModelObserved(edge)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
             apart.push(started.elapsed());
         }
         let edges = agent_edges(&app, BURST);
@@ -926,7 +926,7 @@ fn observed_edge_burst_timing() {
     summary(&format!("update per run of {BURST} edges"), &mut runs);
     let phases = save_phases(&directory, || {
         for edge in agent_edges(&app, BURST) {
-            drop(app.update(Message::WorkspaceModelObserved(edge)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
         }
     });
     report_phases(phases);
@@ -1018,7 +1018,7 @@ fn changing_edge_timing() {
     for edge in measured {
         let before = counter.as_ref().map(RetiredInstructions::read);
         let started = Instant::now();
-        drop(app.update(Message::WorkspaceModelObserved(edge)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
         apart.push(started.elapsed());
         if let (Some(counter), Some(before)) = (&counter, before) {
             instructions.push(counter.read() - before);
@@ -1041,7 +1041,7 @@ fn changing_edge_timing() {
     let batch = edges(&app, 12);
     let phases = save_phases(&directory, || {
         for edge in batch {
-            drop(app.update(Message::WorkspaceModelObserved(edge)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
         }
     });
     report_phases(phases);

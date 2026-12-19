@@ -1,0 +1,110 @@
+package dev.cagents.mobile.android
+
+import android.speech.SpeechRecognizer
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import dev.cagents.mobile.android.ui.DictationSplice
+import dev.cagents.mobile.android.ui.SessionHeading
+import dev.cagents.mobile.android.ui.dictationError
+import dev.cagents.mobile.android.ui.headingStatus
+import dev.cagents.mobile.android.ui.heardSoFar
+import dev.cagents.mobile.android.ui.photoLimitNote
+import dev.cagents.mobile.android.ui.planProgress
+import dev.cagents.mobile.android.ui.subagentsLabel
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.PlanStatus
+import dev.cagents.mobile.protocol.PlanStep
+import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.Subagent
+import dev.cagents.mobile.protocol.ToolStatus
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** The conversation's bar and composer: what they say, and where dictated words go. */
+class ConversationChromeTest {
+    private fun subagent(id: String, status: ToolStatus = ToolStatus.Running, waiting: Boolean = false) =
+        Subagent(id, status = status, waiting = waiting)
+
+    @Test
+    fun theBarSaysWhatTheSessionDoesInOneLine() {
+        assertEquals("Working · opus", headingStatus("Working", emptyList(), "opus", provider = null))
+        // A provider without a mark to lead the name is named instead.
+        assertEquals("Idle · gpt-5 · Pi", headingStatus("Idle", emptyList(), "gpt-5", provider = "Pi"))
+        assertEquals(
+            "Working · 3 subagents working · opus",
+            headingStatus("Working", List(3) { subagent("a$it") }, "opus", provider = null),
+        )
+    }
+
+    @Test
+    fun aFailedTurnIsSaidAndMarkedUntilTheNextOneWorks() {
+        val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
+        val failed = SessionHeading.of(idle, worktree = null, failed = true)
+        assertTrue(failed.failed)
+        assertEquals("Failed", failed.status)
+        val working = SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, failed = true)
+        assertFalse(working.failed)
+        assertEquals("Working", working.status)
+    }
+
+    @Test
+    fun subagentsAreCountedAsTheDesktopCountsThem() {
+        assertNull(subagentsLabel(emptyList()))
+        // Finished ones aren't counted.
+        assertNull(subagentsLabel(listOf(subagent("done", ToolStatus.Succeeded))))
+        assertEquals("1 subagent working", subagentsLabel(listOf(subagent("a"))))
+        assertEquals("1 subagent waiting", subagentsLabel(listOf(subagent("a", waiting = true))))
+        assertEquals(
+            "2 subagents working · 1 waiting",
+            subagentsLabel(listOf(subagent("a"), subagent("b"), subagent("c", waiting = true))),
+        )
+    }
+
+    @Test
+    fun thePlanSaysHowFarItHasCome() {
+        assertEquals(
+            "1 of 3",
+            planProgress(listOf(PlanStep("a", PlanStatus.Done), PlanStep("b", PlanStatus.Active), PlanStep("c", PlanStatus.Pending))),
+        )
+    }
+
+    @Test
+    fun dictatedWordsGoInAtTheCaretSpacedAsTyped() {
+        val splice = DictationSplice.at(TextFieldValue("Fix the header and", TextRange(18)))
+        assertEquals(TextFieldValue("Fix the header and the footer", TextRange(29)), splice.with("the footer"))
+        // Nothing heard leaves the field as it was.
+        assertEquals(TextFieldValue("Fix the header and", TextRange(18)), splice.with(""))
+    }
+
+    @Test
+    fun dictationReplacesTheSelectionAndKeepsWhatFollows() {
+        val splice = DictationSplice.at(TextFieldValue("Make it red, please", TextRange(8, 11)))
+        assertEquals(TextFieldValue("Make it blue, please", TextRange(12)), splice.with("blue"))
+        val start = DictationSplice.at(TextFieldValue("then deploy", TextRange(0)))
+        assertEquals(TextFieldValue("Run the tests then deploy", TextRange(13)), start.with("Run the tests"))
+    }
+
+    @Test
+    fun eachUtteranceFollowsTheLast() {
+        assertEquals("one two three", heardSoFar(listOf("one", " two "), "three"))
+        assertEquals("one", heardSoFar(listOf("one", ""), ""))
+    }
+
+    @Test
+    fun hearingNothingListensAgainButAFailureSaysWhy() {
+        assertNull(dictationError(SpeechRecognizer.ERROR_NO_MATCH))
+        assertNull(dictationError(SpeechRecognizer.ERROR_SPEECH_TIMEOUT))
+        assertNotNull(dictationError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+        assertNotNull(dictationError(SpeechRecognizer.ERROR_NETWORK))
+    }
+
+    @Test
+    fun aPhotoLeftOutSaysHowManyFit() {
+        assertEquals("Up to 5 photos go with one message.", photoLimitNote(5))
+        assertEquals("One photo goes with a message here.", photoLimitNote(1))
+    }
+}

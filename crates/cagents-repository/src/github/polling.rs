@@ -89,11 +89,14 @@ static ADOPTED: LazyLock<Mutex<HashMap<(String, String), u64>>> = LazyLock::new(
 /// How long a process goes on its own budget before reading the shared one.
 const ADOPT_EVERY: u64 = 5;
 
-/// Shares this process's GitHub cooldowns, through the host budget the
-/// agents' `cagents gh` keeps, with every other window, daemon and agent on
-/// the account: a rate limit one of them meets pauses all of them until it
-/// resets. The app and the daemon call this as they start; tests and
-/// fixtures that don't keep their budgets apart.
+/// Shares this process's GitHub cooldowns and cross-process disk caches
+/// (`repo-resolutions`, `sidebar-listings`, `branch-heads`, `pr-checks`,
+/// `numbered-items`), through the host budget the agents' `cagents gh` keeps,
+/// with every other window, daemon, and editor on the account: a rate limit
+/// one of them meets pauses all of them until it resets, and cached GitHub
+/// answers are reused without redundant `gh` calls. `cagents-ui`, `cagentsd`,
+/// and `ceditor` call this as they start; tests and fixtures that don't keep
+/// their budgets and caches apart.
 pub fn share_cooldowns() {
     if let Ok(root) = crate::github_status::state_root() {
         let _ = SHARED.set(root);
@@ -129,7 +132,7 @@ pub(crate) fn adopt_shared(host: &str) {
 }
 
 #[cfg(not(test))]
-fn shared_root() -> Option<PathBuf> {
+pub(super) fn shared_root() -> Option<PathBuf> {
     SHARED.get().cloned()
 }
 
@@ -140,8 +143,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn shared_root() -> Option<PathBuf> {
+pub(super) fn shared_root() -> Option<PathBuf> {
     TEST_SHARED.with(|root| root.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_SHARED.with(|slot| slot.replace(root))
 }
 
 /// Tells the other processes on this credential about a rate limit.

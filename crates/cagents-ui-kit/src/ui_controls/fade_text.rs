@@ -97,17 +97,45 @@ pub struct FadeText<'a> {
     edge: FadeEdge,
     limit: Option<usize>,
     whole: bool,
+    least: f32,
     lines: usize,
     marks: Vec<Mark>,
+    accessible_name: Option<String>,
 }
 
 /// A stretch of a line set apart from the rest: drawn in a colour of its
-/// own, and in bold when it is a match.
+/// own, in bold when it is a match or in a face of its own when it is
+/// highlighted code, and over a ground of its own where one is given.
 struct Mark {
     /// Byte range into the content.
     range: Range<usize>,
     class: cosmic::theme::Text,
-    bold: bool,
+    face: Face,
+    ground: Option<cosmic::iced::Color>,
+}
+
+/// The face a [`Mark`] is set in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Face {
+    /// The line's own.
+    Line,
+    /// The line's own, in bold.
+    Bold,
+    Font(Font),
+}
+
+/// A stretch of a line set in a style of its own; see [`FadeText::styled`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stretch {
+    /// Byte range into the line, after the stretch before it.
+    pub range: Range<usize>,
+    pub color: cosmic::iced::Color,
+    /// Its face, where not the line's own, such as highlighted code's bold
+    /// or italic.
+    pub font: Option<Font>,
+    /// What it is drawn over, where not the line's own surface, such as the
+    /// words a change replaced.
+    pub ground: Option<cosmic::iced::Color>,
 }
 
 /// The [`design`] text a line is set as, whose size, line box and face it
@@ -179,8 +207,10 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         edge: FadeEdge::End,
         limit: None,
         whole: false,
+        least: 0.0,
         lines: 1,
         marks: Vec::new(),
+        accessible_name: None,
     }
 }
 
@@ -277,6 +307,14 @@ impl<'a> FadeText<'a> {
         self
     }
 
+    /// Draws nothing, and takes no room, where its row leaves it less than
+    /// `width` and the line doesn't fit: a few faded pixels of a name read
+    /// as a smudge rather than as the name. For a single unmarked line.
+    pub fn least(mut self, width: f32) -> Self {
+        self.least = width;
+        self
+    }
+
     /// Lets the text wrap over at most `lines` lines, at words where it can
     /// and anywhere in a word too long for one, the last line fading at its
     /// end where there is more. For a preview, a summary or a reason whose
@@ -296,7 +334,8 @@ impl<'a> FadeText<'a> {
         self.marks.extend(ranges.iter().map(|range| Mark {
             range: range.clone(),
             class,
-            bold: true,
+            face: Face::Bold,
+            ground: None,
         }));
         self
     }
@@ -308,8 +347,33 @@ impl<'a> FadeText<'a> {
         self.marks.push(Mark {
             range,
             class,
-            bold: false,
+            face: Face::Line,
+            ground: None,
         });
+        self
+    }
+
+    /// Sets each of `stretches`, in order, in its own colour and face and
+    /// over its own ground, as highlighted code is: they fade with the rest
+    /// of the line.
+    ///
+    /// Stretches in a fixed colour are drawn with one pass over the part of
+    /// the line that does not fade, however many there are, so a line of
+    /// code costs about what a plain line does.
+    pub fn styled(mut self, stretches: impl IntoIterator<Item = Stretch>) -> Self {
+        self.marks.extend(stretches.into_iter().map(|stretch| Mark {
+            range: stretch.range,
+            class: cosmic::theme::Text::Color(stretch.color),
+            face: stretch.font.map_or(Face::Line, Face::Font),
+            ground: stretch.ground,
+        }));
+        self
+    }
+
+    /// Overrides the accessible label read out by assistive technology while
+    /// keeping the drawn text unchanged.
+    pub fn accessible_name(mut self, name: impl Into<String>) -> Self {
+        self.accessible_name = Some(name.into());
         self
     }
 
@@ -363,6 +427,7 @@ impl<'a> FadeText<'a> {
             name,
             cut,
             whole: self.whole && !wraps,
+            least: if wraps { 0.0 } else { self.least },
             lines: self.lines,
         })
     }
@@ -379,9 +444,10 @@ impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
             one_line(text.content)
         };
         // What a budget cuts from the drawing is still read out.
+        let explicit = text.accessible_name.clone();
         let name = text.limit.map(|_| content.clone().into_owned());
         let (content, cut) = within(content, text.limit);
-        let name = match name.filter(|_| cut) {
+        let name = match explicit.or_else(|| name.filter(|_| cut)) {
             Some(full) => AccessibleName::Full(full),
             None => AccessibleName::Text,
         };
@@ -458,6 +524,8 @@ struct Faded<'a, Message> {
     cut: bool,
     /// The text is drawn whole or not at all.
     whole: bool,
+    /// Less room than this, too little for the line, leaves it out.
+    least: f32,
     /// The most lines the text wraps over; one does not wrap.
     lines: usize,
 }
@@ -763,6 +831,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             natural,
             last: None,
         };
+        let width = node.size().width;
+        if width < self.least && natural > width + 0.5 {
+            return layout::Node::new(Size::new(0.0, node.size().height));
+        }
         node
     }
 
@@ -829,7 +901,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if bounds.intersection(viewport).is_none() {
+        // Left out for want of room, or with nothing to draw.
+        if bounds.width <= 0.0 || bounds.intersection(viewport).is_none() {
             return;
         }
         let color = self

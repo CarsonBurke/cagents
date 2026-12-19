@@ -36,8 +36,10 @@ pub const OPEN_DELAY: Duration = Duration::from_millis(450);
 /// How long the pointer may be off both the part and its card before the card
 /// closes: long enough to cross the gap, or to overshoot the card's edge.
 pub const LEAVE_GRACE: Duration = Duration::from_millis(300);
-/// The gap between the part and its card.
-const GAP: f32 = space::XS;
+/// The gap between the part and its card: enough clearance that the card
+/// never touches the hovered line, short enough to cross comfortably within
+/// [`LEAVE_GRACE`].
+const GAP: f32 = space::S;
 /// The least room the card keeps from the window's edges.
 const MARGIN: f32 = space::S;
 
@@ -162,22 +164,50 @@ impl<Message: 'static> HoverCard<Message> {
     }
 }
 
-/// Where a card of `size` goes beside `anchor` in `bounds`: beneath it, its
-/// leading edge with the part's, or above it where there is no room beneath,
-/// and never past the window's margin.
-fn place(anchor: Rectangle, size: Size, bounds: Size) -> Point {
-    let below = anchor.y + anchor.height + GAP;
+/// Where a card of `size` goes beside `anchor` in `bounds`: above it by
+/// default so the hovered line and the prose continuing beneath it stay
+/// visible, flipping beneath it when there is no room above, or to its side
+/// when neither vertical side fits, and never past the window's margin.
+pub fn place_for_anchor(anchor: Rectangle, size: Size, bounds: Size) -> Point {
+    let max_x = (bounds.width - size.width - MARGIN).max(MARGIN);
+    let max_y = (bounds.height - size.height - MARGIN).max(MARGIN);
+    let clamp_x = |x: f32| x.clamp(MARGIN, max_x);
+    let clamp_y = |y: f32| y.clamp(MARGIN, max_y);
+
     let above = anchor.y - GAP - size.height;
-    let y = if below + size.height <= bounds.height - MARGIN || above < MARGIN {
-        below
-    } else {
+    let below = anchor.y + anchor.height + GAP;
+    let fits_above = above >= MARGIN && above <= max_y;
+    let fits_below = below >= MARGIN && below <= max_y;
+
+    if fits_above {
+        return Point::new(clamp_x(anchor.x), above);
+    }
+    if fits_below {
+        return Point::new(clamp_x(anchor.x), below);
+    }
+
+    // Neither vertical side has room for the full card: place beside the
+    // anchor when the viewport is wide enough, rather than clamping back over
+    // the hovered line.
+    let right = anchor.x + anchor.width + GAP;
+    if right + size.width <= bounds.width - MARGIN {
+        return Point::new(right, clamp_y(anchor.y));
+    }
+    let left = anchor.x - GAP - size.width;
+    if left >= MARGIN {
+        return Point::new(left, clamp_y(anchor.y));
+    }
+
+    // Too tight in both axes to avoid overlap completely: take the vertical
+    // side with more room.
+    let space_above = (anchor.y - MARGIN).max(0.0);
+    let space_below = (bounds.height - MARGIN - (anchor.y + anchor.height)).max(0.0);
+    let y = if space_above >= space_below {
         above
+    } else {
+        below
     };
-    let x = anchor.x;
-    Point::new(
-        x.clamp(MARGIN, (bounds.width - size.width - MARGIN).max(MARGIN)),
-        y.clamp(MARGIN, (bounds.height - size.height - MARGIN).max(MARGIN)),
-    )
+    Point::new(clamp_x(anchor.x), clamp_y(y))
 }
 
 struct CardOverlay<'a, Message> {
@@ -200,7 +230,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
             renderer,
             &layout::Limits::new(Size::ZERO, room),
         );
-        let at = place(self.anchor, node.size(), bounds);
+        let at = place_for_anchor(self.anchor, node.size(), bounds);
         node.move_to(at)
     }
 
@@ -331,16 +361,56 @@ mod tests {
     }
 
     #[test]
-    fn a_card_opens_beneath_its_part_and_above_it_only_without_room_beneath() {
+    fn a_card_opens_above_its_part_and_flips_beneath_near_the_top_without_covering_the_line() {
         let window = Size::new(1000.0, 600.0);
         let card = Size::new(360.0, 200.0);
-        let beneath = place(at(100.0, 100.0), card, window);
-        assert_eq!(beneath, Point::new(100.0, 100.0 + 20.0 + GAP));
-        let above = place(at(100.0, 500.0), card, window);
-        assert_eq!(above.y, 500.0 - GAP - 200.0);
-        // Near the trailing edge it keeps to the window rather than overflow.
-        let trailing = place(at(900.0, 100.0), card, window);
-        assert_eq!(trailing.x, 1000.0 - 360.0 - MARGIN);
+
+        // With room above, the card opens strictly above the hovered line so
+        // the line and the continuation of the sentence beneath stay visible.
+        let mid = at(100.0, 300.0);
+        let above = place_for_anchor(mid, card, window);
+        assert_eq!(above, Point::new(100.0, 300.0 - GAP - 200.0));
+        assert!(above.y + card.height <= mid.y);
+
+        // Near the top edge, where there is no room above, it flips strictly
+        // beneath the hovered line.
+        let top = at(100.0, 40.0);
+        let beneath = place_for_anchor(top, card, window);
+        assert_eq!(beneath, Point::new(100.0, 40.0 + 20.0 + GAP));
+        assert!(beneath.y >= top.y + top.height);
+
+        // Near the trailing edge it keeps inside the window margin while
+        // staying strictly above the hovered line.
+        let trailing = at(900.0, 300.0);
+        let clamped = place_for_anchor(trailing, card, window);
+        assert_eq!(clamped.x, 1000.0 - 360.0 - MARGIN);
+        assert!(clamped.y + card.height <= trailing.y);
+    }
+
+    #[test]
+    fn a_card_moves_beside_its_part_in_a_short_viewport_rather_than_covering_it() {
+        let short_window = Size::new(1000.0, 280.0);
+        let card = Size::new(360.0, 200.0);
+
+        // Neither above nor below fits vertically; room to the right keeps the
+        // hovered line completely uncovered.
+        let left_anchor = at(100.0, 130.0);
+        let right = place_for_anchor(left_anchor, card, short_window);
+        assert_eq!(right.x, left_anchor.x + left_anchor.width + GAP);
+        assert!(right.x >= left_anchor.x + left_anchor.width);
+
+        // When the anchor is on the right, the card moves to the left instead.
+        let right_anchor = at(800.0, 130.0);
+        let left = place_for_anchor(right_anchor, card, short_window);
+        assert_eq!(left.x, right_anchor.x - GAP - card.width);
+        assert!(left.x + card.width <= right_anchor.x);
+
+        // An anchor that scrolled past the viewport edge during leave grace
+        // still keeps the card inside the window margins.
+        let off_bottom = place_for_anchor(at(100.0, 900.0), card, Size::new(1000.0, 600.0));
+        assert!(off_bottom.y >= MARGIN && off_bottom.y + card.height <= 600.0 - MARGIN);
+        let off_top = place_for_anchor(at(100.0, -200.0), card, Size::new(1000.0, 600.0));
+        assert!(off_top.y >= MARGIN && off_top.y + card.height <= 600.0 - MARGIN);
     }
 
     #[test]

@@ -37,7 +37,8 @@
 #           open), message-menu (that message's context menu),
 #           message-refused-hover (the refused message's tooltip) and
 #           message-failed (the refused message and the one to an unlisted
-#           agent)
+#           agent), then message-open (the first message pressed, which
+#           opens its detail as any step's row does)
 #   narrow  narrow-message-cards and narrow-message-failed, for a session
 #           started at --width 900, the narrowest window the app allows
 #   long    long-message-cards and long-message-failed: the agent named by a
@@ -49,9 +50,18 @@
 #           rows by keyboard: keyboard-focus (the long
 #           message focused), keyboard-menu (its menu from the Menu key),
 #           keyboard-refused-open and keyboard-refused-closed (Enter twice
-#           on the refused message, its detail - the message in full, then
-#           its tool call - opening and closing while the row keeps focus)
-#           and keyboard-enter (Enter on the started agent, which opens it)
+#           on the refused message, its detail - how it went, the message in
+#           full, then its folded tool call - opening and closing while the row
+#           keeps focus) and keyboard-enter (Enter on the started agent,
+#           which opens its detail and the way into the agent)
+#
+#   multi   multi-cards, multi-open and multi-command: the conversation of
+#           message-card-scene/multi.jsonl instead, one Bash call that runs
+#           three cagents invocations: a send that is queued, an ask that is
+#           answered and a send to a session that does not exist. The
+#           ask's row is pressed, which opens its detail alone, beneath it,
+#           and then the command that detail keeps folded. For a session at
+#           --width 1200.
 #
 #   runs    message-runs, message-runs-hover, message-runs-menu and
 #           message-runs-open: the conversation of
@@ -71,7 +81,7 @@ set -u
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 
-scene=${1:?usage: message-card-scene.sh cards|narrow|long|keys|runs}
+scene=${1:?usage: message-card-scene.sh cards|narrow|long|keys|runs|multi}
 here=$(cd "$(dirname "$0")" && pwd)
 ne=$here/../../scripts/native-evidence
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
@@ -79,16 +89,21 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 
 log() { printf '== %s %s %s\n' "$(date +%T)" "$scene" "$*"; }
+# The observed text runs read from the screen, without the targets the
+# accessibility tree names, whose labels repeat the rows' words.
+runs() {
+    "$ne" drive observe 2>/dev/null | grep -E '^ *\[t[0-9]+\]'
+}
 # The centre of the last observed text run whose text matches the extended
 # regular expression $1, as X,Y.
 locate() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" | tail -1 |
+    runs | grep -E -- "$1" | tail -1 |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 # The same, for the topmost such run.
 locate_top() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" |
+    runs | grep -E -- "$1" |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\2 \1 \3 \4/' |
         sort -n | head -1 |
         awk '{printf "%d,%d", $2 + $3 / 2, $1 + $4 / 2}'
@@ -128,6 +143,8 @@ elif [ "$scene" = keys ]; then
         "$here/message-card-scene/frames.jsonl" >"$config/fixture-frames.jsonl"
 elif [ "$scene" = runs ]; then
     cp "$here/message-card-scene/runs.jsonl" "$config/fixture-frames.jsonl"
+elif [ "$scene" = multi ]; then
+    cp "$here/message-card-scene/multi.jsonl" "$config/fixture-frames.jsonl"
 else
     cp "$here/message-card-scene/frames.jsonl" "$config/fixture-frames.jsonl"
 fi
@@ -141,26 +158,28 @@ if [ "$scene" = runs ]; then
     printf '%s\n' 'Every agent knows main is green again.' >"$config/fixture-reply.md"
     reply='Every agent|agent knows|is green again'
 fi
+if [ "$scene" = multi ]; then
+    prompt="Tell the agents main's ui lane is green, and ask perf-audit about its fix."
+    printf '%s\n' 'Two agents have the news; triage has no session.' >"$config/fixture-reply.md"
+    reply='Two agents|have the news|has no session'
+fi
 # A fresh fixture has no project open yet; opening one again is harmless.
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt "$prompt" >/dev/null ||
+    --repository "$fixture/home/project" --prompt "$prompt" >/dev/null ||
     log "spawn failed"
 # The conversation opens from its channel's row in the sidebar once its turn
 # has answered.
 opened=
-# A busy host can take a minute or two to answer the first turn.
-for _ in $(seq 20); do
+# A busy host can take a few minutes to answer the first turn.
+for _ in $(seq 40); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    # The screen reading splits the row's title at any space.
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|t3code|Tell the other' | head -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
-    [ -n "$row" ] || continue
-    "$ne" drive click "$row" >/dev/null 2>&1
+    # The fixture's one channel, by the name the accessibility tree gives
+    # its row.
+    "$ne" drive click 'Open channel' >/dev/null 2>&1 || continue
     sleep 3
     "$ne" drive observe 2>/dev/null | grep -qE "$reply" || continue
     opened=1
@@ -177,7 +196,7 @@ prefix=
 [ "$scene" = narrow ] && prefix=narrow-
 [ "$scene" = long ] && prefix=long-
 case $scene in
-    cards | narrow | long | keys | runs) ;;
+    cards | narrow | long | keys | runs | multi) ;;
     *) log "unknown scene"; exit 2 ;;
 esac
 # The transcript opens at its end; the first message is above it.
@@ -209,6 +228,24 @@ if [ "$scene" = runs ]; then
         log "not found: the run with the refused message"
     fi
     shot message-runs-open
+    log done
+    exit 0
+fi
+if [ "$scene" = multi ]; then
+    scroll "$transcript" -6
+    # The command's messages may fold into one group, by its count.
+    click '3 messages' || :
+    shot multi-cards
+    # The ask, by the start of its question.
+    asked=$(locate 'frame-cost|Is the frame')
+    if [ -n "$asked" ]; then
+        "$ne" drive click "$asked" >/dev/null 2>&1 || log "click failed"
+        sleep 2
+        shot multi-open
+        (click 'Shared command' || click 'Command') && shot multi-command
+    else
+        log "not found: the ask"
+    fi
     log done
     exit 0
 fi
@@ -266,7 +303,7 @@ click '4 messages' || :
 shot "${prefix}message-cards"
 if [ "$scene" = cards ]; then
     # The long message, by the start of its text.
-    long=$(locate 'The checkout moved')
+    long=$(locate 'checkout moved|The checkout')
     if [ -n "$long" ]; then
         "$ne" drive hover "$long" >/dev/null 2>&1 || log "hover failed"
         sleep 3
@@ -292,4 +329,18 @@ if [ "$scene" = cards ]; then
 fi
 scroll "$transcript" 30
 shot "${prefix}message-failed"
+if [ "$scene" = cards ]; then
+    # The first message pressed, by the start of its text.
+    scroll "$transcript" -30
+    first=$(locate_top 'The repo is now|repo is now')
+    if [ -n "$first" ]; then
+        "$ne" drive click "$first" >/dev/null 2>&1 || log "click failed"
+        sleep 2
+        shot message-open
+        # The raw call the detail keeps folded beneath the message.
+        click 'Tool call' && shot message-tool-call
+    else
+        log "not found: the first message"
+    fi
+fi
 log done

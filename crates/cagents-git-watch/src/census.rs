@@ -1,0 +1,455 @@
+//! Compact tracked-path sets, index census snapshots, status-read evidence, and worktree metadata.
+
+use super::*;
+
+/// Paths relative to a worktree root, sorted and kept in one allocation. A
+/// large checkout tracks tens of thousands of paths, and each watcher owner
+/// holds them for every worktree.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct PathSet {
+    pub(super) text: Box<[u8]>,
+    /// Where each path ends in `text`.
+    pub(super) ends: Box<[u32]>,
+}
+
+impl PathSet {
+    pub(super) fn new<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, String> {
+        let mut paths = paths.into_iter().collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        let mut text = Vec::with_capacity(paths.iter().map(|path| path.len()).sum());
+        let mut ends = Vec::with_capacity(paths.len());
+        for path in paths {
+            text.extend_from_slice(path);
+            ends.push(
+                u32::try_from(text.len())
+                    .map_err(|_| "the worktree tracks too many paths to watch".to_owned())?,
+            );
+        }
+        Ok(Self {
+            text: text.into(),
+            ends: ends.into(),
+        })
+    }
+
+    pub(super) fn get(&self, index: usize) -> &[u8] {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |previous| self.ends[previous] as usize);
+        &self.text[start..self.ends[index] as usize]
+    }
+
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        let path = path.as_os_str().as_bytes();
+        let (mut low, mut high) = (0, self.ends.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.get(middle).cmp(path) {
+                Ordering::Less => low = middle + 1,
+                Ordering::Equal => return true,
+                Ordering::Greater => high = middle,
+            }
+        }
+        false
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Path> {
+        (0..self.ends.len()).map(|index| Path::new(OsStr::from_bytes(self.get(index))))
+    }
+}
+
+impl std::fmt::Debug for PathSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "PathSet({} paths)", self.ends.len())
+    }
+}
+
+/// What a worktree's index tracks. Branches rarely add or remove files, so
+/// most worktrees of a repository track the same paths and share one census,
+/// which a re-plan that finds them unchanged keeps as well. A worktree whose
+/// files are not watched has the empty census, read from nothing.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Census {
+    pub(super) files: PathSet,
+    /// Every directory on the way to a file; the root is the empty path.
+    pub(super) directories: PathSet,
+    pub(super) submodules: bool,
+}
+
+impl Census {
+    pub(super) fn new<'a>(
+        files: impl IntoIterator<Item = &'a [u8]>,
+        submodules: bool,
+    ) -> Result<Self, String> {
+        let files = PathSet::new(files)?;
+        let directories = PathSet::new(
+            files
+                .iter()
+                .flat_map(|file| file.ancestors().skip(1))
+                .chain([Path::new("")])
+                .map(|directory| directory.as_os_str().as_bytes()),
+        )?;
+        Ok(Self {
+            files,
+            directories,
+            submodules,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tracked {
+    File,
+    Directory,
+}
+
+/// Which version of a file Git read. Git replaces the index and configuration
+/// by renaming new files over them, so a write gives them a new inode and
+/// times. Only a filesystem that `reports_rewrites` can keep a cached read
+/// by this identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) size: u64,
+    pub(super) modified: (i64, i64),
+    pub(super) changed: (i64, i64),
+}
+
+impl FileIdentity {
+    pub(super) fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Self::from_metadata(&metadata)
+    }
+
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        metadata.is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatusFile {
+    Present(FileIdentity),
+    Missing { device: u64, inode: u64 },
+}
+
+impl StatusFile {
+    pub(super) fn of(directory: &Path, name: &str) -> Option<Self> {
+        let path = directory.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                let identity = FileIdentity::from_metadata(&metadata)?;
+                Filesystem::of(&path)
+                    .is_ok_and(Filesystem::reports_rewrites)
+                    .then_some(Self::Present(identity))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !Filesystem::of(directory).is_ok_and(Filesystem::reports_rewrites) {
+                    return None;
+                }
+                let directory = std::fs::metadata(directory).ok()?;
+                directory.is_dir().then_some(Self::Missing {
+                    device: directory.dev(),
+                    inode: directory.ino(),
+                })
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StatusMetadata {
+    pub(super) directories: GitDirectories,
+    pub(super) index: StatusFile,
+    pub(super) config: StatusFile,
+    pub(super) worktree_config: StatusFile,
+}
+
+impl StatusMetadata {
+    pub(super) fn of(worktree: &Path) -> Option<Self> {
+        let directories = git_directories(worktree)?;
+        Some(Self {
+            index: StatusFile::of(&directories.private, "index")?,
+            config: StatusFile::of(&directories.common, "config")?,
+            worktree_config: StatusFile::of(&directories.private, "config.worktree")?,
+            directories,
+        })
+    }
+}
+
+/// Evidence supplied by a successful status read. Metadata identities are
+/// taken before invoking Git so that a write during the read still invalidates it.
+#[derive(Debug, Clone)]
+pub struct StatusRead {
+    pub(super) metadata: Option<Arc<StatusMetadata>>,
+    pub completed_at: Instant,
+}
+
+impl StatusRead {
+    pub fn read<T, E>(
+        worktree: &Path,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
+        let metadata = StatusMetadata::of(worktree).map(Arc::new);
+        let status = read()?;
+        Ok((
+            status,
+            Self {
+                metadata,
+                completed_at: Instant::now(),
+            },
+        ))
+    }
+
+    /// Whether the index or repository configuration may have changed since
+    /// the last status read. The worktree listing checks HEAD separately.
+    pub fn metadata_changed(&self, worktree: &Path) -> bool {
+        self.metadata
+            .as_deref()
+            .is_none_or(|metadata| StatusMetadata::of(worktree).as_ref() != Some(metadata))
+    }
+
+    /// Whether a rescan must re-read status for `worktree`: either no prior
+    /// status evidence exists or the checkout's Git metadata changed since it
+    /// was captured.
+    pub fn needs_rescan(prior: Option<&Self>, worktree: &Path) -> bool {
+        prior.is_none_or(|read| read.metadata_changed(worktree))
+    }
+}
+
+/// Whether the checkout at `root` no longer has a Git marker (e.g., it was
+/// removed or replaced with a non-directory), so a status read failure means
+/// the checkout vanished rather than an error on its siblings.
+pub fn checkout_removed(root: &Path) -> bool {
+    match cagents::git_marker::present(&root.join(".git")) {
+        Ok(present) => !present,
+        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+    }
+}
+
+/// How much watching a worktree's own files is worth to its owner.
+///
+/// Git's bookkeeping for every worktree, its index, `HEAD` and the shared
+/// refs, is a handful of watches and always registered, so staging,
+/// committing, switching branches and adding or removing worktrees arrive as
+/// events whatever this says. An edit to a working file shows only through a
+/// watch on its directory, though, and those cost one inotify watch per
+/// tracked directory, an index census to plan, and a stat of each directory
+/// on every registration. A repository with hundreds of worktrees cannot
+/// have them all, so the shared directory budget goes in this order, and an
+/// owner that only needs some worktrees current says which.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Interest {
+    /// Its untracked files are on screen, as in a Changes panel: a path the
+    /// index does not track that changes beside tracked ones is reported in
+    /// [`Change::untracked`]. Otherwise watched as [`Self::Active`].
+    Inspected,
+    /// Someone works in it now.
+    Active,
+    /// Shown without anyone working in it, such as a project's own checkout.
+    Shown,
+    /// Watched while the budget lasts.
+    #[default]
+    Background,
+    /// Only its Git metadata is watched: edits to its files go unseen until
+    /// the owner reads it for another reason.
+    Metadata,
+}
+
+impl Interest {
+    pub fn watches_files(self) -> bool {
+        self != Self::Metadata
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Worktree {
+    pub id: WorktreeId,
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub(super) metadata: WorktreeMetadata,
+    pub(super) interest: Interest,
+    pub(super) census: Arc<Census>,
+    /// The index `census` was read from, taken before reading it: a write
+    /// that lands during the read changes it, so the next plan reads again.
+    pub(super) index: Option<FileIdentity>,
+    pub(super) polling: Option<String>,
+}
+
+/// Equal worktrees ask for the same watches, in the same order, and polling.
+/// Which index file the census came from only saves its next read: an index
+/// rewritten with the same paths changes nothing a watcher must re-register
+/// or its owner re-read.
+impl PartialEq for Worktree {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.root == other.root
+            && self.git_dir == other.git_dir
+            && self.metadata == other.metadata
+            && self.interest == other.interest
+            && self.census == other.census
+            && self.polling == other.polling
+    }
+}
+
+impl Eq for Worktree {}
+
+impl Worktree {
+    /// How much its owner asked for this worktree's files to be watched.
+    pub fn interest(&self) -> Interest {
+        self.interest
+    }
+
+    /// Whether the owner must read this worktree once it is registered in
+    /// place of `before`: it is new or moved, or its files are watched by a
+    /// census that changed, so an edit made before the new watches existed
+    /// may not have arrived. Losing file watches, or moving within the budget
+    /// order, misses nothing that was not already missed.
+    pub(super) fn needs_read_after(&self, before: Option<&Self>) -> bool {
+        let Some(before) = before else {
+            return true;
+        };
+        self.root != before.root
+            || self.git_dir != before.git_dir
+            || self.metadata != before.metadata
+            || (self.interest.watches_files()
+                && (!before.interest.watches_files()
+                    || self.census != before.census
+                    || self.polling != before.polling))
+    }
+
+    /// Whether `path` is a tracked file or a directory on the way to one.
+    pub(super) fn tracks(&self, path: &Path) -> Option<Tracked> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if self.census.directories.contains(relative) {
+            Some(Tracked::Directory)
+        } else {
+            self.census
+                .files
+                .contains(relative)
+                .then_some(Tracked::File)
+        }
+    }
+
+    /// `relative` beneath the root; `join("")` would append a separator.
+    pub(super) fn absolute(&self, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(relative)
+        }
+    }
+}
+
+pub(super) const WORKTREE_METADATA_DIRECTORIES: &[&str] = &[
+    "refs",
+    "reftable",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+];
+
+/// The directory identity distinguishes a recreated watch from the old name.
+pub(super) fn directory_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct WorktreeMetadata {
+    pub(super) root: Option<(u64, u64)>,
+    pub(super) directories: BTreeMap<&'static str, (u64, u64)>,
+}
+
+impl WorktreeMetadata {
+    pub(super) fn read(git_dir: &Path) -> io::Result<Self> {
+        let mut directories = BTreeMap::new();
+        for &name in WORKTREE_METADATA_DIRECTORIES {
+            if let Some(identity) = directory_identity(&git_dir.join(name))? {
+                directories.insert(name, identity);
+            }
+        }
+        Ok(Self {
+            root: directory_identity(git_dir)?,
+            directories,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkedAdministration {
+    pub(super) root: (u64, u64),
+    /// A directory may appear before Git writes enough to list its checkout.
+    /// Its direct children include the completion files, but not its reflogs.
+    pub(super) pending: BTreeMap<PathBuf, (u64, u64)>,
+    /// A registration symlink can outlive access to its target. Watching the
+    /// link's parent cannot see the target return.
+    pub(super) unresolved_links: BTreeMap<PathBuf, (u64, u64)>,
+}
+
+impl LinkedAdministration {
+    pub(super) fn read(common_dir: &Path, worktrees: &[Worktree]) -> io::Result<Option<Self>> {
+        let path = common_dir.join("worktrees");
+        let Some(root) = directory_identity(&path)? else {
+            return Ok(None);
+        };
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let known = worktrees
+            .iter()
+            .map(|tree| tree.git_dir.as_path())
+            .collect::<HashSet<_>>();
+        let mut pending = BTreeMap::new();
+        let mut unresolved_links = BTreeMap::new();
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_LINKED_ADMIN_ENTRIES {
+                return Err(io::Error::other(WATCH_LIMIT));
+            }
+            let entry = entry?.path();
+            if known.contains(entry.as_path()) {
+                continue;
+            }
+            let metadata = match std::fs::symlink_metadata(&entry) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                pending.insert(entry, (metadata.dev(), metadata.ino()));
+            } else if metadata.is_symlink() {
+                // Match the canonical paths used by existing worktree watches.
+                // An unlisted target that is readable can be watched directly.
+                let target = entry.canonicalize().ok();
+                if let Some(target) = target {
+                    if known.contains(target.as_path()) {
+                        continue;
+                    }
+                    if let Ok(Some(identity)) = directory_identity(&target) {
+                        pending.insert(target, identity);
+                        continue;
+                    }
+                }
+                unresolved_links.insert(entry, (metadata.dev(), metadata.ino()));
+            }
+        }
+        Ok(Some(Self {
+            root,
+            pending,
+            unresolved_links,
+        }))
+    }
+}

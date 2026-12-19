@@ -10,9 +10,11 @@
 //! arrives and its digest matches, it moves the file into a folder of its
 //! own in its upload store and answers the attachment by that path.
 //!
-//! The store keeps every upload for [`RETENTION`], counted within a hard
-//! [`MAX_STORE_BYTES`] / [`MAX_STORED`] budget: a full store refuses a new
-//! file rather than removing one a draft may still name.
+//! A file of any size is sent: no part of it is ever held whole in memory.
+//! The store keeps every upload for [`RETENTION`]. It takes a file while the
+//! device's disk has room for it and still keeps [`free_reserve`] free, and
+//! holds at most [`MAX_STORED`] files: past either it refuses a new file
+//! rather than removing one a draft may still name.
 use serde::{Deserialize, Serialize};
 
 /// The most file bytes one part carries, within the device's client frame.
@@ -21,60 +23,69 @@ pub const PART_BYTES: usize = super::image_upload::PART_BYTES;
 /// The longest name the device keeps for a file, in bytes.
 pub const MAX_NAME_BYTES: usize = super::image_upload::MAX_NAME_BYTES;
 
-/// The largest file a device window sends, whatever its provider allows.
-pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// What the device's upload store holds at most, in bytes and files.
-pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The most files the device's upload store holds, which bounds the walk
+/// each new upload makes of it.
 pub const MAX_STORED: usize = 4096;
+
+/// What the device's disk keeps free beside the files it is sent, out of
+/// `size` in all: a twentieth of it, and at most 1 GiB.
+pub const fn free_reserve(size: u64) -> u64 {
+    let most = 1024 * 1024 * 1024;
+    if size / 20 < most { size / 20 } else { most }
+}
+
+/// A size as a person reads it, in GB to a tenth past 1 GiB.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(super) fn size_label(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < GIB {
+        return crate::artifact::size_label(bytes);
+    }
+    let tenths = (bytes / (GIB / 10)).max(10);
+    match tenths % 10 {
+        0 => format!("{} GB", tenths / 10),
+        tenth => format!("{}.{tenth} GB", tenths / 10),
+    }
+}
+
+/// The bytes the file system holding `path` can still take while keeping its
+/// [`free_reserve`] free.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(super) fn disk_room(path: &std::path::Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+    let (unit, blocks, free, available) = crate::device_stats::block_counts(&path)
+        .ok_or_else(|| "its disk's free space couldn't be read".to_owned())?;
+    let size = blocks
+        .saturating_sub(free)
+        .saturating_add(available)
+        .saturating_mul(unit);
+    Ok(available
+        .saturating_mul(unit)
+        .saturating_sub(free_reserve(size)))
+}
 
 /// How long the device keeps a file it was sent.
 pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
-/// A file sent to a terminal is limited by the device's upload store.
+/// Whose upload a file is: a chat attachment, named by its provider, or a
+/// file sent to a terminal.
+#[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
     Chat(crate::agent::Provider),
-    #[cfg(any(feature = "ui", feature = "host"))]
     Terminal,
 }
 
+#[cfg(any(feature = "ui", feature = "host"))]
 impl Rule {
-    fn limit(self) -> u64 {
-        match self {
-            Self::Chat(provider) => crate::chat::AttachmentRules::for_provider(provider)
-                .max_file_bytes
-                .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES)),
-            #[cfg(any(feature = "ui", feature = "host"))]
-            Self::Terminal => MAX_FILE_BYTES,
-        }
-    }
-
-    #[cfg(any(feature = "ui", feature = "host"))]
-    fn too_large(self, name: &str) -> String {
-        let mib = self.limit() / (1024 * 1024);
-        match self {
-            Self::Chat(_) => {
-                format!("{name} is larger than the {mib} MiB this conversation can be sent.")
-            }
-            Self::Terminal => {
-                format!("{name} exceeds the {mib} MiB limit for files sent to a terminal.")
-            }
-        }
-    }
-
-    #[cfg(any(feature = "ui", feature = "host"))]
     fn retry(self) -> &'static str {
         match self {
             Self::Chat(_) => "Attach the file again.",
             Self::Terminal => "Paste or drop the file again.",
         }
     }
-}
-
-/// The largest file `provider` takes from a device window.
-pub fn limit(provider: crate::agent::Provider) -> u64 {
-    Rule::Chat(provider).limit()
 }
 
 /// One part of a file on its way to the device.
@@ -162,10 +173,7 @@ pub use receive::{expire_idle, forget_connection, receive, receive_terminal};
 
 #[cfg(feature = "host")]
 mod receive {
-    use super::{
-        FilePart, MAX_STORE_BYTES, MAX_STORED, PART_BYTES, RETENTION, Rule, StagedFile,
-        TerminalFilePart,
-    };
+    use super::{FilePart, MAX_STORED, PART_BYTES, RETENTION, Rule, StagedFile, TerminalFilePart};
     use crate::fs_safety::{self, Root};
     use sha2::Digest;
     use std::{
@@ -191,11 +199,31 @@ mod receive {
     const INTERRUPTED: &str = "The file transfer was interrupted.";
     fn full(store: &Path, rule: Rule) -> String {
         format!(
-            "The device's store of files sent to it is full (2 GiB or 4096 files). Files are kept \
+            "The device's store of files sent to it is full ({MAX_STORED} files). Files are kept \
              for 30 days. Remove some from {} on the device or wait. {}",
             store.display(),
             rule.retry()
         )
+    }
+
+    fn no_room(name: &str, size: u64, room: u64, rule: Rule) -> String {
+        format!(
+            "The device doesn't have room for {name} ({} needed, {} free). Free some space on \
+             the device. {}",
+            super::size_label(size),
+            super::size_label(room),
+            rule.retry()
+        )
+    }
+
+    /// The bytes the store's file system can still take while keeping its
+    /// [`super::free_reserve`] free.
+    fn room(store: &Root) -> Result<u64, String> {
+        #[cfg(test)]
+        if let Some(room) = TEST_ROOM.with(std::cell::Cell::get) {
+            return Ok(room);
+        }
+        super::disk_room(store.path()).map_err(storage_error)
     }
 
     /// The device's upload store, private to its account.
@@ -227,10 +255,10 @@ mod receive {
         }
 
         /// Removes what has outlived [`RETENTION`], and partial files left
-        /// by a daemon that stopped mid-transfer, then answers what the store
-        /// holds. A partial file still being written was written within
+        /// by a daemon that stopped mid-transfer, then answers how many files
+        /// the store holds. A partial file still being written was written within
         /// [`IDLE`], or its upload has expired.
-        fn sweep(&self, now: SystemTime) -> Result<(u64, usize), String> {
+        fn sweep(&self, now: SystemTime) -> Result<usize, String> {
             let older = |modified: i64, age: Duration| {
                 let modified = SystemTime::UNIX_EPOCH
                     + Duration::from_secs(u64::try_from(modified).unwrap_or_default());
@@ -243,7 +271,7 @@ mod receive {
                     let _ = fs_safety::unlink_within(&self.partial, &name);
                 }
             }
-            let (mut bytes, mut files) = (0u64, 0usize);
+            let mut files = 0usize;
             for name in self.entries(&self.root)? {
                 if name == PARTIAL || uuid::Uuid::try_parse(&name.to_string_lossy()).is_err() {
                     continue;
@@ -252,23 +280,17 @@ mod receive {
                 else {
                     continue;
                 };
-                let held = self.entries(&folder)?;
                 let modified = folder.metadata().map_err(storage_error)?.mtime();
                 if older(modified, RETENTION) {
-                    for leaf in &held {
+                    for leaf in &self.entries(&folder)? {
                         let _ = fs_safety::unlink_within(&folder, leaf);
                     }
                     let _ = fs_safety::remove_directory_within(&self.root, &name);
                     continue;
                 }
-                for leaf in &held {
-                    if let Ok(metadata) = fs_safety::metadata_beneath(&folder, Path::new(leaf)) {
-                        bytes = bytes.saturating_add(metadata.len());
-                    }
-                }
                 files += 1;
             }
-            Ok((bytes, files))
+            Ok(files)
         }
 
         fn entries(&self, directory: &Root) -> Result<Vec<OsString>, String> {
@@ -337,8 +359,8 @@ mod receive {
     #[derive(Default)]
     pub(super) struct Uploads {
         held: HashMap<Key, Upload>,
-        /// Uploads a part is being written to outside the lock, and their
-        /// whole sizes, which the store's budget reserves.
+        /// Uploads a part is being written to outside the lock, and the
+        /// bytes each has yet to write, which admission reserves on disk.
         busy: HashMap<Key, u64>,
     }
 
@@ -349,6 +371,9 @@ mod receive {
     thread_local! {
         pub(super) static TEST_STORE: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// The room a test's disk has, in place of what it really has.
+        pub(super) static TEST_ROOM: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn store() -> Result<std::sync::Arc<Store>, String> {
@@ -433,9 +458,13 @@ mod receive {
     ) -> Result<StagedFile, String> {
         let key = (connection, part.upload);
         let retry = rule.retry();
-        if part.total == 0 || part.total > rule.limit() {
+        if part.total == 0 {
             discard(key);
-            return Err(rule.too_large(&super::stored_name(&part.name)));
+            return Err(format!(
+                "{} is empty. {}",
+                super::stored_name(&part.name),
+                rule.retry()
+            ));
         }
         if malformed(&part) {
             discard(key);
@@ -495,7 +524,8 @@ mod receive {
         // Walking the store happens before taking the lock, so other uploads'
         // parts don't wait on it. An upload keeps its reservation until its
         // file is in the store, so one finishing meanwhile is still counted.
-        let (bytes, files) = store.sweep(SystemTime::now())?;
+        let files = store.sweep(SystemTime::now())?;
+        let room = room(&store.root)?;
         let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
         let uploads = uploads.get_or_insert_with(Uploads::default);
         if uploads.held.len() + uploads.busy.len() >= MAX_UPLOADS {
@@ -504,16 +534,24 @@ mod receive {
                 rule.retry()
             ));
         }
+        // What the uploads under way have still to write is spoken for.
         let reserved = uploads
             .held
             .values()
-            .map(|upload| upload.total)
+            .map(|upload| upload.total - upload.written)
             .chain(uploads.busy.values().copied())
             .fold(0, u64::saturating_add);
-        if files + uploads.held.len() + uploads.busy.len() >= MAX_STORED
-            || bytes.saturating_add(reserved).saturating_add(part.total) > MAX_STORE_BYTES
-        {
+        if files + uploads.held.len() + uploads.busy.len() >= MAX_STORED {
             return Err(full(store.root.path(), rule));
+        }
+        let room = room.saturating_sub(reserved);
+        if part.total > room {
+            return Err(no_room(
+                &super::stored_name(&part.name),
+                part.total,
+                room,
+                rule,
+            ));
         }
         let (file, temporary) =
             fs_safety::create_temporary_in(&store.partial, 0o600).map_err(storage_error)?;
@@ -546,7 +584,7 @@ mod receive {
         let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
         let uploads = uploads.as_mut()?;
         let upload = uploads.held.remove(&key)?;
-        uploads.busy.insert(key, upload.total);
+        uploads.busy.insert(key, upload.total - upload.written);
         Some(upload)
     }
 
@@ -852,9 +890,6 @@ impl Source {
         if total == 0 {
             return Err(SendError::Refused(format!("{name} is empty.")));
         }
-        if total > rule.limit() {
-            return Err(SendError::Refused(rule.too_large(&name)));
-        }
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0; PART_BYTES];
         let mut read = 0u64;
@@ -1083,18 +1118,33 @@ mod tests {
         });
     }
 
+    /// A file of any size is taken while the device's disk has room for
+    /// it beside what it keeps free; one past that is refused before any
+    /// byte of it is kept, and says how much room there is.
     #[test]
-    fn a_file_over_the_providers_limit_is_refused_before_any_byte_is_kept() {
+    fn a_file_of_any_size_is_taken_while_the_disk_has_room() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let begin = |connection, name: &str, total| {
+            let mut part = parts(b"x", name, Provider::Claude).remove(0);
+            part.total = total;
+            receive(connection, part)
+        };
         with_store(|store| {
-            let mut part = parts(b"x", "big.pdf", Provider::Claude).remove(0);
-            part.total = limit(Provider::Claude) + 1;
-            let error = receive(9_004, part).unwrap_err();
-            assert!(
-                error.contains("big.pdf is larger than the 20 MiB"),
-                "{error}"
-            );
+            TEST_ROOM.with(|room| room.set(Some(4 * GIB)));
+            // Far past what a device window once sent at most.
+            assert!(begin(9_005, "big.xlsx", 3 * GIB).is_ok());
+            // What that upload has yet to write is spoken for.
+            let error = begin(9_004, "big.pdf", 2 * GIB).unwrap_err();
+            assert!(error.contains("doesn't have room for big.pdf"), "{error}");
+            assert!(error.contains(" free)"), "{error}");
+            forget_connection(9_005);
+            assert!(begin(9_004, "big.pdf", 2 * GIB).is_ok());
+            forget_connection(9_004);
+            TEST_ROOM.with(|room| room.set(None));
             assert!(!store.join(".partial").exists() || partials(store) == 0);
         });
+        assert_eq!(free_reserve(10 * GIB), 512 * 1024 * 1024);
+        assert_eq!(free_reserve(1 << 40), GIB);
     }
 
     fn age(path: &std::path::Path, by: std::time::Duration) {
@@ -1156,22 +1206,17 @@ mod tests {
     }
 
     #[test]
-    fn terminal_uploads_have_their_own_limit_and_refusals() {
+    fn terminal_uploads_take_any_size_the_disk_has_room_for() {
         with_store(|store| {
             let connection = 9_008;
             let part = TerminalFilePart {
                 upload: uuid::Uuid::new_v4(),
                 name: "trace.log".into(),
-                total: MAX_FILE_BYTES,
+                total: 2,
                 sha256: digest(b"incomplete"),
                 offset: 0,
                 bytes: vec![b'x'],
             };
-            assert!(
-                receive(connection, part.clone().legacy(Provider::Claude))
-                    .unwrap_err()
-                    .contains("this conversation")
-            );
             assert_eq!(
                 receive_terminal(connection, part.clone()).unwrap(),
                 StagedFile {
@@ -1181,14 +1226,12 @@ mod tests {
             );
             assert_eq!(partials(store), 1);
             let oversized = TerminalFilePart {
-                total: MAX_FILE_BYTES + 1,
+                total: u64::MAX / 2,
                 ..part
             };
             let error = receive_terminal(connection, oversized).unwrap_err();
-            assert!(
-                error.contains("the 256 MiB limit for files sent to a terminal"),
-                "{error}"
-            );
+            assert!(error.contains("doesn't have room for trace.log"), "{error}");
+            assert!(error.ends_with("Paste or drop the file again."), "{error}");
             assert_eq!(partials(store), 0);
         });
     }

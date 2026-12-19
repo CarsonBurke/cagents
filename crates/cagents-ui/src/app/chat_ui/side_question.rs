@@ -52,7 +52,8 @@ enum State {
     Asking,
     Answered {
         text: Arc<str>,
-        markdown: Vec<rich::Item>,
+        markdown: Arc<[rich::Item]>,
+        fences: crate::code_fence::Fences,
     },
     /// The provider said why it gave no answer.
     Failed(String),
@@ -109,20 +110,35 @@ impl Thread {
 
     /// Takes `answer` if it is for the question still waiting. Any other
     /// window's question, or one this card has moved on from, is not.
-    fn answer(&mut self, answer: chat::SideAnswer) -> bool {
+    fn answer(&mut self, answer: chat::SideAnswer, theme: crate::settings::SyntaxTheme) -> bool {
         if answer.id != self.current.id
             || !matches!(self.current.state, State::Asking | State::Lost(_))
         {
             return false;
         }
         self.current.state = match answer.outcome {
-            chat::SideOutcome::Answered(text) => State::Answered {
-                markdown: rich::parse(&text).collect(),
-                text: text.into(),
-            },
+            chat::SideOutcome::Answered(text) => {
+                let markdown = crate::code_fence::parse(&text);
+                let mut fences = crate::code_fence::Fences::default();
+                fences.sync(theme, [&markdown]);
+                State::Answered {
+                    markdown,
+                    fences,
+                    text: text.into(),
+                }
+            }
             chat::SideOutcome::Failed(reason) => State::Failed(reason),
         };
         true
+    }
+
+    pub(super) fn sync_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
+        if let State::Answered {
+            markdown, fences, ..
+        } = &mut self.current.state
+        {
+            fences.sync(theme, [&*markdown]);
+        }
     }
 
     /// Settles a question still waiting that the provider refused.
@@ -184,7 +200,7 @@ impl Runtime {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
             Some("This conversation is read-only, so it can't answer a side question.".into())
-        } else if self.provider_stopped() || self.disconnected {
+        } else if (self.provider_stopped() && !self.silently_parked()) || self.disconnected {
             let why = if self.provider_stopped() {
                 format!("{label} isn't running, so it can't answer a side question.")
             } else {
@@ -195,7 +211,7 @@ impl Runtime {
                 Some(step) => format!("{why} {step}"),
                 None => format!("{why} The steps above say how to go on."),
             })
-        } else if !self.snapshot.ready {
+        } else if !self.snapshot.ready && !self.silently_parked() {
             Some(format!("{label} is still starting. Ask again in a moment."))
         } else if !self.snapshot.capabilities.side_questions {
             Some(chat::SideQuestion::unavailable(provider))
@@ -225,6 +241,7 @@ impl Cagents {
     /// doing. Nothing is queued: the answer does not wait for a turn.
     pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
         let fresh_available = self.chat_offers_fresh_conversation(target.card);
+        let starting = self.chat_start_pending(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -232,9 +249,24 @@ impl Cagents {
         let Some(question) = invocation(&draft) else {
             return Task::none();
         };
+        if starting {
+            let label = runtime.session.launch.provider.label();
+            runtime.note_attempt(format!("{label} is still starting. Ask again in a moment."));
+            return Task::none();
+        }
         if let Some(refusal) = runtime.side_question_refusal(question, fresh_available) {
             runtime.note_attempt(refusal);
             return Task::none();
+        }
+        if runtime.can_send_after_idle_resume() {
+            let revision = runtime.revision;
+            return self.wake_parked_chat(
+                target,
+                IdleResumeAction::Submit {
+                    revision,
+                    mode: PromptMode::Send,
+                },
+            );
         }
         let Some(handle) = runtime.handle().cloned() else {
             runtime
@@ -314,11 +346,11 @@ impl Cagents {
     }
 
     pub(super) fn side_answered(&mut self, target: Target, answer: chat::SideAnswer) {
-        if let Some(thread) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.side_question.as_mut())
-        {
-            thread.answer(answer);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            let theme = runtime.syntax_theme;
+            if let Some(thread) = runtime.side_question.as_mut() {
+                thread.answer(answer, theme);
+            }
         }
     }
 
@@ -405,14 +437,17 @@ impl Runtime {
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
             .into(),
-            State::Answered { markdown, .. } => widget::container(
+            State::Answered {
+                markdown, fences, ..
+            } => widget::container(
                 widget::scrollable(
-                    rich::view(
+                    crate::code_fence::view(
                         markdown,
                         design::markdown_settings(
                             &cosmic::theme::active(),
                             design::TEXT_TRANSCRIPT,
                         ),
+                        fences,
                     )
                     .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into()))),
                 )
@@ -474,7 +509,10 @@ mod tests {
 
     fn answered(thread: &mut Thread, text: &str) {
         let id = thread.current.id.clone();
-        assert!(thread.answer(chat::SideAnswer::answered(id, text)));
+        assert!(thread.answer(
+            chat::SideAnswer::answered(id, text),
+            crate::settings::SyntaxTheme::default(),
+        ));
     }
 
     #[test]
@@ -543,28 +581,81 @@ mod tests {
 
     #[test]
     fn an_answer_is_taken_once_and_only_for_the_question_waiting() {
+        let theme = crate::settings::SyntaxTheme::default();
         let (mut thread, request) = Thread::ask(None, "question".into());
-        assert!(!thread.answer(chat::SideAnswer::answered("another window", "theirs")));
+        assert!(!thread.answer(
+            chat::SideAnswer::answered("another window", "theirs"),
+            theme,
+        ));
         assert!(thread.answer_text().is_none());
-        assert!(thread.answer(chat::SideAnswer::answered(request.id.clone(), "**ours**")));
+        assert!(thread.answer(
+            chat::SideAnswer::answered(request.id.clone(), "**ours**"),
+            theme,
+        ));
         assert_eq!(thread.answer_text().as_deref(), Some("**ours**"));
         // A late refusal of the same question changes nothing.
         thread.fail(Some(&request.id), "late");
-        assert!(!thread.answer(chat::SideAnswer::failed(request.id, "again")));
+        assert!(!thread.answer(chat::SideAnswer::failed(request.id, "again"), theme));
         assert_eq!(thread.answer_text().as_deref(), Some("**ours**"));
     }
 
     #[test]
     fn an_answer_that_arrives_after_all_replaces_the_card_s_guess() {
+        let theme = crate::settings::SyntaxTheme::default();
         let (mut thread, request) = Thread::ask(None, "question".into());
         thread.lose(None, "disconnected");
         assert!(matches!(thread.current.state, State::Lost(_)));
-        assert!(thread.answer(chat::SideAnswer::answered(request.id.clone(), "late")));
+        assert!(thread.answer(
+            chat::SideAnswer::answered(request.id.clone(), "late"),
+            theme,
+        ));
         assert_eq!(thread.answer_text().as_deref(), Some("late"));
         // A provider's own refusal is final.
         let (mut thread, request) = Thread::ask(None, "question".into());
         thread.fail(Some(&request.id), "refused");
-        assert!(!thread.answer(chat::SideAnswer::answered(request.id, "late")));
+        assert!(!thread.answer(chat::SideAnswer::answered(request.id, "late"), theme));
+    }
+
+    #[test]
+    fn side_answer_code_blocks_follow_the_chat_syntax_theme() {
+        use super::super::tests::{chat_runtime, live_chat_for_provider};
+        use crate::agent::Provider;
+        use crate::settings::{AppTheme, SyntaxTheme};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("btw-code"));
+        let target = chat_runtime(&app, card).target;
+        let (thread, request) = Thread::ask(None, "show me rust".into());
+        let nord = SyntaxTheme::App(AppTheme::Nord);
+        {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                unreachable!()
+            };
+            runtime.set_syntax_theme(nord);
+            runtime.side_question = Some(thread);
+        }
+        let body = "Here it is:\n\n```rust\nfn main() {}\n```\n";
+        app.side_answered(target, chat::SideAnswer::answered(request.id, body));
+
+        let check_theme = |app: &Cagents, expected: SyntaxTheme| {
+            let thread = chat_runtime(app, card).side_question.as_ref().unwrap();
+            let State::Answered {
+                markdown, fences, ..
+            } = &thread.current.state
+            else {
+                panic!("expected answered side question");
+            };
+            let mut found = 0usize;
+            crate::code_fence::code_blocks(markdown, &mut |_, _| found += 1);
+            assert_eq!(found, 1, "fenced block should parse as code block");
+            assert_eq!(fences.theme(), Some(expected));
+        };
+        check_theme(&app, nord);
+
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+            runtime.set_syntax_theme(SyntaxTheme::InspiredGitHub);
+        }
+        check_theme(&app, SyntaxTheme::InspiredGitHub);
     }
 
     #[test]

@@ -6,8 +6,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -26,6 +24,9 @@ import unittest
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPOSITORY / "scripts"))
+from script_loader import load_script
+
 SCRIPT = REPOSITORY / "scripts" / "native-evidence"
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
@@ -763,6 +764,20 @@ class Evidence(unittest.TestCase):
                       (self.logs / 'ui-env').read_text())
         self.run_tool('stop')
 
+    def test_a_fixture_made_before_keeps_its_project_and_links_home_project_to_it(self):
+        self.built("after")
+        self.run_tool("start", "after")
+        self.run_tool("stop")
+        fixture = self.task / "fixture"
+        (fixture / "project").unlink()
+        shutil.move(fixture / "home" / "project", fixture / "project")
+        # As a seed saved before restores it.
+        self.run_tool("start", "after", "--keep-state")
+        self.assertFalse((fixture / "project").is_symlink())
+        self.assertEqual(os.readlink(fixture / "home" / "project"), "../project")
+        self.assertTrue((fixture / "home" / "project" / ".git").is_dir())
+        self.run_tool("stop")
+
     def test_narrow_viewport_keeps_its_explicit_height(self):
         self.built("after")
         self.run_tool("start", "after", "--width", "900", "--height", "800")
@@ -1453,6 +1468,20 @@ class Evidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.run_tool("start", "after")
 
+    def test_a_reclaimed_task_says_so_once_and_builds_again(self) -> None:
+        # As scripts/prune-build-dirs leaves a task nothing used for a week.
+        (self.task / "shots").mkdir(parents=True)
+        (self.task / ".native-evidence").touch()
+        (self.task / "shots/after-home.webp").write_bytes(b"webp")
+        (self.task / "reclaimed").write_text("Reclaimed by scripts/prune-build-dirs: its shots stay.\n")
+        result = self.run_tool("status")
+        self.assertIn("native-evidence: Reclaimed by scripts/prune-build-dirs: its shots stay.", result.stderr)
+        self.assertNotIn("Reclaimed", self.run_tool("status").stderr)
+        self.assertTrue((self.task / "shots/after-home.webp").exists())
+        checkout = self.checkout()
+        self.run_tool("build", "after", str(checkout))
+        self.run_tool("start", "after")
+
     def test_a_runner_that_exits_fails_at_once_and_releases(self) -> None:
         self.built()
         (self.logs / "runner-exits").touch()
@@ -1570,23 +1599,24 @@ class Evidence(unittest.TestCase):
         self.assertIn("no CEF browser host", result.stderr)
         self.assertFalse((self.logs / "cargo").exists())
 
+    def prepared_cef_root(self) -> Path:
+        cef_dist = load_script("cef_dist", REPOSITORY / "scripts/cef-dist")
+        root = self.root / "cef"
+        prepared = cef_dist.directory(root)
+        prepared.mkdir(parents=True, exist_ok=True)
+        (prepared / "archive.json").write_text(
+            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]], "files": {}})
+        )
+        return root
+
     def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
         checkout = self.checkout_with_repository_runner()
         # A distribution scripts/cef-dist accepts as prepared, so the runner
         # downloads nothing.
-        loader = importlib.machinery.SourceFileLoader("cef_dist", str(REPOSITORY / "scripts/cef-dist"))
-        cef_dist = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
-        loader.exec_module(cef_dist)
-        root = self.root / "cef"
-        prepared = cef_dist.directory(root)
-        prepared.mkdir(parents=True)
-        (prepared / "archive.json").write_text(
-            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]]})
-        )
-        self.env["CEF_PATH"] = str(root)
+        self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--cef")
         built = (self.logs / "cargo").read_text()
-        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
         self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
         self.assertIn("lane cef", (self.task / "target-after" / "evidence-source").read_text())
         started = self.run_tool("start", "after", "--instance", "native-review", check=False)
@@ -1597,11 +1627,13 @@ class Evidence(unittest.TestCase):
         self.assertEqual((self.logs / "cargo").read_text(), built)
         self.run_tool("stop")
 
-    def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane(self) -> None:
+    def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane_with_cef(self) -> None:
         checkout = self.checkout_with_repository_runner()
+        self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--integrated")
         built = (self.logs / "cargo").read_text()
-        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
+        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
         self.assertNotIn("development,ui --bin cagents-ui", built)
         self.assertIn("lane integrated", (self.task / "target-after" / "evidence-source").read_text())
         started = self.run_tool("start", "after", "--instance", "native-review", check=False)
@@ -2618,13 +2650,18 @@ class Evidence(unittest.TestCase):
         self.assertTrue((self.task / ".cagents-fixture-root").is_file())
         self.assertTrue((fixture / "bin" / "claude").is_file())
         self.assertFalse((fixture / "bin" / "claude").is_symlink())
+        # The project is in the fixture's home, which the app shows as ~;
+        # project links to it for older steps.
+        self.assertTrue((fixture / "home" / "project" / ".git").is_dir())
+        self.assertEqual(os.readlink(fixture / "project"), "home/project")
         self.assertEqual(
             subprocess.run(["git", "-C", str(fixture / "project"), "rev-list", "--count", "HEAD"],
                            capture_output=True, text=True, env=self.env).stdout.strip(),
             "1",
         )
         self.wait_for(lambda: (self.logs / "runner").exists(), '(self.logs / "runner").exists()')
-        self.assertIn("--browserless", (self.logs / "runner").read_text())
+        self.assertNotIn("--browser", (self.logs / "runner").read_text())
+        self.assertNotIn("--cef", (self.logs / "runner").read_text())
         self.assertIn(f"XDG_DATA_HOME={fixture}/data", (self.logs / "runner-env").read_text())
 
         self.assertEqual(self.run_tool("nested", "printenv", "NESTED_MARKER").stdout.strip(), "nested")
@@ -3803,6 +3840,32 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(result.returncode, 77)
         self.assertIn("--remote fw16", result.stderr)
 
+    def test_a_task_inside_a_checkout_is_refused_before_anything_is_made(self) -> None:
+        checkout = self.repository("work", {"README": "work\n"})
+        for via in (SCRIPT, REMOTE_SCRIPT):
+            with self.subTest(via=via.name):
+                # A relative --task, given in the checkout's root.
+                self.task = Path("evidence")
+                result = self.run_tool("fetch", check=False, via=via, cwd=checkout)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"outside Git ancestry; found {checkout / '.git'}", result.stderr)
+                self.assertFalse((checkout / "evidence").exists())
+                self.assertFalse((self.logs / "ssh").exists())
+
+    def test_where_names_the_task_on_the_host(self) -> None:
+        result = self.run_tool("where")
+        self.assertIn(f"task:     {self.remote_task}", result.stdout)
+
+    def test_an_unknown_command_is_refused_before_anything_is_made(self) -> None:
+        for via in (SCRIPT, REMOTE_SCRIPT):
+            with self.subTest(via=via.name):
+                result = self.run_tool("shoot", "channel-prs", check=False, via=via)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertFalse(self.task.exists())
+                self.assertFalse(self.task.parent.exists())
+                self.assertFalse((self.logs / "ssh").exists())
+
     def test_a_hosted_shell_runs_it_on_the_host_without_its_authority(self) -> None:
         checkout = self.checkout("after", {"src.rs": "fn main() {}\n"})
         self.run_tool("build", "after", str(checkout))
@@ -4801,6 +4864,21 @@ class RemoteEvidence(unittest.TestCase):
         self.assertFalse((self.remote_repository / ".worktrees/cev-mytask-tool").exists())
         self.assertEqual(self.git(self.remote_repository, "for-each-ref", "refs/native-evidence/"), "")
         self.assertTrue((self.task / "shots" / "after-home.webp").exists())
+
+    def test_clean_if_idle_leaves_a_running_session_and_cleans_once_it_stops(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        self.assertEqual((self.task / "host").read_text(), "buildhost\n")
+        self.run_tool("start", "after")
+        result = self.run_tool("clean", "--if-idle", check=False)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("has a session running", result.stderr)
+        self.assertTrue((self.remote_repository / ".worktrees/cev-mytask-after").exists())
+        self.assertTrue((self.remote_task / "side").exists())
+        self.run_tool("stop")
+        self.run_tool("clean", "--if-idle")
+        self.assertFalse(self.remote_task.exists())
+        self.assertFalse((self.remote_repository / ".worktrees/cev-mytask-after").exists())
 
     def test_a_failing_step_still_stops_its_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})

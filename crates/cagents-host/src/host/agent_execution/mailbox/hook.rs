@@ -28,7 +28,7 @@ const REPLY_MARGIN_MS: u64 = 500;
 const WORKING_LEASE_MS: u64 = 30 * 60 * 1000;
 const MAX_HOOK_DEADLINE_MS: u64 = 2_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) struct Proof {
     process: AgentProcessIdentity,
     worker: uuid::Uuid,
@@ -73,17 +73,13 @@ pub(in crate::host) fn take(
     let Some(session) = session else {
         return Ok(None);
     };
-    let handle = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        // The courier prompts a native conversation, including one whose
-        // provider loads the same hooks.
-        if state.chats.contains_key(&session) {
-            return Ok(None);
-        }
-        let Some(record) = state.terminals.get(&session) else {
-            return Ok(None);
-        };
-        record.handle.clone()
+    // The courier prompts a native conversation, including one whose
+    // provider loads the same hooks.
+    if host.chat_presentation().contains(session) {
+        return Ok(None);
+    }
+    let Some(handle) = host.presentation().worker_handle(session) else {
+        return Ok(None);
     };
     let Some(process) = peer
         .and_then(|pid| crate::model::agent_recovery::hook_provider_process(pid, hook.provider))
@@ -98,37 +94,33 @@ pub(in crate::host) fn take(
     if !own(handle.cached_agent_process()) && !own(handle.observe_agent_process()) {
         return Ok(None);
     }
-    let changed = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state
-            .terminals
-            .get(&session)
-            .is_some_and(|record| record.handle.same_worker(&handle))
-        {
-            return Ok(None);
-        }
-        let worker = handle.execution_instance();
-        let previous = state
-            .terminal_hooks
-            .get(&session)
-            .copied()
-            .filter(|proof| proof.worker == worker && proof.process == process);
-        let old_activity = previous.and_then(|proof| proof.activity);
-        let now = super::super::now();
-        let activity = activity
-            .filter(|(deadline, _)| {
-                (now..=now.saturating_add(MAX_HOOK_DEADLINE_MS)).contains(deadline)
-                    && old_activity.is_none_or(|(old, _)| *deadline >= old)
-            })
-            .or(old_activity);
-        let proof = Proof {
-            process,
-            worker,
-            activity,
-        };
-        state.terminal_hooks.insert(session, proof);
-        previous.and_then(|proof| proof.working(now)) != proof.working(now)
+    if !host
+        .presentation()
+        .worker_handle(session)
+        .is_some_and(|current| current.same_worker(&handle))
+    {
+        return Ok(None);
+    }
+    let worker = handle.execution_instance();
+    let previous = host
+        .terminal_hooks()
+        .get(session)
+        .filter(|proof| proof.worker == worker && proof.process == process);
+    let old_activity = previous.and_then(|proof| proof.activity);
+    let now = super::super::now();
+    let activity = activity
+        .filter(|(deadline, _)| {
+            (now..=now.saturating_add(MAX_HOOK_DEADLINE_MS)).contains(deadline)
+                && old_activity.is_none_or(|(old, _)| *deadline >= old)
+        })
+        .or(old_activity);
+    let proof = Proof {
+        process,
+        worker,
+        activity,
     };
+    host.terminal_hooks().insert(session, proof);
+    let changed = previous.and_then(|proof| proof.working(now)) != proof.working(now);
     let text = match hook.take_until_ms {
         Some(until) => hand_waiting_messages(host, session, until),
         None => Ok(None),
@@ -195,15 +187,20 @@ fn within_one_prompt(
 /// The terminals whose own agent showed that it runs cagents' hook and still
 /// is their agent. Forgets the rest.
 pub(in crate::host) fn hooked_terminals(host: &SharedHost) -> BTreeSet<TerminalId> {
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let state = &mut *state;
-    let terminals = &state.terminals;
-    state.terminal_hooks.retain(|id, proof| {
-        terminals
-            .get(id)
-            .is_some_and(|record| proof.current(&record.handle))
-    });
-    state.terminal_hooks.keys().copied().collect()
+    let entries = host.terminal_hooks().snapshot();
+    let mut live = BTreeSet::new();
+    for (id, proof) in entries {
+        if host
+            .presentation()
+            .worker_handle(id)
+            .is_some_and(|handle| proof.current(&handle))
+        {
+            live.insert(id);
+        } else {
+            host.terminal_hooks().remove_if_matching(id, proof);
+        }
+    }
+    live
 }
 
 #[cfg(test)]
@@ -229,5 +226,27 @@ mod tests {
         };
         assert_eq!(idle.work_expires_at(), None);
         assert_eq!(idle.working(expires + 1), Some(false));
+    }
+
+    #[test]
+    fn hooked_terminals_and_hook_proofs_do_not_block_on_host_mutex() {
+        let host = crate::host::chat::tests::completion_wake_host();
+        let stale_id = TerminalId::new();
+        host.terminal_hooks().insert(
+            stale_id,
+            Proof {
+                process: AgentProcessIdentity { pid: 1, start: 1 },
+                worker: uuid::Uuid::nil(),
+                activity: None,
+            },
+        );
+        let _hold_host = host.lock().unwrap();
+        let worker_host = std::sync::Arc::clone(&host);
+        let worker = std::thread::spawn(move || {
+            let live = hooked_terminals(&worker_host);
+            assert!(live.is_empty());
+            assert!(worker_host.terminal_hooks().get(stale_id).is_none());
+        });
+        worker.join().unwrap();
     }
 }

@@ -32,7 +32,7 @@ An agent never gives the agents it starts more permission than it has itself. Th
 | Safe commands run | `auto` | | `auto` (`on-request`) | |
 | Nothing asks | `bypassPermissions` | `on-request`, `on-failure` or `never` with `danger-full-access` | `bypassPermissions` (`never`) | `yolo` |
 
-`dontAsk` runs only what the settings already allow, which `default` also runs unasked, and denies the rest rather than asking. `auto` runs edits and the commands the agent judges safe without asking or a sandbox, and still asks before irreversible ones. Antigravity's modes rank as Claude's of the same name, and an Antigravity terminal started with `--dangerously-skip-permissions` and no `--sandbox` as nothing asks, whatever its mode. A mode with no tier, such as Oh My Pi's `write` or one an ACP agent offers that cagents doesn't know, is refused for an agent, and an agent running in one counts as Ask; its refusal names the mode. When the agent omits the mode, a child of its own provider inherits the agent's mode, including a Codex agent's sandbox, except Antigravity's bypass switch, which is not a mode a child is given, so its Antigravity child runs `auto`. A child of another provider carries the agent's tier to its own provider: it gets the strictest mode of that tier that asks a person rather than denying, or, in a tier where nothing asks, the provider's mode where nothing asks. A provider without a mode in that tier gives the nearest stricter one it has, and one with nothing that strict refuses the child.
+`dontAsk` runs only what the settings already allow, which `default` also runs unasked, and denies the rest rather than asking. `auto` runs edits and the commands the agent judges safe without asking or a sandbox, and still asks before irreversible ones. Antigravity's modes rank as Claude's of the same name, and its bypass, `bypassPermissions`, as nothing asks: an agent may ask for it like a mode, and cagents starts the child with `--dangerously-skip-permissions`. An Antigravity conversation with permissions bypassed, and an Antigravity terminal started with `--dangerously-skip-permissions`, rank as nothing asks, whatever its mode, unless something its mode doesn't report restricts it. A sandbox (`--sandbox`, or `enableTerminalSandbox` in its settings), strict review where its settings decide approvals, `permissions.ask` or `permissions.deny` rules, settings cagents can't read, and cagents' own review policy for a terminal each count it as Ask, however loose its mode: it starts children that ask, such as Antigravity's `default`, and the refusal of a looser one names the restriction, as in "auto mode with strict review". Only a sandbox, or settings cagents can't read, also keeps it from its own terminals and browser panes, as described under terminals below. A mode with no tier, such as Oh My Pi's `write` or one an ACP agent offers that cagents doesn't know, is refused for an agent, and an agent running in one counts as Ask; its refusal names the mode. When the agent omits the mode, a child of its own provider inherits the agent's mode, including a Codex agent's sandbox and Antigravity's bypass. A child of another provider carries the agent's tier to its own provider: it gets the strictest mode of that tier that asks a person rather than denying, or, in a tier where nothing asks, the provider's mode where nothing asks. A provider without a mode in that tier gives the nearest stricter one it has, and one with nothing that strict refuses the child.
 
 | Agent's tier | Claude child | Codex child | Antigravity child | Muse child | Oh My Pi child |
 | --- | --- | --- | --- | --- | --- |
@@ -40,11 +40,13 @@ An agent never gives the agents it starts more permission than it has itself. Th
 | Ask | `default` | `untrusted/workspace-write` | `default` | `manual` | `always-ask` |
 | Edits apply | `acceptEdits` | `on-request/workspace-write` | `acceptEdits` | `manual` | `always-ask` |
 | Safe commands run | `acceptEdits` | `on-request/workspace-write` | `auto` | `auto` | `always-ask` |
-| Nothing asks | `bypassPermissions` | `never/danger-full-access` | `auto` | `bypassPermissions` | `yolo` |
+| Nothing asks | `bypassPermissions` | `never/danger-full-access` | `bypassPermissions` | `bypassPermissions` | `yolo` |
 
 So a `bypassPermissions` Claude agent's Codex child runs `never/danger-full-access`, and a `yolo` Codex agent's Claude child `bypassPermissions`. Claude's `auto` is not given to a child of another provider, since its availability depends on the child's account, model and settings. A Codex mode naming no sandbox takes a Codex agent's own sandbox; from another agent it takes `workspace-write`, or `read-only` from a read-only agent, however loose the agent, since a policy named alone is no request to leave the sandbox. `cagents agent spawn` names the mode it asked the child's provider for.
 
-A native conversation's mode is the one its provider confirmed most recently. Until its provider confirms one cagents can rank, such as a Codex thread in an approval and sandbox pair it has no name for, it counts as the mode it was launched in, but no looser than Ask. A provider CLI in a terminal is known only by the mode its command line and environment launched it in, falling back to Claude's account settings, or to the starting mode of Antigravity's and Muse's terminals. A Claude command line that names `--settings` or `--setting-sources` without a mode is read as no mode, since those settings decide it. A command line with an option cagents doesn't know is read as no mode, since that option may take the next argument as its value, and anything after `--` is the prompt's; a change a person makes in the terminal afterwards, such as with Claude's Shift+Tab, is not seen. A session whose mode cannot be established, such as a plain shell or a Codex CLI whose configuration chooses its sandbox, counts as Ask. A person's own command, without an agent's authority, is not limited.
+A native conversation's mode is the one its provider confirmed most recently. Until its provider confirms one cagents can rank, such as a Codex thread in an approval and sandbox pair it has no name for, it counts as the mode it was launched in, but no looser than Ask. A provider CLI in a terminal starts from the mode its command line and environment launched it in, falling back to Claude's account settings, or to the starting mode of Antigravity's and Muse's terminals. A Claude command line that names `--settings` or `--setting-sources` without a mode is read as no mode, since those settings decide it. A command line with an option cagents doesn't know is read as no mode, since that option may take the next argument as its value, and anything after `--` is the prompt's. For Claude Code terminals, cagents also follows the live `permissionMode` recorded on main-chain user entries in the process's transcript after the process started (for example after Shift+Tab): tightening always applies, while loosening applies only when the caller stays in the terminal's process tree, the transcript directory is outside the agent's writable directories and settings allowlists, and the terminal's starter ceiling permits it. A session whose mode cannot be established, such as a Codex CLI whose configuration chooses its sandbox, counts as Ask. A person's own command, without an agent's authority, is not limited.
+
+On Linux, the daemon reads the process tree of a command run in one of its terminals, from the command up to the terminal's first process, to see which agent CLIs it runs under. A command the person types in an interactive shell they opened, with no agent CLI between them, acts as the person, as in a terminal outside cagents: it starts terminals, opens browser panes and names that terminal's own pane as the person. An agent CLI started in a shell, such as `claude --dangerously-skip-permissions` typed by hand, is held to its own mode, and agent CLIs nested inside one another to the strictest of them. A shell an agent started stands where that agent's live session does, held to the mode of any agent CLI run in it. For a shell started from a terminal, that is the agent CLI in the terminal's foreground, since cagents doesn't record which process in it started the shell. A command whose process tree can't be read completely, or that left the terminal's process tree, as a daemonized process or a `tmux` server does, keeps the mode the terminal launched in, so a plain shell's counts as Ask. No agent types into the person's shell, even one running in it. A terminal the person opened to run a command rather than a shell keeps the mode it launched in. Only agent CLIs cagents recognizes are seen; another program run in the person's shell acts for the person, as it would outside cagents. On macOS every command in a terminal keeps the mode the terminal launched in.
 
 `--name reviewer` gives a new agent a durable handle unique among your open agents. Names start with a lowercase letter and contain up to 64 lowercase letters, digits, hyphens or underscores; whole UUIDs are reserved for IDs. Another owner may use the same name. Closing the agent releases its name for reuse. For example, spawn with `cagents agent spawn --name reviewer 'Review this change'`, then continue with `cagents agent send reviewer 'Check the tests too'`. List and JSON output include the name. The agent's tab combines that name with the first line of its original task, such as `reviewer · Review this change`. It keeps that label before and after the conversation opens; explicit pane and channel names keep their existing precedence. Pressing the parent's spawn row opens the child. Its hover arrow uses the shared compact Open glyph; the context menu copies the prompt or shows launch details.
 
@@ -282,6 +284,8 @@ for the full report contract.
 
 `cagents sessions` (alias `ls`) lists the live provider conversations in the current project, whoever started them. That includes native chats, provider CLIs running in terminals, delegated agents, and automations. `--project PATH` selects another open project; `--all` lists every project; `--channel` lists the caller's channel (see [Reading your channel](#reading-your-channel)). A directory outside every open project lists every project, and the listing and the reply's `scope` say so.
 
+The sessions of automations that answer permission prompts, such as the Permission reviewer, quote the prompts they answer, so `ls` and `ls --channel` leave them out unless given `--all`. When they left any out, the hint says how many and names the command with `--all`, and `--json` reports the count as `data.answerers_left_out`, absent when it is zero or the daemon predates it. A daemon that predates it refuses `ls --channel --all`. A session of one still sees its own row.
+
 The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent and agents, then live sessions held up (limited, waiting on the user, failed, or running an agent that needs attention), working sessions, peers in the caller's channel or checkout, and the rest, the most recently active first within each. A line below the rows counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, or 120 columns when standard output is not one; the hint breaks between its commands onto indented lines to keep to it. Where the columns before a row's context would leave it fewer than 40 columns, accounts are named in fewer columns, still told apart, to make room. Within the context, a row's title is cut first, then its directory, view, activity and cold cache are left out in that order, then its title is cut further, and only then its project. A limited row says when its limit resets before what the limit is, so a row cut short keeps it. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
 
 ```sh
@@ -323,12 +327,48 @@ or the app.
 Hosted sessions can list, snapshot and wait on any terminal. A session whose
 approvals are limited can close only terminals its lineage controls. These
 include its own terminal, terminals it started, and the sessions and consoles
-of delegated agents. Starting a fresh terminal or sending terminal input
-requires Full permission even for a plain shell. A limited agent can use
-`cagents agent spawn` for a task within its mode and `cagents agent message`
-to reach another session; anything else outside its lineage is refused with
-"its approvals are limited". The daemon records terminal ownership across
+of delegated agents. A limited agent can use `cagents agent message` to reach
+another session; anything else outside its lineage is refused with "its
+approvals are limited". The daemon records terminal ownership across
 reconnects, restarts and relaunches in the same card.
+
+Starting a terminal, typing into one it started, and opening, closing and
+driving its browser panes are an agent's own work, which it could do outside
+cagents by running `tmux` or a browser itself. Its provider already approved,
+or asked the person about, the `cagents` command that asks for it, so any
+session no sandbox confines may do them, whatever its mode: Claude and Oh My
+Pi modes, Muse launched with `--disable-sandbox` or `--yolo`, an Antigravity
+session without a sandbox, and Codex with `danger-full-access`. The terminal or
+browser runs outside any sandbox, so a session a sandbox confines is refused,
+naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
+otherwise, since its sandbox is on by default, and Antigravity with
+`--sandbox` or `enableTerminalSandbox` in its account settings. So is one that
+may be confined, which cagents can't rule out: a Codex or Antigravity session
+in a mode cagents can't confirm, an Antigravity session whose settings it
+can't read, a Muse terminal whose wrapper script adds the switch out of
+cagents' sight, or a plain shell or other program cagents doesn't recognise.
+Ask the person to start the terminal or open the page, or use `cagents agent
+spawn` for a task within the mode.
+
+What the terminal runs is a child of the session, since its commands and the
+`cagents` requests made from it count as its launch's mode. A provider CLI
+must run in a mode within the session's own, as with `cagents agent spawn`, so
+an agent that asks can't start `claude --dangerously-skip-permissions`; any
+other program, or a provider CLI whose mode cagents can't tell, counts as
+asking, so a `plan` session starts no terminal. A Claude Code mode its settings
+files would choose could change after the terminal starts, so an agent without
+Full permission names it, as in `claude --permission-mode default`. An
+Antigravity terminal counts as the mode its command line names, before any cap
+its account settings set, though cagents' own review policy on its command
+line caps it at asking; when it names none, its account's `always-proceed`
+counts as its bypass, and settings cagents can't read or rank refuse it. A
+mode a person changes inside the terminal afterwards, such as with Shift+Tab,
+is not seen.
+
+Typing into the agent's own session, or a delegated agent's session or
+console, could answer their permission prompts, so that still needs Full
+permission, as approving a child's request does. A linked computer's session
+needs Full permission for this work on this computer.
 
 A session with Full permission (`bypassPermissions`, Codex
 `danger-full-access`, Oh My Pi `yolo`) runs unsandboxed as the person's own
@@ -351,7 +391,8 @@ reach the same effect another way, and the refusal keeps a well-behaved one
 from taking the person's decision or voice. They are:
 
 - answering a session's permission requests and questions, and changing its
-  permission mode, permission settings or the Permission reviewer;
+  permission mode, permission settings or whether automations answer its
+  prompts;
 - signing in to, choosing or changing provider accounts;
 - linking another computer;
 - prompts, slash commands and side questions in another session's
@@ -396,13 +437,20 @@ omits `lineage` while the session is its own root.
 
 ### Browser panes
 
-A hosted session with Full permission opens a browser pane with
-`cagents browser open [URL]`. The pane opens right of the session's own pane,
+A hosted session no sandbox confines, as described above for its terminals,
+opens a browser pane with `cagents browser open [URL]`. The pane opens right of the session's own pane,
 after the panes its lineage already has there, so successive opens read left
 to right. It opens in the same channel, at a blank page if no URL is given,
-and does not take focus. Agent panes load only http, https and `data:` pages
-and the blank page. A `data:` page has an opaque origin and no file access.
-A URL can be at most 8,192 bytes; serve a larger page over http.
+and does not take focus. Agent panes load http, https and `data:` pages,
+files on this computer and the blank page. A path opens as a file:
+`cagents browser open ./report.html` opens the report the agent wrote, and a
+bare name opens a file of that name in the current directory before it is
+taken for a host. Chromium gives each file page an origin of its own, so a
+page's scripts read no other file, even beside it; images, styles and scripts
+it links beside it still load. A web page can't open a file, in its own frames
+or a popup; only a file page's popup may. A `data:` page has an opaque origin
+and no file access. A URL can be at most 8,192 bytes; serve a larger page over
+http.
 
 `cagents browser list` shows the panes the caller controls: those its lineage
 opened, and those of the terminals it started and the agents it delegated to
@@ -410,7 +458,7 @@ directly, as it controls those sessions. It does not control the panes of
 the sessions those started in turn, and a session never controls its
 parent's. The list shows who controls each pane; run by the person,
 it lists every agent's pane. `cagents browser close ID` closes one; the ID can
-be a unique prefix, and closing also needs Full permission.
+be a unique prefix, and closing needs the same.
 
 With `--json`, `browser.open` and `browser.close` return the pane as
 `data.browser`, and `browser.list` returns the panes as `data.browsers`. Each
@@ -449,8 +497,9 @@ closed it. A pane reopened from history belongs to the person.
 An agent drives its panes over the Chrome DevTools Protocol.
 `cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
 as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
-good for one connection within a minute of minting, and needs Full
-permission. The daemon serves it on 127.0.0.1, takes connections only from
+good for one connection within a minute of minting, and needs a session
+no sandbox confines; one that comes to run in a sandbox, as a Codex
+conversation moved to `workspace-write`, loses its open connections. The daemon serves it on 127.0.0.1, takes connections only from
 its own user's processes, and refuses one that names a web origin, so
 neither a page nor another user on the machine can reach it.
 
@@ -461,11 +510,36 @@ neither listed nor reachable. Run by the person, it sees every agent's
 panes. `Target.createTarget` opens a pane as `cagents browser open` does and
 answers with its target once the page starts, and `Target.closeTarget`
 closes one. Other commands to the browser itself are refused, as are page
-commands that reach past the page: the clipboard, including the Paste key,
-the paste shortcuts and the middle click; download settings; and
-files outside the working directory of the session the URL was minted for,
-which `DOM.setFileInputFiles` may otherwise give a page. One session at a
-time may set a page's emulation. Text a page copies goes only to the
+commands that reach past the page to what the person shares with every
+page: the clipboard, including the Paste key, the paste shortcuts and the
+middle click. An agent may otherwise do with its pages what it could with a
+browser it drove itself. `DOM.setFileInputFiles`, `Page.handleFileChooser`
+and a dragged drop give a page any file the agent names; a relative path is
+taken from the working directory of the session the URL was minted for,
+and a path that names no file is refused with why. One session at a time
+may set a page's emulation.
+
+What an agent's page downloads is saved in the person's Downloads folder,
+under `cagents/` (`~/Downloads/cagents/` unless the desktop names another
+Downloads folder), with ` (1)`, ` (2)` and so on added before the extension
+rather than replacing a file of the same name; each agent pane may have 16
+downloads under way at once. `Browser.downloadWillBegin` and
+`Browser.downloadProgress` report each download to the connections that saw
+its page as it began and asked for them with `eventsEnabled`, even once the
+page closes; the final progress event names the saved file in `filePath`. A
+download the person starts in a pane they took over is not reported.
+`Browser.setDownloadBehavior` and `Page.setDownloadBehavior` with `allow`
+save into a directory the agent names instead, relative paths again taken
+from the working directory. Sent on a page session, the setting lasts while
+that session stays attached; sent on the browser session, it is given to
+each of the agent's pages the connection attaches to, for the pages of the
+`browserContextId` it names or of every context. There the page's
+suggested name is used as it is, which may replace a file of that name.
+`deny` refuses downloads, and `default` or `allowAndName` gives them back
+to the Downloads folder, so a tool that expects `allowAndName`'s files
+named by guid, as Playwright's `download.path()` does, finds them by
+`filePath` instead. Either command applies only to the agent's own pages:
+a `browserContextId` must be one of theirs. Text a page copies goes only to the
 system clipboard, never to the browser's own, so a page an agent drives
 cannot paste what the person or another agent copied in theirs.
 
@@ -533,7 +607,7 @@ Above its title, the card shows the top of the page: a snapshot, laid out
 the card comes near the view, which the card says while it waits, and kept
 in the instance's cache. The page runs
 only in the CEF host's sandboxed snapshot role (see
-[CEF browser panes](browser-cef.md#page-snapshots)), never in the
+[CEF browser panes](browser.md#page-snapshots)), never in the
 application, and only once its kept copy still matches the record. Where that
 host isn't installed beside the application, the card shows a snapshot drawn
 before, if there is one, and otherwise none; a page that couldn't be drawn
@@ -545,7 +619,7 @@ With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
 
 ## Reading your channel
 
-`cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `whoami` marks the peers that share the caller's channel.
+`cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `--all` also lists the channel's sessions of automations that answer permission prompts. `whoami` marks the peers that share the caller's channel.
 
 A session its provider refused at an account usage limit is listed as `limited` rather than idle, with the limit as `limit`: its `summary`, the provider's own `reset` wording and, when the account's usage readings date it, `resets_at` (Unix seconds). The daemon judges the limit from the provider's last error. A reading taken after the refusal dates it by the latest reset among the account's used-up windows. The limit lifts when that reset passes, when a reading taken after the refusal shows allowance again, or when the conversation's own next turn is accepted; background subagents still working do not lift it. Without a dating reading, the limit lasts until the conversation continues. Each live session also names its `account`: the provider account it runs on, listed once with its usage status, the allowance left in each window with its reset, and whether that reading is stale. `ls`, `whoami` and `agent status` print both, plain and in JSON. Because agents call them in loops, `agent status`, `agent wait`, `agent spawn --wait` and `agent send --wait` name the account in plain text only alongside a limit, or while its allowance is past the warning mark, used up or signed out, or the provider refuses its ordinary use (once one of the reading's windows has reset, only while another is still past the mark), and name each account once however many runs they print. The app marks a limited conversation's tab and project with an alarm badge.
 

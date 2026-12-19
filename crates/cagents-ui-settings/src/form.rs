@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cagents::{
-    agent, design, notifications,
+    agent, notifications,
     settings::{
         self, AppSettings, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
         PullRequestOpenTarget, TerminalCursorStyle,
@@ -9,7 +9,7 @@ use cagents::{
     terminal, work,
 };
 use cagents_ui_kit::{
-    ui_controls::sentence, workspace, workspace_widget::GlobalShortcut as Command,
+    design, ui_controls::sentence, workspace, workspace_widget::GlobalShortcut as Command,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -84,9 +84,13 @@ pub enum SettingsField {
     TerminalScrollSpeed,
     TerminalCursorStyle,
     TerminalTheme,
+    TerminalMinimumContrast,
     MaxHotCards,
     HibernationDelayMs,
     WorkStaleAfterDays,
+    /// Whether the window offers candidates, as
+    /// `AppSettings::candidates_enabled` reads it.
+    CandidatesEnabled,
     TerminalFontSize,
     TerminalFontFamily,
     ConfirmMultilinePaste,
@@ -109,6 +113,8 @@ pub enum SettingsField {
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
+    ComposerStatusBar(settings::ComposerStatusBarItem),
+    ResetComposerStatusBar,
     DictationModel,
     DictationSends,
     PanesSideBySide,
@@ -117,6 +123,7 @@ pub enum SettingsField {
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
     ShowMentionedPullRequests,
+    PullRequestCopyFormat,
     InspectorOpenByDefault,
     InspectorShowWork,
     InspectorWidth,
@@ -189,11 +196,13 @@ pub enum SettingsField {
     ShortcutAssignSlot7,
     ShortcutAssignSlot8,
     ShortcutAssignSlot9,
+    ShortcutOpenCandidates,
+    ShortcutNewEditor,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 56] = [
+    pub const SHORTCUTS: [Self; 58] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -250,6 +259,8 @@ impl SettingsField {
         Self::ShortcutAssignSlot7,
         Self::ShortcutAssignSlot8,
         Self::ShortcutAssignSlot9,
+        Self::ShortcutOpenCandidates,
+        Self::ShortcutNewEditor,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -275,8 +286,10 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 2] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 4] = [
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
+        (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
+        (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
         (
             Self::ShortcutToggleInspector,
             Self::ShortcutToggleAllInspectors,
@@ -303,9 +316,11 @@ impl SettingsField {
             Self::TerminalScrollSpeed => "Scroll speed",
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
+            Self::TerminalMinimumContrast => "Minimum text contrast",
             Self::MaxHotCards => "Maximum hot panes",
             Self::HibernationDelayMs => "Hibernation delay (ms)",
             Self::WorkStaleAfterDays => "Stale after (days)",
+            Self::CandidatesEnabled => "Candidates",
             Self::TerminalFontSize => "Font size",
             Self::TerminalFontFamily => "Font family",
             Self::TerminalScrollbackMib => "Scrollback (MiB)",
@@ -350,6 +365,8 @@ impl SettingsField {
             Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
+            Self::ShortcutOpenCandidates => "Open candidates",
+            Self::ShortcutNewEditor => "New editor",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -364,6 +381,8 @@ impl SettingsField {
             Self::ShortcutFocusPane9 => "Focus pane 9",
             Self::ChatExpandToolGroups => "Expand tool groups by default",
             Self::ChatContentFraction => "Chat content width",
+            Self::ComposerStatusBar(item) => item.label(),
+            Self::ResetComposerStatusBar => "Reset composer status bar",
             Self::PanesSideBySide => "Panes side by side",
             Self::ChatEnterSends => "Chat send key",
             Self::DictationModel => "Speech model",
@@ -373,6 +392,7 @@ impl SettingsField {
             Self::ContextUsageDisplay => "Context usage",
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
+            Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show inspectors by default",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
@@ -429,6 +449,7 @@ impl SettingsField {
             | Self::TerminalScrollSpeed
             | Self::TerminalCursorStyle
             | Self::TerminalTheme
+            | Self::TerminalMinimumContrast
             | Self::TerminalFontSize
             | Self::TerminalFontFamily
             | Self::TerminalScrollbackMib
@@ -438,6 +459,7 @@ impl SettingsField {
             Self::MaxHotCards
             | Self::HibernationDelayMs
             | Self::WorkStaleAfterDays
+            | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
             | Self::WorktreeSort
             | Self::SidebarWorktrees
@@ -449,13 +471,16 @@ impl SettingsField {
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
+            | Self::ComposerStatusBar(_)
+            | Self::ResetComposerStatusBar
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
             Self::PanesSideBySide => SettingsCategory::Appearance,
             Self::InspectorOpenByDefault
             | Self::InspectorShowWork
             | Self::InspectorWidth
-            | Self::ShowMentionedPullRequests => SettingsCategory::Inspector,
+            | Self::ShowMentionedPullRequests
+            | Self::PullRequestCopyFormat => SettingsCategory::Inspector,
             Self::EditorAutoSave
             | Self::EditorWrapLines
             | Self::EditorWrapProse
@@ -496,6 +521,8 @@ impl SettingsField {
             | Self::ShortcutAssignSlot9
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
+            | Self::ShortcutOpenCandidates
+            | Self::ShortcutNewEditor
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -572,6 +599,8 @@ pub(crate) struct ShortcutDraft {
     assign_slot_9: String,
     open_settings: String,
     open_worktrees: String,
+    open_candidates: String,
+    new_editor: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -633,6 +662,8 @@ impl ShortcutDraft {
             assign_slot_9: settings::format_chords(&shortcuts.assign_slot_9),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
+            open_candidates: settings::format_chords(&shortcuts.open_candidates),
+            new_editor: settings::format_chords(&shortcuts.new_editor),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -678,6 +709,7 @@ pub struct SettingsDraft {
     pub(crate) terminal_scroll_speed: String,
     pub(crate) terminal_cursor_style: String,
     pub(crate) terminal_theme: String,
+    pub(crate) terminal_minimum_contrast: String,
     pub(crate) has_custom_terminal_theme: bool,
     pub(crate) max_hot_cards: String,
     pub(crate) hibernation_delay_ms: String,
@@ -710,6 +742,7 @@ pub struct SettingsDraft {
     pub(crate) chat_enter_sends: bool,
     pub(crate) chat_expand_tool_groups: bool,
     pub(crate) chat_content_fraction: String,
+    pub(crate) composer_status_bar: settings::ComposerStatusBar,
     pub(crate) dictation_model: String,
     pub(crate) dictation_sends: bool,
     pub(crate) panes_side_by_side: String,
@@ -718,6 +751,7 @@ pub struct SettingsDraft {
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
     pub(crate) show_mentioned_pull_requests: bool,
+    pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
     pub(crate) inspector_show_work: bool,
     pub(crate) inspector_width: String,
@@ -725,6 +759,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) check_for_updates: bool,
+    pub(crate) candidates_enabled: bool,
     pub(crate) focus_follows_mouse: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
     pub(crate) link_open_gesture: LinkOpenGesture,
@@ -738,6 +773,7 @@ impl SettingsDraft {
         self.sidebar_worktrees = settings.sidebar_worktrees;
         self.account_usage_display = settings.account_usage_display;
         self.context_usage_display = settings.context_usage_display;
+        self.composer_status_bar = settings.composer_status_bar;
         for kind in settings::Confirmation::ALL {
             self.confirmations.insert(kind, settings.asks(kind));
         }
@@ -746,20 +782,32 @@ impl SettingsDraft {
                 .insert(provider, settings.uses_provider(provider));
         }
         self.experiments = experiments(settings);
+        self.candidates_enabled = settings.candidates_enabled;
     }
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {
         self.keyboard_shortcuts.shortcut_values()
     }
 
-    /// Whether the pane lists the shortcut `field`: not one whose
-    /// experiment is off, as the window does not offer it either.
+    /// Whether the pane lists the shortcut `field`: not one the window does
+    /// not offer either, as `settings::offers_shortcut_action` decides from
+    /// the draft's experiments and candidates.
     pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
         SettingsField::SHORTCUTS
             .iter()
             .position(|shortcut| *shortcut == field)
-            .and_then(settings::Experiment::of_shortcut_action)
-            .is_none_or(|experiment| self.experiments.get(&experiment).copied().unwrap_or(false))
+            .is_none_or(|index| {
+                settings::offers_shortcut_action(
+                    index,
+                    |experiment| self.experiment(experiment),
+                    self.candidates_enabled,
+                )
+            })
+    }
+
+    /// Whether `experiment` is on in the draft.
+    pub(crate) fn experiment(&self, experiment: settings::Experiment) -> bool {
+        self.experiments.get(&experiment).copied().unwrap_or(false)
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {
@@ -774,6 +822,10 @@ impl SettingsDraft {
 
     pub fn account_usage_display(&self) -> settings::AccountUsageDisplay {
         self.account_usage_display
+    }
+
+    pub fn composer_status_bar(&self) -> settings::ComposerStatusBar {
+        self.composer_status_bar
     }
 
     pub fn confirmation(&self, kind: settings::Confirmation) -> Option<bool> {
@@ -801,6 +853,7 @@ impl SettingsDraft {
             }
             .into(),
             terminal_theme: settings.terminal_theme.id().into(),
+            terminal_minimum_contrast: settings.terminal_minimum_contrast.key().into(),
             has_custom_terminal_theme: settings.custom_terminal_theme.is_some(),
             max_hot_cards: settings.max_hot_cards.to_string(),
             hibernation_delay_ms: settings.hibernation_delay_ms.to_string(),
@@ -843,6 +896,7 @@ impl SettingsDraft {
             chat_enter_sends: settings.chat_enter_sends,
             chat_expand_tool_groups: settings.chat_expand_tool_groups,
             chat_content_fraction: settings.chat_content_fraction.to_string(),
+            composer_status_bar: settings.composer_status_bar,
             dictation_model: settings.dictation_model.clone().unwrap_or_default(),
             dictation_sends: settings.dictation_sends,
             panes_side_by_side: settings.panes_side_by_side.to_string(),
@@ -851,6 +905,7 @@ impl SettingsDraft {
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
+            pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
             inspector_show_work: settings.inspector_show_work,
             inspector_width: settings.inspector_width.to_string(),
@@ -858,6 +913,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             check_for_updates: settings.check_for_updates,
+            candidates_enabled: settings.candidates_enabled,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
             link_open_destination: settings.link_open_destination,
@@ -877,6 +933,7 @@ impl SettingsDraft {
             SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
             SettingsField::TerminalTheme => self.terminal_theme = value,
+            SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
             SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
             SettingsField::MaxHotCards => self.max_hot_cards = value,
             SettingsField::HibernationDelayMs => self.hibernation_delay_ms = value,
@@ -925,6 +982,12 @@ impl SettingsDraft {
             SettingsField::ChatEnterSends => self.chat_enter_sends = value == "true",
             SettingsField::ChatExpandToolGroups => self.chat_expand_tool_groups = value == "true",
             SettingsField::ChatContentFraction => self.chat_content_fraction = value,
+            SettingsField::ComposerStatusBar(item) => {
+                self.composer_status_bar.set(item, value == "true");
+            }
+            SettingsField::ResetComposerStatusBar => {
+                self.composer_status_bar = settings::ComposerStatusBar::default();
+            }
             SettingsField::DictationModel => self.dictation_model = value,
             SettingsField::DictationSends => self.dictation_sends = value == "true",
             SettingsField::PanesSideBySide => self.panes_side_by_side = value,
@@ -945,6 +1008,11 @@ impl SettingsDraft {
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
             }
+            SettingsField::PullRequestCopyFormat => {
+                if let Some(format) = settings::PullRequestCopyFormat::from_key(&value) {
+                    self.pull_request_copy_format = format;
+                }
+            }
             SettingsField::InspectorOpenByDefault => {
                 self.inspector_open_by_default = value == "true"
             }
@@ -960,6 +1028,7 @@ impl SettingsDraft {
                 self.credit_cagents_in_commits = value == "true"
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
+            SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
             SettingsField::EditorSyntaxTheme => {
                 if let Some(theme) = settings::EditorSyntaxTheme::from_key(&value) {
                     self.editor_syntax_theme = theme;
@@ -1024,6 +1093,10 @@ impl SettingsDraft {
             SettingsField::ShortcutAssignSlot9 => self.keyboard_shortcuts.assign_slot_9 = value,
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
+            SettingsField::ShortcutOpenCandidates => {
+                self.keyboard_shortcuts.open_candidates = value
+            }
+            SettingsField::ShortcutNewEditor => self.keyboard_shortcuts.new_editor = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1218,6 +1291,14 @@ pub fn settings_update(
             next.keyboard_shortcuts.open_worktrees = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutOpenCandidates => {
+            next.keyboard_shortcuts.open_candidates = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutNewEditor => {
+            next.keyboard_shortcuts.new_editor = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutMovePaneLeft => {
             next.keyboard_shortcuts.move_pane_left = settings::parse_chords(value);
             Ok(())
@@ -1302,6 +1383,14 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|fraction| next.chat_content_fraction = fraction)
             .map_err(|_| "Chat width must be a number.".to_owned()),
+        SettingsField::ComposerStatusBar(item) => value
+            .parse::<bool>()
+            .map(|shown| next.composer_status_bar.set(item, shown))
+            .map_err(|_| "Choose whether this item appears in the composer status bar.".to_owned()),
+        SettingsField::ResetComposerStatusBar => {
+            next.composer_status_bar = settings::ComposerStatusBar::default();
+            Ok(())
+        }
         // The stepper writes a decimal; anything but a whole count is refused.
         SettingsField::PanesSideBySide => value
             .parse::<f32>()
@@ -1341,6 +1430,9 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)
             .map_err(|_| "Choose whether mentioned pull requests are listed.".to_owned()),
+        SettingsField::PullRequestCopyFormat => settings::PullRequestCopyFormat::from_key(value)
+            .map(|format| next.pull_request_copy_format = format)
+            .ok_or_else(|| "Choose numbers, links or Markdown links.".to_owned()),
         SettingsField::InspectorOpenByDefault => value
             .parse::<bool>()
             .map(|enabled| next.inspector_open_by_default = enabled)
@@ -1376,6 +1468,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.check_for_updates = enabled)
             .map_err(|_| "Choose whether to check for updates automatically.".to_owned()),
+        SettingsField::CandidatesEnabled => value
+            .parse::<bool>()
+            .map(|enabled| next.set_candidates_enabled(enabled))
+            .map_err(|_| "Choose whether to show candidates.".to_owned()),
         SettingsField::SidebarWorktrees => settings::SidebarWorktrees::from_key(value)
             .map(|mode| next.set_sidebar_worktrees(mode))
             .ok_or_else(|| "Choose Grouped, Expanded, or Hidden.".to_owned()),
@@ -1471,6 +1567,15 @@ pub fn settings_update(
                 None => Err(
                     "Choose a preset or configure custom_terminal_theme in settings.toml.".into(),
                 ),
+            }
+        }
+        SettingsField::TerminalMinimumContrast => {
+            match terminal::TerminalMinimumContrast::from_key(value) {
+                Some(contrast) => {
+                    next.terminal_minimum_contrast = contrast;
+                    Ok(())
+                }
+                None => Err("Choose Off, 3:1, or 4.5:1 for minimum text contrast.".into()),
             }
         }
         SettingsField::UiScale => value
@@ -1834,6 +1939,8 @@ impl SettingsField {
             Self::ShortcutAssignSlot9 => Some(Command::AssignSlot9),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
+            Self::ShortcutOpenCandidates => Some(Command::OpenCandidates),
+            Self::ShortcutNewEditor => Some(Command::NewEditor),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -1927,6 +2034,8 @@ impl ShortcutDraft {
             (Command::AssignSlot9, self.assign_slot_9.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
+            (Command::OpenCandidates, self.open_candidates.as_str()),
+            (Command::NewEditor, self.new_editor.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

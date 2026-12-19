@@ -396,7 +396,7 @@ fn activate(
     binary: &Candidate,
     operation: Operation,
 ) -> Result<(), String> {
-    let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+    let gate = Arc::clone(host.control_gate());
     let _shared = gate.shared();
     super::client::ensure_control_open(host).map_err(|error| error.message)?;
     let provider = install.method.provider();

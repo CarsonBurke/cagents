@@ -236,7 +236,7 @@ mod tests {
                     let saved = SettingsSaved {
                         generation: 0,
                         path: "/fixture/settings.toml".into(),
-                        settings: app.settings.clone(),
+                        settings: Arc::new(app.settings.clone()),
                     };
                     drop(app.startup_panes_saved(Ok(saved), Ok(())));
                     assert!(app.startup_gate.fixture_verdict().2);

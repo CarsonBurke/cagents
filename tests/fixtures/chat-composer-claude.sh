@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Offline native-chat fixture. The first turn stays busy until interrupted,
 # allowing the UI to exercise both asynchronous delivery priorities. Later
 # turns complete immediately so the same session also covers the idle composer.
@@ -43,6 +43,16 @@ if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_claude" ]; then
         terminal_claude=$(cd -- "${terminal_claude%/*}" && pwd -P)/claude
         exec node "$terminal_claude" "$@"
     fi
+fi
+
+# Everything above runs under any POSIX shell, as the version, sign-in and
+# terminal checks do. The session reads EPOCHREALTIME and mapfile and waits
+# with fractional read timeouts, so it needs bash 5. macOS's /bin/bash is
+# 3.2: put a newer bash, such as Homebrew's, ahead of it on PATH.
+if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
+    printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
+        "$0" "${BASH_VERSION:-a shell that is not bash}" >&2
+    exit 1
 fi
 
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -1006,9 +1016,9 @@ handle_control() {
             fi
         fi
     elif [ "$subtype" = initialize ]; then
-        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
+        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
@@ -1033,7 +1043,13 @@ handle_control() {
     elif [ "$subtype" = get_settings ]; then
         # No permission rule sources or flag overlays are configured in the
         # default fixture. An empty success object is not a settings snapshot.
-        metadata='{"effective":{},"sources":[]}'
+        # fixture-permission-settings.json, read on every request as Claude
+        # reads its settings files, stands for settings edited meanwhile.
+        if [ -f "$config/fixture-permission-settings.json" ]; then
+            metadata=$(jq -c . "$config/fixture-permission-settings.json")
+        else
+            metadata='{"effective":{},"sources":[]}'
+        fi
     elif [ "$subtype" = get_usage ] && [ -f "$usage_file" ]; then
         # fixture-usage-seconds holds the answer back that long, as a slow
         # account check does, so the app's state while it runs can be seen.
@@ -1489,6 +1505,9 @@ while next_frame; do
                 # before the final record, so a long answer grows across cuts.
                 if [ "$stream_reply" = 1 ] && [ -s "$reply" ]; then
                     if ! stream_reply_turn; then continue; fi
+                elif [ -f "$config/fixture-ephemeral-5m-cache" ]; then
+                    jq -cn --arg id "fixture-message-$turn" \
+                        '{type:"stream_event",event:{type:"message_start",message:{id:$id,role:"assistant",usage:{input_tokens:4200,cache_creation_input_tokens:4200,cache_read_input_tokens:0,cache_creation:{ephemeral_5m_input_tokens:4200}}}}}'
                 fi
                 assistant=$(jq -cn --arg turn "$turn" --rawfile text "$reply" \
                     --arg default "I’m checking the submission logs and comparing the failed run with the last successful version." \

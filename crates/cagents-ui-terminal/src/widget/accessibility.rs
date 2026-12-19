@@ -132,6 +132,12 @@ struct ConsumedInputs {
 #[derive(Clone, Default)]
 pub struct ReviewInputBarrier(Arc<Mutex<ConsumedInputs>>);
 impl ReviewInputBarrier {
+    /// Returns whether `self` and `other` share the same underlying barrier
+    /// without locking its mutex.
+    pub fn same_barrier(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn owns_keyboard(&self, event: &Event) -> bool {
         let physical = match event {
             Event::Keyboard(
@@ -416,7 +422,7 @@ impl State {
     }
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use cagents::terminal::{CellSnapshot, CellText, RowSnapshot};

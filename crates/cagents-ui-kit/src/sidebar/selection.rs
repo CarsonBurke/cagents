@@ -98,6 +98,15 @@ impl Selection {
         self.anchor = None;
     }
 
+    pub(super) fn has_hidden(&self, visible: &[Row]) -> bool {
+        if self.rows.is_empty() && self.anchor.is_none() {
+            return false;
+        }
+        let visible = visible.iter().copied().collect::<BTreeSet<_>>();
+        self.rows.iter().any(|row| !visible.contains(row))
+            || self.anchor.is_some_and(|row| !visible.contains(&row))
+    }
+
     pub(super) fn retain_visible(&mut self, visible: &[Row]) {
         let visible = visible.iter().copied().collect::<BTreeSet<_>>();
         self.rows.retain(|row| visible.contains(row));

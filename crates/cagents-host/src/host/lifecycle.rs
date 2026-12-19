@@ -93,8 +93,8 @@ impl Lifecycle {
             (
                 state.development_idle() && !connected,
                 state.control_gate.clone(),
-                state.execution_registry.clone(),
-                state.upgrade_evidence.clone(),
+                state.services.execution_registry(),
+                state.upgrade_evidence.get(),
             )
         };
         let now = Instant::now();
@@ -153,8 +153,8 @@ impl Lifecycle {
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .values()
-            .filter(|record| record.handle.native_exit_pending())
-            .map(|record| record.handle.clone())
+            .filter(|record| record.handle().native_exit_pending())
+            .map(|record| record.handle())
             .collect::<Vec<_>>();
         // Process inspection and completion callbacks must run outside HostState.
         for handle in pending {
@@ -199,49 +199,10 @@ impl Lifecycle {
 
     fn settle_retirements(&mut self, host: &SharedHost) {
         self.waiting.clear();
-        let (gate, registry, proof, observations) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let observations = state
-                .terminal_retirements
-                .iter()
-                .filter_map(|(id, entry)| {
-                    if entry.explicit_close {
-                        return None;
-                    }
-                    let source = state
-                        .terminals
-                        .get(id)
-                        .filter(|record| record.handle.same_worker(&entry.handle))
-                        .map(|record| record.session.clone());
-                    if entry.failure.is_some() && source.is_some() {
-                        return None;
-                    }
-                    Some((*id, entry.ticket, entry.handle.clone(), source))
-                })
-                .collect::<Vec<_>>();
-            (
-                state.control_gate.clone(),
-                state.execution_registry.clone(),
-                state.proof_handle(),
-                observations,
-            )
-        };
-        // In particular, receipt authorization and filesystem reads must not
-        // block terminal event callbacks or keep shared admission held.
-        let mut ready = Vec::new();
-        for (id, ticket, handle, source) in observations {
-            let Some(source) = source else {
-                ready.push((id, ticket, handle, None));
-                continue;
-            };
-            match handle.completed_retirement(&source, &proof) {
-                TerminalRetirement::Pending => {}
-                TerminalRetirement::WaitingForHolder(original) => self.waiting.push(original),
-                TerminalRetirement::Released => ready.push((id, ticket, handle, Some(Ok(())))),
-                TerminalRetirement::Retained(error) => {
-                    ready.push((id, ticket, handle, Some(Err(error))))
-                }
-            }
+        let (gate, registry, ready, retry) =
+            observe_terminal_retirements(host, Some(&mut self.waiting), false);
+        if retry {
+            self.settlement_retry = Some(Instant::now() + RETENTION_RETRY);
         }
         if ready.is_empty() {
             return;
@@ -250,82 +211,14 @@ impl Lifecycle {
             self.settlement_retry = Some(Instant::now() + RETENTION_RETRY);
             return;
         };
-        let candidates = ready
-            .iter()
-            .filter_map(|(id, _, _, result)| matches!(result, Some(Ok(()))).then_some(*id))
-            .collect();
-        // Fences normal pin publications and rechecks durable membership just
-        // before removal. Unknown or newly pinned results remain listed.
-        let pinned = match pin_census(registry.as_ref(), &candidates) {
-            Census::Busy => {
-                self.settlement_retry = Some(Instant::now() + RETENTION_RETRY);
-                return;
-            }
-            Census::Pinned(pinned) => Ok(pinned),
-            Census::Failed(error) => Err(error),
-        };
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let exit_was_blocked =
-            state.ordinary_exit_cleanup_pending() && state.ordinary_exit_cleanup_blocked();
-        let mut dropped = Vec::new();
-        let mut retired = Vec::new();
-        for (id, ticket, handle, result) in ready {
-            if !state
-                .terminal_retirements
-                .get(&id)
-                .is_some_and(|entry| entry.ticket == ticket && entry.handle.same_worker(&handle))
-            {
-                continue;
-            }
-            if !state
-                .terminals
-                .get(&id)
-                .is_some_and(|record| record.handle.same_worker(&handle))
-            {
-                dropped.push(state.terminal_retirements.remove(&id));
-                state.retry_failed_ordinary_exit_cleanup();
-                continue;
-            }
-            let error = match result {
-                Some(Err(error)) => Some(error),
-                Some(Ok(())) => match &pinned {
-                    Ok(pins) if !pins.contains(&id) => None,
-                    Ok(_) => Some(
-                        "A saved pane claimed this terminal while cleanup settled; result retained"
-                            .into(),
-                    ),
-                    // Uncertainty is not a failure: the released holder stays
-                    // released, and the census decides on a later retry.
-                    Err(error) => {
-                        if !self.retention_error_reported {
-                            tracing::warn!(%error, "Terminal cleanup finished but pane ownership is unknown");
-                            self.retention_error_reported = true;
-                        }
-                        self.settlement_retry = Some(Instant::now() + RETENTION_RETRY);
-                        continue;
-                    }
-                },
-                None => continue,
-            };
-            if let Some(error) = error {
-                tracing::warn!(terminal = %id, %error, "Completed terminal remains listed for explicit cleanup");
-                state.terminal_retirements.get_mut(&id).unwrap().failure = Some(error);
-                state.inventory_changed();
-            } else {
-                retired.push(state.retire_terminal_if_current(id, &handle));
-            }
-        }
-        let wake_exit = exit_was_blocked && !state.ordinary_exit_cleanup_blocked();
-        drop(state);
+        apply_ready_retirements_exclusive(
+            host,
+            registry.as_ref(),
+            ready,
+            Some(&mut self.retention_error_reported),
+            Some(&mut self.settlement_retry),
+        );
         drop(admission);
-        drop(retired);
-        drop(dropped);
-        if wake_exit {
-            // The accept loop already checked custody before maintenance ran.
-            crate::daemon::wake();
-            #[cfg(all(test, target_os = "linux"))]
-            super::exit_drain_tests::owner_cleanup_tests::observe_retirement_wake();
-        }
     }
 
     fn maintain_retention(&mut self, host: &SharedHost) -> Option<Instant> {
@@ -336,7 +229,7 @@ impl Lifecycle {
             (
                 state.terminal_retention_deadline(self.retention, &BTreeSet::new()),
                 state.control_gate.clone(),
-                state.execution_registry.clone(),
+                state.services.execution_registry(),
             )
         };
         let deadline = deadline?;
@@ -401,16 +294,235 @@ impl Lifecycle {
         for (id, handle) in handles {
             if let Err(error) = handle.begin_completed_retirement() {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(entry) = state.terminal_retirements.get_mut(&id)
-                    && entry.handle.same_worker(&handle)
-                {
-                    entry.failure = Some(error.into());
-                }
+                state.terminal_retirements.mutate(&id, |entry| {
+                    if entry.handle.same_worker(&handle) {
+                        entry.failure = Some(error.into());
+                    }
+                });
             }
         }
         host.lock()
             .unwrap_or_else(|p| p.into_inner())
             .terminal_retention_deadline(self.retention, &pinned)
+    }
+}
+
+type ReadyRetirement = (
+    TerminalId,
+    uuid::Uuid,
+    crate::terminal::TerminalHandle,
+    Option<Result<(), String>>,
+    bool,
+);
+
+/// Reconciles failed or stale `terminal_retirements` while the caller
+/// already holds `control_gate` exclusively (e.g. during shutdown or upgrade
+/// admission). Pending in-flight retirements whose resident terminal is still
+/// settling (`failure.is_none()` with matching worker) are left untouched.
+pub(super) fn reconcile_terminal_retirements_exclusive(host: &SharedHost) {
+    let (_gate, registry, ready, _retry) = observe_terminal_retirements(host, None, true);
+    if ready.is_empty() {
+        return;
+    }
+    apply_ready_retirements_exclusive(host, registry.as_ref(), ready, None, None);
+}
+
+fn observe_terminal_retirements(
+    host: &SharedHost,
+    mut waiting: Option<&mut Vec<Arc<crate::daemon::PinnedProcess>>>,
+    failed_or_stale_only: bool,
+) -> (
+    Arc<super::control_gate::ControlGate>,
+    Option<Arc<Mutex<Registry>>>,
+    Vec<ReadyRetirement>,
+    bool,
+) {
+    let (gate, registry, proof, observations) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let observations = state
+            .terminal_retirements
+            .iter()
+            .filter_map(|(id, entry)| {
+                // An in-flight explicit close owns its ticket and final
+                // compaction. Once it fails (`failure.is_some()`), no active
+                // request owns it anymore so maintenance/upgrade can retry or
+                // clear it once unreferenced.
+                if entry.explicit_close && entry.failure.is_none() {
+                    return None;
+                }
+                let source = state
+                    .terminals
+                    .get(id)
+                    .filter(|record| record.handle.same_worker(&entry.handle))
+                    .map(|record| record.session.clone());
+                if failed_or_stale_only && entry.failure.is_none() && source.is_some() {
+                    return None;
+                }
+                Some((
+                    *id,
+                    entry.ticket,
+                    entry.handle.clone(),
+                    source,
+                    entry.failure.is_some(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        (
+            state.control_gate.clone(),
+            state.services.execution_registry(),
+            state.proof_handle(),
+            observations,
+        )
+    };
+    // Receipt authorization and filesystem reads must not block terminal event
+    // callbacks or keep shared admission held.
+    let mut ready = Vec::new();
+    let mut retry = false;
+    for (id, ticket, handle, source, was_failed) in observations {
+        let Some(source) = source else {
+            ready.push((id, ticket, handle, None, was_failed));
+            continue;
+        };
+        let mut status = handle.completed_retirement(&source, &proof);
+        if matches!(status, TerminalRetirement::Pending) && was_failed && handle.is_completed() {
+            let _ = handle.begin_completed_retirement();
+            status = handle.completed_retirement(&source, &proof);
+            if matches!(status, TerminalRetirement::Pending) {
+                retry = true;
+            }
+        }
+        match status {
+            TerminalRetirement::Pending => {}
+            TerminalRetirement::WaitingForHolder(original) => {
+                if let Some(waiting) = waiting.as_deref_mut() {
+                    waiting.push(original);
+                }
+            }
+            TerminalRetirement::Released => {
+                ready.push((id, ticket, handle, Some(Ok(())), was_failed))
+            }
+            TerminalRetirement::Retained(error) => {
+                ready.push((id, ticket, handle, Some(Err(error)), was_failed))
+            }
+        }
+    }
+    (gate, registry, ready, retry)
+}
+
+fn apply_ready_retirements_exclusive(
+    host: &SharedHost,
+    registry: Option<&Arc<Mutex<Registry>>>,
+    ready: Vec<ReadyRetirement>,
+    mut retention_error_reported: Option<&mut bool>,
+    mut settlement_retry: Option<&mut Option<Instant>>,
+) {
+    let candidates: BTreeSet<TerminalId> = ready
+        .iter()
+        .filter_map(|(id, _, _, result, _)| matches!(result, Some(Ok(()))).then_some(*id))
+        .collect();
+    // Fences normal pin publications and rechecks durable membership just
+    // before removal. Unknown or newly pinned results remain listed.
+    let pinned = if candidates.is_empty() {
+        Some(Ok(BTreeSet::new()))
+    } else {
+        match pin_census(registry, &candidates) {
+            Census::Busy => {
+                if let Some(retry) = settlement_retry.as_deref_mut() {
+                    *retry = Some(Instant::now() + RETENTION_RETRY);
+                }
+                None
+            }
+            Census::Pinned(pinned) => Some(Ok(pinned)),
+            Census::Failed(error) => Some(Err(error)),
+        }
+    };
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let exit_was_blocked =
+        state.ordinary_exit_cleanup_pending() && state.ordinary_exit_cleanup_blocked();
+    let mut dropped = Vec::new();
+    let mut retired = Vec::new();
+    for (id, ticket, handle, result, was_failed) in ready {
+        if !state
+            .terminal_retirements
+            .get(&id)
+            .is_some_and(|entry| entry.ticket == ticket && entry.handle.same_worker(&handle))
+        {
+            continue;
+        }
+        if !state
+            .terminals
+            .get(&id)
+            .is_some_and(|record| record.handle.same_worker(&handle))
+        {
+            dropped.push(state.terminal_retirements.remove(&id));
+            state.inventory_changed();
+            state.retry_failed_ordinary_exit_cleanup();
+            continue;
+        }
+        let error = match result {
+            Some(Err(error)) => Some(error),
+            Some(Ok(())) => {
+                if was_failed && state.terminal_retirement_pinned_in_state(id, &handle) {
+                    Some(
+                        "A live terminal or conversation still references this terminal; result retained"
+                            .into(),
+                    )
+                } else {
+                    match &pinned {
+                        Some(Ok(pins)) if !pins.contains(&id) => None,
+                        Some(Ok(_)) => Some(
+                            "A saved pane claimed this terminal while cleanup settled; result retained"
+                                .into(),
+                        ),
+                        // Uncertainty is not a failure: the released holder stays
+                        // released, and the census decides on a later retry.
+                        Some(Err(error)) => {
+                            if let Some(reported) = retention_error_reported.as_deref_mut()
+                                && !*reported
+                            {
+                                tracing::warn!(%error, "Terminal cleanup finished but pane ownership is unknown");
+                                *reported = true;
+                            }
+                            if let Some(retry) = settlement_retry.as_deref_mut() {
+                                *retry = Some(Instant::now() + RETENTION_RETRY);
+                            }
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
+            }
+            None => continue,
+        };
+        if let Some(error) = error {
+            let changed = state
+                .terminal_retirements
+                .mutate(&id, |entry| {
+                    if entry.failure.as_deref() != Some(error.as_str()) {
+                        tracing::warn!(terminal = %id, %error, "Completed terminal remains listed for explicit cleanup");
+                        entry.failure = Some(error);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if changed {
+                state.inventory_changed();
+            }
+        } else {
+            retired.push(state.retire_terminal_if_current(id, &handle));
+        }
+    }
+    let wake_exit = exit_was_blocked && !state.ordinary_exit_cleanup_blocked();
+    drop(state);
+    drop(retired);
+    drop(dropped);
+    if wake_exit {
+        // The accept loop already checked custody before maintenance ran.
+        crate::daemon::wake();
+        #[cfg(all(test, target_os = "linux"))]
+        super::exit_drain_tests::owner_cleanup_tests::observe_retirement_wake();
     }
 }
 
@@ -557,7 +669,10 @@ mod tests {
             HostLease, RuntimePaths,
             holder_registry::{Kind, Process, Record},
         },
-        host::{lock::HostMutex, model::Registry, state::HostState},
+        host::{
+            model::Registry,
+            state::{HostLock, HostState},
+        },
         model::{
             HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalContinuity,
             TerminalSession,
@@ -610,7 +725,7 @@ mod tests {
         let db_path = paths.directory.join("lifecycle.sqlite3");
         let mut state = HostState::new(proof);
         state.install_model(Registry::at(&db_path).unwrap());
-        (Arc::new(HostMutex::new(state)), lease, paths, db_path)
+        (Arc::new(HostLock::new(state)), lease, paths, db_path)
     }
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -932,7 +1047,7 @@ mod tests {
         let store = Arc::new(Store::open(&paths.directory).unwrap());
         let retained = UnattachedChat::new(evidence.clone(), "retained fixture".into());
         store.record_unattached(&[retained], &[]).unwrap();
-        host.lock().unwrap().upgrade_evidence = Some(store.clone());
+        host.set_upgrade_evidence(Some(store.clone()));
 
         let mut lifecycle = Lifecycle::testing(Duration::ZERO);
         lifecycle.idle = IdleTimer::new(true, Duration::ZERO);
@@ -1046,7 +1161,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            state.execution_registry.clone().unwrap()
+            state.services.execution_registry().unwrap()
         };
         let mut lifecycle = Lifecycle::testing(Duration::ZERO);
         lifecycle.maintain(&host, true);
@@ -1288,7 +1403,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            let registry = state.execution_registry.clone().unwrap();
+            let registry = state.services.execution_registry().unwrap();
             let gate = state.control_gate.clone();
             drop(state.unregister_client(1));
             (registry, gate)
@@ -1418,7 +1533,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            let registry = state.execution_registry.clone().unwrap();
+            let registry = state.services.execution_registry().unwrap();
             drop(state.unregister_client(1));
             registry
         };
@@ -1586,7 +1701,7 @@ mod tests {
                     Instant::now() + crate::host::chat::ACKNOWLEDGEMENT_GRACE,
                 ),
             );
-            state.execution_registry.clone().unwrap()
+            state.services.execution_registry().unwrap()
         };
         // Genuine disconnect removes both subscriptions. There is no durable
         // replacement pin yet: only the pending receipt prevents cleanup.
@@ -1688,5 +1803,247 @@ mod tests {
             crate::terminal::holder::cleanup::confirmed(&replacement, &original, &proof).unwrap()
         );
         assert!(host.lock().unwrap().terminal_retirements.is_empty());
+    }
+
+    #[test]
+    fn stale_terminal_retirement_failures_auto_clear_while_live_pins_stay_preserved_and_named() {
+        if isolated_lifecycle_case() {
+            return;
+        }
+        let (host, _lease, paths, _) = fixture_host();
+        let proof = host.lock().unwrap().proof().clone();
+        let source = TerminalSession {
+            id: TerminalId::new(),
+            launch: LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: vec!["-c".into(), "printf 'pinned-result'; exit 0".into()],
+                working_directory: paths.directory.clone(),
+                environment: BTreeMap::new(),
+                unset_environment: Default::default(),
+            },
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        };
+        let handle =
+            TerminalHandle::spawn(source.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        wait_until(|| handle.is_completed());
+        let registry = {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.reserve_spawn(source.id).unwrap();
+            state
+                .finish_spawn(1, source.clone(), handle.clone(), false)
+                .unwrap();
+            state.detach(1, source.id).unwrap();
+            let mut retirement = Retirement::submitting(handle.clone());
+            retirement.failure = Some(
+                "A saved pane claimed this terminal while cleanup settled; result retained".into(),
+            );
+            state.terminal_retirements.insert(source.id, retirement);
+            state.services.execution_registry().unwrap()
+        };
+        handle.begin_completed_retirement().unwrap();
+        wait_until(|| {
+            matches!(
+                handle.completed_retirement(&source, &proof),
+                TerminalRetirement::Released
+            )
+        });
+
+        // 1. While a saved pane genuinely pins the terminal, maintenance and
+        // upgrade cleanup preserve it and name the specific terminal in errors.
+        registry
+            .lock()
+            .unwrap()
+            .pin_window_terminals(&[source.id])
+            .unwrap();
+        let pin = registry
+            .lock()
+            .unwrap()
+            .retention_pin_generation(source.id)
+            .unwrap()
+            .expect("saved pin generation");
+
+        let mut lifecycle = Lifecycle::testing(Duration::ZERO);
+        lifecycle.maintain(&host, true);
+        assert!(
+            host.lock().unwrap().terminals.contains_key(&source.id),
+            "a live saved pin must not be removed during maintenance"
+        );
+        assert!(
+            host.lock()
+                .unwrap()
+                .terminal_retirements
+                .contains_key(&source.id)
+        );
+        let refusal = crate::host::client::process_request(
+            &host,
+            1,
+            crate::terminal_ipc::ClientRequest::UpgradeImpact {
+                policy: crate::update::impact::Policy::WhenIdle,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal.code,
+            crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable
+        );
+        assert!(
+            refusal.message.contains(&source.id.to_string()),
+            "upgrade refusal must name the blocking terminal ID: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("/bin/sh"),
+            "upgrade refusal must include the terminal title/program: {}",
+            refusal.message
+        );
+        assert!(
+            host.lock().unwrap().terminals.contains_key(&source.id),
+            "ensure_upgrade_cleanup must preserve a genuinely pinned terminal"
+        );
+
+        // 2. Once the saved pin is released, ensure_upgrade_cleanup auto-clears
+        // the stale unreferenced retirement failure without wedging upgrades.
+        registry
+            .lock()
+            .unwrap()
+            .forget_retention_pin(source.id, &pin)
+            .unwrap();
+        let (response, _, _) = crate::host::client::process_request(
+            &host,
+            1,
+            crate::terminal_ipc::ClientRequest::UpgradeImpact {
+                policy: crate::update::impact::Policy::WhenIdle,
+            },
+        )
+        .expect("unpinned stale retirement failure must auto-clear before upgrade review");
+        assert!(matches!(
+            response,
+            crate::terminal_ipc::ServerResponse::UpgradeImpact(_)
+        ));
+        {
+            let state = host.lock().unwrap();
+            assert!(!state.terminals.contains_key(&source.id));
+            assert!(state.terminal_retirements.is_empty());
+        }
+
+        // 3. A failed explicit close whose terminal is already gone auto-clears
+        // during maintenance rather than wedging shutdown/upgrades forever.
+        let ghost_id = TerminalId::new();
+        {
+            let mut state = host.lock().unwrap();
+            let mut ghost = Retirement::explicit_close(handle.clone());
+            ghost.failure = Some("Explicit close was interrupted".into());
+            state.terminal_retirements.insert(ghost_id, ghost);
+        }
+        lifecycle.maintain(&host, true);
+        assert!(
+            host.lock().unwrap().terminal_retirements.is_empty(),
+            "stale failed explicit_close without a resident terminal must auto-clear"
+        );
+
+        // 4. An active in-flight explicit close (failure == None) is never
+        // stolen by upgrade reconciliation; once it fails and the completed
+        // terminal is unpinned and detached, reconciliation clears it.
+        let mut explicit_source = source.clone();
+        explicit_source.id = TerminalId::new();
+        let explicit_handle =
+            TerminalHandle::spawn(explicit_source.clone(), TerminalConfig::default(), |_| {})
+                .unwrap();
+        wait_until(|| explicit_handle.is_completed());
+        explicit_handle.begin_completed_retirement().unwrap();
+        wait_until(|| {
+            matches!(
+                explicit_handle.completed_retirement(&explicit_source, &proof),
+                TerminalRetirement::Released
+            )
+        });
+        {
+            let mut state = host.lock().unwrap();
+            state.reserve_spawn(explicit_source.id).unwrap();
+            state
+                .finish_spawn(1, explicit_source.clone(), explicit_handle.clone(), false)
+                .unwrap();
+            state.terminal_retirements.insert(
+                explicit_source.id,
+                Retirement::explicit_close(explicit_handle.clone()),
+            );
+        }
+        let pending = crate::host::client::process_request(
+            &host,
+            1,
+            crate::terminal_ipc::ClientRequest::UpgradeImpact {
+                policy: crate::update::impact::Policy::WhenIdle,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            pending.message.contains("pending")
+                && pending.message.contains(&explicit_source.id.to_string()),
+            "in-flight explicit close must stay pending and named: {}",
+            pending.message
+        );
+        // Once the explicit close fails, an attached live subscriber still
+        // preserves the terminal until it detaches.
+        {
+            let mut state = host.lock().unwrap();
+            state
+                .terminal_retirements
+                .mutate(&explicit_source.id, |entry| {
+                    entry.failure = Some("Explicit close timed out".into());
+                })
+                .unwrap();
+        }
+        let attached_refusal = crate::host::client::process_request(
+            &host,
+            1,
+            crate::terminal_ipc::ClientRequest::UpgradeImpact {
+                policy: crate::update::impact::Policy::WhenIdle,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            attached_refusal
+                .message
+                .contains(&explicit_source.id.to_string()),
+            "live subscriber pin must stay preserved and named: {}",
+            attached_refusal.message
+        );
+        assert!(
+            host.lock()
+                .unwrap()
+                .terminals
+                .contains_key(&explicit_source.id)
+        );
+        host.lock().unwrap().detach(1, explicit_source.id).unwrap();
+        let (response, _, _) = crate::host::client::process_request(
+            &host,
+            1,
+            crate::terminal_ipc::ClientRequest::UpgradeImpact {
+                policy: crate::update::impact::Policy::WhenIdle,
+            },
+        )
+        .expect("detached failed explicit_close on released terminal must auto-clear");
+        assert!(matches!(
+            response,
+            crate::terminal_ipc::ServerResponse::UpgradeImpact(_)
+        ));
+        assert!(host.lock().unwrap().terminal_retirements.is_empty());
+        assert!(
+            !host
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key(&explicit_source.id)
+        );
     }
 }

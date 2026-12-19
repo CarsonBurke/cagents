@@ -464,7 +464,22 @@ pub fn describe_pace(kind: WindowKind, pace: f64) -> String {
     if percent < 0.5 {
         format!("under 1% {whole} {unit}")
     } else {
-        format!("≈ {:.0}% {whole} {unit}", percent.round())
+        format!("≈\u{a0}{:.0}% {whole} {unit}", percent.round())
+    }
+}
+
+/// `pace` in as few words as a line beside its window's figures needs:
+/// `≈ 9% a day`, or `≈ 12% an hour` for a session.
+pub fn pace_rate(kind: WindowKind, pace: f64) -> String {
+    let (unit, per) = match kind {
+        WindowKind::Session => ("an hour", HOUR),
+        _ => ("a day", DAY),
+    };
+    let percent = pace * per as f64 * 100.0;
+    if percent < 0.5 {
+        format!("under 1% {unit}")
+    } else {
+        format!("≈\u{a0}{:.0}% {unit}", percent.round())
     }
 }
 
@@ -475,13 +490,13 @@ pub fn approximate_moment(at: u64, now: u64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let ahead = at.saturating_sub(now);
     if ahead < HOUR {
-        return format!("in ≈ {} min", (ahead / 60).max(1));
+        return format!("in ≈\u{a0}{}\u{a0}min", (ahead / 60).max(1));
     }
     if ahead < DAY {
-        return format!("in ≈ {} h", (ahead + HOUR / 2) / HOUR);
+        return format!("in ≈\u{a0}{}\u{a0}h", (ahead + HOUR / 2) / HOUR);
     }
     let Some(moment) = cagents::chat::local_time(at as i64) else {
-        return format!("in ≈ {} days", (ahead + DAY / 2) / DAY);
+        return format!("in ≈\u{a0}{}\u{a0}days", (ahead + DAY / 2) / DAY);
     };
     let part = match moment.hour {
         5..=11 => "morning",

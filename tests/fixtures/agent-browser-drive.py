@@ -41,6 +41,9 @@ it reads its panes with CAGENTS_BIN browser list, and OUT.json records each
 title it read, before and after the scene marks OUT.reloaded. With HANDBACK
 set, once the scene marks OUT.returned it drives the page again: see
 after_return.
+
+With FILES set it instead works with files, as an agent would with a browser
+of its own: see files. URL and TEXT are unused.
 """
 
 import base64
@@ -451,10 +454,167 @@ def watch(connection, session, target, out):
     }
 
 
+# A report an agent wrote, which it opens as a local file. Its field takes
+# a file to upload and shows what it read; its link downloads a table.
+REPORT = """<!doctype html>
+<title>Quarterly report</title>
+<style>
+  body { font: 22px sans-serif; margin: 32px; }
+  p { margin: 14px 0; }
+  code { font-size: 18px; }
+</style>
+<h1>Quarterly report</h1>
+<p>Opened from <code id="where"></code></p>
+<p><label>Attach notes <input id="upload" type="file"></label></p>
+<p id="uploaded">Nothing attached yet</p>
+<p><a id="download" download="summary.csv"
+  href="data:text/csv,quarter%2Crevenue%0AQ1%2C120%0AQ2%2C135%0A">Download summary.csv</a></p>
+<p id="saved">Nothing downloaded yet</p>
+<script>
+  document.getElementById("where").textContent = location.href;
+  document.getElementById("upload").addEventListener("change", async event => {
+    const file = event.target.files[0];
+    document.getElementById("uploaded").textContent =
+      `Attached ${file.name}: ${(await file.text()).trim()}`;
+  });
+</script>
+"""
+
+
+def attempt(step):
+    """What `step` answered, or the error it raised."""
+    try:
+        return step()
+    except Exception as error:  # noqa: BLE001 - recorded for the scene
+        return {"exception": f"{type(error).__name__}: {error}"}
+
+
+def pump(connection, seconds, done):
+    """Reads events for up to `seconds`, until `done` is true of one."""
+    end = time.time() + seconds
+    connection.socket.settimeout(0.5)
+    try:
+        while time.time() < end:
+            try:
+                event = connection.receive_text()
+            except (socket.timeout, TimeoutError):
+                continue
+            connection.events.append(event)
+            if done(event):
+                return event
+    finally:
+        connection.socket.settimeout(10)
+    return None
+
+
+def files(connection, out):
+    """Writes a report into the agent's working directory and opens it with
+    `cagents browser open ./report.html`, attaches a file from outside that
+    directory to the report's field, and downloads its table, reading the
+    saved file's path from Browser.downloadProgress. The page shows what it
+    was given and where the download went, for a screenshot."""
+    record = {}
+    here = os.getcwd()
+    outside = os.path.join(os.path.dirname(out), "outside")
+    os.makedirs(outside, exist_ok=True)
+    notes = os.path.join(outside, "notes.txt")
+    with open(notes, "w") as output:
+        output.write("Revenue grew 12% on the quarter\n")
+    with open(os.path.join(here, "report.html"), "w") as output:
+        output.write(REPORT)
+    report = "file://" + urllib.parse.quote(os.path.join(here, "report.html"))
+    record["open"] = attempt(
+        lambda: subprocess.run(
+            [os.environ["CAGENTS_BIN"], "browser", "open", "./report.html"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip().splitlines()[-1:]
+    )
+    target = None
+    for _ in range(100):
+        infos = connection.call("Target.getTargets")["result"]["targetInfos"]
+        target = next(
+            (info["targetId"] for info in infos if info["type"] == "page" and info["url"] == report),
+            None,
+        )
+        if target:
+            break
+        time.sleep(0.2)
+    record["report_target"] = target
+    if not target:
+        return record
+    session = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})[
+        "result"
+    ]["sessionId"]
+    await_load(connection, session, report)
+    record["events"] = connection.call(
+        "Browser.setDownloadBehavior", {"behavior": "default", "eventsEnabled": True}
+    ).get("result")
+
+    def upload():
+        document = connection.call("DOM.getDocument", {}, session)["result"]["root"]["nodeId"]
+        field = connection.call(
+            "DOM.querySelector", {"nodeId": document, "selector": "#upload"}, session
+        )["result"]["nodeId"]
+        given = connection.call("DOM.setFileInputFiles", {"files": [notes], "nodeId": field}, session)
+        time.sleep(0.5)
+        return {"answer": given.get("error", {}).get("message", "given"), "page": text_of("uploaded")}
+
+    def text_of(element):
+        return connection.call(
+            "Runtime.evaluate",
+            {"expression": f"document.getElementById('{element}').textContent", "returnByValue": True},
+            session,
+        )["result"]["result"].get("value")
+
+    record["upload"] = attempt(upload)
+
+    def download():
+        connection.call(
+            "Runtime.evaluate", {"expression": "document.getElementById('download').click()"}, session
+        )
+        finished = pump(
+            connection,
+            15,
+            lambda event: event.get("method") == "Browser.downloadProgress"
+            and event["params"].get("state") != "inProgress",
+        )
+        if not finished:
+            return {"state": "no progress was reported"}
+        saved = finished["params"].get("filePath")
+        result = {"state": finished["params"]["state"], "filePath": saved}
+        if saved and os.path.isfile(saved):
+            with open(saved) as table:
+                result["content"] = table.read()
+        shown = f"Saved to {saved}" if saved else f"Download {finished['params']['state']}"
+        connection.call(
+            "Runtime.evaluate",
+            {"expression": f"document.getElementById('saved').textContent = {json.dumps(shown)}"},
+            session,
+        )
+        return result
+
+    record["download"] = attempt(download)
+    record["far_file"] = connection.call(
+        "Page.navigate", {"url": "file://fileserver/share/report.html"}, session
+    ).get("error", {}).get("message", "navigated")
+    shot = connection.call("Page.captureScreenshot", {"format": "png"}, session)
+    with open(f"{out}.png", "wb") as image:
+        image.write(base64.b64decode(shot["result"]["data"]))
+    return record
+
+
 def main():
     out, url, text, *foreign = sys.argv[1:]
     record = {}
     connection = Connection(os.environ["BU_CDP_WS"])
+    if os.environ.get("FILES"):
+        record["files"] = files(connection, out)
+        with open(f"{out}.json", "w") as output:
+            json.dump(record, output, indent=2)
+            output.write("\n")
+        return
     record["version"] = connection.call("Browser.getVersion").get("result", {}).get("product")
     targets = connection.call("Target.getTargets")["result"]["targetInfos"]
     record["targets"] = [

@@ -248,12 +248,14 @@ mod tests {
                         permission_mode: None,
                         reasoning_effort: None,
                     },
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Reuse,
+                    reuse_minutes: None,
                     precheck: None,
                 },
                 100,

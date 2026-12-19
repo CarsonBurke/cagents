@@ -365,16 +365,13 @@ pub fn poll(
             if pr_status::credential_fingerprint()? == credentials {
                 Ok(())
             } else {
-                Err(
-                    "The GitHub account changed while reading review requests. Refresh to retry."
-                        .into(),
-                )
+                Err("The GitHub account changed while reading review requests. Try again.".into())
             }
         },
         |validator, lease| {
             GitHubService::new("gh", Arc::new(FlightExecutor(lease))).revalidate(
                 repository,
-                &crate::github::sidebar::repository_probe_path(repository),
+                &crate::github::issues_probe_path(repository, None, 1),
                 validator,
                 cancellation,
             )

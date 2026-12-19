@@ -25,11 +25,11 @@
 //! address bar until the person goes there.
 
 use super::*;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod owners;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 use crate::browser::DocumentArrival;
-#[cfg(any(test, feature = "integrated-browser"))]
+#[cfg(any(test, target_os = "linux"))]
 use crate::{
     agent_execution::Lineage,
     workspace_model::{WorkspaceModel, views::Scope},
@@ -38,6 +38,16 @@ use crate::{
     browser_agent::{BrowserAgent, BrowserControl, Request},
     model::BrowserId,
 };
+
+/// A load the person asked for from a page warning of its agent's code: how
+/// its document will arrive, and which history entry it will occupy once it
+/// commits (whether the engine published that entry ahead of commit or not).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingLoad {
+    arrival: DocumentArrival,
+    entry: usize,
+}
 
 /// What the window knows of the agent browser panes.
 #[derive(Default)]
@@ -48,7 +58,7 @@ pub(super) struct State {
     /// arrive in order and each carries the list when it changes it. `None`
     /// before the window has a model from this registry.
     #[cfg_attr(
-        not(feature = "integrated-browser"),
+        not(target_os = "linux"),
         allow(
             dead_code,
             reason = "without the integrated browser no page loads, so nothing asks whose one is"
@@ -61,54 +71,62 @@ pub(super) struct State {
     labels: HashMap<BrowserId, String>,
     /// Browser panes waiting to learn whose they are before they load, and
     /// since when.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     waiting: HashMap<CardId, Instant>,
     /// A pane started waiting since the last deadline was set.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     wait_started: bool,
     /// Hand-overs this window asked for that the model doesn't show yet.
     requested: HashMap<BrowserId, BrowserControl>,
     /// Agent panes whose take-over failed. Pressing in one again no longer
     /// asks, so a refusal that lasts doesn't repeat with every key; its
     /// button still does. Cleared when the pane's control changes.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     refused: HashSet<BrowserId>,
     /// The notice under a browser pane's toolbar, while one shows.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     notices: HashMap<BrowserId, Notice>,
     /// The last notice's number, which tells a notice's expiry from a later
     /// one's.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     last_notice: u64,
     /// Agent pages the window saw leave their agent's control, to the
     /// person or by the agent ending, and that haven't loaded a new document
     /// the person asked for since: code the agent ran in one may still run
     /// there. Each holds how the document the person last asked for, by a
-    /// reload or an address, will arrive, which ends that code.
-    #[cfg(feature = "integrated-browser")]
-    lingering: HashMap<BrowserId, Option<DocumentArrival>>,
+    /// reload or an address, will arrive and which entry it takes, which ends
+    /// that code.
+    #[cfg(target_os = "linux")]
+    lingering: HashMap<BrowserId, Option<PendingLoad>>,
     /// Pages taken from their agent that no longer warn: the span of their
     /// history, first and last entry, that the person loaded since. Going
     /// back or forward outside it may bring back a document the agent's code
     /// still runs in, from the browser's cache, so the page warns again.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     clean: HashMap<BrowserId, (usize, usize)>,
+    /// A typed address the person asked for on a clean page whose entry is
+    /// already reserved in [`Self::clean`]: `(entry, prev_last)` so the
+    /// engine's optimistic history update ahead of commit doesn't mistake it
+    /// for stepping forward onto an agent entry, its `DocumentStarted(Typed)`
+    /// doesn't double-count the entry, and stopping it restores `prev_last`.
+    #[cfg(target_os = "linux")]
+    typed_clean: HashMap<BrowserId, (usize, usize)>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     known: owners::Known,
     /// The record [`Self::known`] came from may leave an agent's session
     /// out: see [`Recorded::partial`].
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     record_partial: bool,
     /// Saves [`Self::known`] beside the window's workspace; `None` when the
     /// workspace isn't saved.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     owners_file: Option<Arc<owners::Writer>>,
     /// The address a browser pane's address bar offers when it next starts,
     /// in place of the page it opens blank instead of: a copy of a page that
     /// may be an agent's, or a waiting pane the person opened blank.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     unloaded: HashMap<CardId, Url>,
     /// Waiting panes the person opened blank rather than wait, by the
     /// session they run in this window. Their saved session stays the page
@@ -116,12 +134,12 @@ pub(super) struct State {
     /// agent's page reopens in the agent's profile where it was. Until the
     /// window learns whose the page is, what the person does in the pane is
     /// this run's only.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     standing_in: HashMap<CardId, crate::model::BrowserSession>,
 }
 
 /// A line under a browser pane's toolbar.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Notice {
     text: String,
@@ -147,13 +165,13 @@ impl State {
     /// The window connected to the daemon again: a take-over it refused
     /// before may be granted now.
     pub(super) fn reconnected(&mut self) {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         self.refused.clear();
     }
 
     /// The state of a window whose workspace is saved at `database`, with
     /// the owners an earlier run recorded beside it.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn beside(database: Option<&std::path::Path>) -> Self {
         let owners_file =
             database.map(|database| owners::Writer::new(owners::path_beside(database)));
@@ -170,32 +188,32 @@ impl State {
     }
 
     /// The window knew `browser` to be the person's on an earlier run.
-    #[cfg(all(test, feature = "integrated-browser"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn recorded_persons(&mut self, browser: BrowserId) {
         self.known.persons.insert(browser);
     }
 
     /// The window knew `browser` to be `lineage`'s on an earlier run.
-    #[cfg(all(test, feature = "integrated-browser"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn recorded_agents(&mut self, browser: BrowserId, lineage: Lineage) {
         self.known.agents.insert(browser, lineage);
     }
 
     /// Whether the window has `browser` recorded as the person's.
-    #[cfg(all(test, feature = "integrated-browser"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn records_persons(&self, browser: BrowserId) -> bool {
         self.known.persons.contains(&browser)
     }
 
     /// Makes waiting pane `card` have waited `by` longer.
-    #[cfg(all(test, feature = "integrated-browser"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn backdate_wait(&mut self, card: CardId, by: Duration) {
         if let Some(since) = self.waiting.get_mut(&card) {
             *since -= by;
         }
     }
 
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn beside(_database: Option<&std::path::Path>) -> Self {
         Self::default()
     }
@@ -204,12 +222,12 @@ impl State {
 /// How long a browser pane waits to learn whose it is before it says it is
 /// waiting for the daemon. Long enough that a daemon starting with the
 /// window answers first.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub(super) const OWNERS_OVERDUE: Duration = Duration::from_secs(5);
 
 /// Points `session` at the blank page, with no history, and answers the
 /// address it had.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn blank_session(session: &mut crate::model::BrowserSession) -> Url {
     let blank = Url::parse(crate::browser_agent::BLANK_PAGE).expect("the blank page is a URL");
     session.history = vec![blank.clone()];
@@ -220,7 +238,7 @@ fn blank_session(session: &mut crate::model::BrowserSession) -> Url {
 }
 
 /// Whose profile a browser pane runs in.
-#[cfg(any(test, feature = "integrated-browser"))]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owner {
     Person,
@@ -231,7 +249,7 @@ pub(super) enum Owner {
 
 /// The browser sessions the window has known for certain to be the
 /// person's and agents', which stay so.
-#[cfg(any(test, feature = "integrated-browser"))]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy)]
 pub(super) struct Recorded<'a> {
     pub persons: &'a HashSet<BrowserId>,
@@ -252,7 +270,7 @@ pub(super) struct Recorded<'a> {
 /// or a view whose edges the window has all seen. A pane in no view shows
 /// only that no view the daemon serves holds it now; that it never held an
 /// agent's page is the record's to say.
-#[cfg(any(test, feature = "integrated-browser"))]
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn owner(
     model: &WorkspaceModel,
     through: Option<u64>,
@@ -298,35 +316,30 @@ pub(super) fn owner(
 }
 
 /// The agent profile a lineage's pages run in.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub(super) fn profile(lineage: Lineage) -> Option<crate::browser::Profile> {
     crate::browser::Profile::new(lineage.0.as_uuid().simple().to_string())
 }
 
 /// How a browser pane may start.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Launch {
     /// In the person's profile, or the agent's it names.
     Open(Option<crate::browser::Profile>),
     /// Not until the window knows whose it is.
     Wait,
-    /// Never: it is an agent's, and this engine has no profile apart from
-    /// the person's to open it in.
-    Unsupported,
 }
 
-/// How a pane with `owner` may start, under an engine that does or doesn't
-/// run each agent's pages in a profile of their own.
-#[cfg(feature = "integrated-browser")]
-pub(super) fn launch(owner: Owner, separates_profiles: bool) -> Launch {
+/// How a pane with `owner` may start.
+#[cfg(target_os = "linux")]
+pub(super) fn launch(owner: Owner) -> Launch {
     match owner {
         Owner::Person => Launch::Open(None),
         Owner::Unknown => Launch::Wait,
-        Owner::Agent(lineage) => match profile(lineage) {
-            Some(profile) if separates_profiles => Launch::Open(Some(profile)),
-            _ => Launch::Unsupported,
-        },
+        Owner::Agent(lineage) => Launch::Open(Some(
+            profile(lineage).expect("agent lineage UUID hex is a valid profile name"),
+        )),
     }
 }
 
@@ -354,19 +367,13 @@ pub(super) struct HandOver {
 /// The longest agent name the chip shows whole.
 const INDICATOR_NAME: usize = 16;
 
-/// Whether, and if not why not, this window runs agents' pages.
+/// Whether this window runs agents' pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentPages {
     Run,
-    /// The engine has no profile apart from the person's to run one in.
-    #[cfg_attr(
-        not(feature = "integrated-browser"),
-        allow(dead_code, reason = "a browserless window has no engine")
-    )]
-    EngineCannot,
     /// Browserless, nothing runs a page.
     #[cfg_attr(
-        feature = "integrated-browser",
+        target_os = "linux",
         allow(dead_code, reason = "this window has a browser")
     )]
     NoBrowser,
@@ -387,13 +394,7 @@ pub(super) fn indicator(
         // there is nothing to hand over.
         BrowserControl::Agent | BrowserControl::Person if pages != AgentPages::Run => Indicator {
             chip,
-            tip: format!(
-                "{name} opened this page. {}",
-                match pages {
-                    AgentPages::NoBrowser => "Agents' pages need the integrated browser.",
-                    _ => "This browser engine can't open agents' pages.",
-                }
-            ),
+            tip: format!("{name} opened this page. Agents' pages need the integrated browser."),
             action: None,
             live: false,
         },
@@ -461,19 +462,15 @@ fn live_dot<'a>(tone: design::Tone, live: bool) -> Element<'a, Message> {
 
 /// Whether this window runs agents' pages.
 fn agent_pages() -> AgentPages {
-    #[cfg(feature = "integrated-browser")]
-    return if crate::browser::separates_profiles() {
-        AgentPages::Run
-    } else {
-        AgentPages::EngineCannot
-    };
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(target_os = "linux")]
+    return AgentPages::Run;
+    #[cfg(not(target_os = "linux"))]
     AgentPages::NoBrowser
 }
 
 /// What a browser pane's notice says when the person asked an agent's page
 /// to go to, or with `popup` open a window at, an address of `scheme`.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn refusal_notice(scheme: &str, popup: bool) -> String {
     let what = if popup { "a window" } else { "an address" };
     let address = if scheme.is_empty() {
@@ -481,11 +478,18 @@ fn refusal_notice(scheme: &str, popup: bool) -> String {
     } else {
         format!(" ({scheme}:)")
     };
-    format!("Blocked {what}{address}: an agent's page opens only web pages")
+    if scheme.eq_ignore_ascii_case("file") {
+        // Refused when a web page asks for one, or the file is on another
+        // computer.
+        return format!(
+            "Blocked {what}{address}: an agent's page opens only files on this computer, and never from a web page"
+        );
+    }
+    format!("Blocked {what}{address}: an agent's page opens only web pages and local files")
 }
 
 /// How long a notice stays under a browser pane's toolbar.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 const NOTICE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -506,21 +510,21 @@ pub enum Action {
     },
     /// A page in an agent's pane opened a popup, which the daemon was asked
     /// to open as another of the agent's panes.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     PopupOpened {
         opener: BrowserId,
         result: Result<(), String>,
     },
     /// A notice under a pane's toolbar has been read long enough.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     NoticeExpired { browser: BrowserId, number: u64 },
     /// A pane has waited [`OWNERS_OVERDUE`] to learn whose it is, so it says
     /// why.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     WaitOverdue,
     /// Open waiting pane `card` blank in the person's profile, with its
     /// address in the address bar.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     OpenBlank { card: CardId },
 }
 
@@ -564,7 +568,7 @@ impl Cagents {
 
     /// The agent pane record for card `card`, if it is an agent's browser
     /// pane.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn card_browser_agent(&self, card: CardId) -> Option<&BrowserAgent> {
         match &self.card_state(card)?.kind {
             CardKind::Browser(session) => self.browser_agent(session.id),
@@ -574,14 +578,14 @@ impl Cagents {
 
     /// Whether agent pane `card`'s agent controls it now, rather than the
     /// person.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_driven(&self, card: CardId) -> bool {
         self.card_browser_agent(card)
             .is_some_and(|agent| agent.control == BrowserControl::Agent)
     }
 
     /// The open cards whose agents drive their pages.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn driven_browser_cards(&self) -> impl Iterator<Item = CardId> + '_ {
         self.durable
             .cards
@@ -600,7 +604,7 @@ impl Cagents {
 
     /// Tells each agent pane's engine whether its agent controls it now.
     /// Answers whether any changed.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn settle_driven_browsers(&mut self) -> bool {
         let driven: Vec<(CardId, bool)> = self
             .cards
@@ -630,14 +634,14 @@ impl Cagents {
         self.browser_agents.labels.get(&browser).map(String::as_str)
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_pane_owner(&self, card: CardId, browser: BrowserId) -> Owner {
         self.browser_pane_verdict(card, browser).0
     }
 
     /// [`owner`] for browser pane `card`, showing session `browser`, and
     /// whether the window knows it for certain.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn browser_pane_verdict(&self, card: CardId, browser: BrowserId) -> (Owner, bool) {
         owner(
             &self.workspace_model,
@@ -655,7 +659,7 @@ impl Cagents {
 
     /// Records browser session `browser` as the person's, for a later start
     /// without the daemon.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn remember_persons_browser(&mut self, browser: BrowserId) {
         if !self.is_agents_browser(browser) && self.browser_agents.known.persons.insert(browser) {
             self.save_owners(Some(browser));
@@ -665,7 +669,7 @@ impl Cagents {
     /// Records the agents' sessions in `agents`, and drops any from the
     /// person's that are among them, so no later start opens one in the
     /// person's profile.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn remember_agents_browsers(&mut self, agents: &[BrowserAgent]) {
         let known = &mut self.browser_agents.known;
         let mut changed = false;
@@ -683,7 +687,7 @@ impl Cagents {
     /// daemon, and agents' while the window holds them at all, so one
     /// reopened after it closed is known to be an agent's page. `fresh` is a
     /// session of the person's whose pane isn't among the saved cards yet.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn save_owners(&mut self, fresh: Option<BrowserId>) {
         let mut open = HashSet::new();
         let mut held = HashSet::new();
@@ -715,7 +719,7 @@ impl Cagents {
 
     /// Whether browser session `browser` is one an agent opened, as far as
     /// the window knows: listed, or recorded for good.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn is_agents_browser(&self, browser: BrowserId) -> bool {
         self.browser_agent(browser).is_some()
             || self.browser_agents.known.agents.contains_key(&browser)
@@ -723,7 +727,7 @@ impl Cagents {
 
     /// Whether browser pane `card` is waiting for the daemon to say whose it
     /// is, and has waited long enough to say so.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_waits_for_daemon(&self, card: CardId) -> bool {
         self.browser_agents
             .waiting
@@ -734,7 +738,7 @@ impl Cagents {
     /// The task that redraws the panes that started waiting since it last
     /// ran once they have waited long enough to say why; none if no pane
     /// did.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_wait_deadline(&mut self) -> Task<Message> {
         if !std::mem::take(&mut self.browser_agents.wait_started) {
             return Task::none();
@@ -748,7 +752,7 @@ impl Cagents {
     /// How browser pane `card` may start now. A pane that must wait is
     /// remembered, and starts once the window knows whose it is; the caller
     /// runs [`Self::browser_wait_deadline`] for it.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_launch(&mut self, card: CardId) -> Launch {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
             return Launch::Open(None);
@@ -768,7 +772,7 @@ impl Cagents {
             }
             (owner, _) => owner,
         };
-        let launch = launch(owner, crate::browser::separates_profiles());
+        let launch = launch(owner);
         if launch == Launch::Wait
             && let std::collections::hash_map::Entry::Vacant(entry) =
                 self.browser_agents.waiting.entry(card)
@@ -783,7 +787,7 @@ impl Cagents {
     /// with now in `profile`: the session it runs, and the address its
     /// address bar offers if it opens blank in place of a page. Only the
     /// person's profile runs a stand-in's session.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_start(
         &self,
         card: CardId,
@@ -798,14 +802,14 @@ impl Cagents {
     }
 
     /// Browser pane `card` started: its address bar has offered its draft.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_started(&mut self, card: CardId) {
         self.browser_agents.unloaded.remove(&card);
     }
 
     /// The session browser pane `card` runs in place of its saved one while
     /// it stands in: see [`State::standing_in`].
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_stand_in(&self, card: CardId) -> Option<&crate::model::BrowserSession> {
         self.browser_agents.standing_in.get(&card)
     }
@@ -815,7 +819,7 @@ impl Cagents {
     /// its owner's now: one closed as an agent's page found running in the
     /// person's profile, whose last reports may still be on their way. What
     /// it reports of its page isn't the pane's to save.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_event_is_stale(
         &self,
         card: CardId,
@@ -827,6 +831,7 @@ impl Cagents {
             event,
             BrowserEvent::UrlChanged(_)
                 | BrowserEvent::HistoryChanged { .. }
+                | BrowserEvent::ScrollChanged { .. }
                 | BrowserEvent::TitleChanged(_)
         ) {
             return false;
@@ -839,19 +844,15 @@ impl Cagents {
         // page is, as when a view runs ahead of its edges: only a verdict
         // that runs the pane elsewhere makes its reports another's. A stand-in
         // runs the person's profile, and an agent's page never does.
-        match launch(
-            self.browser_pane_owner(card, session.id),
-            crate::browser::separates_profiles(),
-        ) {
+        match launch(self.browser_pane_owner(card, session.id)) {
             Launch::Open(owners) => owners.as_ref() != profile,
             Launch::Wait => false,
-            Launch::Unsupported => true,
         }
     }
 
     /// The session browser pane `card` runs in this window, which its page's
     /// reports update: its saved one, or the one it stands in with.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_session_mut(
         &mut self,
         card: CardId,
@@ -871,7 +872,7 @@ impl Cagents {
     /// address bar. The copy is the person's, and a page that may be an
     /// agent's never loads with the person's sign-ins on the window's say
     /// alone. Its session must be new.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn copy_browser_session(
         &mut self,
         card: CardId,
@@ -888,12 +889,6 @@ impl Cagents {
         self.remember_persons_browser(session.id);
     }
 
-    /// Whether `card` is an agent's pane that this engine never loads.
-    #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_unsupported(&self, card: CardId) -> bool {
-        !crate::browser::separates_profiles() && self.card_browser_agent(card).is_some()
-    }
-
     /// Brings the window up to date with its model's agent panes after the
     /// model changed: their titles, panes that must reopen in an agent's
     /// profile, and panes that waited to learn whose they are.
@@ -901,7 +896,7 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut projection = Projection::Unchanged;
         // Before an agent's page is reopened, so it reopens at its own page.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         self.settle_stand_ins();
         if self.browser_agents.seen != self.workspace_model.browser_agents {
             let agents = self.workspace_model.browser_agents.clone();
@@ -923,9 +918,9 @@ impl Cagents {
                         && agent.control != BrowserControl::Ended
                 })
             });
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             let seen = &self.browser_agents.seen;
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             self.browser_agents.refused.retain(|browser| {
                 let control = |list: &[BrowserAgent]| {
                     list.iter()
@@ -934,19 +929,19 @@ impl Cagents {
                 };
                 control(&agents).is_some() && control(&agents) == control(seen)
             });
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             self.remember_agents_browsers(&agents);
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             self.settle_lingering(&agents);
             self.browser_agents.seen = agents;
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             if self.reopen_agent_pages() | self.settle_driven_browsers() {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             tasks.push(self.sync_chrome());
             projection = Projection::Full;
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.resume_waiting_browsers() {
             tasks.push(cosmic::task::message(Message::LifecycleSweep));
             projection = Projection::Full;
@@ -962,7 +957,7 @@ impl Cagents {
     /// Ends the stand-in of each pane the person opened blank whose owner
     /// the window now knows. An agent's goes back to its saved page, in the
     /// agent's profile; the person's runs on, and saves what it shows.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn settle_stand_ins(&mut self) {
         let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
         for card in cards {
@@ -996,7 +991,7 @@ impl Cagents {
 
     /// Closes each agent's page found running in the person's profile and
     /// opens it again in its agent's. Answers whether any was.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn reopen_agent_pages(&mut self) -> bool {
         let misplaced: Vec<CardId> = self
             .cards
@@ -1034,7 +1029,7 @@ impl Cagents {
 
     /// Returns each waiting pane whose owner the window now knows to the
     /// lifecycle, which starts it. Answers whether any was.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn resume_waiting_browsers(&mut self) -> bool {
         if self.browser_agents.waiting.is_empty() {
             return false;
@@ -1070,7 +1065,7 @@ impl Cagents {
     /// The message the person's first press or key in agent pane `card`
     /// sends, while the agent controls it: it takes the page over, and the
     /// input still reaches the page.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_take_over_on_input(&self, card: CardId) -> Option<Message> {
         let agent = self.card_browser_agent(card)?;
         (agent.control == BrowserControl::Agent
@@ -1085,7 +1080,7 @@ impl Cagents {
     }
 
     /// Input in an agent-controlled page needs the same hand-over as its button.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_input_waits_for_workspace(&self, card: CardId) -> bool {
         self.workspace_write_held() && self.browser_driven(card)
     }
@@ -1093,7 +1088,7 @@ impl Cagents {
     /// Runs `task`, a toolbar action on agent pane `card` (going back or
     /// forward, reloading, stopping or opening an address), taking the page
     /// over first while the agent controls it, as a press in the page would.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_toolbar_action(
         &self,
         card: CardId,
@@ -1111,7 +1106,7 @@ impl Cagents {
     /// has ended, or that the model no longer lists, can't open one at all.
     /// `None` when `opener` is the person's page, whose popups open as the
     /// person's.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_agent_popup(
         &mut self,
         opener: CardId,
@@ -1202,7 +1197,7 @@ impl Cagents {
                 }
                 // A press that only meant to focus the page took it over;
                 // say so. Return sits beside the indicator in the toolbar.
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 if result.is_ok()
                     && pressed
                     && control == BrowserControl::Person
@@ -1211,13 +1206,13 @@ impl Cagents {
                     let notice = format!("You took over from {}.", agent.name);
                     return self.show_notice_of(browser, notice, true);
                 }
-                #[cfg(not(feature = "integrated-browser"))]
+                #[cfg(not(target_os = "linux"))]
                 let _ = pressed;
                 if let Err(message) = result {
                     if self.browser_agents.requested.get(&browser) == Some(&control) {
                         self.browser_agents.requested.remove(&browser);
                     }
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     if control == BrowserControl::Person {
                         self.browser_agents.refused.insert(browser);
                     }
@@ -1233,7 +1228,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Action::PopupOpened { opener, result } => {
                 let Err(message) = result else {
                     return Task::none();
@@ -1244,11 +1239,11 @@ impl Cagents {
                 let notice = self.blocked_popup_notice(opener, &message);
                 self.show_notice(opener, notice)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Action::WaitOverdue => Task::none(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Action::OpenBlank { card } => self.open_waiting_browser_blank(card),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Action::NoticeExpired { browser, number } => {
                 if self
                     .browser_agents
@@ -1266,14 +1261,14 @@ impl Cagents {
     /// Shows `text` under browser pane `browser`'s toolbar for a while, in
     /// place of any notice it showed. The same notice again only shows
     /// longer, so a page that repeats what was refused adds nothing.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn show_notice(&mut self, browser: BrowserId, text: String) -> Task<Message> {
         self.show_notice_of(browser, text, false)
     }
 
     /// [`Self::show_notice`], saying the person took the page over when
     /// `took_over`.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn show_notice_of(
         &mut self,
         browser: BrowserId,
@@ -1298,7 +1293,7 @@ impl Cagents {
 
     /// Why a popup from agent pane `opener` was blocked, as the person
     /// reads it, from the daemon's refusal `message`.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn blocked_popup_notice(&self, opener: BrowserId, message: &str) -> String {
         use crate::browser_agent::{MAX_BROWSERS_PER_LINEAGE, refusals};
         let agent = self.browser_agent(opener);
@@ -1334,7 +1329,7 @@ impl Cagents {
 
     /// The person asked agent pane `card` to go to, or with `popup` open a
     /// window at, an address of `scheme` it may not: say why nothing opened.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_navigation_refused(
         &mut self,
         card: CardId,
@@ -1353,7 +1348,7 @@ impl Cagents {
     /// daemon. Whose the page is is still unknown, so its saved session is
     /// left as it is and the pane isn't recorded as the person's: see
     /// [`State::standing_in`].
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn open_waiting_browser_blank(&mut self, card: CardId) -> Task<Message> {
         if !self.browser_agents.waiting.contains_key(&card)
             || !matches!(self.cards.get(&card), Some(CardRuntime::Loading))
@@ -1385,7 +1380,7 @@ impl Cagents {
     /// is no longer marked. A page that had already left when the window
     /// first saw it was loaded anew in this run, and isn't marked, unless
     /// it opened as a popup beside one that is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn settle_lingering(&mut self, agents: &[BrowserAgent]) {
         let state = &mut self.browser_agents;
         let seen = &state.seen;
@@ -1397,10 +1392,12 @@ impl Cagents {
                 BrowserControl::Agent => {
                     state.lingering.remove(&agent.browser);
                     state.clean.remove(&agent.browser);
+                    state.typed_clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended if was_driven => {
                     state.lingering.entry(agent.browser).or_insert(None);
                     state.clean.remove(&agent.browser);
+                    state.typed_clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended => {}
             }
@@ -1420,6 +1417,7 @@ impl Cagents {
         };
         state.lingering.retain(|browser, _| kept(browser));
         state.clean.retain(|browser, _| kept(browser));
+        state.typed_clean.retain(|browser, _| kept(browser));
         // A page opens as the person's only as a popup of a page the person
         // has. One that opens beside a page that warns may be the warning
         // page's, whose code can reach into it, so it warns too.
@@ -1447,28 +1445,52 @@ impl Cagents {
     /// shrinks, which a step never does. With exactly one, a step forward
     /// whose page then rewrote its address with `replaceState` would read
     /// the same, so that page warns again, as stepping onto it should.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
             return;
         };
         let browser = session.id;
-        let Some(&(first, last)) = self.browser_agents.clean.get(&browser) else {
+        let (before, from) = (session.history.as_slice(), session.history_index);
+        let cancel_lingering = matches!(
+            self.browser_agents.lingering.get(&browser).copied(),
+            Some(Some(PendingLoad {
+                arrival: DocumentArrival::Typed,
+                entry,
+            })) if from == entry && current < entry
+        );
+        let clean = self.browser_agents.clean.get(&browser).copied();
+        let added = clean.is_some_and(|(first, last)| {
+            let ahead = before.len().saturating_sub(from + 1);
+            current == from + 1
+                && ahead != 1
+                && current + 1 == entries.len()
+                && (first..=last).contains(&from)
+                && before.get(..current) == Some(&entries[..current])
+                && entries != before
+        });
+        if cancel_lingering {
+            self.browser_agents.lingering.insert(browser, None);
+        }
+        let Some((first, last)) = clean else {
             return;
         };
-        let (before, from) = (session.history.as_slice(), session.history_index);
-        let ahead = before.len().saturating_sub(from + 1);
-        let added = current == from + 1
-            && ahead != 1
-            && current + 1 == entries.len()
-            && (first..=last).contains(&from)
-            && before.get(..current) == Some(&entries[..current])
-            && entries != before;
         if added {
             self.browser_agents.clean.insert(browser, (first, current));
+            self.browser_agents.typed_clean.remove(&browser);
         } else if !(first..=last).contains(&current) {
             self.browser_agents.clean.remove(&browser);
+            self.browser_agents.typed_clean.remove(&browser);
             self.browser_agents.lingering.insert(browser, None);
+        } else if let Some((entry, prev_last)) =
+            self.browser_agents.typed_clean.get(&browser).copied()
+            && from == entry
+            && current < entry
+        {
+            self.browser_agents.typed_clean.remove(&browser);
+            self.browser_agents
+                .clean
+                .insert(browser, (first, prev_last));
         }
     }
 
@@ -1476,7 +1498,7 @@ impl Cagents {
     /// while the window asks to take it over, so the row is in place before
     /// the page moves under the person's pointer, and once it left the
     /// agent's control until a load the person asked for.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn warns_of_agent_code(&self, browser: BrowserId) -> bool {
         self.browser_agents.lingering.contains_key(&browser)
             || (self.browser_agents.requested.get(&browser) == Some(&BrowserControl::Person)
@@ -1488,7 +1510,7 @@ impl Cagents {
     /// The rows under browser pane `browser`'s toolbar, in card `card`: the
     /// latest notice, and the warning about its agent's code, which takes
     /// in the notice that the person took the page over.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_agent_notices<'a>(
         &'a self,
         card: CardId,
@@ -1537,12 +1559,11 @@ impl Cagents {
         rows
     }
 
-    /// What browser pane `card`, showing page `browser`, says about code
-    /// its agent ran there, while it may still run: see
-    /// [`Self::warns_of_agent_code`].
-    #[cfg(feature = "integrated-browser")]
-    pub(super) fn agent_code_warning(&self, card: CardId, browser: BrowserId) -> Option<String> {
-        if !self.warns_of_agent_code(browser) || self.browser_agent_unsupported(card) {
+    /// What browser pane showing page `browser` says about code its agent ran
+    /// there, while it may still run: see [`Self::warns_of_agent_code`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn agent_code_warning(&self, _card: CardId, browser: BrowserId) -> Option<String> {
+        if !self.warns_of_agent_code(browser) {
             return None;
         }
         let agent = self.browser_agent(browser)?;
@@ -1562,7 +1583,7 @@ impl Cagents {
     /// left for it, on a page that warns of its agent's code. That warning
     /// ends when the new document arrives as `arrival`. A load the window
     /// couldn't ask for leaves it.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn person_load(
         &mut self,
         card: CardId,
@@ -1570,45 +1591,100 @@ impl Cagents {
         plain: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
         fresh: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
     ) -> Task<Message> {
-        let lingering = match self.card_state(card).map(|card| &card.kind) {
-            Some(CardKind::Browser(session)) => self
-                .browser_agents
-                .lingering
-                .contains_key(&session.id)
-                .then_some(session.id),
+        let session = match self.card_state(card).map(|card| &card.kind) {
+            Some(CardKind::Browser(session)) => Some((session.id, session.history_index)),
             _ => None,
         };
-        let Some(browser) = lingering else {
-            return super::browser_command(&self.cards, card, plain, &mut self.status);
-        };
-        let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+        if let Some((browser, at)) = session
+            && self.browser_agents.lingering.contains_key(&browser)
+        {
+            let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+                return Task::none();
+            };
+            match fresh(&runtime.handle) {
+                Ok(()) => {
+                    // Replacing a typed load whose optimistic entry already
+                    // advanced `history_index` still leaves from the same base.
+                    let base = match self
+                        .browser_agents
+                        .lingering
+                        .get(&browser)
+                        .copied()
+                        .flatten()
+                    {
+                        Some(PendingLoad {
+                            arrival: DocumentArrival::Typed,
+                            entry,
+                        }) if at == entry => entry.saturating_sub(1),
+                        _ => at,
+                    };
+                    let entry = match arrival {
+                        DocumentArrival::Typed | DocumentArrival::Other => base + 1,
+                        DocumentArrival::Reload | DocumentArrival::History => base,
+                    };
+                    self.browser_agents
+                        .lingering
+                        .insert(browser, Some(PendingLoad { arrival, entry }));
+                }
+                Err(error) => {
+                    tracing::warn!(?card, %error, "browser command failed");
+                    self.status = Some(TransientNotice::error(
+                        "A browser operation failed".to_owned(),
+                    ));
+                }
+            }
             return Task::none();
-        };
-        match fresh(&runtime.handle) {
-            Ok(()) => {
-                self.browser_agents.lingering.insert(browser, Some(arrival));
-            }
-            Err(error) => {
-                tracing::warn!(?card, %error, "browser command failed");
-                self.status = Some(TransientNotice::error(
-                    "A browser operation failed".to_owned(),
-                ));
-            }
         }
-        Task::none()
+        if arrival == DocumentArrival::Typed
+            && let Some((browser, at)) = session
+            && let Some(&(first, last)) = self.browser_agents.clean.get(&browser)
+            && (first..=last).contains(&at)
+        {
+            let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+                return Task::none();
+            };
+            match plain(&runtime.handle) {
+                Ok(()) => {
+                    let (entry, prev_last) =
+                        match self.browser_agents.typed_clean.get(&browser).copied() {
+                            Some((entry, prev_last)) if entry == at => (entry, prev_last),
+                            _ => (at + 1, last),
+                        };
+                    self.browser_agents.clean.insert(browser, (first, entry));
+                    self.browser_agents
+                        .typed_clean
+                        .insert(browser, (entry, prev_last));
+                }
+                Err(error) => {
+                    tracing::warn!(?card, %error, "browser command failed");
+                    self.status = Some(TransientNotice::error(
+                        "A browser operation failed".to_owned(),
+                    ));
+                }
+            }
+            return Task::none();
+        }
+        super::browser_command(&self.cards, card, plain, &mut self.status)
     }
 
     /// Browser pane `card` began loading a document that came as `arrival`:
     /// the one the person asked for ends the warning about its agent's code.
     /// Its history then says whether it went back or forward out of what
     /// the person loaded: see [`Self::browser_history_moved`].
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_document_started(&mut self, card: CardId, arrival: DocumentArrival) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
             return;
         };
         let (browser, at) = (session.id, session.history_index);
         let state = &mut self.browser_agents;
+        if let Some(Some(pending)) = state.lingering.get(&browser).copied()
+            && pending.arrival == arrival
+        {
+            state.lingering.remove(&browser);
+            state.clean.insert(browser, (pending.entry, pending.entry));
+            return;
+        }
         // The entry the document takes: a reload keeps its own, and back
         // or forward lands where the history will say.
         let entry = match arrival {
@@ -1616,14 +1692,15 @@ impl Cagents {
             DocumentArrival::Typed | DocumentArrival::Other => at + 1,
             DocumentArrival::History => return,
         };
-        if state.lingering.get(&browser) == Some(&Some(arrival)) {
-            state.lingering.remove(&browser);
-            state.clean.insert(browser, (entry, entry));
-        } else if let Some((first, last)) = state.clean.get_mut(&browser)
-            && (*first..=*last).contains(&at)
-        {
-            // A new entry from a clean one drops those after it.
-            *last = entry;
+        if let Some((first, last)) = state.clean.get_mut(&browser) {
+            if arrival == DocumentArrival::Typed
+                && let Some((reserved, _)) = state.typed_clean.remove(&browser)
+            {
+                *last = reserved;
+            } else if (*first..=*last).contains(&at) {
+                // A new entry from a clean one drops those after it.
+                *last = entry;
+            }
         }
     }
 
@@ -1724,12 +1801,12 @@ impl Cagents {
 
     /// Whether an agent's DevTools connection is on card `card`'s page now.
     pub(super) fn browser_agent_connected(&self, card: CardId) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         return matches!(
             self.cards.get(&card),
             Some(super::CardRuntime::Browser(browser)) if browser.agent_connected
         );
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = card;
             false
@@ -1738,7 +1815,7 @@ impl Cagents {
 
     /// What a browser pane shows while it waits for the daemon to say whose
     /// it is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn browser_daemon_wait_placeholder<'a>(&self, card: CardId) -> Element<'a, Message> {
         widget::container(
             widget::container(
@@ -1762,31 +1839,6 @@ impl Cagents {
                         .name("Open this pane blank")
                         .on_press(Message::BrowserAgent(Action::OpenBlank { card }))
                         .into(),
-                ])
-                .spacing(space::S),
-            )
-            .class(cosmic::theme::Container::Secondary)
-            .max_width(520)
-            .padding(space::XL),
-        )
-        .center(Length::Fill)
-        .into()
-    }
-
-    /// What an agent's pane shows instead of its page under an engine
-    /// without profiles of its own.
-    #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_placeholder<'a>(&self) -> Element<'a, Message> {
-        widget::container(
-            widget::container(
-                widget::column::with_children(vec![
-                    design::title(crate::browser::AGENT_ENGINE_NEEDED).into(),
-                    widget::text(
-                        "Each agent's pages run apart from yours, with none of your sign-ins, which this engine can't do.",
-                    )
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
                 ])
                 .spacing(space::S),
             )

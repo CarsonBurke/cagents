@@ -3,6 +3,15 @@ use super::*;
 
 pub(in crate::app) const RETRY_ID: &str = "shared-views.retry-seeds";
 
+/// Whether a view seed failure came from a transient connection/transport outage
+/// (such as during a daemon swap) rather than a definitive registry refusal of
+/// the view payload. Transient failures retry automatically once reconnected.
+pub(in crate::app) fn is_transient_seed_failure(error: &str) -> bool {
+    error == "The workspace connection is unavailable"
+        || error == crate::workspace_model::REGISTRY_UNAVAILABLE
+        || error.contains("request queue is closed")
+}
+
 impl Cagents {
     pub(in crate::app) fn has_refused_view_seeds(&self) -> bool {
         !self.shared_views.seed_failures.is_empty()
@@ -20,6 +29,7 @@ impl Cagents {
 
     pub(in crate::app) fn forget_view_seed(&mut self, scope: &Scope) {
         self.shared_views.seed_failures.remove(scope);
+        self.shared_views.transient_seed_failures.remove(scope);
         self.shared_views.seeding.remove(scope);
         self.shared_views.seed_attempts.remove(scope);
         self.shared_views.deferred_seed_publications.remove(scope);
@@ -31,6 +41,9 @@ impl Cagents {
         self.shared_views
             .seed_failures
             .retain(|scope, _| !belongs(scope));
+        self.shared_views
+            .transient_seed_failures
+            .retain(|scope| !belongs(scope));
         self.shared_views.seeding.retain(|scope| !belongs(scope));
         self.shared_views
             .seed_attempts
@@ -56,8 +69,25 @@ impl Cagents {
         if !self.shared_views.seeding.remove(&scope) {
             return false;
         }
+        if is_transient_seed_failure(&error) {
+            self.shared_views
+                .transient_seed_failures
+                .insert(scope.clone());
+        } else {
+            self.shared_views.transient_seed_failures.remove(&scope);
+        }
         self.shared_views.seed_failures.insert(scope, error);
         true
+    }
+
+    /// Clears seed failures caused by transient connection/transport outages so
+    /// the next writable reconciliation retries them automatically instead of
+    /// leaving the scope permanently poisoned.
+    pub(in crate::app) fn clear_transient_seed_failures(&mut self) {
+        let transient = std::mem::take(&mut self.shared_views.transient_seed_failures);
+        self.shared_views
+            .seed_failures
+            .retain(|scope, error| !transient.contains(scope) && !is_transient_seed_failure(error));
     }
 
     pub(in crate::app) fn retry_view_seeds(&mut self) {

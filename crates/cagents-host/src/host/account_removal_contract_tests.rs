@@ -339,6 +339,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
             id: pane,
             title: "Saved chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: CardKind::Chat(source.clone()),

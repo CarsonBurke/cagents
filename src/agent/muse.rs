@@ -104,6 +104,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     resume_picker: true,
     latest_selectors: &["--last"],
     native_chat: true,
+    keeps_history_by_session_id: false,
     // What each of its session modes means; "Deny unmatched actions"
     // (dontAsk) has no terminal option, but a native conversation sets it.
     permission_modes: &["manual", "auto", "dontAsk", "bypassPermissions"],

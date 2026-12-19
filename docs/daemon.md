@@ -123,36 +123,6 @@ handshake rejects incompatible clients without terminating their PTYs.
 Upgrade the three companion executables (`cagents`, `cagents-ui`, `cagentsd`)
 together, with the dictation helper `cagents-dictate` that ships beside them.
 
-A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
-an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
-a peer running the `cagents` executable is served this way, and not one
-running `cagents daemon bridge`, which relays a remote device's window. An
-older window or daemon is still refused at its handshake, which is how a stale window learns
-that an update superseded it. The daemon answers that CLI in its protocol's
-version. It refuses requests to stop, update or hand off the daemon, and requests whose
-reply the CLI couldn't read, such as `automation history`, `automation run` and
-`automation run-now` on protocols before 156. It also refuses `channel work`, which
-protocol 185 retired; the Work board (`cagents work`) tracks pull requests. It withholds notifications the CLI couldn't read.
-What a later protocol only added detail to is sent as the CLI knew it: on
-protocols before 166, a subagent waiting on its own background work reads as
-running, on protocols before 199, an agent waiting for approval or for
-an answer reads as waiting, and on protocols before 201, a conversation's
-usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
-leaves out its count of the history outside the loaded window, and one sent
-before protocol 300 whether the provider is compacting the conversation.
-An admitted CLI from before protocol 179 receives store contention as a
-retryable `Internal` error so it can decode the reply. One from before protocol 188
-receives a refusal that came before anything changed (`not_admitted`) as
-`invalid_request`, with the same message. It keeps the response
-timeouts of its original executable.
-The postcard recordings in `tests/fixtures/wire-formats/` cover the current
-protocol, qualified live-update sources, and older-client proofs. When bumping
-the protocol, record the new format and remove the previous recording if no
-proof still reads it. A test checks that every listed older protocol
-encodes the same way, except for what is refused, withheld or restated. It checks
-encoding, not meaning, and not JSON carried as text inside a message.
-
 When a daemon takes the runtime lease, it points `bin` in its runtime
 directory at its own matched CLI. That runtime directory is
 `$XDG_RUNTIME_DIR/cagents` in production, or the development instance's
@@ -226,8 +196,8 @@ cagents daemon stop --confirm
 | `terminal list`, `spawn`, `write`, `close`, `snapshot`, `wait` | Inspect and drive daemon-hosted terminals |
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
 | `channel spawn`, `list`, `close` | Manage the channels every window shares |
-| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From an agent session, leaving out the pane moves the session's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
-| `sessions [--project PATH \| --all \| --channel [CHANNEL]]` (alias `ls`), `whoami` | List live agent sessions in this project or everyone in a channel, or identify the calling session and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live agent sessions in this project or everyone in a channel, or identify the calling session and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a session's conversation from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
 | `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen the conversations of sessions whose provider stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
 | `work [--project PATH \| --all] [--column COLUMN] [--limit N] [--fresh]`, `work pin ITEM COLUMN`, `work unpin ITEM` | Show the worktrees and branches in progress in this project, or every open project with `--all`, newest activity first, or override a card's column; see [Work board](user-guide.md#work-board). Hosted sessions may read the board but not pin |
@@ -403,9 +373,13 @@ The candidate uses a frozen set of lifecycle requests to update from the
 matched current protocol and from the builds pinned in `RELEASED_SOURCES`
 (`src/update/source.rs`). Record the protocol and reason for a retired build in
 `RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision for each
-historical protocol recorded since live-update qualification began. Publication
-checks the tagged source against earlier published releases that can read signed
-updates and refuses a release that drops one of their daemon protocols.
+historical protocol recorded since live-update qualification began. `release
+cut` (before it tags), `release publish` (before it pushes the tag), the release
+workflow's admission and publication check the release source against earlier
+published releases that can read signed updates, and refuse a release that
+drops one of their daemon protocols. Script contracts run the same check on every change
+(`scripts/release-actions require-live-sources`) against every published
+release, so retiring a published release's protocol fails before it merges.
 `OLDER_CLIENTS` records the separate set of older CLIs the daemon can serve.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without
@@ -428,6 +402,38 @@ Recovery windows first attach saved panes to existing work or display retained
 history, without starting replacement providers. Once startup finishes, new
 terminals and later reconnects use ordinary daemon startup behavior. Initial
 restores already in progress retain their attachment-only intent.
+
+## Older CLIs across an update
+
+A session carried across an update keeps running the `cagents` CLI it was
+launched with. The daemon still serves that CLI when its protocol is listed as
+an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
+a peer running the `cagents` executable is served this way, and not one
+running `cagents daemon bridge`, which relays a remote device's window. An
+older window or daemon is still refused at its handshake, which is how a stale window learns
+that an update superseded it. The daemon answers that CLI in its protocol's
+version. It refuses requests to stop, update or hand off the daemon, and requests whose
+reply the CLI couldn't read, such as `automation history`, `automation run` and
+`automation run-now` on protocols before 156. It also refuses `channel work`, which
+protocol 185 retired; the Work board (`cagents work`) tracks pull requests. It withholds notifications the CLI couldn't read.
+What a later protocol only added detail to is sent as the CLI knew it: on
+protocols before 166, a subagent waiting on its own background work reads as
+running, on protocols before 199, an agent waiting for approval or for
+an answer reads as waiting, and on protocols before 201, a conversation's
+usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
+leaves out its count of the history outside the loaded window, and one sent
+before protocol 300 whether the provider is compacting the conversation.
+An admitted CLI from before protocol 179 receives store contention as a
+retryable `Internal` error so it can decode the reply. One from before protocol 188
+receives a refusal that came before anything changed (`not_admitted`) as
+`invalid_request`, with the same message. It keeps the response
+timeouts of its original executable.
+The postcard recordings in `tests/fixtures/wire-formats/` cover the current
+protocol, qualified live-update sources, and older-client proofs. When bumping
+the protocol, record the new format and remove the previous recording if no
+proof still reads it. A test checks that every listed older protocol
+encodes the same way, except for what is refused, withheld or restated. It checks
+encoding, not meaning, and not JSON carried as text inside a message.
 
 ## Full daemon upgrades
 

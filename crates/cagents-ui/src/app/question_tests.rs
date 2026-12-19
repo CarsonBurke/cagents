@@ -161,7 +161,11 @@ fn id(name: &'static str) -> widget::Id {
 fn terminal_close(outcome: terminal_close::CloseOutcome) -> Opened {
     let (mut app, card) = terminal_close::tests::retry_close_fixture();
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.clone().expect("a close under way");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("a close under way");
     let opening = app.terminal_close_finished(
         card,
         intent.terminal,
@@ -316,13 +320,13 @@ fn existing_checkout_offered(meanwhile: impl FnOnce(&mut Cagents, CardId)) -> Op
         preparation,
         project,
         generation,
-        target: fixture.target(),
-        result: Ok(
+        target: Box::new(fixture.target()),
+        result: Ok(Box::new(
             crate::pull_request_review::checkout::PreparedCheckout::reconciling(
                 fixture.plan(),
                 "feature",
             ),
-        ),
+        )),
     });
     let (dismiss, confirm, _) = existing_checkout_ids(&app, card);
     Opened {
