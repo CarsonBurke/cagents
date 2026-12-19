@@ -474,26 +474,13 @@ mod continuity_api_tests {
         assert!(older.retains_provider());
         assert_eq!(older.retained_actor_protocol(), Some(1));
 
-        let generic = NativeContinuity::RetainedActor {
-            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
-        };
-        assert!(generic.is_retained_actor());
-        assert!(generic.is_supported_retained_actor());
-        assert!(generic.retains_provider());
-        assert_eq!(
-            generic.retained_actor_protocol(),
-            Some(NativeContinuity::RETAINED_ACTOR_PROTOCOL)
-        );
-        assert_eq!(
-            NativeContinuity::retained_actor_for(crate::agent::Provider::Claude),
-            supported
-        );
         for provider in [
+            crate::agent::Provider::Claude,
             crate::agent::Provider::Omp,
             crate::agent::Provider::Antigravity,
             crate::agent::Provider::Muse,
         ] {
-            assert_eq!(NativeContinuity::retained_actor_for(provider), generic);
+            assert_eq!(NativeContinuity::retained_actor_for(provider), supported);
         }
         assert_eq!(
             NativeContinuity::retained_actor_for(crate::agent::Provider::Codex),
@@ -567,7 +554,7 @@ mod continuity_api_tests {
             assert_eq!(decoded, continuity);
         }
 
-        // Non-UUID session IDs are rejected for UUID-based providers under RetainedActor.
+        // Non-UUID session IDs are rejected for UUID-based providers under retained-actor continuity.
         let bad_omp = make(
             Provider::Omp,
             Some("not-a-uuid"),
@@ -575,11 +562,11 @@ mod continuity_api_tests {
         );
         assert!(!bad_omp.has_valid_native_continuity());
 
-        // Codex cannot use RetainedActor continuity.
+        // Codex cannot use retained-actor continuity.
         let bad_codex = make(
             Provider::Codex,
             None,
-            NativeContinuity::RetainedActor {
+            NativeContinuity::RetainedClaudeActor {
                 protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
             },
         );

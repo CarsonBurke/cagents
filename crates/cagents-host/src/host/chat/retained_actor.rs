@@ -35,9 +35,10 @@ pub(in crate::host) use startup::{
 /// a daemon lease. The retained-actor integration fixture opts into the genuine
 /// exec/socket/lease boundary. Production uses the matched public protocol.
 ///
-/// The helper binary, daemon validation/recovery layer, and live launch rollout
-/// support all JSON-lines providers (`supports_retained_json_lines`), while
-/// Codex continues using its dedicated Unix WebSocket native holder.
+/// The helper binary and daemon validation/recovery layer support all
+/// JSON-lines providers (`supports_retained_json_lines`); live launch rollout
+/// stays gated on providers whose `retained_continuity` proves durable
+/// ownership across upgrades.
 pub(super) fn enabled(provider: Provider, transport: &chat::protocol::TransportSpec) -> bool {
     #[cfg(test)]
     let enabled = std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some();
@@ -4127,15 +4128,19 @@ mod provider_support_tests {
             Provider::Muse,
         ] {
             assert!(chat::runtime::supports_retained_json_lines(provider));
-            assert!(
-                chat::runtime::retained_continuity(provider).retains_provider(),
-                "expected retained continuity for {provider:?}"
-            );
         }
         assert!(!chat::runtime::supports_retained_json_lines(
             Provider::Codex
         ));
-        assert!(!chat::runtime::retained_continuity(Provider::Codex).retains_provider());
+        assert!(chat::runtime::retained_continuity(Provider::Claude).retains_provider());
+        for provider in [
+            Provider::Omp,
+            Provider::Antigravity,
+            Provider::Muse,
+            Provider::Codex,
+        ] {
+            assert!(!chat::runtime::retained_continuity(provider).retains_provider());
+        }
         assert!(!enabled(
             Provider::Codex,
             &chat::protocol::TransportSpec::JsonLines
