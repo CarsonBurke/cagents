@@ -2041,10 +2041,11 @@ pub fn foreground_observation(
 /// The environment that decides which permission mode an agent CLI runs in,
 /// as [`crate::agent_execution::permission`] reads it from a launch.
 #[cfg(feature = "host")]
-const PERMISSION_ENVIRONMENT: [&str; 6] = [
+const PERMISSION_ENVIRONMENT: [&str; 7] = [
     "HOME",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_PERMISSION_MODE",
+    "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
     "CODEX_HOME",
     "OMP_APPROVAL_MODE",
     "XDG_CONFIG_HOME",

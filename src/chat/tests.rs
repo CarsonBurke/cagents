@@ -841,6 +841,309 @@ fn malformed_project_claude_settings_does_not_fall_through_to_user_bypass() {
 }
 
 #[test]
+#[cfg(feature = "host")]
+fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let user_config = home.join(".claude");
+    let parent = directory.path().join("workspace");
+    let project = parent.join("project");
+    let managed = directory.path().join("managed");
+    for path in [&user_config, &project, &managed] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let recipe_at = |cwd: std::path::PathBuf| LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: cwd,
+        environment: [("HOME".into(), home.display().to_string())].into(),
+        unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+    };
+    let recipe = recipe_at(project.clone());
+    let check = |recipe: &LaunchRecipe, args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        claude_settings_sandbox_in(recipe, &owned, &managed, false)
+    };
+    let check_observed = |recipe: &LaunchRecipe, args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        claude_settings_sandbox_in(recipe, &owned, &managed, true)
+    };
+
+    // Baseline: no settings files anywhere.
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+
+    // 1. User layer (`~/.claude/settings.json`), including UTF-8 BOM.
+    std::fs::write(
+        user_config.join("settings.json"),
+        "\u{feff}{\"sandbox\":{\"enabled\":true}}",
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    assert_eq!(
+        check(&recipe, &["--setting-sources", ""]),
+        ClaudeSandbox::Disabled
+    );
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+
+    // 2. Project layer (ancestor and cwd `.claude/settings.json`).
+    std::fs::create_dir_all(parent.join(".claude")).unwrap();
+    std::fs::write(
+        parent.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // `--setting-sources user` ignores project layer, keeping user's `true`.
+    assert_eq!(
+        check(&recipe, &["--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
+
+    // 3. Local layer (`.claude/settings.local.json`), including HOME-only scope.
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        user_config.join("settings.local.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    // Descendant under HOME does not inherit HOME's settings.local.json.
+    let child_of_home = home.join("child");
+    std::fs::create_dir_all(&child_of_home).unwrap();
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&recipe_at(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    // Running directly in HOME does read HOME/.claude/settings.local.json.
+    assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+
+    // 4. CLI `--settings`: inline attribution JSON does not false-positive,
+    // inline sandbox JSON enables, file path works, missing file fails closed.
+    assert_eq!(
+        check(&recipe, &["--settings", r#"{"attribution":false}"#]),
+        ClaudeSandbox::Disabled
+    );
+    assert_eq!(
+        check(
+            &recipe,
+            &["--bare", "--settings", r#"{"sandbox":{"enabled":true}}"#]
+        ),
+        ClaudeSandbox::Enabled
+    );
+    let cli_file = directory.path().join("extra-settings.json");
+    std::fs::write(&cli_file, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    assert_eq!(
+        check(&recipe, &["--settings", &cli_file.display().to_string()]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&recipe, &["--settings", "does-not-exist.json"]),
+        ClaudeSandbox::Unreadable
+    );
+
+    // 5. Managed layer (`managed-settings.json` + `managed-settings.d/*.json`),
+    // overriding user/project/local and applying even under `--bare` and
+    // `--setting-sources ""`.
+    std::fs::write(
+        managed.join("managed-settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Enabled);
+    assert_eq!(
+        check(&recipe, &["--setting-sources", ""]),
+        ClaudeSandbox::Enabled
+    );
+    let drop_ins = managed.join("managed-settings.d");
+    std::fs::create_dir_all(&drop_ins).unwrap();
+    std::fs::write(
+        drop_ins.join("10-disable.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        drop_ins.join("20-enable.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    // Dotfiles in managed-settings.d are ignored.
+    std::fs::write(
+        drop_ins.join(".99-ignore.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_dir_all(&drop_ins).unwrap();
+    std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
+
+    // 6. Fail-closed cases: when a lower layer already enabled the sandbox,
+    // an unreadable higher layer stays Enabled; when lower layers are disabled,
+    // malformed JSON, non-bool enabled, unknown flag, unknown setting source,
+    // non-file entry, relative cwd, and missing HOME all fail closed to
+    // Unreadable.
+    std::fs::write(project.join(".claude/settings.local.json"), "{broken").unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":"true"}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&recipe, &["--unknown-flag"]),
+        ClaudeSandbox::Unreadable
+    );
+    assert_eq!(
+        check(&recipe, &["--setting-sources", "bogus"]),
+        ClaudeSandbox::Unreadable
+    );
+    let mut relative = recipe.clone();
+    relative.working_directory = std::path::PathBuf::from("relative/project");
+    assert_eq!(check(&relative, &[]), ClaudeSandbox::Unreadable);
+    let mut no_home = recipe.clone();
+    no_home.environment.clear();
+    no_home.unset_environment.insert("HOME".into());
+    assert_eq!(check(&no_home, &[]), ClaudeSandbox::Unreadable);
+    std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+    std::fs::create_dir(project.join(".claude/settings.local.json")).unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::remove_dir(project.join(".claude/settings.local.json")).unwrap();
+
+    // 7. Regression checks from security review:
+    // - `--bare=false` fails closed (does not skip settings layers).
+    assert_eq!(check(&recipe, &["--bare=false"]), ClaudeSandbox::Unreadable);
+    // - Relative CLAUDE_CONFIG_DIR + relative cwd under `--setting-sources user`
+    //   fails closed instead of reading relative to daemon cwd.
+    let mut relative_user = recipe.clone();
+    relative_user.working_directory = std::path::PathBuf::from("relative/cwd");
+    relative_user.unset_environment.remove("CLAUDE_CONFIG_DIR");
+    relative_user
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), ".claude".into());
+    assert_eq!(
+        check(&relative_user, &["--setting-sources", "user"]),
+        ClaudeSandbox::Unreadable
+    );
+    // - `sandbox: null` and `sandbox: {}` do not false-positive.
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":null}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // - Unreadable lower layer + explicit `false` higher layer stays Unreadable.
+    std::fs::write(project.join(".claude/settings.json"), "{broken").unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
+    std::fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+    // - Observed CLI: writable local `sandbox.enabled: false` cannot clear user
+    //   `sandbox.enabled: true`.
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check_observed(&recipe, &[]), ClaudeSandbox::Enabled);
+    // - Symlinked HOME vs canonicalized project cwd stops ancestor walk at HOME
+    //   so `$HOME/.claude/settings.local.json` does not leak into descendants.
+    let real_home = directory.path().join("real-home");
+    let link_home = directory.path().join("link-home");
+    let under_home = real_home.join("work/app");
+    std::fs::create_dir_all(real_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(under_home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+    std::fs::write(
+        real_home.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        under_home.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let symlink_recipe = LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: under_home,
+        environment: [("HOME".into(), link_home.display().to_string())].into(),
+        unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+    };
+    assert_eq!(check(&symlink_recipe, &[]), ClaudeSandbox::Enabled);
+    // - `CLAUDE_CODE_MANAGED_SETTINGS_PATH` override is read, fails closed if
+    //   missing, and cannot downgrade a system `managed-settings.json` sandbox.
+    let override_managed = directory.path().join("override-managed.json");
+    std::fs::write(&override_managed, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    let mut managed_override_recipe = recipe.clone();
+    managed_override_recipe.environment.insert(
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH".into(),
+        override_managed.display().to_string(),
+    );
+    assert_eq!(check(&managed_override_recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::write(
+        managed.join("managed-settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(&override_managed, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    assert_eq!(check(&managed_override_recipe, &[]), ClaudeSandbox::Enabled);
+    std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
+    std::fs::remove_file(&override_managed).unwrap();
+    assert_eq!(
+        check(&managed_override_recipe, &[]),
+        ClaudeSandbox::Unreadable
+    );
+}
+
+#[test]
 #[cfg(any(feature = "host", feature = "ui"))]
 fn managed_claude_accounts_follow_the_current_global_permission_default() {
     let directory = tempfile::tempdir().unwrap();

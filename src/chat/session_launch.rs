@@ -206,6 +206,392 @@ pub(crate) fn claude_settings_default_mode(recipe: &LaunchRecipe) -> Option<Stri
     })
 }
 
+/// Whether Claude Code's settings layers enable its Bash sandbox (`sandbox.enabled`)
+/// for a session launched with `recipe` and `arguments` (#7865).
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeSandbox {
+    /// Every applicable layer was read and the effective `sandbox.enabled` is
+    /// absent or `false`.
+    Disabled,
+    /// The highest-precedence setting enables `sandbox.enabled: true`.
+    Enabled,
+    /// A settings layer, CLI flag, or path could not be read or parsed, so
+    /// cagents cannot rule out Claude Code's sandbox.
+    Unreadable,
+}
+
+/// Reads `sandbox.enabled` across Claude Code's settings layers (user, project,
+/// local, CLI `--settings`, and managed), failing closed when a layer or flag
+/// cannot be read or parsed (#7865).
+///
+/// When `observed` is `true` (an agent CLI observed inside a shell without a
+/// launch-time snapshot), writable project and local layers can only tighten
+/// `sandbox.enabled` to `true`, never clear a user-level `sandbox.enabled: true`
+/// back to `false`.
+#[cfg(feature = "host")]
+pub(crate) fn claude_settings_sandbox(
+    recipe: &LaunchRecipe,
+    arguments: &[String],
+    observed: bool,
+) -> ClaudeSandbox {
+    if crate::device::is_remote() {
+        return ClaudeSandbox::Unreadable;
+    }
+    claude_settings_sandbox_in(
+        recipe,
+        arguments,
+        super::managed_permission::claude_managed_directory(),
+        observed,
+    )
+}
+
+#[cfg(feature = "host")]
+pub(super) fn claude_settings_sandbox_in(
+    recipe: &LaunchRecipe,
+    arguments: &[String],
+    managed_directory: &std::path::Path,
+    observed: bool,
+) -> ClaudeSandbox {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
+
+    fn parse_sandbox_bytes(bytes: &[u8]) -> Result<Option<bool>, ()> {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let settings: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+        let settings = settings.as_object().ok_or(())?;
+        let Some(sandbox) = settings.get("sandbox") else {
+            return Ok(None);
+        };
+        if sandbox.is_null() {
+            return Ok(None);
+        }
+        let sandbox = sandbox.as_object().ok_or(())?;
+        match sandbox.get("enabled") {
+            None => Ok(None),
+            Some(serde_json::Value::Bool(enabled)) => Ok(Some(*enabled)),
+            Some(_) => Err(()),
+        }
+    }
+
+    fn read_sandbox_file(path: &std::path::Path, required: bool) -> Result<Option<bool>, ()> {
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error)
+                if !required
+                    && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(()),
+        };
+        if !file.metadata().map_err(|_| ())?.is_file() {
+            return Err(());
+        }
+        let bytes =
+            crate::fs_safety::read_bounded(&mut file, MAX_SETTINGS_BYTES).map_err(|_| ())?;
+        if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+            return Err(());
+        }
+        parse_sandbox_bytes(&bytes)
+    }
+
+    fn apply(
+        enabled: &mut bool,
+        unreadable: &mut bool,
+        outcome: Result<Option<bool>, ()>,
+        tighten_only: bool,
+    ) {
+        match outcome {
+            Ok(Some(value)) => {
+                if tighten_only {
+                    *enabled |= value;
+                } else {
+                    *enabled = value;
+                }
+            }
+            Ok(None) => {}
+            Err(()) => *unreadable = true,
+        }
+    }
+
+    let Some(options) =
+        crate::agent_execution::permission::launched_options(Provider::Claude, arguments)
+    else {
+        return ClaudeSandbox::Unreadable;
+    };
+
+    // Fail closed if `--bare` carries an inline value such as `--bare=false`.
+    let mut bare = false;
+    for (flag, value) in &options {
+        if *flag == "--bare" {
+            if value.is_some() {
+                return ClaudeSandbox::Unreadable;
+            }
+            bare = true;
+        }
+    }
+    let (mut use_user, mut use_project, mut use_local) = if bare {
+        (false, false, false)
+    } else {
+        (true, true, true)
+    };
+
+    if let Some((_, raw_sources)) = options
+        .iter()
+        .rev()
+        .find(|(flag, _)| *flag == "--setting-sources")
+    {
+        let Some(raw_sources) = raw_sources else {
+            return ClaudeSandbox::Unreadable;
+        };
+        if !bare {
+            use_user = false;
+            use_project = false;
+            use_local = false;
+            if !raw_sources.trim().is_empty() {
+                for token in raw_sources.split(',') {
+                    match token.trim() {
+                        "user" => use_user = true,
+                        "project" => use_project = true,
+                        "local" => use_local = true,
+                        _ => return ClaudeSandbox::Unreadable,
+                    }
+                }
+            }
+        }
+    }
+
+    let mut enabled = false;
+    let mut unreadable = false;
+
+    let resolve = |path: std::path::PathBuf| {
+        if path.is_absolute() {
+            path
+        } else {
+            recipe.working_directory.join(path)
+        }
+    };
+    let canonical_or_raw = |path: std::path::PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+    let user_home = launch_variable(recipe, "HOME")
+        .map(std::path::PathBuf::from)
+        .map(resolve);
+    if user_home.as_ref().is_some_and(|home| !home.is_absolute()) {
+        unreadable = true;
+    }
+    let user_home = user_home.map(canonical_or_raw);
+    let root = launch_variable(recipe, "CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .map(resolve)
+        .or_else(|| user_home.as_ref().map(|home| home.join(".claude")));
+    let account_settings = use_user
+        .then(|| {
+            root.as_ref()
+                .filter(|root| root.is_absolute())
+                .and_then(|root| std::fs::canonicalize(root.join("settings.json")).ok())
+        })
+        .flatten();
+
+    // Layer 1: user settings (`<root>/settings.json`).
+    if use_user {
+        match &root {
+            Some(root) if root.is_absolute() => apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&root.join("settings.json"), false),
+                false,
+            ),
+            _ => unreadable = true,
+        }
+    }
+
+    // Collect project/local ancestors from farthest ancestor down to cwd,
+    // stopping before `user_home`. Canonicalize `working_directory` so
+    // symlinked `$HOME` (e.g. macOS `/var` -> `/private/var`, Silverblue
+    // `/home` -> `/var/home`) matches `user_home` consistently.
+    let canonical_cwd = if recipe.working_directory.is_absolute() {
+        Some(canonical_or_raw(recipe.working_directory.clone()))
+    } else {
+        None
+    };
+    let ancestors: Vec<&std::path::Path> = if use_project || use_local {
+        if let Some(cwd) = canonical_cwd.as_deref() {
+            let mut dirs = Vec::new();
+            for directory in cwd.ancestors() {
+                if user_home.as_deref() == Some(directory) {
+                    break;
+                }
+                dirs.push(directory);
+            }
+            dirs.reverse();
+            dirs
+        } else {
+            unreadable = true;
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Layer 2: project settings (`<dir>/.claude/settings.json`).
+    if use_project {
+        for directory in &ancestors {
+            let path = directory.join(".claude/settings.json");
+            if account_settings.is_some() && std::fs::canonicalize(&path).ok() == account_settings {
+                continue;
+            }
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&path, false),
+                observed,
+            );
+        }
+    }
+
+    // Layer 3: local settings (`<primary>/.claude/settings.local.json`,
+    // `<dir>/.claude/settings.local.json`, and `<HOME>/.claude/settings.local.json`
+    // only when `working_directory == HOME`).
+    if use_local && let Some(cwd) = canonical_cwd.as_deref() {
+        if let Some(primary) = claude_local_checkout(cwd).map(canonical_or_raw)
+            && Some(primary.as_path()) != user_home.as_deref()
+            && !ancestors.contains(&primary.as_path())
+        {
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&primary.join(".claude/settings.local.json"), false),
+                observed,
+            );
+        }
+        for directory in &ancestors {
+            let path = directory.join(".claude/settings.local.json");
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&path, false),
+                observed,
+            );
+        }
+        if user_home.as_deref() == Some(cwd) {
+            let path = cwd.join(".claude/settings.local.json");
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&path, false),
+                observed,
+            );
+        }
+    }
+
+    // Layer 4: explicit CLI `--settings` values (inline JSON or file paths),
+    // applied in command-line order even under `--bare`.
+    for (flag, value) in &options {
+        if *flag != "--settings" {
+            continue;
+        }
+        let Some(value) = value else {
+            unreadable = true;
+            continue;
+        };
+        if value.trim_start().starts_with('{') {
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                parse_sandbox_bytes(value.as_bytes()),
+                false,
+            );
+        } else {
+            let candidate = std::path::PathBuf::from(value);
+            if candidate.is_absolute() {
+                apply(
+                    &mut enabled,
+                    &mut unreadable,
+                    read_sandbox_file(&candidate, true),
+                    observed,
+                );
+            } else if recipe.working_directory.is_absolute() {
+                apply(
+                    &mut enabled,
+                    &mut unreadable,
+                    read_sandbox_file(&recipe.working_directory.join(candidate), true),
+                    observed,
+                );
+            } else {
+                unreadable = true;
+            }
+        }
+    }
+
+    // Layer 5: managed policy (`managed-settings.json`,
+    // `managed-settings.d/*.json`, and any `CLAUDE_CODE_MANAGED_SETTINGS_PATH`
+    // override), always read even under `--bare` or `--setting-sources ""`.
+    apply(
+        &mut enabled,
+        &mut unreadable,
+        read_sandbox_file(&managed_directory.join("managed-settings.json"), false),
+        false,
+    );
+    let drop_in_dir = managed_directory.join("managed-settings.d");
+    match std::fs::read_dir(&drop_in_dir) {
+        Ok(entries) => {
+            let mut drop_ins = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if path.extension().is_some_and(|ext| ext == "json") {
+                            drop_ins.push(path);
+                        }
+                    }
+                    Err(_) => unreadable = true,
+                }
+            }
+            drop_ins.sort_unstable();
+            for path in drop_ins {
+                apply(
+                    &mut enabled,
+                    &mut unreadable,
+                    read_sandbox_file(&path, false),
+                    false,
+                );
+            }
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(_) => unreadable = true,
+    }
+    if let Some(override_path) = launch_variable(recipe, "CLAUDE_CODE_MANAGED_SETTINGS_PATH") {
+        let candidate = std::path::PathBuf::from(override_path);
+        if candidate.is_absolute() {
+            apply(
+                &mut enabled,
+                &mut unreadable,
+                read_sandbox_file(&candidate, true),
+                true,
+            );
+        } else {
+            unreadable = true;
+        }
+    }
+
+    if enabled {
+        ClaudeSandbox::Enabled
+    } else if unreadable {
+        ClaudeSandbox::Unreadable
+    } else {
+        ClaudeSandbox::Disabled
+    }
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 pub(super) fn claude_configured_default_mode_in(
     recipe: &LaunchRecipe,

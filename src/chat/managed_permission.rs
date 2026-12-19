@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub(super) const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
 
-fn claude_managed_directory() -> &'static Path {
+pub(super) fn claude_managed_directory() -> &'static Path {
     if cfg!(target_os = "macos") {
         Path::new("/Library/Application Support/ClaudeCode")
     } else {
