@@ -3227,3 +3227,50 @@ fn reading_watched_files_does_not_wake_the_watcher() {
         change.worktrees.contains(&worktree.id)
     });
 }
+
+#[test]
+fn checkout_removed_and_plan_refresh_carry_failed_worktrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("gone");
+    assert!(checkout_removed(&missing));
+
+    let not_a_dir = directory.path().join("plain-file");
+    std::fs::write(&not_a_dir, "x").unwrap();
+    assert!(checkout_removed(&not_a_dir));
+
+    let repo = directory.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    assert!(!checkout_removed(&repo));
+    assert!(StatusRead::needs_rescan(None, &repo));
+
+    // A failed refresh_plan preserves both prior retry IDs and newly changed IDs.
+    let prior = WorktreeId::new();
+    let newly_changed = WorktreeId::new();
+    let prior_retry = BTreeSet::from([prior]);
+    let record = WorktreeRecord {
+        id: newly_changed,
+        path: missing.clone(),
+        branch: None,
+        head_oid: None,
+        detached: false,
+        bare: false,
+        lock: Default::default(),
+        prunable_reason: None,
+        created_at_unix_ms: None,
+    };
+    let refresh = Project::refresh_plan(
+        ProjectId::new(),
+        repo.join(".git"),
+        &[record],
+        BTreeSet::new(),
+        &CancellationToken::default(),
+        None,
+        &prior_retry,
+        [newly_changed],
+        &|_| Interest::Metadata,
+    );
+    assert!(refresh.plan.is_none());
+    assert!(refresh.error.is_some());
+    assert_eq!(refresh.retry, BTreeSet::from([prior, newly_changed]));
+}

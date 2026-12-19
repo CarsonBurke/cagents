@@ -6,6 +6,7 @@ impl From<(Snapshot, Option<git_watch::Project>)> for LocalRead {
         Self {
             snapshot: Box::new(snapshot),
             plan,
+            plan_retry: None,
             error: None,
             failed_worktrees: BTreeSet::new(),
         }
@@ -814,6 +815,7 @@ fn failed_status_read_keeps_its_freshness_and_retries_without_spinning() {
         result: Ok(Box::new(LocalRead {
             snapshot: Box::new(snapshot),
             plan: None,
+            plan_retry: None,
             error: Some("temporary Git error".into()),
             failed_worktrees: [worktree].into(),
         })),

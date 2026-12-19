@@ -138,6 +138,7 @@ struct Entry {
     pending_initial_archive: Option<PendingInitialArchivedPrs>,
     generation: u64,
     plan: Option<Arc<git_watch::Project>>,
+    plan_retry: BTreeSet<WorktreeId>,
     cancellation: Option<CancellationToken>,
     pending: git_watch::Change,
     fallback: Option<String>,
@@ -257,6 +258,7 @@ impl Entry {
             pending_initial_archive: None,
             generation,
             plan: None,
+            plan_retry: BTreeSet::new(),
             cancellation: None,
             pending: git_watch::Change::default(),
             fallback,
@@ -776,6 +778,7 @@ pub struct RemoteRead {
 pub struct LocalRead {
     snapshot: Box<Snapshot>,
     plan: Option<git_watch::Project>,
+    plan_retry: Option<BTreeSet<WorktreeId>>,
     error: Option<String>,
     failed_worktrees: BTreeSet<WorktreeId>,
 }
@@ -1217,6 +1220,7 @@ impl Cagents {
                     Ok(LocalRead {
                         snapshot,
                         plan,
+                        plan_retry,
                         error,
                         failed_worktrees,
                     }) => {
@@ -1254,6 +1258,9 @@ impl Cagents {
                         let full_catalog = !entry.catalog_requested
                             || entry.plan.is_none()
                             || entry.read_full_scan;
+                        if let Some(retry) = plan_retry {
+                            entry.plan_retry = retry;
+                        }
                         if let Some(mut plan) = plan {
                             // A reload needs a baseline even when registration
                             // keeps all the previous generation's watches.
@@ -1355,6 +1362,7 @@ impl Cagents {
             entry.read_full_scan = change.topology;
             let snapshot = entry.snapshot.clone();
             let plan = entry.plan.clone();
+            let plan_retry = entry.plan_retry.clone();
             let interest = entry.interest(project, &state.work);
             let generation = entry.generation;
             let cancellation = CancellationToken::default();
@@ -1371,6 +1379,7 @@ impl Cagents {
                         change,
                         cancellation,
                         plan.as_deref(),
+                        &plan_retry,
                         &interest,
                     )
                 })
@@ -1420,6 +1429,7 @@ fn read_local_with_plan(
         change,
         cancellation,
         previous_plan,
+        &BTreeSet::new(),
         interest,
     )?;
     match read.error {
@@ -1437,6 +1447,7 @@ fn read_local_snapshot(
     change: git_watch::Change,
     cancellation: CancellationToken,
     previous_plan: Option<&git_watch::Project>,
+    prior_plan_retry: &BTreeSet<WorktreeId>,
     interest: &HashMap<WorktreeId, git_watch::Interest>,
 ) -> Result<LocalRead, String> {
     let git = RepositoryService::system("git");
@@ -1459,7 +1470,7 @@ fn read_local_snapshot(
                 // repository above the directory and return its status.
                 let available = record.bare
                     || worktree_ui::worktree_directory_available(&record.path)
-                        && (index == 0 || !checkout_removed(&record.path));
+                        && (index == 0 || !git_watch::checkout_removed(&record.path));
                 if !available {
                     unavailable_checkouts.insert(record.path.clone());
                 }
@@ -1519,10 +1530,10 @@ fn read_local_snapshot(
         let listed = change.topology && status.is_none();
         let changed = changed_worktrees.contains(&record.id)
             || (change.rescan
-                && snapshot
-                    .status_reads
-                    .get(&record.id)
-                    .is_none_or(|read| read.metadata_changed(&record.path)));
+                && git_watch::StatusRead::needs_rescan(
+                    snapshot.status_reads.get(&record.id),
+                    &record.path,
+                ));
         // Shared refs move every worktree's upstream comparison.
         if !listed && !change.references && !changed {
             continue;
@@ -1567,7 +1578,7 @@ fn read_local_snapshot(
             Ok(result) => result,
             // Its own removal is often the event being read, and one absent
             // checkout must not fail its siblings.
-            Err(_) if checkout_removed(&record.path) => {
+            Err(_) if git_watch::checkout_removed(&record.path) => {
                 vanished.insert(record.id);
                 snapshot.unavailable_checkouts.insert(record.path.clone());
                 continue;
@@ -1666,36 +1677,43 @@ fn read_local_snapshot(
         associations: archived,
         revision: snapshot.archived.revision,
     });
-    let plan = (change.membership || change.topology || !vanished.is_empty())
-        .then(|| {
-            git_watch::Project::read_changed_with_interest(
-                project,
-                snapshot.repository.common_dir.clone(),
-                &snapshot
-                    .worktrees
-                    .iter()
-                    .map(|(record, _)| record.clone())
-                    .collect::<Vec<_>>(),
-                &cancellation,
-                previous_plan,
-                &changed_worktrees,
-                &|worktree| {
-                    interest
-                        .get(&worktree)
-                        .copied()
-                        .unwrap_or(git_watch::Interest::Metadata)
-                },
-            )
-            .map(|plan| plan.with_unavailable_checkouts(snapshot.unavailable_checkouts.clone()))
-        })
-        .transpose()
-        .unwrap_or_else(|failure| {
+    let (plan, plan_retry) = if change.membership
+        || change.topology
+        || !vanished.is_empty()
+        || !prior_plan_retry.is_empty()
+    {
+        let records = snapshot
+            .worktrees
+            .iter()
+            .map(|(record, _)| record.clone())
+            .collect::<Vec<_>>();
+        let refresh = git_watch::Project::refresh_plan(
+            project,
+            snapshot.repository.common_dir.clone(),
+            &records,
+            snapshot.unavailable_checkouts.clone(),
+            &cancellation,
+            previous_plan,
+            prior_plan_retry,
+            changed_worktrees,
+            &|worktree| {
+                interest
+                    .get(&worktree)
+                    .copied()
+                    .unwrap_or(git_watch::Interest::Metadata)
+            },
+        );
+        if let Some(failure) = refresh.error {
             error.get_or_insert(failure);
-            None
-        });
+        }
+        (refresh.plan, Some(refresh.retry))
+    } else {
+        (None, None)
+    };
     Ok(LocalRead {
         snapshot: Box::new(snapshot),
         plan,
+        plan_retry,
         error,
         failed_worktrees,
     })
@@ -1867,13 +1885,6 @@ fn recount_from_refs(
 /// checkout: deleted outright, or part-way through `git worktree remove`,
 /// which takes `.git` before the files and the listing that names them. A
 /// permission or transient I/O failure is not evidence of either.
-fn checkout_removed(root: &Path) -> bool {
-    match cagents::git_marker::present(&root.join(".git")) {
-        Ok(present) => !present,
-        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
-    }
-}
-
 /// The records to close for worktrees Git listed in `previous` and no longer
 /// does. One the application deleted has already left the snapshot, so its own
 /// tombstone stands.
