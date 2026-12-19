@@ -507,15 +507,13 @@ impl Cagents {
                 ));
             }
         }
-        let theme = crate::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
-        let documents = self.retone_documents(&theme);
-        Task::batch([
-            cosmic::command::set_theme(theme),
-            documents,
-            Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ScaleFactor(
-                self.settings.ui_scale,
-            ))),
-        ])
+        let system_theme = self.core.system_theme().clone();
+        crate::theme::apply_window_appearance(
+            self.settings.app_theme,
+            &system_theme,
+            self.settings.ui_scale,
+            |theme| self.retone_documents(theme),
+        )
     }
 
     /// Re-renders every open document page for `theme`.
@@ -553,27 +551,17 @@ impl Cagents {
     /// which the shell can change without going from light to dark, so they
     /// take the theme now in force too.
     pub(super) fn flush_document_tone(&mut self) -> Task<Message> {
-        if !std::mem::take(&mut self.document_tone_stale) {
+        let Some(theme) = self.document_tone.take_stale_theme() else {
             return Task::none();
-        }
+        };
         if self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto {
             self.synchronize_terminal_theme();
         }
-        let theme = cosmic::theme::active();
         self.retone_documents(&theme)
     }
 
-    /// Notices that the shell went from light to dark, or back.
-    ///
-    /// This watches the same configuration libcosmic watches, because the
-    /// hook libcosmic offers for it hands back a task that libcosmic itself
-    /// then discards on the path a light or dark flip actually takes. A
-    /// message of this application's own reaches `update`, where a returned
-    /// task is honoured.
     pub(super) fn document_tone_subscription(&self) -> Subscription<Message> {
-        self.core
-            .watch_config::<cosmic::cosmic_theme::ThemeMode>(cosmic::cosmic_theme::THEME_MODE_ID)
-            .map(|_| Message::DocumentToneStale)
+        crate::theme::watch_system_theme_mode(&self.core, || Message::DocumentToneStale)
     }
 
     pub(super) fn refresh_settings_feedback(&mut self) {

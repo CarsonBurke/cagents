@@ -1369,7 +1369,7 @@ fn editor() -> Editor {
         pending_save_as: HashMap::new(),
         opening_saved_notes: HashMap::new(),
         sidebar_transition: None,
-        document_tone_stale: false,
+        document_tone: cagents_ui_kit::theme::DocumentToneSync::default(),
         sidebar_panel: WorktreePanel::Files,
         preference_lane: Arc::new(std::sync::Mutex::new(PreferenceLanes {
             applied: [0; PreferenceFile::COUNT],

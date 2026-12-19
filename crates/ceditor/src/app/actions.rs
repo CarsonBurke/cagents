@@ -1782,16 +1782,13 @@ impl Editor {
     }
 
     pub(super) fn appearance(&mut self) -> Task<Message> {
-        let theme =
-            cagents_ui_kit::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
-        let documents = self.retone_documents(&theme);
-        Task::batch([
-            cosmic::command::set_theme(theme),
-            documents,
-            Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ScaleFactor(
-                self.settings.ui_scale,
-            ))),
-        ])
+        let system_theme = self.core.system_theme().clone();
+        cagents_ui_kit::theme::apply_window_appearance(
+            self.settings.app_theme,
+            &system_theme,
+            self.settings.ui_scale,
+            |theme| self.retone_documents(theme),
+        )
     }
 
     /// Re-renders every open document page for `theme`.
@@ -1817,22 +1814,14 @@ impl Editor {
     /// that is the right source: the shell's change has already been applied
     /// to it by the time anything asks this.
     pub(super) fn flush_document_tone(&mut self) -> Task<Message> {
-        if !std::mem::take(&mut self.document_tone_stale) {
+        let Some(theme) = self.document_tone.take_stale_theme() else {
             return Task::none();
-        }
-        let theme = cosmic::theme::active();
+        };
         self.retone_documents(&theme)
     }
 
-    /// Notices that the shell went from light to dark, or back.
-    ///
-    /// This watches the same configuration libcosmic watches, because the
-    /// hook libcosmic offers for it hands back a task that libcosmic itself
-    /// then discards on the path a light or dark flip actually takes.
     pub(super) fn document_tone_subscription(&self) -> Subscription<Message> {
-        self.core
-            .watch_config::<cosmic::cosmic_theme::ThemeMode>(cosmic::cosmic_theme::THEME_MODE_ID)
-            .map(|_| Message::DocumentToneStale)
+        cagents_ui_kit::theme::watch_system_theme_mode(&self.core, || Message::DocumentToneStale)
     }
 
     pub(super) fn can_refresh_visible(&self) -> bool {

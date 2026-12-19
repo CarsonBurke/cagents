@@ -277,7 +277,7 @@ use crate::{
         SessionSaveHealthEvent, WriteSubject,
     },
     settings::{
-        self, AppSettings, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
+        self, AppSettings, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
         PullRequestOpenTarget,
     },
     sidebar::{
@@ -474,11 +474,9 @@ pub struct Cagents {
     settings: AppSettings,
     settings_persistence: settings_persistence::State,
     window_exit: window_lifecycle::ExitState,
-    /// A shell theme change has landed that the open document pages were not
-    /// rendered for. It is recorded rather than acted on, because the notice
-    /// arrives on a path whose returned task libcosmic discards, and it is
-    /// cleared only where the render is actually dispatched.
-    document_tone_stale: bool,
+    /// Tracks whether a desktop shell theme change has landed that open
+    /// document pages were not rendered for yet.
+    document_tone: crate::theme::DocumentToneSync,
     // These owners are declared before `core`: application Drop empties and
     // joins them explicitly, and field drop order is the final backstop.
     #[cfg(target_os = "linux")]
@@ -1406,8 +1404,7 @@ impl Application for Cagents {
         _keys: &[&'static str],
         theme: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
-        self.document_tone_stale = self.settings.app_theme == AppTheme::System;
-        if self.document_tone_stale {
+        if self.document_tone.mark_stale_for(self.settings.app_theme) {
             // Terminals take the desktop's new pane colors now, beside the
             // window that repaints with them, rather than at a refresh that
             // waits while the window is unfocused. `core` only takes `theme`
@@ -1608,7 +1605,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_persistence: settings_persistence::State::new(&settings),
             window_exit: window_lifecycle::ExitState::default(),
-            document_tone_stale: false,
+            document_tone: crate::theme::DocumentToneSync::default(),
             settings,
             #[cfg(target_os = "linux")]
             browser_teardowns: Vec::new(),
