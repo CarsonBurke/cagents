@@ -6,7 +6,7 @@ use std::{future::Future, path::Path, process::Stdio};
 
 #[cfg(target_os = "linux")]
 use ashpd::zbus;
-use url::Url;
+pub use url::Url;
 
 use crate::location::SanitizedLocation;
 

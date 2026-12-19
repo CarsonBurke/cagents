@@ -1937,25 +1937,12 @@ impl Editor {
 
     /// Hands a link to the desktop's opener. The exit status comes back as a
     /// notice because the shell has no browser of its own.
-    pub(super) fn open_external_link(uri: String) -> Task<Message> {
-        cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let status = std::process::Command::new("xdg-open").arg(uri).status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "Link opener exited with {status}"
-                    )))
-                }
-            })
-            .await;
-            Message::SettingsSaved(
-                result
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string())),
-            )
-        })
+    pub(super) fn open_external_link(
+        &self,
+        url: cagents_ui_kit::file_manager::Url,
+    ) -> Task<Message> {
+        let opened = self.system_url_opener.open(url);
+        cosmic::task::future(async move { Message::SettingsSaved(opened.await) })
     }
 
     /// Routes one review action to a tab and carries out what the review
@@ -2006,7 +1993,7 @@ impl Editor {
             .map(repository_task)
             .collect();
         for url in applied.open_urls {
-            tasks.push(Self::open_external_link(url.to_string()));
+            tasks.push(self.open_external_link(url));
         }
         if let Some(target) = applied.checkout {
             self.begin_review_checkout(id, target);
