@@ -43,9 +43,10 @@ pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
     pub(in crate::host) execution_instance: uuid::Uuid,
     pub(in crate::host) session: crate::chat::Session,
-    /// Launch-time Claude Code sandbox state, retained so post-launch edits to
-    /// `sandbox.enabled` cannot unsandbox a running native chat (#7865).
-    pub(in crate::host) launched_sandbox: Option<String>,
+    /// Launch-time Claude Code sandbox restriction, retained so post-launch
+    /// edits to `sandbox.enabled` cannot unsandbox a running native chat or
+    /// lift its delegation cap (#7865, #8594).
+    pub(in crate::host) launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
     pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
     pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
     // A failed terminal spawn must keep the closed actor's execution context
@@ -58,7 +59,7 @@ impl ChatStream {
         handle: Handle,
         execution_instance: uuid::Uuid,
         session: crate::chat::Session,
-        launched_sandbox: Option<String>,
+        launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Self {
@@ -94,7 +95,7 @@ impl ChatStream {
         handle: Handle,
         execution_instance: uuid::Uuid,
         session: &crate::chat::Session,
-        launched_sandbox: Option<String>,
+        launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Arc<LeafMutex<Self>> {
@@ -391,11 +392,14 @@ impl SharedChatPresentation {
     pub(in crate::host) fn chat_ceiling_context_for_source(
         &self,
         source: &crate::chat::Session,
-    ) -> Option<(Handle, Option<String>)> {
+    ) -> Option<(
+        Handle,
+        Option<crate::agent_execution::permission::Restriction>,
+    )> {
         let stream = self.stream(source.id)?;
         let guard = stream.lock();
         crate::agent_execution::same_chat_process(&guard.session, source)
-            .then(|| (guard.handle.clone(), guard.launched_sandbox.clone()))
+            .then(|| (guard.handle.clone(), guard.launched_sandbox))
     }
 
     /// Returns the actor handle for `source` when its provider is running and

@@ -376,11 +376,12 @@ pub struct Ceiling {
     /// commands, as Antigravity's `--sandbox` does, or why one can't be ruled
     /// out: see [`Ceiling::restricted`] and [`Ceiling::sandbox`].
     sandbox: Option<std::borrow::Cow<'static, str>>,
-    /// Whether a known provider sandbox (Muse's default sandbox, or
-    /// Antigravity's `--sandbox` / `enableTerminalSandbox`) confines commands
-    /// to the workspace, capping the session's cross-provider tier at
-    /// [`Tier::AutoEdit`] while still admitting same-provider children in the
-    /// same sandbox (#7872).
+    /// Whether a known provider sandbox (Muse's default sandbox, Antigravity's
+    /// `--sandbox` / `enableTerminalSandbox`, or Claude Code's
+    /// `sandbox.enabled`) confines commands to the workspace, capping tier at
+    /// [`Tier::AutoEdit`] (#7872, #8594). Muse and Antigravity still admit
+    /// same-provider children in the same sandbox; Claude Code caps
+    /// same-provider delegation at `AutoEdit` too.
     provider_sandbox: bool,
 }
 
@@ -541,9 +542,6 @@ impl Ceiling {
         };
         let muse_sandboxed = muse_sandbox(provider, arguments);
         let observed = matches!(claude_settings_policy, ClaudeSettings::CappedAtAsk);
-        let sandbox = muse_sandboxed
-            .or_else(|| claude_sandbox(provider, recipe, arguments, observed))
-            .and_then(|restriction| restriction.sandbox(Some(provider)));
         let mut ceiling = Self {
             provider: Some(provider),
             mode: launched_mode(
@@ -556,9 +554,12 @@ impl Ceiling {
             ),
             capped: None,
             reported: None,
-            sandbox,
+            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
         };
+        if let Some(restriction) = claude_sandbox(provider, recipe, arguments, observed) {
+            ceiling = ceiling.restricted(restriction);
+        }
         if provider == Provider::Antigravity {
             for restriction in antigravity_terminal_restrictions(recipe, arguments) {
                 ceiling = ceiling.restricted(restriction);
@@ -581,11 +582,8 @@ impl Ceiling {
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
         let muse_sandboxed = muse_sandbox(provider, &recipe.arguments);
-        let sandbox = muse_sandboxed
-            .or_else(|| claude_sandbox(provider, recipe, &recipe.arguments, false))
-            .and_then(|restriction| restriction.sandbox(Some(provider)));
         let confirmed = Self {
-            sandbox,
+            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
             ..Self::confirmed(provider, confirmed)
         };
@@ -615,6 +613,9 @@ impl Ceiling {
                 confirmed
             }
         };
+        if let Some(restriction) = claude_sandbox(provider, recipe, &recipe.arguments, false) {
+            ceiling = ceiling.restricted(restriction);
+        }
         for restriction in tool_restrictions(provider, &recipe.arguments) {
             ceiling = ceiling.restricted(restriction);
         }
@@ -622,41 +623,35 @@ impl Ceiling {
     }
 
     /// The Claude Code sandbox restriction present when a native conversation
-    /// launches (#7865), snapshotted so later settings edits cannot remove it.
+    /// launches (#7865, #8594), snapshotted so later settings edits cannot
+    /// remove either its sandbox confinement or its delegation cap.
     #[cfg(feature = "host")]
     pub fn conversation_launch_sandbox(
         provider: Provider,
         recipe: &crate::model::LaunchRecipe,
-    ) -> Option<String> {
+    ) -> Option<Restriction> {
         claude_sandbox(provider, recipe, &recipe.arguments, false)
-            .and_then(|restriction| restriction.sandbox(Some(provider)))
-            .map(std::borrow::Cow::into_owned)
-    }
-
-    /// Preserves a launch-time sandbox restriction if this ceiling does not
-    /// already report one.
-    #[cfg(feature = "host")]
-    pub fn with_sandbox(mut self, sandbox: Option<String>) -> Self {
-        if self.sandbox().is_none()
-            && let Some(sandbox) = sandbox
-        {
-            self.sandbox = Some(sandbox.into());
-        }
-        self
     }
 
     /// This ceiling under `restriction`, which the provider's reported mode
-    /// omits. A provider sandbox on Muse or Antigravity confines commands as
-    /// Codex's `workspace-write` does — capping cross-provider delegation at
-    /// [`Tier::AutoEdit`] while still admitting same-provider children in the
-    /// same sandbox (#7872). Any other restriction keeps any stricter known
-    /// mode and otherwise counts as asking, so the agents the session starts
-    /// ask a person for what the restriction would have stopped. A sandbox
-    /// also keeps the session from starting its own terminals; see
-    /// [`Ceiling::sandbox`].
+    /// omits. A provider sandbox on Muse, Antigravity, or Claude Code confines
+    /// commands as Codex's `workspace-write` does — capping tier and
+    /// cross-provider delegation at [`Tier::AutoEdit`], and dropping
+    /// linked-peer `StatedCeiling` modes strictly above `AutoEdit` to `None`
+    /// (#7872, #8594). Muse and Antigravity still admit same-provider children
+    /// in the same sandbox; Claude Code caps same-provider delegation at
+    /// `AutoEdit` too because its sandbox is controlled by per-directory
+    /// settings rather than inherited. Any other restriction keeps any
+    /// stricter known mode and otherwise counts as asking, so the agents the
+    /// session starts ask a person for what the restriction would have
+    /// stopped. A sandbox also keeps the session from starting its own
+    /// terminals; see [`Ceiling::sandbox`].
     pub fn restricted(mut self, restriction: Restriction) -> Self {
         if restriction == Restriction::Sandbox
-            && matches!(self.provider, Some(Provider::Antigravity | Provider::Muse))
+            && matches!(
+                self.provider,
+                Some(Provider::Antigravity | Provider::Muse | Provider::Claude)
+            )
         {
             self.provider_sandbox = true;
             if self.sandbox.is_none() {
@@ -949,7 +944,7 @@ impl Ceiling {
                 if child_sandboxed {
                     self.admits(provider, mode)
                 } else {
-                    mode.reach() <= self.tier()
+                    self.admits(provider, mode) && mode.reach() <= self.tier()
                 }
             }
             Some(mode) => self.admits(provider, mode),
@@ -1050,12 +1045,24 @@ impl Ceiling {
             })
     }
 
+    /// Whether a same-provider child is guaranteed to remain inside this
+    /// session's sandbox (Muse enables its sandbox by default; Antigravity
+    /// inherits `--sandbox` via [`Self::requires_sandbox`]). Claude Code's
+    /// sandbox is controlled by per-directory settings rather than inherited,
+    /// so same-provider delegation is capped at [`Self::tier`] too (#8594).
+    fn same_provider_keeps_sandbox(&self) -> bool {
+        !self.provider_sandbox
+            || matches!(self.provider, Some(Provider::Muse | Provider::Antigravity))
+    }
+
     /// The mode a child of `provider` gets when its mode is omitted: this
     /// session's own for the same provider, when the provider takes it as a
-    /// mode, and otherwise its pin.
+    /// mode and this ceiling admits it, and otherwise its pin.
     fn omitted(&self, provider: Provider) -> Result<Mode, String> {
         match self.mode.filter(|own| {
-            self.provider == Some(provider) && provider.check_permission_mode(&own.name()).is_ok()
+            self.provider == Some(provider)
+                && provider.check_permission_mode(&own.name()).is_ok()
+                && self.admits(provider, *own)
         }) {
             Some(own) => Ok(own),
             None => self.pin(provider, Tier::Full),
@@ -1063,11 +1070,15 @@ impl Ceiling {
     }
 
     /// Whether a child of `provider` in `mode` gets no more than this
-    /// session: exactly within its own mode for the same provider, and
-    /// otherwise within its tier.
+    /// session: exactly within its own mode for the same provider (and within
+    /// [`Self::tier`] when a same-provider child is not guaranteed to keep
+    /// this session's sandbox), and otherwise within its tier.
     fn admits(&self, provider: Provider, mode: Mode) -> bool {
         match self.mode.filter(|_| self.provider == Some(provider)) {
-            Some(own) => mode.within(own),
+            Some(own) => {
+                mode.within(own)
+                    && (self.same_provider_keeps_sandbox() || mode.reach() <= self.tier())
+            }
             None => mode.reach() <= self.tier(),
         }
     }

@@ -1703,41 +1703,109 @@ fn claude_sandbox_enabled_confines_terminals_and_native_conversations() {
     );
 
     // `sandbox.enabled: true` reports Claude Code's sandbox on both terminals
-    // and native conversations without stripping the confirmed permission tier.
+    // and native conversations and caps tier, approval, child delegation, and
+    // linked-peer `StatedCeiling` (#7865, #8594).
     std::fs::write(
         config.join("settings.json"),
         r#"{"sandbox":{"enabled":true}}"#,
     )
     .unwrap();
-    let terminal = Ceiling::launched(&recipe);
-    assert_eq!(terminal.tier(), Tier::Full);
-    assert_eq!(
-        terminal.sandbox().as_deref(),
-        Some("inside Claude Code's sandbox")
+    for (label, ceiling) in [
+        ("terminal", Ceiling::launched(&recipe)),
+        (
+            "chat",
+            Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe),
+        ),
+    ] {
+        assert_eq!(ceiling.tier(), Tier::AutoEdit, "{label}");
+        assert!(!ceiling.may_approve(), "{label}");
+        assert_eq!(
+            ceiling.sandbox().as_deref(),
+            Some("inside Claude Code's sandbox"),
+            "{label}"
+        );
+        assert_eq!(
+            ceiling.stated(),
+            StatedCeiling {
+                provider: Some(Provider::Claude),
+                mode: None,
+            },
+            "{label}: sandboxed bypassPermissions must not be stated to a linked peer"
+        );
+        // Same-provider and cross-provider delegation are both capped at AutoEdit.
+        assert_eq!(
+            ceiling.child(Provider::Claude, None).as_deref(),
+            Ok("acceptEdits"),
+            "{label}"
+        );
+        assert!(
+            ceiling
+                .child(Provider::Claude, Some("bypassPermissions"))
+                .is_err(),
+            "{label}"
+        );
+        assert!(
+            ceiling.child(Provider::Claude, Some("auto")).is_err(),
+            "{label}"
+        );
+        assert_eq!(
+            ceiling
+                .child(Provider::Codex, Some("on-request/workspace-write"))
+                .as_deref(),
+            Ok("on-request/workspace-write"),
+            "{label}"
+        );
+        assert!(
+            ceiling
+                .child(Provider::Codex, Some("never/danger-full-access"))
+                .is_err(),
+            "{label}"
+        );
+        assert!(
+            ceiling.child(Provider::Omp, Some("yolo")).is_err(),
+            "{label}"
+        );
+        assert!(
+            !ceiling.may_approve_plan(Provider::Claude, "bypassPermissions"),
+            "{label}"
+        );
+        assert!(
+            ceiling.may_approve_plan(Provider::Claude, "acceptEdits"),
+            "{label}"
+        );
+    }
+
+    // Stricter modes (`dontAsk`, `plan`) keep their stricter restrictions under
+    // `sandbox.enabled: true`.
+    let sandboxed_dont_ask = Ceiling::conversation(Provider::Claude, Some("dontAsk"), &recipe);
+    assert_eq!(sandboxed_dont_ask.tier(), Tier::Ask);
+    assert!(
+        sandboxed_dont_ask
+            .child(Provider::Claude, Some("default"))
+            .is_err()
     );
-    let chat = Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe);
-    assert_eq!(chat.tier(), Tier::Full);
-    assert_eq!(
-        chat.sandbox().as_deref(),
-        Some("inside Claude Code's sandbox")
-    );
+    let sandboxed_plan = Ceiling::conversation(Provider::Claude, Some("plan"), &recipe);
+    assert_eq!(sandboxed_plan.tier(), Tier::ReadOnly);
 
     // Observed Claude CLI cannot escape user `sandbox.enabled: true` by
     // writing `sandbox.enabled: false` into writable project local settings.
     std::fs::create_dir_all(recipe.working_directory.join(".claude")).unwrap();
     let local_settings = recipe.working_directory.join(".claude/settings.local.json");
     std::fs::write(&local_settings, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    let observed = Ceiling::observed_terminal(&recipe, "observed-sandbox-session");
     assert_eq!(
-        Ceiling::observed_terminal(&recipe, "observed-sandbox-session")
-            .sandbox()
-            .as_deref(),
+        observed.sandbox().as_deref(),
         Some("inside Claude Code's sandbox")
     );
+    assert_eq!(observed.tier(), Tier::AutoEdit);
+    assert!(!observed.may_approve());
     std::fs::remove_file(&local_settings).unwrap();
 
-    // Launch snapshot retains the sandbox even if settings are later edited to
-    // disable it.
+    // Launch snapshot retains both the sandbox and the delegation cap even if
+    // settings are later edited to disable it.
     let snapshot = Ceiling::terminal_launch_snapshot(&recipe).unwrap();
+    let chat_launch_restriction =
+        Ceiling::conversation_launch_sandbox(Provider::Claude, &recipe).unwrap();
     std::fs::write(
         config.join("settings.json"),
         r#"{"sandbox":{"enabled":false}}"#,
@@ -1745,25 +1813,133 @@ fn claude_sandbox_enabled_confines_terminals_and_native_conversations() {
     .unwrap();
     let current = Ceiling::launched(&recipe);
     assert_eq!(current.sandbox(), None);
+    assert_eq!(current.tier(), Tier::Full);
+    let bounded_terminal = snapshot.within(current);
     assert_eq!(
-        snapshot.within(current).sandbox().as_deref(),
+        bounded_terminal.sandbox().as_deref(),
         Some("inside Claude Code's sandbox")
     );
+    assert_eq!(bounded_terminal.tier(), Tier::AutoEdit);
+    assert!(!bounded_terminal.may_approve());
+    assert_eq!(bounded_terminal.stated().mode, None);
 
-    // Unreadable/malformed settings fail closed as possibly confining.
+    let bounded_chat = Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe)
+        .restricted(chat_launch_restriction);
+    assert_eq!(bounded_chat.tier(), Tier::AutoEdit);
+    assert!(!bounded_chat.may_approve());
+    assert_eq!(bounded_chat.stated().mode, None);
+
+    // `child_within_both`, `terminal_child`, and `from_stated` all respect the
+    // Claude sandbox cap.
+    let full_claude = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    assert_eq!(
+        bounded_chat
+            .child_within_both(&full_claude, Provider::Claude, None)
+            .as_deref(),
+        Ok("acceptEdits")
+    );
+    assert!(
+        bounded_chat
+            .child_within_both(&full_claude, Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    assert!(
+        full_claude
+            .child_within_both(
+                &bounded_chat,
+                Provider::Codex,
+                Some("never/danger-full-access")
+            )
+            .is_err()
+    );
+    assert!(
+        bounded_chat
+            .terminal_child(&crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: vec!["--permission-mode".into(), "bypassPermissions".into()],
+                working_directory: recipe.working_directory.clone(),
+                environment: recipe.environment.clone(),
+                unset_environment: recipe.unset_environment.clone(),
+            })
+            .is_err()
+    );
+    assert!(
+        bounded_chat
+            .terminal_child(&crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: vec!["--permission-mode".into(), "acceptEdits".into()],
+                working_directory: recipe.working_directory.clone(),
+                environment: recipe.environment.clone(),
+                unset_environment: recipe.unset_environment.clone(),
+            })
+            .is_ok()
+    );
+    let peer_ceiling = Ceiling::from_stated(&bounded_chat.stated()).unwrap();
+    assert_eq!(peer_ceiling.tier(), Tier::Ask);
+    assert!(!peer_ceiling.may_approve());
+
+    // Combining `Sandbox` and `UnreadableSettings` keeps `UnreadableSettings`
+    // (Tier::Ask) regardless of application order.
+    let sandbox_then_unreadable = full_claude
+        .clone()
+        .restricted(Restriction::Sandbox)
+        .restricted(Restriction::UnreadableSettings);
+    let unreadable_then_sandbox = full_claude
+        .clone()
+        .restricted(Restriction::UnreadableSettings)
+        .restricted(Restriction::Sandbox);
+    for combined in [
+        sandbox_then_unreadable.clone(),
+        unreadable_then_sandbox.clone(),
+        sandbox_then_unreadable
+            .clone()
+            .within(full_claude.clone().restricted(Restriction::Sandbox)),
+        full_claude
+            .clone()
+            .restricted(Restriction::Sandbox)
+            .within(unreadable_then_sandbox),
+    ] {
+        assert_eq!(combined.tier(), Tier::Ask);
+        assert!(!combined.may_approve());
+        assert_eq!(combined.stated().mode, None);
+    }
+
+    // Unreadable/malformed settings fail closed to Tier::Ask (not AutoEdit).
     std::fs::write(config.join("settings.json"), "{broken").unwrap();
+    for ceiling in [
+        Ceiling::launched(&recipe),
+        Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe),
+    ] {
+        assert!(
+            ceiling
+                .sandbox()
+                .as_deref()
+                .is_some_and(|reason| reason.contains("couldn't read"))
+        );
+        assert_eq!(ceiling.tier(), Tier::Ask);
+        assert!(!ceiling.may_approve());
+        assert_eq!(
+            ceiling.child(Provider::Claude, None).as_deref(),
+            Ok("default")
+        );
+        assert_eq!(ceiling.stated().mode, None);
+    }
+
+    // An observed Claude CLI cannot turn an outer unreadable settings layer
+    // (Tier::Ask) into `sandbox.enabled: true` (Tier::AutoEdit) by writing
+    // `{"sandbox":{"enabled":true}}` into project local settings.
+    std::fs::write(&local_settings, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    let observed_broken = Ceiling::observed_terminal(&recipe, "observed-broken-sandbox");
     assert!(
-        Ceiling::launched(&recipe)
+        observed_broken
             .sandbox()
             .as_deref()
             .is_some_and(|reason| reason.contains("couldn't read"))
     );
-    assert!(
-        Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe)
-            .sandbox()
-            .as_deref()
-            .is_some_and(|reason| reason.contains("couldn't read"))
-    );
+    assert_eq!(observed_broken.tier(), Tier::Ask);
+    assert!(!observed_broken.may_approve());
+    assert_eq!(observed_broken.stated().mode, None);
+    std::fs::remove_file(&local_settings).unwrap();
 }
 
 /// A native conversation names only the modes its provider confirms, so
@@ -1863,13 +2039,8 @@ fn a_muse_conversation_withholding_tools_counts_as_asking() {
     );
     // Only Muse's switches.
     assert_eq!(
-        Ceiling::conversation(
-            Provider::Claude,
-            Some("auto"),
-            &recipe(&["--disable-write"])
-        )
-        .tier(),
-        Tier::AutoRun
+        Ceiling::conversation(Provider::Omp, Some("yolo"), &recipe(&["--disable-write"])).tier(),
+        Tier::Full
     );
 }
 

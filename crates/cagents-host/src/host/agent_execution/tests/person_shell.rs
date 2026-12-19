@@ -909,13 +909,26 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         .unwrap()
         .retained_agent_authority(sandboxed_terminal.id)
         .unwrap();
+    let term_ceiling = caller_ceiling(&host, &term_auth).unwrap().unwrap();
     assert_eq!(
-        caller_ceiling(&host, &term_auth)
-            .unwrap()
-            .unwrap()
-            .sandbox()
-            .as_deref(),
+        term_ceiling.sandbox().as_deref(),
         Some("inside Claude Code's sandbox")
+    );
+    assert_eq!(term_ceiling.tier(), Tier::AutoEdit);
+    assert!(!term_ceiling.may_approve());
+    assert_eq!(term_ceiling.stated().mode, None);
+    assert!(
+        term_ceiling
+            .child(crate::agent::Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    assert!(
+        term_ceiling
+            .child(
+                crate::agent::Provider::Codex,
+                Some("never/danger-full-access")
+            )
+            .is_err()
     );
     assert!(!super::terminals::may_drive_browsers(&host, &term_auth));
 
@@ -963,8 +976,12 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
     );
 
     // Editing sandbox.enabled to false after launch must not unsandbox the
-    // running Claude terminal.
+    // running Claude terminal or lift its delegation/peer cap (#8594).
     std::fs::write(&claude_settings, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    let edited_term_ceiling = caller_ceiling(&host, &term_auth).unwrap().unwrap();
+    assert_eq!(edited_term_ceiling.tier(), Tier::AutoEdit);
+    assert!(!edited_term_ceiling.may_approve());
+    assert_eq!(edited_term_ceiling.stated().mode, None);
     assert!(!super::terminals::may_drive_browsers(&host, &term_auth));
     let err = spawn_shell_as(LEAD).unwrap_err();
     assert!(
@@ -1005,15 +1022,15 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
     assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
 
     std::fs::remove_file(&local_settings).unwrap();
+    let edited_chat_ceiling = caller_ceiling(&host, &chat_auth).unwrap().unwrap();
     assert_eq!(
-        caller_ceiling(&host, &chat_auth)
-            .unwrap()
-            .unwrap()
-            .sandbox()
-            .as_deref(),
+        edited_chat_ceiling.sandbox().as_deref(),
         Some("inside Claude Code's sandbox"),
         "removing sandbox.enabled after launch must not unsandbox a running native Claude chat"
     );
+    assert!(edited_chat_ceiling.tier() <= Tier::AutoEdit);
+    assert!(!edited_chat_ceiling.may_approve());
+    assert_eq!(edited_chat_ceiling.stated().mode, None);
     assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
     // Verify the native chat is also refused ClientRequest::Spawn through the
     // real request handler after the local settings file is removed.
@@ -1071,14 +1088,14 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         root_is_agent: false,
         person: false,
     }));
+    let observed_ceiling = caller_ceiling(&host, &observed_auth).unwrap().unwrap();
     assert_eq!(
-        caller_ceiling(&host, &observed_auth)
-            .unwrap()
-            .unwrap()
-            .sandbox()
-            .as_deref(),
+        observed_ceiling.sandbox().as_deref(),
         Some("inside Claude Code's sandbox")
     );
+    assert_eq!(observed_ceiling.tier(), Tier::AutoEdit);
+    assert!(!observed_ceiling.may_approve());
+    assert_eq!(observed_ceiling.stated().mode, None);
     assert!(!super::terminals::may_drive_browsers(&host, &observed_auth));
 
     for id in [sandboxed_terminal.id, person_shell.id] {
