@@ -9,8 +9,8 @@ use crossbeam_channel::Sender;
 
 use super::{
     AgentPane, BrowserError, BrowserRestoreState,
-    fallback::WaylandSubsurfaceFactory,
     handle::{CommandMailbox, EventBus},
+    subsurface::WaylandSubsurfaceFactory,
 };
 
 /// Registration of one browser card on the selected engine's thread.
@@ -19,7 +19,7 @@ pub(crate) struct Registration {
     pub events: Arc<EventBus>,
     pub restore: BrowserRestoreState,
     pub visible: bool,
-    pub fallback_factory: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+    pub subsurface_factory: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     /// Held by the engine for as long as this card owns any engine or Wayland
     /// resource. Nothing is ever sent on it: `BrowserHandle::shutdown` waits
     /// for the paired receiver to disconnect, which is what replaces joining a

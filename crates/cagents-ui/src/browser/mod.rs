@@ -9,22 +9,22 @@
 mod cef;
 mod content;
 mod engine;
-mod fallback;
 mod file;
 mod handle;
 mod history;
 mod import;
 mod input;
 mod lifecycle;
+mod subsurface;
 mod types;
 mod widget;
 
 pub use content::{UnrenderableDocument, is_pdf_type};
 pub use engine::ProcessShutdown;
-pub use fallback::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
 pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};
 pub use handle::BrowserHandle;
 pub use import::{ImportOffer, ImportReport, ImportRequest};
+pub use subsurface::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
 pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,

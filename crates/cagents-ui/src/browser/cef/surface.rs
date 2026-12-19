@@ -36,7 +36,7 @@ use wayland_protocols::wp::{
 
 use super::super::{
     SurfacePlacement,
-    fallback::{SharedWayland, SubsurfacePosition, placement_delta},
+    subsurface::{SharedWayland, SubsurfacePosition, placement_delta},
 };
 
 /// Names one buffer of one pane's pool.

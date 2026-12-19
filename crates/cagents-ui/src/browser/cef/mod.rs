@@ -48,9 +48,9 @@ use super::{
     DownloadDecision, DownloadId, DownloadUpdate, ImportOffer, ImportReport, ImportRequest,
     InputMethodState, PdfFetchUpdate, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
     engine::Registration,
-    fallback::{SharedWayland, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
+    subsurface::{SharedWayland, WaylandSubsurfaceFactory},
 };
 
 /// What a pane reports when the host process ends under it.
@@ -685,7 +685,7 @@ impl Client {
             events,
             restore,
             visible,
-            fallback_factory,
+            subsurface_factory,
             teardown,
         } = registration;
         let restore = restore.normalized();
@@ -698,7 +698,7 @@ impl Client {
         self.cards.push(Card {
             mailbox,
             events,
-            factory: fallback_factory,
+            factory: subsurface_factory,
             lifecycle: LifecycleMachine::new(visible),
             residency: visible,
             presentation: true,

@@ -14,7 +14,7 @@ Run the isolated CLI, host, UI, and CEF checks sequentially. The optional `brows
 
 ```sh
 cargo test --locked -p cagents-ui-kit --lib capability::wayland_requirement_tests
-cargo test --locked -p cagents-ui --features browser-protocol-fixture --lib browser::fallback::protocol_fixture
+cargo test --locked -p cagents-ui --features browser-protocol-fixture --lib browser::subsurface::protocol_fixture
 cargo test --locked -p cagents-ui --lib app::browser_backend
 ```
 
