@@ -1762,14 +1762,17 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
-            let saved_terminal = record.session().terminal.replace(Box::new(
-                crate::terminal_ipc::TerminalDescriptor::relaunchable(
-                    TerminalId::new(),
-                    record.session().launch.recipe.clone(),
-                    None,
-                )
-                .session,
-            ));
+            let recipe = record.session().launch.recipe.clone();
+            let saved_terminal = record.with_session_mut(|session| {
+                session.terminal.replace(Box::new(
+                    crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                        TerminalId::new(),
+                        recipe,
+                        None,
+                    )
+                    .session,
+                ))
+            });
             let candidate = idle_candidate(&state, source.id, &state.chats[&source.id])
                 .expect("stale terminal-origin metadata must not pin an outdated idle actor");
             assert!(candidate.outdated_actor);
