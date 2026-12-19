@@ -1626,7 +1626,7 @@ fn dispatch(
                 if context.startup_cancel_requested() {
                     // Ordinary exit owns the exact cleanup wait and commits
                     // the launch-intent update once the helper settles.
-                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                    host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
                     finish_failure(host, accepted.run.id, State::Interrupted, error.message.clone());
                     return (State::Interrupted, error.message);
@@ -1640,13 +1640,13 @@ fn dispatch(
                     match cleared {
                         Ok(()) => before(error.message),
                         Err(clear) => {
-                            host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                            host.execution_startups()
                                 .insert(accepted.agent.id, (intent.clone(), context.clone()));
                             (State::Interrupted, format!("{}; cannot clear proved-quiescent launch intent: {clear}. Close the agent to retry the durable update.", error.message))
                         },
                     }
                 } else {
-                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                    host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
                     (State::Interrupted, format!("Provider startup did not establish confirmed ownership: {}; cleanup: {cleanup:?}. The exact cleanup owner is retained; close the agent to retry teardown. No prompt was resent.", error.message))
                 }
@@ -2617,15 +2617,12 @@ fn ended_with_its_daemon(
     else {
         return Ok(false);
     };
+    let current = host.proof();
+    if proof.boot_id != current.boot_id
+        || proof == current
+        || host.execution_startups().contains_key(&agent.id)
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let current = state.proof();
-        if proof.boot_id != current.boot_id || proof == current {
-            return Ok(false);
-        }
-        if state.execution_startups.contains_key(&agent.id) {
-            return Ok(false);
-        }
+        return Ok(false);
     }
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2666,12 +2663,7 @@ fn fence_lost_agent(
     agent: &Agent,
     session: &chat::Session,
 ) -> Result<super::chat::LostHolderFence, String> {
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .contains_key(&agent.id)
-    {
+    if host.execution_startups().contains_key(&agent.id) {
         return Err(
             "Startup teardown remains unconfirmed; its exact cleanup owner was retained".into(),
         );
@@ -2940,12 +2932,7 @@ pub(super) fn close_owned(
                     // reason about, and stays with the refusal below.
                     lost_holder_fence = Some(fence_lost_agent(host, &agent, session)?);
                 } else {
-                    let startup = host
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .execution_startups
-                        .get(&id)
-                        .cloned();
+                    let startup = host.execution_startups().get(&id);
                     if let Some((expected, context)) = startup {
                         if &expected != source {
                             return Err(
@@ -3002,10 +2989,7 @@ pub(super) fn close_owned(
     let result = store.close_agent(&origin, id)?;
     drop(store);
     drop(lost_holder_fence);
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_startups
-        .remove(&id);
+    host.execution_startups().remove(&id);
     retire_closed_agent_attention(host, agent.session.as_ref().or(pending.as_ref()));
     announce(host, &registry);
     Ok(result)

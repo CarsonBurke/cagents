@@ -213,8 +213,8 @@ impl Reservation {
             for startup in state.native_actor_startups.values() {
                 hosted.push(("A starting chat", startup.working_directory().to_owned()));
             }
-            for (session, _) in state.execution_startups.values() {
-                let directory = match session {
+            for session in state.execution_startups.sessions() {
+                let directory = match &session {
                     crate::agent_execution::HostedSession::Chat(session) => {
                         &session.launch.recipe.working_directory
                     }
