@@ -729,33 +729,41 @@ fn install_feedback_author(
     };
     let handle = {
         let mut state = host.lock().unwrap();
-        state.chats.insert(
-            session,
+        state.chats.insert(session, {
+            let __exec_instance = Uuid::new_v4();
+            let __session = crate::chat::Session {
+                id: session,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Omp,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let __handle = actor.handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             crate::host::chat::Record {
-                execution_instance: Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: crate::chat::Session {
-                    id: session,
-                    proof: None,
-                    terminal: None,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    launch: crate::chat::Launch {
-                        provider: crate::agent::Provider::Omp,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                },
-                handle: actor.handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         state.services.candidates().unwrap()
     };
     handle
@@ -1202,21 +1210,29 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
             .unwrap();
         registry.register_agent_authority(&hosted).unwrap()
     };
-    host.lock().unwrap().chats.insert(
-        session.id,
+    host.lock().unwrap().chats.insert(session.id, {
+        let __exec_instance = Uuid::new_v4();
+        let __session = session.clone();
+        let __handle = ChatHandle::fixture_waiting_remote();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         Record {
-            execution_instance: Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: session.clone(),
-            handle: ChatHandle::fixture_waiting_remote(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let send_as_agent = |request| {
         client::process_request(
             &host,

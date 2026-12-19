@@ -684,21 +684,29 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         ] {
             let mut session = source.clone();
             session.id = id;
-            state.chats.insert(
-                id,
+            state.chats.insert(id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = session;
+                let __handle = handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    holder.into_iter().map(|client| (client, true)).collect(),
+                    Default::default(),
+                );
                 crate::host::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
+                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session,
-                    handle: handle.clone(),
+                    session: __session,
+                    handle: __handle,
                     source_process: None,
-                    subscribers: holder.into_iter().map(|client| (client, true)).collect(),
-                    observations: Default::default(),
                     completion_observed: false,
                     returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
     }
     edit(ModelEdit::OpenProject {

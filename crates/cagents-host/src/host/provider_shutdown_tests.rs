@@ -284,17 +284,28 @@ fn fixture_chat(
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
-    super::chat::Record {
-        execution_instance: Uuid::new_v4(),
-        console_recipe: None,
-        paired_terminal: None,
-        session,
-        handle,
-        source_process: None,
-        subscribers: Default::default(),
-        observations: Default::default(),
-        completion_observed: false,
-        returning_terminal: false,
+    {
+        let __exec_instance = Uuid::new_v4();
+        let __session = session;
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
+        super::chat::Record {
+            execution_instance: __exec_instance,
+            console_recipe: None,
+            paired_terminal: None,
+            session: __session,
+            handle: __handle,
+            source_process: None,
+            completion_observed: false,
+            returning_terminal: false,
+            stream: __stream,
+        }
     }
 }
 
@@ -1822,9 +1833,9 @@ fn restarted_beside_its_agent(
         TransportSpec::JsonLines,
         reopened.launch.session_id.clone(),
     );
-    let mut running = record(reopened.clone(), handle.clone());
+    let running = record(reopened.clone(), handle.clone());
     if attached {
-        running.subscribers.insert(17, false);
+        running.stream().subscribers.insert(17, false);
     }
     state.chats.insert(reopened.id, running);
     (
@@ -1970,8 +1981,8 @@ fn a_read_only_history_reader_does_not_take_over_the_agent() {
     assert!(!handle.is_completed());
     let mut state = HostState::new(restarted);
     state.install_model(registry);
-    let mut read_only = record(reader.clone(), handle.clone());
-    read_only.subscribers.insert(17, false);
+    let read_only = record(reader.clone(), handle.clone());
+    read_only.stream().subscribers.insert(17, false);
     state.chats.insert(reader.id, read_only);
     let host = Arc::new(state::HostLock::new(state));
 
@@ -2009,8 +2020,8 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     let mut state = HostState::new(proof);
     state.install_model(registry);
     let reader = quiet_chat_transport(directory.path(), TransportSpec::History, None);
-    let mut read_only = record(source.clone(), reader.clone());
-    read_only.subscribers.insert(17, false);
+    let read_only = record(source.clone(), reader.clone());
+    read_only.stream().subscribers.insert(17, false);
     state.chats.insert(source.id, read_only);
     let host = Arc::new(state::HostLock::new(state));
     publish_restart_fixture(&host, &successor);
@@ -2086,9 +2097,9 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
         PromptFixture(accepted),
         None,
     );
-    let mut running = record(successor.clone(), handle);
+    let running = record(successor.clone(), handle);
     let client = 17;
-    running.subscribers.insert(client, false);
+    running.stream().subscribers.insert(client, false);
     let mut state = HostState::new(proof);
     state.install_model(registry);
     state.services.set_chat_deliveries(Some(Arc::new(

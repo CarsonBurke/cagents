@@ -1394,21 +1394,29 @@ fn committed_upgrade_fixture(inject_close_failure: bool) {
             state.install_model(
                 crate::host::model::Registry::at(&root.join("local-close.sqlite3")).unwrap(),
             );
-            state.chats.insert(
-                id,
+            state.chats.insert(id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = stale_source;
+                let __handle = local;
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    std::collections::BTreeMap::from([(0, false)]),
+                    Default::default(),
+                );
                 super::super::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
+                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: stale_source,
-                    handle: local,
+                    session: __session,
+                    handle: __handle,
                     source_process: None,
-                    subscribers: std::collections::BTreeMap::from([(0, false)]),
-                    observations: Default::default(),
                     completion_observed: true,
                     returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
             let successor = Arc::new(crate::host::state::HostLock::new(state));
             let execution = super::super::agent_execution::registry(&successor).unwrap();
             execution
@@ -2703,6 +2711,7 @@ fn verify_agent_run_warning(
         .chats
         .get_mut(&id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(UPDATER, false);
     execution::interactive(
@@ -2722,6 +2731,7 @@ fn verify_agent_run_warning(
         .chats
         .get_mut(&id)
         .unwrap()
+        .stream()
         .subscribers
         .remove(&UPDATER);
     assert!(

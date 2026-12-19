@@ -73,21 +73,29 @@ pub(in crate::host) fn completion_wake_record(
         owned_codex_listener: None,
         native_continuity: Default::default(),
     };
-    state.chats.insert(
-        id,
+    state.chats.insert(id, {
+        let __exec_instance = instance;
+        let __session = session.clone();
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Record {
-            execution_instance: instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: session.clone(),
-            handle,
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     session
 }
 
@@ -103,6 +111,7 @@ pub(in crate::host) fn attached_command(
         .chats
         .get_mut(&chat)
         .unwrap()
+        .stream()
         .subscribers
         .insert(client, true);
     chat_command(host, client, chat, command, None, None)
@@ -154,6 +163,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             .chats
             .get_mut(&chat)
             .unwrap()
+            .stream()
             .subscribers
             .insert(client, false);
         let instance = state.chats[&chat].execution_instance;
@@ -252,6 +262,7 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
         .chats
         .get_mut(&id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(client, false);
     completion_wait_until(|| handle.is_ready());
@@ -378,6 +389,7 @@ fn mobile_inventory_and_conversation_watches_see_provider_completion() {
             .chats
             .get_mut(&id)
             .unwrap()
+            .stream()
             .subscribers
             .insert(2, true);
         state.watch_mobile(1, MobileWatch::Sessions).unwrap();
@@ -434,7 +446,12 @@ fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_
     // A real provider frame consumed the initial one-shot observation.
     assert!(!received.recv_timeout(Duration::from_secs(5)).unwrap());
     assert!(!handle.is_completed() && handle.owns_work());
-    assert!(host.lock().unwrap().chats[&id].subscribers.is_empty());
+    assert!(
+        host.lock().unwrap().chats[&id]
+            .stream()
+            .subscribers
+            .is_empty()
+    );
     crate::daemon::wake();
     crate::daemon::wait_for_activity(&listener).unwrap(); // drain setup only
     let parked = listener.try_clone().unwrap();
@@ -661,21 +678,29 @@ IFS= read -r finish < finish
     assert_eq!(registered.source(), &source);
     assert_eq!(registered.scope(), handle.launch_account_scope());
     owner.set(identity.instance).unwrap();
-    host.lock().unwrap().chats.insert(
-        id,
+    host.lock().unwrap().chats.insert(id, {
+        let __exec_instance = identity.instance;
+        let __session = source.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Record {
-            execution_instance: identity.instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     handle.set_visible(false);
     completion_wait_until(|| handle.snapshot(None).is_some_and(|snapshot| snapshot.ready));
     // No subscriber acknowledges/rearms this initial observation. The real
@@ -771,38 +796,46 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
     for client in 1..=5 {
         state.register_client(client);
     }
-    state.chats.insert(
-        chat_id,
-        Record {
-            execution_instance: identity.instance,
-            console_recipe: None,
-            paired_terminal: None,
-            session: Session {
-                id: chat_id,
-                launch: chat::Launch {
-                    provider: Provider::Claude,
-                    recipe: LaunchRecipe::shell("/".into()).unwrap(),
-                    session_id: None,
-                    draft_model: None,
-                },
-                proof: Some(proof),
-                terminal: None,
-                owned_codex_listener: None,
-                native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+    state.chats.insert(chat_id, {
+        let __exec_instance = identity.instance;
+        let __session = Session {
+            id: chat_id,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: None,
+                draft_model: None,
             },
-            handle: handle.clone(),
-            source_process: None,
-            subscribers: BTreeMap::from([(1, true), (2, true), (3, false), (5, false)]),
-            observations: BTreeMap::from([
+            proof: Some(proof),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        };
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::from([(1, true), (2, true), (3, false), (5, false)]),
+            BTreeMap::from([
                 (1, Observation::default()),
                 (2, Observation::default()),
                 (3, Observation::default()),
                 (5, Observation::default()),
             ]),
+        );
+        Record {
+            execution_instance: __exec_instance,
+            console_recipe: None,
+            paired_terminal: None,
+            session: __session,
+            handle: __handle,
+            source_process: None,
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
 
     drop(state.unregister_client(4)); // Control connection with no attachment.
     drop(state.unregister_client(3)); // Hidden subscriber.
@@ -816,11 +849,12 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
     drop(state.unregister_client(2));
     assert_eq!(handle.take_pending_visibility_fixture(), Some(false));
     assert_eq!(
-        state.chats[&chat_id].subscribers,
+        state.chats[&chat_id].stream().subscribers,
         BTreeMap::from([(5, false)])
     );
     assert_eq!(
         state.chats[&chat_id]
+            .stream()
             .observations
             .keys()
             .collect::<Vec<_>>(),
@@ -849,21 +883,29 @@ fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHe
         let mut state = host.lock().unwrap();
         state.register_client(1);
         state.register_client(2);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = handle.actor_identity().unwrap().instance;
+            let __session = source;
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, true), (2, true)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: handle.actor_identity().unwrap().instance,
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: source,
-                handle,
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, true), (2, true)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     (host, chat_id, helper)
 }
@@ -1229,8 +1271,9 @@ fn retained_cache_reads_discard_a_reply_from_a_replaced_attachment() {
             let replacement = record.handle.fixture_distinct_remote_attachment();
             assert!(record.handle.same_actor(&replacement));
             assert!(!record.handle.same_attachment(&replacement));
-            assert!(record.subscribers[&1]);
+            assert!(record.stream().subscribers[&1]);
             record.handle = replacement;
+            record.sync_stream_actor_for_test();
         }
         reply.send(answer).unwrap();
         assert_eq!(
@@ -1264,21 +1307,29 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
     };
     let mut state = HostState::new(proof);
     state.register_client(1);
-    state.chats.insert(
-        source.id,
+    state.chats.insert(source.id, {
+        let __exec_instance = identity.instance;
+        let __session = source.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::from([(1, true)]),
+            BTreeMap::new(),
+        );
         Record {
-            execution_instance: identity.instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::from([(1, true)]),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let host = Arc::new(HostLock::new(state));
     for after_generation in [None, Some(1)] {
         let failure = process(
@@ -2865,6 +2916,7 @@ fn muse_return_actor(changes_during_close: bool) -> (SharedHost, TerminalId, Han
         .chats
         .get_mut(&chat_id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(1, true);
     (host, chat_id, handle)
@@ -3886,21 +3938,29 @@ done
     {
         let mut state = host.lock().unwrap();
         state.register_client(1);
-        state.chats.insert(
-            source.id,
+        state.chats.insert(source.id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = source.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: source.clone(),
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let mut replacement = source.clone();
     replacement.id = TerminalId::new();
@@ -4433,21 +4493,29 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     let delivery = {
         let mut state = host.lock().unwrap();
         let delivery = state.register_client(1);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = session.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: session.clone(),
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         delivery
     };
     host.set_codex_listeners(CodexListenerRoots::at("/another-root".into()));
@@ -4780,25 +4848,33 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
         proof: Some(proof),
         terminal: None,
     };
-    host.lock().unwrap().chats.insert(
-        chat_id,
-        Record {
-            execution_instance: uuid::Uuid::nil(),
-            console_recipe: None,
-            paired_terminal: None,
-            session: session.clone(),
-            handle: handle.clone(),
-            source_process: None,
-            subscribers: if return_terminal {
+    host.lock().unwrap().chats.insert(chat_id, {
+        let __exec_instance = uuid::Uuid::nil();
+        let __session = session.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            if return_terminal {
                 BTreeMap::from([(1, true)])
             } else {
                 BTreeMap::new()
             },
-            observations: BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        Record {
+            execution_instance: __exec_instance,
+            console_recipe: None,
+            paired_terminal: None,
+            session: __session,
+            handle: __handle,
+            source_process: None,
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let socket = directory.path().join("cagentsd.sock");
     let listener = crate::descriptor::bind(&socket).unwrap();
     let server_host = Arc::clone(&host);
@@ -4922,30 +4998,38 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
     let queue = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let queue = state.register_client(1);
+        let session = Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: chat_id,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+            proof: Some(proof),
+            terminal: None,
+        };
+        let execution_instance = uuid::Uuid::nil();
+        // Hidden, as most surfaces showing it are.
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            BTreeMap::from([(1, false)]),
+            BTreeMap::new(),
+        );
         state.chats.insert(
             chat_id,
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: Session {
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    id: chat_id,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                    proof: Some(proof),
-                    terminal: None,
-                },
+                session,
                 handle: handle.clone(),
                 source_process: None,
-                // Hidden, as most surfaces showing it are.
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
+                stream,
                 completion_observed: false,
                 returning_terminal: false,
             },
@@ -5055,33 +5139,41 @@ fn a_schedule_reaches_a_hidden_subscriber_as_its_outline() {
     let queue = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let queue = state.register_client(1);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = Session {
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                id: chat_id,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(proof),
+                terminal: None,
+            };
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: Session {
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    id: chat_id,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                    proof: Some(proof),
-                    terminal: None,
-                },
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         queue
     };
     let (heard, hearing) = crossbeam_channel::unbounded();
@@ -5173,36 +5265,41 @@ fn acknowledgement_race(before_rearm: bool) {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let first = state.register_client(1);
         let second = state.register_client(2);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = Session {
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                id: chat_id,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(proof),
+                terminal: None,
+            };
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false), (2, false)]),
+                BTreeMap::from([(1, Observation::default()), (2, Observation::default())]),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: Session {
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    id: chat_id,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                    proof: Some(proof),
-                    terminal: None,
-                },
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false), (2, false)]),
-                observations: BTreeMap::from([
-                    (1, Observation::default()),
-                    (2, Observation::default()),
-                ]),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         (first, second)
     };
     handle.command(Command::Interrupt).unwrap();
@@ -5277,8 +5374,8 @@ fn acknowledgement_race(before_rearm: bool) {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.unregister_client(2);
         let record = state.chats.get(&chat_id).unwrap();
-        assert!(record.subscribers.is_empty());
-        assert!(record.observations.is_empty());
+        assert!(record.stream().subscribers.is_empty());
+        assert!(record.stream().observations.is_empty());
     }
     drop(pending);
     drop(release);
@@ -5503,4 +5600,124 @@ fn only_the_person_answers_outside_a_conversation_and_only_a_request_it_has() {
     );
     let person: crate::agent_execution::Authority = serde_json::from_value(Value::Null).unwrap();
     assert_eq!(answer(&person), ProtocolErrorCode::TerminalNotFound);
+}
+
+#[test]
+fn interactive_chat_streaming_reads_and_commands_do_not_block_on_host_mutex() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat_id = TerminalId::new();
+    let instance = uuid::Uuid::new_v4();
+    let (handle, launch) =
+        direct_completion_actor("while IFS= read -r _; do :; done", dir.path(), |_| {});
+    let _session = completion_wake_record(&host, chat_id, instance, handle.clone(), launch);
+    let queue = {
+        let mut state = host.lock().unwrap();
+        let queue = state.register_client(1);
+        state.chats[&chat_id].stream().subscribe(1);
+        queue
+    };
+
+    // Hold HostMutex<HostState> on this thread while interactive chat RPCs and
+    // streaming updates execute on a worker thread. Any attempt to acquire
+    // HostMutex<HostState> on these paths would deadlock this join.
+    let _hold_host = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let worker = thread::spawn(move || {
+        process(
+            &worker_host,
+            1,
+            ClientRequest::ChatVisibility {
+                chat_id,
+                visible: true,
+            },
+        )
+        .unwrap();
+        let read = process(
+            &worker_host,
+            1,
+            ClientRequest::ChatRead {
+                chat_id,
+                after_generation: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(read, ServerResponse::ChatSnapshot { .. }));
+        process(
+            &worker_host,
+            1,
+            ClientRequest::ChatAcknowledge { chat_id, epoch: 1 },
+        )
+        .unwrap();
+        process(
+            &worker_host,
+            1,
+            ClientRequest::ChatHoldsFollowups {
+                chat_id,
+                held: true,
+            },
+        )
+        .unwrap();
+        process(
+            &worker_host,
+            1,
+            ClientRequest::ChatHoldsFollowups {
+                chat_id,
+                held: false,
+            },
+        )
+        .unwrap();
+        assert!(agent_addresses(&worker_host, chat_id).is_none());
+        assert!(active_model(&worker_host, chat_id).is_some());
+        changed_owned(
+            &Arc::downgrade(&worker_host),
+            chat_id,
+            instance,
+            Update::Presentation,
+        );
+        changed_owned(
+            &Arc::downgrade(&worker_host),
+            chat_id,
+            instance,
+            Update::Activity {
+                state: crate::agent::ActivityState::Working,
+                generation: 1,
+            },
+        );
+        let read_copy = process(
+            &worker_host,
+            1,
+            ClientRequest::ChatCommand {
+                chat_id,
+                command: Command::Interrupt,
+            },
+        );
+        // Command reaches the actor without acquiring HostMutex<HostState>.
+        assert!(
+            read_copy.is_ok()
+                || matches!(
+                    &read_copy,
+                    Err(err) if err.code != ProtocolErrorCode::PermissionDenied
+                )
+        );
+    });
+    worker.join().unwrap();
+    drop(_hold_host);
+
+    let mut saw_changed = false;
+    let mut saw_activity = false;
+    queue.close_after_drain();
+    while let Some(outbound) = queue.pop() {
+        match outbound.into_message() {
+            ServerMessage::ChatChanged { chat_id: id } if id == chat_id => saw_changed = true,
+            ServerMessage::ChatActivity { chat_id: id, .. } if id == chat_id => saw_activity = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_changed,
+        "streaming Update::Presentation did not fan out"
+    );
+    assert!(saw_activity, "streaming Update::Activity did not fan out");
+    let _ = handle.close();
 }

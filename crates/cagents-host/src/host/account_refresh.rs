@@ -267,39 +267,47 @@ mod tests {
         assert!(tick(start, &mut next).is_empty(), "no hosted agents");
 
         let id = TerminalId::new();
-        host.lock().unwrap().chats.insert(
-            id,
+        host.lock().unwrap().chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = Session {
+                id,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: Launch {
+                    provider: Provider::Codex,
+                    recipe: LaunchRecipe {
+                        program: "codex".into(),
+                        arguments: Vec::new(),
+                        working_directory: dir,
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let __handle = Handle::fixture_waiting_remote();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             Record {
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: Session {
-                    id,
-                    proof: None,
-                    terminal: None,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    launch: Launch {
-                        provider: Provider::Codex,
-                        recipe: LaunchRecipe {
-                            program: "codex".into(),
-                            arguments: Vec::new(),
-                            working_directory: dir,
-                            environment: Default::default(),
-                            unset_environment: Default::default(),
-                        },
-                        session_id: None,
-                        draft_model: None,
-                    },
-                },
-                handle: Handle::fixture_waiting_remote(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         store
             .update(|registry| registry.set_default(&codex))
             .unwrap();

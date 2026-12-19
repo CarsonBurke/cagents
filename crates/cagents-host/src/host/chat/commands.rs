@@ -9,14 +9,8 @@ pub(super) fn require_current_read_attachment(
     handle: &Handle,
     changed: &str,
 ) -> Result<(), ProtocolError> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let current = attached(&state, client, chat_id)?;
-    if !current.handle.same_attachment(handle)
-        || !current.subscribers.get(&client).copied().unwrap_or(false)
-    {
-        return Err(error(changed));
-    }
-    Ok(())
+    host.chat_presentation()
+        .require_current_read_attachment(client, chat_id, handle, changed)
 }
 
 pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
@@ -36,30 +30,15 @@ pub(super) fn chat_command(
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let (handle, deliveries, registry, reopening, awaits_prompt_receipt) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down() {
-            return Err(unavailable("Daemon is shutting down"));
-        }
-        let record = attached(&state, client, chat_id)?;
-        if reads_cache && !record.subscribers.get(&client).copied().unwrap_or(false) {
-            return Err(error(chat::failure::cache_read::HIDDEN));
-        }
-        let handle = record.handle.clone();
-        let deliveries = delivery.and_then(|_| state.services.chat_deliveries());
-        let reopening = input_has_deferred_authority(&state, client, chat_id);
-        let registry = delivery.and_then(|_| state.services.execution_registry());
-        let awaits_prompt_receipt = command.awaits_prompt_receipt(record.session.launch.provider);
-        (
-            handle,
-            deliveries,
-            registry,
-            reopening,
-            awaits_prompt_receipt,
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = reopening;
+    if host.lifecycle().shutting_down() {
+        return Err(unavailable("Daemon is shutting down"));
+    }
+    let (handle, provider) =
+        host.chat_presentation()
+            .command_target(client, chat_id, reads_cache)?;
+    let deliveries = delivery.and_then(|_| host.services().chat_deliveries());
+    let registry = delivery.and_then(|_| host.services().execution_registry());
+    let awaits_prompt_receipt = command.awaits_prompt_receipt(provider);
     // The daemon keeps the schedules native chats set through it: a stop
     // takes effect here at once, whatever the agent is doing, and only the
     // daemon shows a conversation its schedule or runs it.
@@ -145,7 +124,12 @@ pub(super) fn chat_command(
             // Preserve the delivery key's canonical lineage across reopen.
             // Falling back to the pane ID would replay previously sent input.
             #[cfg(target_os = "linux")]
-            None if reopening => {
+            None if input_has_deferred_authority(
+                &host.lock().unwrap_or_else(|p| p.into_inner()),
+                client,
+                chat_id,
+            ) =>
+            {
                 super::super::model::Registry::read_reopening_workspace(|registry| {
                     registry.session_lineage(chat_id)
                 })
@@ -1273,29 +1257,45 @@ pub(super) fn process_inner(
             delivery,
         } => chat_command(host, client, chat_id, command, Some(delivery), None),
         ClientRequest::ChatAcknowledge { chat_id, epoch } => {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // An attached terminal can explicitly acknowledge its conversation.
             // Output rearm during reconnect uses a separate request.
-            if state.attached_terminal_conversation(client, chat_id) {
-                drop(state);
+            if host
+                .presentation()
+                .attached_terminal_exists(client, chat_id)
+            {
                 super::super::notifications::acknowledge_predecessors(host, chat_id);
                 return Ok(ServerResponse::Accepted);
             }
+            if let Some(result) = host.chat_presentation().acknowledge(client, chat_id, epoch) {
+                if result? {
+                    super::super::notifications::acknowledge_predecessors(host, chat_id);
+                }
+                return Ok(ServerResponse::Accepted);
+            }
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
                 receipt.require_attached(client)?;
                 return Ok(ServerResponse::Accepted);
             }
             let record = attached_mut(&mut state, client, chat_id)?;
-            let observation = record.observations.entry(client).or_default();
-            if epoch <= observation.epoch {
-                return Ok(ServerResponse::Accepted);
-            }
-            observation.acknowledge(epoch, record.handle.observe_next_update());
+            let acknowledged = record.stream().acknowledge(client, epoch)?;
             drop(state);
-            super::super::notifications::acknowledge_predecessors(host, chat_id);
+            if acknowledged {
+                super::super::notifications::acknowledge_predecessors(host, chat_id);
+            }
             Ok(ServerResponse::Accepted)
         }
         ClientRequest::ChatVisibility { chat_id, visible } => {
+            if let Some(result) = host
+                .chat_presentation()
+                .set_visibility(client, chat_id, visible)
+            {
+                result?;
+                if visible {
+                    changed(&Arc::downgrade(host), chat_id, Update::Presentation);
+                }
+                return Ok(ServerResponse::Accepted);
+            }
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(receipt) = state.chat_handoffs.get_mut(&chat_id) {
                 receipt.require_attached(client)?;
@@ -1303,13 +1303,7 @@ pub(super) fn process_inner(
                 return Ok(ServerResponse::Accepted);
             }
             let record = attached_mut(&mut state, client, chat_id)?;
-            let previous = record.subscribers.insert(client, visible);
-            if previous != Some(visible) && !visible {
-                record.handle.observe_next_update();
-            }
-            record
-                .handle
-                .set_visible(record.subscribers.values().any(|visible| *visible));
+            record.stream().set_visibility(client, visible)?;
             drop(state);
             if visible {
                 changed(&Arc::downgrade(host), chat_id, Update::Presentation);
@@ -1317,14 +1311,17 @@ pub(super) fn process_inner(
             Ok(ServerResponse::Accepted)
         }
         ClientRequest::ChatHoldsFollowups { chat_id, held } => {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
-                receipt.require_attached(client)?;
-                return Ok(ServerResponse::Accepted);
+            if let Some(result) = host.chat_presentation().require_attached(client, chat_id) {
+                result?;
+            } else {
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
+                    receipt.require_attached(client)?;
+                    return Ok(ServerResponse::Accepted);
+                }
+                attached_mut(&mut state, client, chat_id)?;
             }
-            attached_mut(&mut state, client, chat_id)?;
-            let changed = state.held_followups.set_held(chat_id, client, held);
-            drop(state);
+            let changed = host.held_followups().set_held(chat_id, client, held);
             // A message waiting behind them may go now.
             if changed && !held {
                 super::super::agent_execution::mailbox::wake(host);
@@ -1640,7 +1637,7 @@ pub(super) fn process_inner(
                     false
                 };
                 let old_pair = owners.remove_pair(&mut state, &closing)?;
-                let mut record = state
+                let record = state
                     .remove_chat(chat_id)
                     .expect("validated exact attachment");
                 let receipt = TerminalHandoff {
@@ -1649,7 +1646,7 @@ pub(super) fn process_inner(
                         session,
                         descriptor.session.clone(),
                         snapshot.generation,
-                        std::mem::take(&mut record.subscribers),
+                        std::mem::take(&mut record.stream().subscribers),
                         Instant::now() + ACKNOWLEDGEMENT_GRACE,
                     )
                 };

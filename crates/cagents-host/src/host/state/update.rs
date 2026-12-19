@@ -1434,21 +1434,29 @@ mod tests {
 
         let insert_chat =
             |state: &mut HostState, session: Session, handle: crate::chat::runtime::Handle| {
-                state.chats.insert(
-                    session.id,
+                state.chats.insert(session.id, {
+                    let __exec_instance = uuid::Uuid::new_v4();
+                    let __session = session;
+                    let __handle = handle;
+                    let __stream = crate::host::chat::presentation::ChatStream::shared(
+                        __handle.clone(),
+                        __exec_instance,
+                        &__session,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                    );
                     super::super::super::chat::Record {
-                        execution_instance: uuid::Uuid::new_v4(),
+                        execution_instance: __exec_instance,
                         console_recipe: None,
                         paired_terminal: None,
-                        session,
-                        handle,
+                        session: __session,
+                        handle: __handle,
                         source_process: None,
-                        subscribers: BTreeMap::new(),
-                        observations: BTreeMap::new(),
                         completion_observed: false,
                         returning_terminal: false,
-                    },
-                );
+                        stream: __stream,
+                    }
+                });
             };
 
         // 1. A dead/stopped idle chat whose session recorded RetainedClaudeActor

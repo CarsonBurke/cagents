@@ -408,21 +408,7 @@ pub(in crate::host) fn attach(
             .chats
             .get_mut(&grant.record.id)
             .expect("checked actor");
-        let newly_subscribed = if let std::collections::btree_map::Entry::Vacant(entry) =
-            record.subscribers.entry(client)
-        {
-            entry.insert(false);
-            record.observations.insert(
-                client,
-                Observation {
-                    after_generation: record.handle.observe_next_update(),
-                    ..Observation::default()
-                },
-            );
-            true
-        } else {
-            false
-        };
+        let newly_subscribed = record.stream().subscribe(client);
         (grant, newly_subscribed)
     };
     let mut subscription = ProvisionalSubscription {
@@ -481,8 +467,11 @@ impl Drop for ProvisionalSubscription<'_> {
             && record.execution_instance == self.grant.execution_instance
             && record.handle.same_attachment(&self.grant.handle)
         {
-            record.subscribers.remove(&self.client);
-            record.observations.remove(&self.client);
+            {
+                let mut stream = record.stream();
+                stream.subscribers.remove(&self.client);
+                stream.observations.remove(&self.client);
+            }
         }
     }
 }

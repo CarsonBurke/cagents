@@ -516,21 +516,29 @@ mod tests {
     }
 
     fn install(host: &SharedHost, session: Session, handle: Handle) {
-        host.lock().unwrap().chats.insert(
-            session.id,
+        host.lock().unwrap().chats.insert(session.id, {
+            let __exec_instance = Uuid::new_v4();
+            let __session = session;
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             Record {
-                execution_instance: Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle,
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
 
     fn connect(host: &SharedHost, id: ClientId) -> (ControlClient, thread::JoinHandle<()>) {

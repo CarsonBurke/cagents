@@ -1842,9 +1842,10 @@ impl Handle {
         told.retain(|id, _| chats.contains_key(id));
         for (id, record) in chats.iter() {
             let limit = limits.get(id);
+            let stream = record.stream();
             let known = told.entry(*id).or_insert_with(|| Told {
                 limit: None,
-                clients: record.subscribers.keys().copied().collect(),
+                clients: stream.subscribers.keys().copied().collect(),
             });
             if known.limit.as_ref() != limit {
                 known.limit = limit.cloned();
@@ -1852,8 +1853,8 @@ impl Handle {
             }
             known
                 .clients
-                .retain(|client| record.subscribers.contains_key(client));
-            for &client in record.subscribers.keys() {
+                .retain(|client| stream.subscribers.contains_key(client));
+            for &client in stream.subscribers.keys() {
                 if known.clients.contains(&client) {
                     continue;
                 }

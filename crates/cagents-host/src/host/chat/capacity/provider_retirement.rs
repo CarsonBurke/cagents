@@ -1838,7 +1838,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (handle, holder, provider) = {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
-            record.subscribers.insert(42, true);
+            record.stream().subscribers.insert(42, true);
             (
                 record.handle.clone(),
                 record.handle.actor_identity().unwrap().record.holder,
@@ -1867,6 +1867,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             .chats
             .get_mut(&source.id)
             .unwrap()
+            .stream()
             .subscribers
             .clear();
         Sweep::default().collect(&host, agent_execution::now());
@@ -2000,17 +2001,28 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let mut unconfirmed_session = source.clone();
             unconfirmed_session.id = unconfirmed_id;
             unconfirmed_session.launch.session_id = None;
-            let unconfirmed_record = Record {
-                session: unconfirmed_session,
-                handle: Handle::fixture_ended_remote(),
-                execution_instance: uuid::Uuid::new_v4(),
-                console_recipe: None,
-                paired_terminal: None,
-                source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
-                completion_observed: true,
-                returning_terminal: false,
+            let unconfirmed_record = {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = unconfirmed_session;
+                let __handle = Handle::fixture_ended_remote();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
+                Record {
+                    session: __session,
+                    handle: __handle,
+                    execution_instance: __exec_instance,
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: true,
+                    returning_terminal: false,
+                    stream: __stream,
+                }
             };
             assert!(unconfirmed_record.handle.confirmed_session_id().is_none());
             assert!(idle_candidate(&state, unconfirmed_id, &unconfirmed_record).is_none());

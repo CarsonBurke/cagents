@@ -163,21 +163,29 @@ fn the_antigravity_roster_keeps_both_session_ids_across_home_overrides() {
         )
         .unwrap();
         let id = session.id;
-        host.lock().unwrap().chats.insert(
-            id,
+        host.lock().unwrap().chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = session;
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle,
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
 
         let (roster, mut guard) = crate::test_timing::wait_for("idle transcript roster", || {
             hosted_transcript_sessions(&host)

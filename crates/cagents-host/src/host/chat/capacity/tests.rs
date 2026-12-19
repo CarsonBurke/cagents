@@ -292,21 +292,29 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
         .failure()
         .expect("failure fixture must retain its diagnostic");
     let instance = uuid::Uuid::new_v4();
-    state.chats.insert(
-        source.id,
+    state.chats.insert(source.id, {
+        let __exec_instance = instance;
+        let __session = source.clone();
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Record {
-            session: source.clone(),
-            handle,
-            execution_instance: instance,
+            session: __session,
+            handle: __handle,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: true,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     assert_eq!(usage(&state), 1);
     assert!(
         state
@@ -449,21 +457,29 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
     if close {
         handle.close().unwrap();
     }
-    host.lock().unwrap().chats.insert(
-        source.id,
+    host.lock().unwrap().chats.insert(source.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = source.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Record {
-            execution_instance: uuid::Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: true,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     (directory, source, handle)
 }
 
@@ -523,6 +539,7 @@ fn pending_recovery_rejects_close_without_stopping_retained_actor() {
         .chats
         .get_mut(&source.id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(7, false);
     let admission = Reservation::new(&host, &source).unwrap();
@@ -562,6 +579,7 @@ fn close_fences_replacement_before_retirement_and_after_resident_removal() {
         .chats
         .get_mut(&source.id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(0, false);
     let registry = host.services().execution_registry().unwrap();
@@ -803,6 +821,7 @@ fn release_refuses_attached_transition_and_missing_provider_history() {
         .chats
         .get_mut(&source.id)
         .unwrap()
+        .stream()
         .subscribers
         .insert(4, false);
     assert!(
@@ -817,6 +836,7 @@ fn release_refuses_attached_transition_and_missing_provider_history() {
         .chats
         .get_mut(&source.id)
         .unwrap()
+        .stream()
         .subscribers
         .clear();
     host.lock()
@@ -1299,6 +1319,7 @@ fn history_release_reservation_prevents_a_new_attached_view() {
     );
     assert!(
         host.lock().unwrap().chats[&source.id]
+            .stream()
             .subscribers
             .is_empty()
     );
@@ -1316,6 +1337,7 @@ fn history_release_reservation_prevents_a_new_attached_view() {
     ));
     assert!(
         host.lock().unwrap().chats[&source.id]
+            .stream()
             .subscribers
             .contains_key(&9)
     );
@@ -1333,6 +1355,7 @@ fn settling_a_transition_rechecks_an_unsubscribed_reader() {
             .chats
             .get_mut(&source.id)
             .unwrap()
+            .stream()
             .subscribers
             .insert(2, false);
     }
@@ -1949,6 +1972,7 @@ fn released_history_reopens_through_real_client_restore_even_when_directory_retu
         server.join().unwrap();
         assert!(
             host.lock().unwrap().chats[&source.id]
+                .stream()
                 .subscribers
                 .is_empty()
         );
@@ -2290,8 +2314,8 @@ fn old_epoch_history_recovery_uses_real_handshake_without_launching_65_providers
             let reader = &state.chats[&source.id];
             assert!(reader.handle.is_read_only_history());
             assert!(!reader.handle.owns_work());
-            assert!(!reader.subscribers.contains_key(&0));
-            assert!(!reader.observations.contains_key(&0));
+            assert!(!reader.stream().subscribers.contains_key(&0));
+            assert!(!reader.stream().observations.contains_key(&0));
         }
         assert!(!marker.exists(), "automatic restore launched a provider");
         if index == 0 {
@@ -2357,21 +2381,29 @@ fn history_preview_preserves_an_attached_view_and_unrelated_live_consent() {
     let mut initial = chat::protocol::Step::default();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let handle = Handle::start(spec, Box::new(Idle), initial, store, None, |_| {}).unwrap();
-    host.lock().unwrap().chats.insert(
-        live.id,
+    host.lock().unwrap().chats.insert(live.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = live.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Record {
-            execution_instance: uuid::Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: live.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let preview = |client_id| {
         let (stream, socket) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
@@ -2406,6 +2438,7 @@ fn history_preview_preserves_an_attached_view_and_unrelated_live_consent() {
     assert_eq!(view.session(), source);
     assert!(
         host.lock().unwrap().chats[&source.id]
+            .stream()
             .subscribers
             .contains_key(&71)
     );

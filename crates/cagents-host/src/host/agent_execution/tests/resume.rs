@@ -1737,9 +1737,9 @@ fn a_pane_a_window_reopened_first_is_left_to_it() {
     // The one writer is the window's.
     assert_eq!(writers.len(), 1);
     assert!(
-        writers[0].subscribers.contains_key(&WINDOW),
+        writers[0].stream().subscribers.contains_key(&WINDOW),
         "{:?}",
-        writers[0].subscribers.keys().collect::<Vec<_>>()
+        writers[0].stream().subscribers.keys().collect::<Vec<_>>()
     );
 }
 

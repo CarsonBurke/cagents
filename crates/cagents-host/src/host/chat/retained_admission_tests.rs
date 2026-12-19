@@ -368,6 +368,7 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
                 let record = state.chats.get_mut(&requested.id).unwrap();
                 assert!(record.handle.same_attachment(&old));
                 record.handle = replacement.clone();
+                record.sync_stream_actor_for_test();
             }
             resume.send(()).unwrap();
             let result = starting.join().unwrap();

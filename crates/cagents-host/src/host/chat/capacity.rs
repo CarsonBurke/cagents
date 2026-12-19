@@ -207,6 +207,7 @@ pub(super) fn is_outdated_identity(
 /// `EXECUTION_CLIENT` sentinel) is currently subscribed to `record`.
 pub(super) fn has_ui_subscribers(record: &Record) -> bool {
     record
+        .stream()
         .subscribers
         .keys()
         .any(|&client| client != super::super::agent_execution::EXECUTION_CLIENT)
@@ -256,7 +257,7 @@ struct Spare {
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
     let outdated = is_outdated_actor(record);
-    let visible = record.subscribers.values().any(|&visible| visible);
+    let visible = record.any_visible();
     if !matches!(
         handle.native_continuity(),
         chat::NativeContinuity::RetainedClaudeActor { .. }
@@ -277,7 +278,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         handle: handle.clone(),
         outdated,
         visible,
-        open: !record.subscribers.is_empty(),
+        open: record.has_subscribers(),
         finished_at,
         agent: None,
     })
@@ -817,7 +818,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                     && !state.automation_chat_stopped(record)
                 {
                     Some("Actor owns live or unconfirmed provider work".into())
-                } else if !record.subscribers.is_empty() {
+                } else if record.has_subscribers() {
                     Some("A client is attached".into())
                 } else if !record.handle.is_read_only_history() && !record.handle.is_completed() {
                     Some("Writer teardown is unconfirmed".into())
@@ -877,7 +878,7 @@ fn inspected_record(
         Some(
             "The actor is live or still owns unconfirmed backend work; idle does not authorize release",
         )
-    } else if !record.subscribers.is_empty() {
+    } else if record.has_subscribers() {
         Some("A client is attached; detach its view before releasing the resident actor")
     } else if history_resolution_pending(state, record) {
         Some("A client is resolving this history for attachment")
@@ -1295,23 +1296,32 @@ fn install_saved_history(
                 after_generation: handle.observe_next_update(),
                 ..Observation::default()
             };
+            let execution_instance = uuid::Uuid::new_v4();
+            let subscribers = if client == 0 {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(client, false)])
+            };
+            let observations = if client == 0 {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(client, observation)])
+            };
+            let stream = super::presentation::ChatStream::shared(
+                handle.clone(),
+                execution_instance,
+                &session,
+                subscribers,
+                observations,
+            );
             let record = Record {
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 session,
                 handle: handle.clone(),
                 source_process: None,
-                subscribers: if client == 0 {
-                    BTreeMap::new()
-                } else {
-                    BTreeMap::from([(client, false)])
-                },
-                observations: if client == 0 {
-                    BTreeMap::new()
-                } else {
-                    BTreeMap::from([(client, observation)])
-                },
+                stream,
                 completion_observed: false,
                 returning_terminal: false,
             };
@@ -1572,7 +1582,7 @@ impl PendingRelease {
             && state.chats.get(&id).is_some_and(|record| {
                 record.handle.same_actor(&self.handle)
                     && record.execution_instance == self.proof.execution_instance
-                    && record.subscribers.is_empty()
+                    && !record.has_subscribers()
                     && !record.handle.owns_work()
                     && !history_resolution_pending(state, record)
             })

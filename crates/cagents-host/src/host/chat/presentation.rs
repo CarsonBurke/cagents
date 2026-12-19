@@ -1,0 +1,455 @@
+//! Leaf-locked per-chat presentation, subscription, and observation state.
+//!
+//! Streaming chat updates (`Update::Presentation`, `Update::Activity`,
+//! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
+//! `Update::Schedule`, `Update::SideAnswer`, `Update::RecordChanged`,
+//! `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`,
+//! `Update::ConversationNameChanged`, `Update::Attention`,
+//! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,
+//! `ChatCommand`, `ChatDeliver`, `ChatVisibility`, `ChatAcknowledge`,
+//! `ChatHoldsFollowups`) read and mutate this state without serializing on
+//! `HostMutex<HostState>`.
+//!
+//! # Lock order
+//!
+//! `HostMutex<HostState>` -> `SharedChatPresentation` (outer map, held only to
+//! clone an `Arc<Mutex<ChatStream>>`) -> `ChatStream` -> `SharedWatchers` ->
+//! `SharedHeldFollowups`. Never acquire `HostMutex<HostState>` while holding
+//! any of these locks.
+
+use super::{Observation, Record, unavailable};
+use crate::{
+    agent::Provider,
+    chat::runtime::Handle,
+    host::{
+        delivery::publish,
+        state::{ClientId, watchers::SharedWatchers},
+    },
+    model::{HostSessionProof, TerminalId},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
+};
+use std::{
+    collections::BTreeMap,
+    ops::Deref,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+pub(in crate::host) struct ChatStream {
+    pub(in crate::host) handle: Handle,
+    pub(super) execution_instance: uuid::Uuid,
+    pub(super) provider: Provider,
+    pub(super) working_directory: PathBuf,
+    pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
+    pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
+}
+
+impl ChatStream {
+    pub(in crate::host) fn new(
+        handle: Handle,
+        execution_instance: uuid::Uuid,
+        provider: Provider,
+        working_directory: PathBuf,
+        subscribers: BTreeMap<ClientId, bool>,
+        observations: BTreeMap<ClientId, Observation>,
+    ) -> Self {
+        Self {
+            handle,
+            execution_instance,
+            provider,
+            working_directory,
+            subscribers,
+            observations,
+        }
+    }
+
+    pub(in crate::host) fn shared(
+        handle: Handle,
+        execution_instance: uuid::Uuid,
+        session: &crate::chat::Session,
+        subscribers: BTreeMap<ClientId, bool>,
+        observations: BTreeMap<ClientId, Observation>,
+    ) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::new(
+            handle,
+            execution_instance,
+            session.launch.provider,
+            session.launch.recipe.working_directory.clone(),
+            subscribers,
+            observations,
+        )))
+    }
+
+    pub(super) fn require_attached(&self, client: ClientId) -> Result<(), ProtocolError> {
+        if self.handle.is_close_only() {
+            return Err(unavailable(
+                "This exact retained actor is reserved for cleanup",
+            ));
+        }
+        if !self.subscribers.contains_key(&client) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "Client is not attached to this chat",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_visible_to(&self, client: ClientId) -> bool {
+        self.subscribers.get(&client).copied().unwrap_or(false)
+    }
+
+    pub(super) fn any_visible(&self) -> bool {
+        self.subscribers.values().any(|visible| *visible)
+    }
+
+    pub(super) fn unsubscribed_history(&self) -> bool {
+        self.handle.is_read_only_history() && self.subscribers.is_empty()
+    }
+
+    pub(super) fn subscribe(&mut self, client: ClientId) -> bool {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.subscribers.entry(client) {
+            entry.insert(false);
+            self.observations.insert(
+                client,
+                Observation {
+                    after_generation: self.handle.observe_next_update(),
+                    ..Observation::default()
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Only the last visible subscriber leaving changes the actor's visibility.
+    pub(super) fn detach(&mut self, client: ClientId) -> bool {
+        self.observations.remove(&client);
+        let removed = self.subscribers.remove(&client);
+        if removed == Some(true) && !self.any_visible() {
+            self.handle.set_visible(false);
+        }
+        removed.is_some() && self.unsubscribed_history()
+    }
+
+    pub(super) fn set_visibility(
+        &mut self,
+        client: ClientId,
+        visible: bool,
+    ) -> Result<(), ProtocolError> {
+        self.require_attached(client)?;
+        let previous = self.subscribers.insert(client, visible);
+        if previous != Some(visible) && !visible {
+            self.handle.observe_next_update();
+        }
+        self.handle.set_visible(self.any_visible());
+        Ok(())
+    }
+
+    pub(super) fn acknowledge(
+        &mut self,
+        client: ClientId,
+        epoch: u64,
+    ) -> Result<bool, ProtocolError> {
+        self.require_attached(client)?;
+        let observation = self.observations.entry(client).or_default();
+        if epoch <= observation.epoch {
+            return Ok(false);
+        }
+        observation.acknowledge(epoch, self.handle.observe_next_update());
+        Ok(true)
+    }
+}
+
+/// Leaf-locked registry of live [`ChatStream`] handles shared between
+/// [`super::super::state::HostLock`] and [`super::super::state::HostState`].
+#[derive(Clone)]
+pub(in crate::host) struct SharedChatPresentation {
+    proof: Arc<HostSessionProof>,
+    watchers: SharedWatchers,
+    streams: Arc<Mutex<BTreeMap<TerminalId, Arc<Mutex<ChatStream>>>>>,
+    has_unconfirmed_deliberate_closes: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    has_deferred_native: Arc<AtomicBool>,
+}
+
+impl SharedChatPresentation {
+    pub(in crate::host) fn new(proof: Arc<HostSessionProof>, watchers: SharedWatchers) -> Self {
+        Self {
+            proof,
+            watchers,
+            streams: Arc::new(Mutex::new(BTreeMap::new())),
+            has_unconfirmed_deliberate_closes: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            has_deferred_native: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn has_deferred_native(&self) -> bool {
+        self.has_deferred_native.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn set_has_deferred_native(&self, value: bool) {
+        self.has_deferred_native.store(value, Ordering::Release);
+    }
+
+    pub(in crate::host) fn has_unconfirmed_deliberate_closes(&self) -> bool {
+        self.has_unconfirmed_deliberate_closes
+            .load(Ordering::Acquire)
+    }
+
+    pub(in crate::host) fn set_has_unconfirmed_deliberate_closes(&self, value: bool) {
+        self.has_unconfirmed_deliberate_closes
+            .store(value, Ordering::Release);
+    }
+
+    pub(super) fn register(&self, id: TerminalId, stream: Arc<Mutex<ChatStream>>) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, stream);
+    }
+
+    pub(super) fn unregister(&self, id: TerminalId) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&self) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Clones the per-chat stream handle and immediately releases the outer
+    /// map mutex so concurrent conversations never contend with each other.
+    pub(in crate::host) fn stream(&self, id: TerminalId) -> Option<Arc<Mutex<ChatStream>>> {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    pub(super) fn command_target(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+        reads_cache: bool,
+    ) -> Result<(Handle, Provider), ProtocolError> {
+        let stream = self.stream(chat_id).ok_or_else(|| {
+            unavailable("Exact native chat is not hosted; explicit recovery is required")
+        })?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        guard.require_attached(client)?;
+        if reads_cache && !guard.is_visible_to(client) {
+            return Err(super::error(crate::chat::failure::cache_read::HIDDEN));
+        }
+        Ok((guard.handle.clone(), guard.provider))
+    }
+
+    pub(super) fn require_current_read_attachment(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+        handle: &Handle,
+        changed: &str,
+    ) -> Result<(), ProtocolError> {
+        let stream = self.stream(chat_id).ok_or_else(|| {
+            unavailable("Exact native chat is not hosted; explicit recovery is required")
+        })?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        guard.require_attached(client)?;
+        if !guard.handle.same_attachment(handle) || !guard.is_visible_to(client) {
+            return Err(super::error(changed));
+        }
+        Ok(())
+    }
+
+    /// Returns `None` only when `chat_id` is not a live chat so the caller can
+    /// fall back to `HostState::chat_handoffs`.
+    pub(super) fn read_handle(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+    ) -> Option<Result<Handle, ProtocolError>> {
+        let stream = self.stream(chat_id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = guard.require_attached(client) {
+            return Some(Err(err));
+        }
+        if !guard.is_visible_to(client) {
+            return Some(Err(super::error(
+                "Hidden chat has no presentation stream; make it visible before reading",
+            )));
+        }
+        Some(Ok(guard.handle.clone()))
+    }
+
+    /// Returns `None` only when `chat_id` is not a live chat so the caller can
+    /// fall back to `HostState::chat_handoffs`.
+    pub(super) fn set_visibility(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+        visible: bool,
+    ) -> Option<Result<(), ProtocolError>> {
+        let stream = self.stream(chat_id)?;
+        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.set_visibility(client, visible))
+    }
+
+    /// Returns `None` only when `chat_id` is not a live chat so the caller can
+    /// fall back to `HostState::chat_handoffs`.
+    pub(super) fn acknowledge(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+        epoch: u64,
+    ) -> Option<Result<bool, ProtocolError>> {
+        let stream = self.stream(chat_id)?;
+        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.acknowledge(client, epoch))
+    }
+
+    /// Returns `None` only when `chat_id` is not a live chat so the caller can
+    /// fall back to `HostState::chat_handoffs`.
+    pub(super) fn require_attached(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+    ) -> Option<Result<(), ProtocolError>> {
+        let stream = self.stream(chat_id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.require_attached(client))
+    }
+
+    /// Broadcasts `message` to either visible subscribers (`visible_only`) or
+    /// all subscribers of `stream`, resolving client queues from
+    /// `SharedWatchers` without acquiring `HostMutex<HostState>`.
+    pub(super) fn broadcast_stream(
+        &self,
+        stream: &ChatStream,
+        visible_only: bool,
+        message: ServerMessage,
+    ) {
+        if stream.subscribers.is_empty() {
+            return;
+        }
+        let queues: Vec<_> = stream
+            .subscribers
+            .iter()
+            .filter(|&(_, &visible)| visible || !visible_only)
+            .filter_map(|(&client, _)| self.watchers.delivery(client))
+            .collect();
+        if queues.is_empty() {
+            return;
+        }
+        publish(&self.proof, queues.iter().map(Arc::as_ref), || message);
+    }
+}
+
+/// Authoritative map of hosted native chat records that keeps
+/// [`SharedChatPresentation`] registered in lockstep on every insertion,
+/// removal, or clear.
+pub(in crate::host) struct ChatRecords {
+    records: BTreeMap<TerminalId, Record>,
+    presentation: SharedChatPresentation,
+}
+
+impl ChatRecords {
+    pub(in crate::host) fn new(presentation: SharedChatPresentation) -> Self {
+        Self {
+            records: BTreeMap::new(),
+            presentation,
+        }
+    }
+
+    pub(in crate::host) fn insert(&mut self, id: TerminalId, record: Record) -> Option<Record> {
+        self.presentation.register(id, Arc::clone(&record.stream));
+        self.records.insert(id, record)
+    }
+
+    pub(in crate::host) fn remove(&mut self, id: &TerminalId) -> Option<Record> {
+        self.presentation.unregister(*id);
+        self.records.remove(id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn clear(&mut self) {
+        self.presentation.clear();
+        self.records.clear();
+    }
+
+    pub(in crate::host) fn get_mut(&mut self, id: &TerminalId) -> Option<&mut Record> {
+        self.records.get_mut(id)
+    }
+
+    pub(in crate::host) fn values_mut(
+        &mut self,
+    ) -> std::collections::btree_map::ValuesMut<'_, TerminalId, Record> {
+        self.records.values_mut()
+    }
+}
+
+impl Deref for ChatRecords {
+    type Target = BTreeMap<TerminalId, Record>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl<'a> IntoIterator for &'a ChatRecords {
+    type Item = (&'a TerminalId, &'a Record);
+    type IntoIter = std::collections::btree_map::Iter<'a, TerminalId, Record>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ChatRecords {
+    type Item = (&'a TerminalId, &'a mut Record);
+    type IntoIter = std::collections::btree_map::IterMut<'a, TerminalId, Record>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter_mut()
+    }
+}
+
+impl Record {
+    pub(in crate::host) fn stream(&self) -> MutexGuard<'_, ChatStream> {
+        self.stream.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(in crate::host) fn has_subscriber(&self, client: ClientId) -> bool {
+        self.stream().subscribers.contains_key(&client)
+    }
+
+    pub(in crate::host) fn has_subscribers(&self) -> bool {
+        !self.stream().subscribers.is_empty()
+    }
+
+    pub(in crate::host) fn any_visible(&self) -> bool {
+        self.stream().any_visible()
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn sync_stream_actor_for_test(&self) {
+        let mut stream = self.stream();
+        stream.handle = self.handle.clone();
+        stream.execution_instance = self.execution_instance;
+    }
+}

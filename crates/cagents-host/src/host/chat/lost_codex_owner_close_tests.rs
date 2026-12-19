@@ -893,21 +893,34 @@ fn an_open_pane_whose_holder_died_names_what_runs_then_closes() {
         "The provider is still running".into(),
     );
     assert!(handle.owns_work());
-    fixture.host.lock().unwrap().chats.insert(
-        fixture.source.id,
-        super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            console_recipe: None,
-            paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
-            source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            completion_observed: true,
-            returning_terminal: false,
-        },
-    );
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .insert(fixture.source.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = fixture.source.clone();
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            super::Record {
+                execution_instance: __exec_instance,
+                console_recipe: None,
+                paired_terminal: None,
+                session: __session,
+                handle: __handle,
+                source_process: None,
+                completion_observed: true,
+                returning_terminal: false,
+                stream: __stream,
+            }
+        });
     let close = || {
         let target = {
             let state = fixture.host.lock().unwrap();
@@ -1106,21 +1119,34 @@ fn a_finished_resident_whose_owner_ended_closes() {
     };
     let fixture = Fixture::new(&root);
     let handle = finished_actor(&root);
-    fixture.host.lock().unwrap().chats.insert(
-        fixture.source.id,
-        super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            console_recipe: None,
-            paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
-            source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            completion_observed: true,
-            returning_terminal: false,
-        },
-    );
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .insert(fixture.source.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = fixture.source.clone();
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            super::Record {
+                execution_instance: __exec_instance,
+                console_recipe: None,
+                paired_terminal: None,
+                session: __session,
+                handle: __handle,
+                source_process: None,
+                completion_observed: true,
+                returning_terminal: false,
+                stream: __stream,
+            }
+        });
     close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
     fixture.assert_settled();
     assert!(!fixture.socket().parent().unwrap().exists());
@@ -1315,21 +1341,29 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
     handle.fixture_detached_native_holder(holder);
     assert!(handle.is_completed() && handle.owns_work());
     let id = fixture.source.id;
-    fixture.host.lock().unwrap().chats.insert(
-        id,
+    fixture.host.lock().unwrap().chats.insert(id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = fixture.source.clone();
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::Record {
-            execution_instance: uuid::Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: fixture.source.clone(),
-            handle,
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: true,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let control = fixture.host.lock().unwrap().control_gate.clone();
     let _admission = control.shared();
     let reconcile = || {

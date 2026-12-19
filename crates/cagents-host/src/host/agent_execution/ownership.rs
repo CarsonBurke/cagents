@@ -57,12 +57,13 @@ pub(in crate::host) fn interactive(
         && match &request {
             ClientRequest::ChatCommand { command, .. }
             | ClientRequest::ChatDeliver { command, .. } => {
-                let handle = host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .chats
-                    .get(&id)
-                    .map(|record| record.handle.clone());
+                let handle = host.chat_presentation().stream(id).map(|stream| {
+                    stream
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .handle
+                        .clone()
+                });
                 !handle.is_some_and(|handle| answers_grant(&handle, agent.spec.provider, command))
             }
             _ => true,
@@ -100,9 +101,7 @@ pub(in crate::host) fn interactive(
             .get(&id)
         {
             None => Some(delivery::DETACHED_REQUEST),
-            Some(record) if !record.subscribers.contains_key(&client) => {
-                Some(delivery::DETACHED_REQUEST)
-            }
+            Some(record) if !record.has_subscriber(client) => Some(delivery::DETACHED_REQUEST),
             Some(record)
                 if !agent.session.as_ref().is_some_and(|source| {
                     source.same_process(&HostedSession::Chat(record.session.clone()))

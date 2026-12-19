@@ -1325,21 +1325,29 @@ mod startup_retryability_tests {
         let handle = Handle::fixture_failed_remote();
         let identity = handle.actor_identity().unwrap();
         source.id = identity.record.terminal;
-        host.lock().unwrap().chats.insert(
-            source.id,
+        host.lock().unwrap().chats.insert(source.id, {
+            let __exec_instance = identity.instance;
+            let __session = source.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             super::super::Record {
-                session: source.clone(),
-                handle: handle.clone(),
-                execution_instance: identity.instance,
+                session: __session,
+                handle: __handle,
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         let mut changed = source.clone();
         changed
             .launch
@@ -1385,21 +1393,29 @@ mod startup_retryability_tests {
                 let mut state = host.lock().unwrap();
                 host.services()
                     .set_notifications(Some(notifications.clone()));
-                state.chats.insert(
-                    source.id,
+                state.chats.insert(source.id, {
+                    let __exec_instance = identity.instance;
+                    let __session = source.clone();
+                    let __handle = handle.clone();
+                    let __stream = crate::host::chat::presentation::ChatStream::shared(
+                        __handle.clone(),
+                        __exec_instance,
+                        &__session,
+                        Default::default(),
+                        Default::default(),
+                    );
                     super::super::Record {
-                        session: source.clone(),
-                        handle: handle.clone(),
-                        execution_instance: identity.instance,
+                        session: __session,
+                        handle: __handle,
+                        execution_instance: __exec_instance,
                         console_recipe: None,
                         paired_terminal: None,
                         source_process: None,
-                        subscribers: Default::default(),
-                        observations: Default::default(),
                         completion_observed: false,
                         returning_terminal: false,
-                    },
-                );
+                        stream: __stream,
+                    }
+                });
             }
             let target = SemanticTarget {
                 handle,
@@ -2521,7 +2537,24 @@ fn restore_actor_inner(
         ..Observation::default()
     };
     let previous_sources = super::native_recovery::retained_upgrade_sources(sources, &session);
-    let mut record = Record {
+    let subscribers = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, false)])
+    };
+    let observations = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, observation)])
+    };
+    let stream = super::presentation::ChatStream::shared(
+        handle.clone(),
+        identity.instance,
+        &session,
+        subscribers,
+        observations,
+    );
+    let record = Record {
         execution_instance: identity.instance,
         console_recipe: replacement
             .as_ref()
@@ -2531,16 +2564,7 @@ fn restore_actor_inner(
         session,
         handle: handle.clone(),
         source_process: None,
-        subscribers: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, false)])
-        },
-        observations: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, observation)])
-        },
+        stream,
         completion_observed: false,
         returning_terminal: !publish_snapshot,
     };
@@ -2594,15 +2618,19 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        record.subscribers.extend(previous.subscribers.clone());
-        record.observations = record
+        let prev_stream = previous.stream();
+        let mut next_stream = record.stream();
+        next_stream
+            .subscribers
+            .extend(prev_stream.subscribers.clone());
+        next_stream.observations = next_stream
             .subscribers
             .keys()
             .map(|&client| {
                 (
                     client,
                     Observation {
-                        epoch: previous
+                        epoch: prev_stream
                             .observations
                             .get(&client)
                             .map_or(0, |observation| observation.epoch),
@@ -2615,7 +2643,7 @@ fn restore_actor_inner(
     }
     // A retained actor can still carry its previous attachment's visibility.
     // Publish the new level under HostState before a client can change it.
-    handle.set_visible(record.subscribers.values().any(|visible| *visible));
+    handle.set_visible(record.any_visible());
     let retired = state.chats.insert(id, record);
     state.chat_added(id);
     state.upgrade_chats.insert(id, previous_sources);
@@ -2624,6 +2652,7 @@ fn restore_actor_inner(
         state
             .workspace_deferred_native
             .insert(id, identity.instance);
+        state.chat_presentation.set_has_deferred_native(true);
     }
     state.native_adoption_failures.clear(id);
     state.inventory_changed();

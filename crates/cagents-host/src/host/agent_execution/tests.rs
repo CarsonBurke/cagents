@@ -493,7 +493,7 @@ fn owning_close_retires_a_restored_chat_without_a_ui_subscriber() {
         let record = state.chats.get_mut(&id).unwrap();
         // Startup restoration has no UI attachment. In particular, execution
         // ownership is not represented by a synthetic client-zero subscriber.
-        record.subscribers.clear();
+        record.stream().subscribers.clear();
         let confirmed = record
             .handle
             .confirmed_session_id()
@@ -517,7 +517,12 @@ fn owning_close_retires_a_restored_chat_without_a_ui_subscriber() {
     );
     assert!(refusal.message.contains("not attached"), "{refusal:?}");
     assert!(!handle.is_completed());
-    assert!(host.lock().unwrap().chats[&id].subscribers.is_empty());
+    assert!(
+        host.lock().unwrap().chats[&id]
+            .stream()
+            .subscribers
+            .is_empty()
+    );
     assert!(
         !registry(&host)
             .unwrap()
@@ -573,7 +578,7 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
     let (original, handle) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.subscribers.clear();
+        record.stream().subscribers.clear();
         let original = record.session.clone();
         record
             .session
@@ -805,6 +810,7 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
             let record = state.chats.get_mut(&source.id).unwrap();
             record.handle = successor.clone();
             record.execution_instance = replacement_instance;
+            record.sync_stream_actor_for_test();
         }
         release.0.take().unwrap().send(()).unwrap();
         let error = worker.join().unwrap().unwrap_err();
@@ -1680,6 +1686,7 @@ fn exercise_automation_takeover(deferred: bool) {
         let mut state = host.lock().unwrap();
         let instance = state.chats[&session.id].execution_instance;
         state.workspace_deferred_native.insert(session.id, instance);
+        state.chat_presentation.set_has_deferred_native(true);
         state.upgrade_chats.insert(
             session.id,
             vec![crate::upgrade::handoff::ChatSource {
@@ -3570,6 +3577,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     let id = bound.id;
     assert!(
         host.lock().unwrap().chats[&id]
+            .stream()
             .subscribers
             .iter()
             .all(|(client, visible)| *client == EXECUTION_CLIENT && !visible),
@@ -7022,6 +7030,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
             .chats
             .get_mut(&session)
             .unwrap()
+            .stream()
             .subscribers
             .insert(subscriber, false);
         queue

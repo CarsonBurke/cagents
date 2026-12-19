@@ -255,14 +255,17 @@ pub(super) fn start_publishing(
                 .chats
                 .get_mut(&session.id)
                 .expect("checked managed pair");
-            record.subscribers.entry(client).or_insert(false);
-            record
-                .observations
-                .entry(client)
-                .or_insert_with(|| Observation {
-                    after_generation: record.handle.observe_next_update(),
-                    ..Observation::default()
-                });
+            {
+                let mut stream = record.stream();
+                stream.subscribers.entry(client).or_insert(false);
+                stream
+                    .observations
+                    .entry(client)
+                    .or_insert_with(|| Observation {
+                        after_generation: record.handle.observe_next_update(),
+                        ..Observation::default()
+                    });
+            }
             let attachment = (
                 record.session.clone(),
                 record.handle.clone(),
@@ -400,18 +403,7 @@ pub(super) fn start_publishing(
                     "Retained chat does not match this exact Codex source",
                 ));
             }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                record.subscribers.entry(client)
-            {
-                entry.insert(false);
-                record.observations.insert(
-                    client,
-                    Observation {
-                        after_generation: record.handle.observe_next_update(),
-                        ..Observation::default()
-                    },
-                );
-            }
+            record.stream().subscribe(client);
             let attachment = (
                 record.session.clone(),
                 record.handle.clone(),
@@ -1482,6 +1474,13 @@ pub(super) fn start_publishing(
             .as_ref()
             .and_then(|source| state.terminals.get(&source.id))
             .map(|record| record.handle.clone());
+        let stream = super::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            BTreeMap::from([(client, false)]),
+            BTreeMap::from([(client, observation)]),
+        );
         let record = Record {
             execution_instance,
             console_recipe: None,
@@ -1489,8 +1488,7 @@ pub(super) fn start_publishing(
             session,
             handle,
             source_process,
-            subscribers: BTreeMap::from([(client, false)]),
-            observations: BTreeMap::from([(client, observation)]),
+            stream,
             completion_observed: false,
             returning_terminal: false,
         };

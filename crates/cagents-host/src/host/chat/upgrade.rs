@@ -553,8 +553,11 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
     let Some(record) = state.chats.get_mut(&saved.source.id) else {
         return Err("Restored native chat disappeared before its confirmation".into());
     };
-    record.subscribers.remove(&0);
-    record.observations.remove(&0);
+    {
+        let mut stream = record.stream();
+        stream.subscribers.remove(&0);
+        stream.observations.remove(&0);
+    }
     let mut recovered = saved.clone();
     recovered.restrict_recovery_lineage_to_confirmed_thread();
     let mut sources = recovered.previous_sources;

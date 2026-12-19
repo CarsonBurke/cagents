@@ -629,7 +629,7 @@ fn unshown(
                 "Session {session} has ended; resume its conversation from a window instead"
             )));
         }
-        if !record.subscribers.is_empty() {
+        if record.has_subscribers() {
             return Err(refused(format!(
                 "Another client is showing session {session} right now, such as a window in a pane it has not saved or the phone app. Move it from that window, or close it there and run the move again"
             )));
