@@ -105,12 +105,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
         let open = decode_authored(open, true, repository)?;
         let all = decode_authored(all, false, repository)?;
-        super::branch_heads::record_discovered_pull_requests(
-            repository,
-            open.iter().chain(all.iter()),
-            cancellation,
-        );
-        super::numbered::record_discovered_pull_requests(
+        super::record_discovered_pull_requests(
             repository,
             open.iter().chain(all.iter()),
             cancellation,

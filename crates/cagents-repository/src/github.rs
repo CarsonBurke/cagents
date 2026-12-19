@@ -1998,10 +1998,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let command = self.list_command(request);
         let output = self.run_checked(&command, &request.repository, cancellation)?;
-        attach_process(
+        let pull_requests = attach_process(
             parse_pull_request_list(&output.stdout, &request.repository),
             &output,
-        )
+        )?;
+        record_discovered_pull_requests(&request.repository, &pull_requests, cancellation);
+        Ok(pull_requests)
     }
 
     pub fn view(
@@ -2047,6 +2049,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 process: output,
             });
         }
+        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
         Ok(pull_request)
     }
 
@@ -2054,6 +2057,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
         lock_checks_cache().retain(|key, _| {
             key.pull_request.repository != *repository || key.pull_request.number != number
         });
+        if let Some(root) = polling::shared_root() {
+            let _ = repo_cache::invalidate_checks(&root, repository, number, polling::now());
+        }
     }
 
     /// Resolve branch identity before fetching auxiliary checks and discussion.
@@ -2089,7 +2095,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .arguments
             .extend([OsString::from("--head"), branch.into()]);
         let output = self.run_checked(&command, repository, cancellation)?;
-        attach_process(parse_pull_request_list(&output.stdout, repository), &output)
+        let pull_requests =
+            attach_process(parse_pull_request_list(&output.stdout, repository), &output)?;
+        record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        Ok(pull_requests)
     }
 
     pub fn inspect_pull_request(
@@ -2452,6 +2461,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             Err(error) => return Err(error.reported_detail()),
         };
         if !cancellation.is_cancelled() {
+            let pr_number = key.pull_request.number;
             lock_checks_cache().insert(
                 key,
                 CachedChecks {
@@ -2468,6 +2478,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     repo_cache::CachedPrChecks {
                         recorded_at: now_unix,
                         expires_at: now_unix.saturating_add(ttl.as_secs().max(1)),
+                        pull_request_key: Some(repo_cache::pull_request_identity_fingerprint(
+                            repository, pr_number,
+                        )),
                         checks: checks.clone(),
                     },
                     now_unix,
@@ -2525,6 +2538,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     Ok(output) if output.success => {
                         match parse_pull_request(&output.stdout, &request.repository) {
                             Ok(pull_request) if pull_request.number == key.number => {
+                                record_discovered_pull_requests(
+                                    &request.repository,
+                                    [&pull_request],
+                                    &normalization_token,
+                                );
                                 (Some(pull_request), None)
                             }
                             Ok(pull_request) => (
@@ -2921,6 +2939,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
@@ -3478,6 +3497,19 @@ pub(crate) fn decode_browser_pull_request(
     let pull_request: PullRequest = decode_value(&value)?;
     validate_pull_request(&pull_request, repository)?;
     Ok(pull_request)
+}
+
+fn record_discovered_pull_requests<'a>(
+    repository: &GitHubRepoKey,
+    pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    cancellation: &CancellationToken,
+) {
+    let items: Vec<&PullRequest> = pull_requests.into_iter().collect();
+    if items.is_empty() {
+        return;
+    }
+    branch_heads::record_discovered_pull_requests(repository, items.iter().copied(), cancellation);
+    numbered::record_discovered_pull_requests(repository, items, cancellation);
 }
 
 fn validate_pull_request(
