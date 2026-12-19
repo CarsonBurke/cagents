@@ -3,22 +3,23 @@
 # chooses its account automatically, using only the offline Codex `tool-rows`
 # peer and two fixture account homes.
 #
-# Start with --codex tool-rows. Prepare a new task once: start a side, run
-# this as `prepare`, stop, then save-seed, so the linked second account,
-# automatic routing and both accounts' usage are present when the app starts.
-# Then, in each session:
-#   CAGENTS_EVIDENCE_TASK=$task tests/fixtures/account-route-scene.sh capture
+# Start with --codex tool-rows. A pair steps file can run
+#   CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/account-route-scene.sh" capture WIDTH
+# where WIDTH is the session's --width. It links the second account, makes
+# Automatic the Codex default, relaunches the app on fresh figures so its
+# startup probe reads both accounts, and takes its shots. `prepare` only
+# links the account and writes the figures.
 #
 # The first account has most of its weekly allowance left, resetting in five
 # days; the second has less, resetting tomorrow, so more of the second's
-# would expire unused. The scene opens two drafts in one channel, sends the
-# first, then the second before the first has finished its turn, and shots
-# each conversation's account once both have started.
+# would expire unused. The scene sends a Codex draft from each of two
+# channels, the second while the first's turn still runs, and shots each
+# conversation's account once it has started.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CODEX_HOME "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex"
-scene=${1:?usage: account-route-scene.sh prepare|capture}
+scene=${1:?usage: account-route-scene.sh prepare|capture WIDTH}
 case $scene in prepare|capture) ;; *) exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
@@ -37,7 +38,7 @@ refresh() { # Record each login and its allowance in the daemon's cache.
     done
 }
 
-if [ "$scene" = prepare ]; then
+prepare() {
     for home in .codex "$alternate"; do
         "$ne" env sh -c 'set -e; mkdir -p "$HOME/$1"; chmod 700 "$HOME/$1"
             echo 4 >"$HOME/$1/fixture-turn-pause"' sh "$home"
@@ -46,11 +47,15 @@ if [ "$scene" = prepare ]; then
     limits "$alternate" 40 1
     "$ne" env sh -c 'echo first@invalid >"$HOME/.codex/fixture-account-email"
         echo second@invalid >"$HOME/$1/fixture-account-email"' sh "$alternate"
-    "$ne" cli account link codex "~/$alternate" >/dev/null
+    if [ "$("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id' | wc -l)" -lt 2 ]; then
+        "$ne" cli account link codex "~/$alternate" >/dev/null
+    fi
     "$ne" cli account default codex automatic >/dev/null
     refresh
-    exit 0
-fi
+}
+prepare
+[ "$scene" = prepare ] && exit 0
+width=${2:?name the session width}
 
 notes=${CAGENTS_EVIDENCE_NOTES:-$CAGENTS_EVIDENCE_TASK/scene-${SIDE:-side}-account-route}
 require_fixture_home CAGENTS_EVIDENCE_NOTES "$notes"
@@ -65,12 +70,10 @@ shot() {
     "$ne" shot "route-$1"
     step "$1"
 }
-locate() { # regex -> centre of the last matching text run
-    "$ne" drive observe 2>/dev/null |
-        sed -nE "/$1/s/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/p" |
-        tail -1 | awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
-}
-draft() { # Open a Codex draft in the focused channel.
+draft() { # title: open a channel of that title and pick Codex for its draft
+    "$ne" cli channel spawn --repository "$project" --title "$1" >/dev/null
+    "$ne" drive wait "Open channel $1" --timeout 30 >/dev/null
+    "$ne" drive click "Open channel $1" >/dev/null
     "$ne" drive key ctrl+m >/dev/null
     "$ne" drive wait 'Fixture Codex' --timeout 20 >/dev/null
     "$ne" drive click 'Fixture Codex' >/dev/null
@@ -89,27 +92,24 @@ send() { # text: type into the focused draft's composer and send it
     "$ne" drive key Return >/dev/null
 }
 
-# Fresh figures, read before the first send.
-limits .codex 10 5
-limits "$alternate" 40 1
-refresh
+# The app reads both accounts' figures at startup; close it first, as
+# relaunch refuses while its window is open.
+"$ne" drive click "$((width - 33)),21" >/dev/null
+"$ne" drive wait Projects --gone --timeout 20 >/dev/null || :
+sleep 1
+"$ne" relaunch >/dev/null 2>&1 &
+"$ne" drive wait Projects --timeout 60 >/dev/null
 project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
 "$ne" cli project open "$project" >/dev/null
-"$ne" cli channel spawn --repository "$project" --title 'Account routing fixture' >/dev/null
-"$ne" drive wait routing --timeout 30 >/dev/null
-"$ne" drive click routing >/dev/null
-draft
-step first-draft
+# Each chat is sent from a channel of its own, the second while the first's
+# turn still runs, and shot once it has started.
+draft 'First routed chat'
 shot first-draft
 send 'Summarize the project layout.'
-sleep 2
-draft
+sleep 3
+shot first-started
+draft 'Second routed chat'
 send 'List the open questions.'
-if ! "$ne" drive wait 'Done' --timeout 45 >/dev/null; then
-    step turn-missing
-    echo "No turn finished; see $notes/turn-missing.txt" >&2
-    exit 1
-fi
-sleep 6
-shot both-started
+sleep 3
+shot second-started
 "$ne" cli --json chat list 2>/dev/null >"$notes/chats.json" || :
