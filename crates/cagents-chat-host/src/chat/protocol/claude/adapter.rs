@@ -276,6 +276,8 @@ impl Adapter for Claude {
             );
             let from = history.offset;
             let frames = history.page_for_start()?;
+            let (prior_tasks, prior_plan) = history.seed_plan_before(history.offset)?;
+            self.plan_tasks = prior_tasks;
             let mut history_step = self
                 .replay_history_page(&frames)
                 .map_err(super::super::SetupError::Invalid)?;
@@ -417,7 +419,8 @@ impl Adapter for Claude {
                 .find_map(|event| match event {
                     Event::Plan { steps } => Some(steps.clone()),
                     _ => None,
-                });
+                })
+                .or(prior_plan);
             let (rows, mut children): (Vec<_>, Vec<_>) =
                 history_step.events.into_iter().partition(|event| {
                     matches!(

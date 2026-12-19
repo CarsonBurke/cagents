@@ -174,6 +174,7 @@ impl History {
         let mut retracted = std::collections::HashSet::<String>::new();
         let mut task_notices = Vec::new();
         let mut user_prompts = HashSet::new();
+        let mut node_plan_calls: HashMap<String, Vec<usize>> = HashMap::new();
         let mut provider_stops = HashMap::new();
         let mut refused_results = HashSet::new();
         let mut main_message: Option<String> = None;
@@ -405,6 +406,7 @@ impl History {
                     .sum::<usize>();
             }
             let mut tool_refs = Vec::new();
+            let mut plan_blocks = Vec::new();
             if message
                 && main
                 && let Some(blocks) = value["message"]["content"].as_array()
@@ -429,8 +431,21 @@ impl History {
                             );
                         }
                         tool_refs.push((tool.to_owned(), index, result));
+                        if visible
+                            && top_level
+                            && !result
+                            && string(block, "type") == "tool_use"
+                            && is_plan_tool(string(block, "name"))
+                        {
+                            plan_blocks.push(index);
+                        }
                     }
                 }
+            }
+            if plan_blocks.is_empty() {
+                node_plan_calls.remove(uuid);
+            } else {
+                node_plan_calls.insert(uuid.into(), plan_blocks);
             }
             // A skill's instructions need their call, as a result does.
             if visible
@@ -487,6 +502,7 @@ impl History {
             );
         }
         for id in &retracted {
+            node_plan_calls.remove(id);
             if let Some(node) = nodes.get_mut(id) {
                 node.visible = false;
                 node.tool_refs.clear();
@@ -780,6 +796,36 @@ impl History {
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
+        let active_offsets: HashSet<u64> = seen
+            .iter()
+            .filter_map(|uuid| nodes.get(*uuid))
+            .filter(|node| node.visible && node.top_level)
+            .map(|node| node.range.0)
+            .collect();
+        let mut plan_call_sites = HashSet::new();
+        for (uuid, blocks) in node_plan_calls {
+            if seen.contains(uuid.as_str())
+                && let Some(node) = nodes.get(&uuid)
+                && node.visible
+                && node.top_level
+            {
+                for block in blocks {
+                    plan_call_sites.insert((node.range.0, block));
+                }
+            }
+        }
+        let mut plan_result_records = HashSet::new();
+        if !plan_call_sites.is_empty() {
+            for (&result_offset, deps) in &result_calls {
+                if active_offsets.contains(&result_offset)
+                    && deps.iter().any(|&(_, (call_offset, _, _, call_block))| {
+                        plan_call_sites.contains(&(call_offset, call_block))
+                    })
+                {
+                    plan_result_records.insert(result_offset);
+                }
+            }
+        }
         let offset = chain.len();
         let mut history = Self {
             file,
@@ -798,6 +844,8 @@ impl History {
             agent_status: HashMap::new(),
             latest_prompt,
             opening_title: None,
+            plan_call_sites,
+            plan_result_records,
             background_agent_tools: HashSet::new(),
             call_outcomes: HashMap::new(),
             result_calls,
@@ -840,6 +888,124 @@ impl History {
             }
         }
         fallback
+    }
+
+    /// Replays settled top-level plan tool results on the active branch before
+    /// `limit` so tasks created before the newest history page survive reopen
+    /// and later `TaskUpdate` calls still find them. Uses `result_calls` for
+    /// branch-local, rewrite-safe correlation without injecting unsettled
+    /// calls from abandoned branches.
+    pub(super) fn seed_plan_before(
+        &mut self,
+        limit: usize,
+    ) -> Result<(PlanTasks, Option<Vec<chat::PlanStep>>), super::super::SetupError> {
+        const PLAN_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+        const PLAN_RECORD_CHARGE_CAP: u64 = 256 * 1024;
+        const MAX_PLAN_RESULT_RECORDS: usize = 1024;
+        let plan_call_sites = std::mem::take(&mut self.plan_call_sites);
+        let plan_result_records = std::mem::take(&mut self.plan_result_records);
+        if plan_result_records.is_empty() || limit == 0 {
+            return Ok((PlanTasks::default(), None));
+        }
+        let matching: Vec<(u64, u64, usize)> = self.chain[..limit.min(self.chain.len())]
+            .iter()
+            .filter_map(|link| match *link {
+                Link::Record(offset, len, base) if plan_result_records.contains(&offset) => {
+                    Some((offset, len, base))
+                }
+                _ => None,
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok((PlanTasks::default(), None));
+        }
+        // Keep the newest bounded window of plan results; cap per-record byte
+        // charge so one large unrelated multi-block record cannot starve
+        // earlier TaskCreate records, and never split a call/result pair since
+        // each result resolves its paired call directly through `result_calls`.
+        let mut start = matching.len();
+        let mut scanned = 0_u64;
+        let mut count = 0_usize;
+        while start > 0 && count < MAX_PLAN_RESULT_RECORDS {
+            let charge = matching[start - 1].1.min(PLAN_RECORD_CHARGE_CAP);
+            if scanned.saturating_add(charge) > PLAN_SCAN_BYTES && count > 0 {
+                break;
+            }
+            scanned = scanned.saturating_add(charge);
+            count += 1;
+            start -= 1;
+        }
+        let mut tasks = PlanTasks::default();
+        let mut latest_plan = None;
+        let mut call_cache: HashMap<u64, Value> = HashMap::new();
+        for (offset, len, base) in matching.into_iter().skip(start) {
+            let Some(deps) = self.result_calls.get(&offset) else {
+                continue;
+            };
+            let plan_deps: Vec<(usize, (u64, u64, usize, usize))> = deps
+                .iter()
+                .copied()
+                .filter(|&(_, (call_offset, _, _, call_block))| {
+                    plan_call_sites.contains(&(call_offset, call_block))
+                })
+                .collect();
+            if plan_deps.is_empty() {
+                continue;
+            }
+            let frame = self.read_record_for_start(offset, len, base)?;
+            if !string(&frame, "parent_tool_use_id").is_empty() {
+                continue;
+            }
+            let Some(content) = frame["message"]["content"].as_array() else {
+                continue;
+            };
+            let structured = if content.len() == 1 {
+                structured_result(&frame)
+            } else {
+                &Value::Null
+            };
+            for (result_block, (call_offset, call_len, call_base, call_block)) in plan_deps {
+                let Some(block) = content.get(result_block) else {
+                    continue;
+                };
+                if string(block, "type") != "tool_result"
+                    || block["is_error"].as_bool() == Some(true)
+                {
+                    continue;
+                }
+                if !call_cache.contains_key(&call_offset) {
+                    let call_frame =
+                        self.read_record_for_start(call_offset, call_len, call_base)?;
+                    if call_cache.len() >= 256 {
+                        call_cache.clear();
+                    }
+                    call_cache.insert(call_offset, call_frame);
+                }
+                let Some(call_frame) = call_cache.get(&call_offset) else {
+                    continue;
+                };
+                if !string(call_frame, "parent_tool_use_id").is_empty() {
+                    continue;
+                }
+                let Some(call_entry) = call_frame["message"]["content"]
+                    .as_array()
+                    .and_then(|blocks| blocks.get(call_block))
+                else {
+                    continue;
+                };
+                let Some(plan_call) =
+                    PlanCall::of(string(call_entry, "name"), &call_entry["input"])
+                else {
+                    continue;
+                };
+                if let Some(steps) =
+                    tasks.apply(plan_call, structured, &content_text(&block["content"]))
+                {
+                    latest_plan = Some(steps);
+                }
+            }
+        }
+        Ok((tasks, latest_plan))
     }
     /// A transcript records what ran, not proof of a process still running.
     /// Keep confirmed terminal outcomes; unresolved runs have ended for the
