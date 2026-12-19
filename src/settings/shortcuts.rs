@@ -109,6 +109,10 @@ pub struct KeyboardShortcuts {
     /// default: the new-tab menu and the palette offer it, and a binding
     /// added now could take a chord someone's table already uses.
     pub new_editor: Vec<String>,
+    /// Makes Tab and Shift+Tab move focus out of a file editor rather than
+    /// indent, or indent again, as VS Code's Ctrl+M does. Its own default,
+    /// since chat holds `Ctrl+M`.
+    pub toggle_tab_focus: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -198,6 +202,8 @@ impl KeyboardShortcuts {
                 // Beside `Ctrl+Shift+E`, which opens the Worktrees view.
                 open_candidates: chords(&["Ctrl+Shift+K"]),
                 new_editor: Vec::new(),
+                // VS Code's macOS chord: `Ctrl+M` picks the chat's model.
+                toggle_tab_focus: chords(&["Ctrl+Shift+M"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -263,6 +269,9 @@ impl KeyboardShortcuts {
                 assign_slot_9: chords(&["Cmd+Option+9"]),
                 open_candidates: chords(&["Cmd+Shift+K"]),
                 new_editor: Vec::new(),
+                // `Cmd+M` minimizes and `Cmd+Shift+M` picks the chat's
+                // model; VS Code's `Ctrl+Shift+M` would leave Command out.
+                toggle_tab_focus: chords(&["Cmd+Ctrl+M"]),
             },
         }
     }
@@ -416,7 +425,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 58] {
+    pub fn actions(&self) -> [&Vec<String>; 59] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -476,6 +485,7 @@ impl KeyboardShortcuts {
             &self.assign_slot_9,
             &self.open_candidates,
             &self.new_editor,
+            &self.toggle_tab_focus,
         ]
     }
 
@@ -540,6 +550,7 @@ impl KeyboardShortcuts {
             55 => self.assign_slot_9 = chords,
             56 => self.open_candidates = chords,
             57 => self.new_editor = chords,
+            58 => self.toggle_tab_focus = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -647,7 +658,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 58] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 59] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -706,6 +717,7 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 58] = [
     "assign_slot_9",
     "open_candidates",
     "new_editor",
+    "toggle_tab_focus",
 ];
 
 /// The shortcut action that opens the Candidates view, which

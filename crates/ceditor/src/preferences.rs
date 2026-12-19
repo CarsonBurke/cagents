@@ -240,6 +240,9 @@ pub struct EditorShortcuts {
     pub review_next_unviewed: String,
     pub review_next_change: String,
     pub review_previous_change: String,
+    /// Switches whether Tab moves focus out of the editor rather than
+    /// indenting.
+    pub toggle_tab_focus: String,
 }
 
 impl Default for EditorShortcuts {
@@ -267,6 +270,8 @@ impl Default for EditorShortcuts {
             review_next_unviewed: "Alt+Shift+Down".into(),
             review_next_change: "Alt+J".into(),
             review_previous_change: "Alt+K".into(),
+            // As in Visual Studio Code.
+            toggle_tab_focus: "Ctrl+M".into(),
         }
     }
 }
@@ -324,6 +329,7 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
             "review_previous_change",
             &mut shortcuts.review_previous_change,
         ),
+        ("toggle_tab_focus", &mut shortcuts.toggle_tab_focus),
     ];
     let (explicit, defaulted): (Vec<_>, Vec<_>) = optional
         .into_iter()
@@ -410,6 +416,16 @@ mod tests {
         assert!(shortcuts.review_next_change.is_empty());
         assert!(shortcuts.review_next_unviewed.is_empty());
         assert_eq!(shortcuts.review_previous_change, "Alt+K");
+    }
+
+    #[test]
+    fn tab_focus_default_yields_to_a_table_that_already_uses_ctrl_m() {
+        let shortcuts = super::parse_shortcuts("go_to_line = \"ctrl+m\"\n").unwrap();
+        assert!(shortcuts.toggle_tab_focus.is_empty());
+        assert_eq!(shortcuts.go_to_line, "ctrl+m");
+
+        let older = super::parse_shortcuts("quick_open = \"Ctrl+P\"\n").unwrap();
+        assert_eq!(older.toggle_tab_focus, "Ctrl+M");
     }
     use super::*;
 

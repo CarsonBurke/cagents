@@ -204,10 +204,13 @@ fn collisions<'a>(
         };
         let winning = workspace::shortcut_descriptor(winner.action);
         // Where the winner takes the key from the loser: the panes both act in.
-        use workspace::ShortcutScope::{Chat, Inspector, OutsideTerminal, Review, Workspace};
+        use workspace::ShortcutScope::{
+            Chat, Editor, Inspector, OutsideTerminal, Review, Workspace,
+        };
         let scope = match (winning.scope, losing.scope) {
             (Chat, _) | (_, Chat) => Some("in chat"),
             (Review, _) | (_, Review) => Some("in pull request reviews"),
+            (Editor, _) | (_, Editor) => Some("in file editors"),
             (Inspector, OutsideTerminal) | (OutsideTerminal, Inspector) => {
                 Some("in panes with an inspector, except terminals")
             }

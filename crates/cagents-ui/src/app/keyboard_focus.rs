@@ -50,6 +50,27 @@ impl State {
 }
 
 impl Cagents {
+    /// What Tab does in the file editors, and the chord that switches it.
+    pub(super) fn tab_focus(&self) -> repository_widget::TabFocus<'_> {
+        repository_widget::TabFocus {
+            moves: self.tab_moves_focus,
+            toggle: workspace_widget::shortcut_keys(
+                workspace_widget::GlobalShortcut::ToggleTabFocus,
+                &self.settings.keyboard_shortcuts,
+            )
+            .first()
+            .map(String::as_str),
+        }
+    }
+
+    /// Switches whether Tab moves focus out of the file editors rather than
+    /// indenting. Every editor reads it as it is drawn, and the keyboard
+    /// stays where it is.
+    pub(super) fn toggle_tab_focus(&mut self) -> Task<Message> {
+        self.tab_moves_focus = !self.tab_moves_focus;
+        Task::none()
+    }
+
     /// The id of the column title button.
     ///
     /// A terminal surface owns `card_focus_id` for as long as it is mounted.

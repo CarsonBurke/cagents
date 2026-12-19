@@ -680,6 +680,12 @@ where
     popup_at: Option<Position>,
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_definition: Option<Box<dyn Fn(Position) -> Message + 'a>>,
+    on_focus: Option<Box<dyn Fn(FocusChange) -> Message + 'a>>,
+    /// What assistive technology calls the editor, such as its file's name.
+    name: Option<String>,
+    /// What assistive technology says about the editor after its name, such
+    /// as how the keyboard leaves it.
+    description: Option<String>,
     find_matches: Option<&'a MatchIndex>,
     current_match: usize,
     placeholder: Option<text::Fragment<'a>>,
@@ -718,6 +724,9 @@ where
             popup_at: None,
             on_hover: None,
             on_definition: None,
+            on_focus: None,
+            name: None,
+            description: None,
             find_matches: None,
             current_match: 0,
             placeholder: None,
@@ -800,6 +809,29 @@ where
         self
     }
 
+    /// Reports the editor taking the keyboard, and how, or losing it.
+    ///
+    /// Focus that keyboard traversal or a command moves here arrives between
+    /// events, so the report comes with the next event the editor sees, such
+    /// as the release of the Tab that moved it.
+    pub fn on_focus(mut self, on_focus: impl Fn(FocusChange) -> Message + 'a) -> Self {
+        self.on_focus = Some(Box::new(on_focus));
+        self
+    }
+
+    /// Names the editor to assistive technology, which announces it as a
+    /// multi-line text field. It needs an [`id`](Self::id) to be published.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Describes the editor to assistive technology, after its name.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
     /// Sets the [`Font`] of the [`TextEditor`].
     ///
     /// [`Font`]: text::Renderer::Font
@@ -854,6 +886,9 @@ where
             popup_at: self.popup_at,
             on_hover: self.on_hover,
             on_definition: self.on_definition,
+            on_focus: self.on_focus,
+            name: self.name,
+            description: self.description,
             find_matches: self.find_matches,
             current_match: self.current_match,
             placeholder: self.placeholder,
@@ -1160,6 +1195,16 @@ pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
     } else {
         Edit::Indent
     })
+}
+
+/// The editor taking the keyboard, or losing it: see [`TextEditor::on_focus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusChange {
+    /// From the keyboard, such as Tab, or a command run from it.
+    Keyboard,
+    /// From the pointer, as a click in the text does.
+    Pointer,
+    Lost,
 }
 
 /// A small logical anchor independent of the document's text allocation.
@@ -2292,6 +2337,8 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     /// Where the pointer keeps the popup open: the popup and the gap between
     /// it and its anchor's line, in the editor's layout space.
     popup_bounds: Option<Rectangle>,
+    /// Whether [`TextEditor::on_focus`] last said the editor holds focus.
+    reported_focus: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2381,6 +2428,7 @@ where
             hover: None,
             shown_hover: None,
             popup_bounds: None,
+            reported_focus: false,
         })
     }
 
@@ -2576,6 +2624,30 @@ where
     ) {
         let geometry = self.scroll_geometry(layout.bounds());
         let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        if let Some(on_focus) = &self.on_focus
+            && state.focus.is_some() != state.reported_focus
+        {
+            state.reported_focus = state.focus.is_some();
+            shell.publish(on_focus(if !state.reported_focus {
+                FocusChange::Lost
+            } else if crate::interaction::pointer_pressed_last() {
+                FocusChange::Pointer
+            } else {
+                FocusChange::Keyboard
+            }));
+        }
+        // Assistive technology moves focus here as Tab does.
+        if let Event::A11y(target, request) = event
+            && request.action == iced_accessibility::accesskit::Action::Focus
+            && self.id.as_ref() == Some(target)
+        {
+            if state.focus.is_none() {
+                state.focus = Some(Focus::now());
+            }
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
         // Every later branch may return early, and the wheel needs the current
         // modifiers no matter which one does, so record them first. Losing
         // window focus also loses the key release that would clear Shift, so a
@@ -3081,7 +3153,14 @@ where
                         }
                     }
 
-                    if !matches!(binding, Binding::Unfocus) {
+                    if matches!(binding, Binding::Unfocus) {
+                        // Escape leaves the editor its place in the Tab
+                        // order: the next Tab or Shift+Tab moves on from
+                        // here, rather than from the window's first control.
+                        if let Some(id) = &self.id {
+                            crate::interaction::continue_tab_from(id.clone());
+                        }
+                    } else {
                         shell.capture_event();
                     }
 
@@ -3524,6 +3603,40 @@ where
     }
     fn set_id(&mut self, id: widget::Id) {
         self.id = Some(id);
+    }
+
+    /// A multi-line text field with the name and description the shell
+    /// gave it, published under the editor's [`id`](TextEditor::id) so the
+    /// window reports it as the focus while the editor holds the keyboard.
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        _tree: &widget::Tree,
+        _cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::accesskit::{Action as A11yAction, Node, Rect, Role};
+        let Some(id) = &self.id else {
+            return iced_accessibility::A11yTree::default();
+        };
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::MultilineTextInput);
+        node.add_action(A11yAction::Focus);
+        node.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        ));
+        if let Some(name) = &self.name {
+            node.set_label(name.as_str());
+        }
+        if let Some(description) = &self.description {
+            node.set_description(description.as_str());
+        }
+        if self.on_edit.is_none() {
+            node.set_read_only();
+        }
+        iced_accessibility::A11yTree::leaf(node, id.clone())
     }
 }
 

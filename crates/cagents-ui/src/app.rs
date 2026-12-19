@@ -590,6 +590,9 @@ pub struct Cagents {
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
     preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
+    /// Tab moves focus out of the file editors rather than indenting, for
+    /// this session, as the reader chose.
+    tab_moves_focus: bool,
     /// A source-control navigation waiting for its repository card to finish
     /// listing files.
     ///
@@ -1634,6 +1637,7 @@ impl Application for Cagents {
             terminal_recovery: terminal_rejoin::RecoveryState::default(),
             worktree_operations: HashMap::new(),
             preparing_pr_checkouts: HashMap::new(),
+            tab_moves_focus: false,
             pending_panel_open: None,
             deferred_navigation: VecDeque::new(),
             owed_projection: None,

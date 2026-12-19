@@ -1528,6 +1528,7 @@ fn editor() -> Editor {
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
         sidebar_open: true,
+        tab_moves_focus: false,
         pending_save_as: HashMap::new(),
         opening_saved_notes: HashMap::new(),
         sidebar_transition: None,

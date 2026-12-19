@@ -358,6 +358,9 @@ pub enum Message {
     SettingsSearchChanged(String),
     ResetSettings,
     ShortcutChanged(EditorShortcut, String),
+    /// Switches whether Tab moves focus out of the editor rather than
+    /// indenting.
+    ToggleTabFocus,
     FindInFile,
     ReplaceInFile,
     QuickOpen,
@@ -462,12 +465,22 @@ pub(crate) enum EditorShortcut {
     ReviewNextUnviewed,
     ReviewNextChange,
     ReviewPreviousChange,
+    ToggleTabFocus,
 }
 impl crate::preferences::EditorShortcuts {
     /// The chord bound to `action`, for a tooltip; `None` while unbound.
     fn chord(&self, action: EditorShortcut) -> Option<String> {
         let value = self.value(action).trim();
         (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// What Tab does in the editor, and the chord that switches it.
+    fn tab_focus(&self, moves: bool) -> cagents_ui_kit::repository_widget::TabFocus<'_> {
+        let toggle = self.toggle_tab_focus.trim();
+        cagents_ui_kit::repository_widget::TabFocus {
+            moves,
+            toggle: (!toggle.is_empty()).then_some(toggle),
+        }
     }
 
     /// The chords the shared editor and review surfaces show for the
@@ -506,6 +519,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::ReviewNextUnviewed => self.review_next_unviewed = value,
             EditorShortcut::ReviewNextChange => self.review_next_change = value,
             EditorShortcut::ReviewPreviousChange => self.review_previous_change = value,
+            EditorShortcut::ToggleTabFocus => self.toggle_tab_focus = value,
         }
     }
 
@@ -533,6 +547,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::ReviewNextUnviewed => &self.review_next_unviewed,
             EditorShortcut::ReviewNextChange => &self.review_next_change,
             EditorShortcut::ReviewPreviousChange => &self.review_previous_change,
+            EditorShortcut::ToggleTabFocus => &self.toggle_tab_focus,
         }
     }
 
@@ -561,6 +576,7 @@ impl crate::preferences::EditorShortcuts {
             (&self.review_next_unviewed, true),
             (&self.review_next_change, true),
             (&self.review_previous_change, true),
+            (&self.toggle_tab_focus, true),
         ] {
             // An optional action may stay unbound: its default is dropped when
             // an older table already used the chord for something else.
@@ -635,6 +651,7 @@ impl Editor {
                 EditorShortcut::ReviewNextUnviewed,
                 EditorShortcut::ReviewNextChange,
                 EditorShortcut::ReviewPreviousChange,
+                EditorShortcut::ToggleTabFocus,
             ]
             .into_iter()
             .find(|action| {
@@ -716,6 +733,9 @@ impl Editor {
         }
         if pressed == Some(EditorShortcut::PreviousTab) {
             return Some(self.update(Message::StepTab(true)));
+        }
+        if pressed == Some(EditorShortcut::ToggleTabFocus) {
+            return Some(self.update(Message::ToggleTabFocus));
         }
         for (shortcut, action) in [
             (
@@ -851,6 +871,9 @@ pub struct Editor {
     restoring_session: bool,
     saved_session: crate::preferences::Session,
     sidebar_open: bool,
+    /// Tab moves focus out of the editor rather than indenting, for this
+    /// session, as the reader chose.
+    tab_moves_focus: bool,
     pending_save_as: HashMap<CardId, PendingSaveAs>,
     /// Notes written to their new file, whose tabs have yet to open it, and
     /// whether the close prompt has since asked to close them instead.
@@ -1698,6 +1721,12 @@ impl Editor {
                                 "Opens the previous changed hunk of the open pull request.",
                                 EditorShortcut::ReviewPreviousChange,
                                 &self.shortcut_draft.review_previous_change,
+                            ),
+                            shortcut_setting(
+                                "Toggle Tab moves focus",
+                                "Makes Tab and Shift+Tab move focus out of the editor rather than indent, or indent again. Leave empty to unbind.",
+                                EditorShortcut::ToggleTabFocus,
+                                &self.shortcut_draft.toggle_tab_focus,
                             ),
                         ];
                         // Fixed, as Ctrl+Tab is: the digits are one chord each. Not

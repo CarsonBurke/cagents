@@ -198,11 +198,12 @@ pub enum SettingsField {
     ShortcutAssignSlot9,
     ShortcutOpenCandidates,
     ShortcutNewEditor,
+    ShortcutToggleTabFocus,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 58] = [
+    pub const SHORTCUTS: [Self; 59] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -261,6 +262,7 @@ impl SettingsField {
         Self::ShortcutAssignSlot9,
         Self::ShortcutOpenCandidates,
         Self::ShortcutNewEditor,
+        Self::ShortcutToggleTabFocus,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -367,6 +369,7 @@ impl SettingsField {
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutOpenCandidates => "Open candidates",
             Self::ShortcutNewEditor => "New editor",
+            Self::ShortcutToggleTabFocus => "Toggle Tab moves focus",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -523,6 +526,7 @@ impl SettingsField {
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutOpenCandidates
             | Self::ShortcutNewEditor
+            | Self::ShortcutToggleTabFocus
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -601,6 +605,7 @@ pub(crate) struct ShortcutDraft {
     open_worktrees: String,
     open_candidates: String,
     new_editor: String,
+    toggle_tab_focus: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -664,6 +669,7 @@ impl ShortcutDraft {
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             open_candidates: settings::format_chords(&shortcuts.open_candidates),
             new_editor: settings::format_chords(&shortcuts.new_editor),
+            toggle_tab_focus: settings::format_chords(&shortcuts.toggle_tab_focus),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -1097,6 +1103,9 @@ impl SettingsDraft {
                 self.keyboard_shortcuts.open_candidates = value
             }
             SettingsField::ShortcutNewEditor => self.keyboard_shortcuts.new_editor = value,
+            SettingsField::ShortcutToggleTabFocus => {
+                self.keyboard_shortcuts.toggle_tab_focus = value;
+            }
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1297,6 +1306,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutNewEditor => {
             next.keyboard_shortcuts.new_editor = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutToggleTabFocus => {
+            next.keyboard_shortcuts.toggle_tab_focus = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutMovePaneLeft => {
@@ -1941,6 +1954,7 @@ impl SettingsField {
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutOpenCandidates => Some(Command::OpenCandidates),
             Self::ShortcutNewEditor => Some(Command::NewEditor),
+            Self::ShortcutToggleTabFocus => Some(Command::ToggleTabFocus),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2036,6 +2050,7 @@ impl ShortcutDraft {
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::OpenCandidates, self.open_candidates.as_str()),
             (Command::NewEditor, self.new_editor.as_str()),
+            (Command::ToggleTabFocus, self.toggle_tab_focus.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

@@ -133,6 +133,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Next unviewed review file | `Alt+Shift+Down` |
 | Next / previous changed hunk in a diff | `Alt+J` / `Alt+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` |
+| Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` (`Cmd+Ctrl+M` on macOS) |
 
 Workspace, native chat, and review shortcuts are configurable; see
 [Configuration](configuration.md#keyboard-shortcuts).
@@ -160,6 +161,12 @@ determine which models and permission modes are available.
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
 
+- In a file editor, **Tab** and **Shift+Tab** indent. To leave the editor
+  from the keyboard, press **Escape**, then **Tab** or **Shift+Tab** for the
+  control after or before it. **Ctrl+Shift+M** (**Cmd+Ctrl+M** on macOS), or **Turn on Tab moves focus**
+  in the command palette, makes Tab move focus instead for the rest of the
+  session; a **Tab moves focus** button in the file's toolbar shows the mode is
+  on and turns it off. The standalone editor binds this to **Ctrl+M**.
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
   enough to reveal the target pane.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the

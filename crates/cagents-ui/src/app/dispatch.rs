@@ -847,6 +847,7 @@ impl Cagents {
             Message::Repository(RepositoryAction::Review { card, action }) => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,

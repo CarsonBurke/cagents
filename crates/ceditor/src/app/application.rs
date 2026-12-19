@@ -118,6 +118,7 @@ impl Application for Editor {
             restoring_session: !startup_paths.is_empty(),
             saved_session,
             sidebar_open,
+            tab_moves_focus: false,
             pending_save_as: HashMap::new(),
             opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
@@ -684,6 +685,11 @@ impl Application for Editor {
                 }
                 Message::Repository(RepositoryAction::Review { card, action }) => {
                     self.handle_review(card, action)
+                }
+                Message::Repository(RepositoryAction::ToggleTabFocus { .. })
+                | Message::ToggleTabFocus => {
+                    self.tab_moves_focus = !self.tab_moves_focus;
+                    Task::none()
                 }
                 Message::OperationRecovery(action) => {
                     let task = self
@@ -2135,6 +2141,7 @@ impl Application for Editor {
                 &tab.runtime,
                 Some(trailing),
                 &self.shortcuts.chords(),
+                self.shortcuts.tab_focus(self.tab_moves_focus),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
@@ -2145,6 +2152,7 @@ impl Application for Editor {
                     tab.id,
                     &tab.runtime,
                     tab.review.is_open().then_some(&tab.review),
+                    self.shortcuts.tab_focus(self.tab_moves_focus),
                 )
                 .map(Message::Repository),
             );
@@ -2359,11 +2367,18 @@ impl Application for Editor {
                 .into(),
             );
         }
-        cagents_ui_kit::interaction::reserve_tab_history(
+        let content = cagents_ui_kit::interaction::reserve_tab_history(
             widget::column::with_children(body).height(Length::Fill),
             !self.modal_open(),
             [&self.shortcuts.back, &self.shortcuts.forward]
                 .map(|chord| cagents::settings::parse_shortcut(chord).ok()),
+        );
+        // Every press in the window, so the editor knows whether the reader
+        // reached it from the keyboard, and Tab after Escape moves on from
+        // the editor rather than from the window's first control.
+        cagents_ui_kit::interaction::window_input(
+            content,
+            self.core.keyboard_nav() && !self.modal_open(),
         )
     }
 

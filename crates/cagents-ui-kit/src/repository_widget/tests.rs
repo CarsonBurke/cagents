@@ -522,6 +522,7 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
                 .into(),
         ),
         &crate::shortcut_hints::EditorChords::default(),
+        TabFocus::default(),
         |_| ShellMessage::Repository,
     )
     .unwrap();
@@ -1433,10 +1434,10 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         document.content.restore_scroll_position(editor_position);
     }
     let renderer = headless_renderer();
-    let mut tree = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut tree = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
     let cursor = runtime.cursor_position();
     {
-        let mut element = editor_surface(card, &runtime);
+        let mut element = editor_surface(card, &runtime, TabFocus::default());
         element.as_widget_mut().layout(
             &mut tree,
             &renderer,
@@ -1507,7 +1508,7 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         result: loaded(),
     }));
     {
-        let mut element = editor_surface(card, &runtime);
+        let mut element = editor_surface(card, &runtime, TabFocus::default());
         tree.diff(element.as_widget_mut());
         element.as_widget_mut().layout(
             &mut tree,
@@ -2159,7 +2160,7 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         panic!("the fixture loads an editable Markdown buffer");
     };
     let rendered = laid_out(
-        editable_document_view(card, &preview, document),
+        editable_document_view(card, &preview, document, TabFocus::default()),
         &renderer,
         surface,
     );
@@ -3089,7 +3090,8 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
     // owns input again; it is not consumed by the hidden completion task.
     let target = runtime.take_restored_editor_focus(card).unwrap();
     assert!(runtime.take_restored_editor_focus(card).is_none());
-    let mut editor: Element<'_, ()> = editor_surface(card, &runtime).map(|_| ());
+    let mut editor: Element<'_, ()> =
+        editor_surface(card, &runtime, TabFocus::default()).map(|_| ());
     let mut editor_tree = Tree::new(editor.as_widget());
     let editor_node = editor.as_widget_mut().layout(
         &mut editor_tree,
@@ -10089,7 +10091,7 @@ fn assert_wrap_reflows(name: &str, steps: &[(crate::settings::EditorWrap, u32)])
         _ => panic!("fixture must be editable"),
     };
     let renderer = headless_renderer();
-    let mut tree = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut tree = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
 
     for &(wrap, expected_line) in steps {
         let cursor = runtime.cursor_position();
@@ -10100,7 +10102,7 @@ fn assert_wrap_reflows(name: &str, steps: &[(crate::settings::EditorWrap, u32)])
             action: text_editor::Action::Move(text_editor::Motion::DocumentStart),
         }));
         {
-            let mut element = editor_surface(card, &runtime);
+            let mut element = editor_surface(card, &runtime, TabFocus::default());
             tree.diff(element.as_widget_mut());
             element.as_widget_mut().layout(
                 &mut tree,
@@ -11315,14 +11317,14 @@ fn retained_reload_restores_input_after_real_toolbar_blur() {
 
     fn controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
         let Some(find) = find_strip(card, runtime) else {
-            return editor_surface(card, runtime);
+            return editor_surface(card, runtime, TabFocus::default());
         };
         widget::column::with_children(vec![
             icon_button(Icon::Refresh, "Reload file from disk")
                 .on_press(RepositoryAction::Reload { card })
                 .into(),
             find,
-            editor_surface(card, runtime),
+            editor_surface(card, runtime, TabFocus::default()),
         ])
         .height(Length::Fill)
         .width(Length::Fill)
@@ -15025,7 +15027,10 @@ fn the_preview_takes_the_keyboard_where_the_buffer_would() {
         panic!("the fixture loads an editable Markdown buffer");
     };
     let mut ids = Vec::new();
-    collect_focusable_ids(editable_document_view(card, &runtime, document), &mut ids);
+    collect_focusable_ids(
+        editable_document_view(card, &runtime, document, TabFocus::default()),
+        &mut ids,
+    );
     assert!(ids.contains(&preview_focus_id(card)), "{ids:?}");
 
     // The comparison surface draws no preview to focus.
@@ -15515,10 +15520,10 @@ fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
 
     let renderer = headless_renderer();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 260.0));
-    let mut shown = Tree::new(editor_surface(card, &runtime).as_widget());
-    let mut kept = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut shown = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
+    let mut kept = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
     let frame = |runtime: &RepositoryRuntime, tree: &mut Tree, event: &Event| {
-        let mut element = editor_surface(card, runtime);
+        let mut element = editor_surface(card, runtime, TabFocus::default());
         tree.diff(element.as_widget_mut());
         let node = element.as_widget_mut().layout(
             tree,
@@ -15602,7 +15607,7 @@ fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
     // Mounting and redrawing a fresh preview surface BEFORE the async
     // `restore_visible_scroll()` task executes must NOT overwrite
     // `preview_scroll_seen` with `0.0` or clobber `viewports.preview`.
-    let mut remounted = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut remounted = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
     assert!(frame(&runtime, &mut remounted, &redraw).is_empty());
     assert_eq!(
         runtime.preview_scroll_seen.get(),
@@ -16065,9 +16070,9 @@ fn markdown_edit_and_preview_align_by_source_line_and_keep_caret_on_screen() {
 
     // Lay out Preview so `track_child_y_bounds` populates `preview_block_bounds`.
     let renderer = headless_renderer();
-    let mut tree = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut tree = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
     {
-        let mut element = editor_surface(card, &runtime);
+        let mut element = editor_surface(card, &runtime, TabFocus::default());
         element.as_widget_mut().layout(
             &mut tree,
             &renderer,
@@ -16100,4 +16105,59 @@ fn markdown_edit_and_preview_align_by_source_line_and_keep_caret_on_screen() {
         Some(LspPosition::new(30, 0)),
         "caret should land on screen at Section 7"
     );
+}
+
+/// #7841: the line under the editor saying how to leave it is for a reader
+/// who reached the editor from the keyboard, and only while Tab indents;
+/// while Tab moves focus, the toolbar says so instead, and turns it off.
+#[test]
+fn the_editor_says_how_the_keyboard_leaves_it() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", "fn a() {}\n");
+    let indents = TabFocus {
+        moves: false,
+        toggle: Some("Ctrl+Shift+M"),
+    };
+    let moves = TabFocus {
+        moves: true,
+        ..indents
+    };
+    let hinted = |runtime: &RepositoryRuntime, tab| {
+        element_labels(view_with_review(card, runtime, None, tab))
+            .iter()
+            .any(|label| label.starts_with("Tab indents. To leave"))
+    };
+    let chip = |runtime: &RepositoryRuntime, tab| {
+        element_labels(
+            selected_file_toolbar_with(
+                card,
+                runtime,
+                None,
+                &crate::shortcut_hints::EditorChords::default(),
+                tab,
+            )
+            .expect("a selected file has a toolbar"),
+        )
+        .iter()
+        .any(|label| label == "Tab moves focus")
+    };
+    for (change, shown) in [
+        (text_editor::FocusChange::Keyboard, true),
+        (text_editor::FocusChange::Pointer, false),
+        (text_editor::FocusChange::Keyboard, true),
+        (text_editor::FocusChange::Lost, false),
+    ] {
+        drop(runtime.update(RepositoryAction::EditorFocus { card, change }));
+        assert_eq!(hinted(&runtime, indents), shown, "{change:?}");
+    }
+    drop(runtime.update(RepositoryAction::EditorFocus {
+        card,
+        change: text_editor::FocusChange::Keyboard,
+    }));
+    assert!(!hinted(&runtime, moves), "Tab already leaves the editor");
+    assert!(
+        chip(&runtime, moves),
+        "the mode stays in sight, out of the overflow"
+    );
+    assert!(!chip(&runtime, indents));
 }
