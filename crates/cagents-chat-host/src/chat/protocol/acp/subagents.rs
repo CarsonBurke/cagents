@@ -54,6 +54,11 @@ const MAX_SPAWNED: usize = 1024;
 /// How many further looks read a finished subagent the parent stirred,
 /// while its conversation is missing or busy, before it is left as it was.
 const REVISITS: u8 = 4;
+/// How many looks a subagent watched after its turn may go without its
+/// conversation changing, or while it is missing, before it is listed
+/// ended: half an hour. One whose step stays live because agy lost it would
+/// otherwise hold the conversation's work, and be read, for good.
+pub(super) const BACKGROUND_QUIET_LOOKS: u32 = 900;
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -91,6 +96,9 @@ struct Watch {
     state: Option<ChildState>,
     /// The step at which it was listed finished.
     finished: Option<i64>,
+    /// Looks in a row, after its turn, that found its conversation unchanged
+    /// or missing.
+    quiet: u32,
 }
 
 struct Child {
@@ -160,6 +168,10 @@ pub(super) struct Subagents {
     /// ID: the step that started each and, once named, its child. A call
     /// can reach the stream after its spawn was read.
     spawned: HashMap<String, (i64, Option<String>)>,
+    /// Subagents watched after their turn that their conversations showed
+    /// finished, latest last, so that a streamed tool ending afterwards does
+    /// not list one ended over how it finished.
+    settled: VecDeque<String>,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -413,8 +425,16 @@ impl Subagents {
             });
         }
         // A child watched in the background has ended only when its
-        // conversation shows it: a streamed tool can finish mid-work.
-        let watched = !working && self.background.contains(&known.subagent);
+        // conversation shows it: a streamed tool can finish mid-work, or
+        // after the conversation showed how it finished. New work it streams
+        // after that finish lists it working again, as only the stream will
+        // end it then.
+        if working && !was_working {
+            self.settled.retain(|settled| *settled != known.subagent);
+        }
+        let watched = !working
+            && (self.background.contains(&known.subagent)
+                || self.settled.contains(&known.subagent));
         if !new_row && working != was_working && !known.calls.has_requests() && !watched {
             events.push(detached(
                 known.subagent.clone(),
@@ -729,6 +749,16 @@ impl Subagents {
             let waiting = child.calls.has_requests();
             if attached && (working || waiting) && !stopped {
                 self.live.retain(|id| id != &child.subagent);
+                // Its conversation, where known, says when it finishes:
+                // the stream may end a tool while it still works.
+                if self
+                    .watch
+                    .get(&child.subagent)
+                    .is_some_and(|watch| watch.child.is_some())
+                    && self.background.len() < MAX_INVOCATIONS
+                {
+                    self.background.push(child.subagent.clone());
+                }
                 events.push(detached(
                     child.subagent.clone(),
                     ToolStatus::Running,
@@ -875,10 +905,15 @@ impl Subagents {
         self.records = Some(records);
         // A subagent of an earlier turn that finished is let go.
         let watch = &mut self.watch;
+        let settled = &mut self.settled;
         self.background.retain(|id| {
             let finished = watch.get(id).is_none_or(|watch| watch.finished.is_some());
             if finished {
                 watch.remove(id);
+                if settled.len() == MAX_INVOCATIONS {
+                    settled.pop_front();
+                }
+                settled.push_back(id.clone());
             }
             !finished
         });
@@ -920,10 +955,25 @@ impl Subagents {
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
+            let stamp = records.stamp(child);
+            // One watched after its turn that has long shown nothing new is
+            // let go.
+            if background && !finished {
+                watch.quiet = if stamp.is_none() || watch.stamp == stamp {
+                    watch.quiet + 1
+                } else {
+                    0
+                };
+                if watch.quiet >= BACKGROUND_QUIET_LOOKS {
+                    watch.finished = Some(watch.state.map_or(0, |state| state.step));
+                    events.push(detached(id.clone(), ToolStatus::Ended, false));
+                    continue;
+                }
+            }
             // A conversation that is missing, or changed but cannot be read
             // as while agy writes it, is read at the next look rather than
             // taken as it was.
-            let Some(stamp) = records.stamp(child) else {
+            let Some(stamp) = stamp else {
                 watch.revisits = retry;
                 continue;
             };
@@ -1028,9 +1078,23 @@ impl Subagents {
             };
             for spawn in scan.spawns {
                 let id = listed(&spawn.call);
-                if self.spawned.len() < MAX_SPAWNED || self.spawned.contains_key(&id) {
-                    self.spawned.insert(id, (spawn.step, spawn.child));
+                // Full, the earliest spawn no call has asked for gives way:
+                // one of an earlier turn, read when the turn's start could
+                // not be.
+                if self.spawned.len() >= MAX_SPAWNED && !self.spawned.contains_key(&id) {
+                    let watch = &self.watch;
+                    let Some(earliest) = self
+                        .spawned
+                        .iter()
+                        .filter(|(id, _)| !watch.contains_key(*id))
+                        .min_by_key(|(_, (step, _))| *step)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        continue;
+                    };
+                    self.spawned.remove(&earliest);
                 }
+                self.spawned.insert(id, (spawn.step, spawn.child));
             }
             after = scan.through;
             self.spawn_cursor = Some(after);

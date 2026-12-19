@@ -5790,6 +5790,108 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
     assert_eq!(look(&mut acp), [("tool:first".into(), ToolStatus::Running)]);
 }
 
+/// A subagent with a streamed command still running as its turn ends goes
+/// on in the background, and only its conversation ends it: not a streamed
+/// command finishing mid-work, nor one finishing after the conversation
+/// showed how it ended. One whose conversation never changes again is let
+/// go after a while rather than holding the conversation's work for good.
+#[test]
+fn antigravity_background_subagents_end_as_their_conversations_show() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    let turn = prompt(&mut acp, "Build and lint both tracks.");
+    for (step, call, child) in [(10, "first", CHILD), (11, "second", OTHER_CHILD)] {
+        acp.receive(update(&session, invoke(call, "Builder", call, "completed")))
+            .unwrap();
+        records.spawn(step, call, Some(child));
+        records.record(child, step, "SUBAGENT_STATE_ALIVE");
+        records.steps(child, &[(USER_INPUT, DONE), (TOOL, RUNNING)]);
+    }
+    let ended = |step: &Step| {
+        listed(step)
+            .iter()
+            .any(|(id, _, status, _)| *id == "tool:first" && status.is_some_and(|s| !s.is_live()))
+    };
+    for call in ["build", "lint"] {
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(CHILD, call, call, "in_progress"),
+            ))
+            .unwrap();
+        assert!(!ended(&step));
+    }
+    assert_eq!(look(&mut acp), []);
+    let step = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let mut after = listed(&step)
+        .into_iter()
+        .map(|(id, _, status, _)| (id, status))
+        .collect::<Vec<_>>();
+    after.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        after,
+        [
+            ("tool:first", Some(ToolStatus::Running)),
+            ("tool:second", Some(ToolStatus::Running)),
+        ]
+    );
+    // Its build finishes while it lints.
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "build", "build", "completed"),
+        ))
+        .unwrap();
+    assert!(!ended(&step), "{:?}", listed(&step));
+    records.steps(
+        CHILD,
+        &[
+            (USER_INPUT, DONE),
+            (TOOL, DONE),
+            (TOOL, DONE),
+            (PLANNER_RESPONSE, DONE),
+        ],
+    );
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(
+        look(&mut acp),
+        [("tool:first".into(), ToolStatus::Succeeded)]
+    );
+    // The lint's end, streamed late, leaves it as it finished.
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "lint", "lint", "completed"),
+        ))
+        .unwrap();
+    assert!(!ended(&step), "{:?}", listed(&step));
+
+    // The other's conversation never changes again.
+    let mut looks = 0;
+    let quiet = loop {
+        looks += 1;
+        let seen = look(&mut acp);
+        if !seen.is_empty() {
+            break seen;
+        }
+        assert!(looks < 2 * subagents::BACKGROUND_QUIET_LOOKS);
+    };
+    assert_eq!(quiet, [("tool:second".into(), ToolStatus::Ended)]);
+    // Counting the two looks since its turn ended that finished the first.
+    assert_eq!(looks + 2, subagents::BACKGROUND_QUIET_LOOKS);
+    assert_eq!(acp.observation_deadline(), None, "none is left to watch");
+}
+
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
     json!({"sessionUpdate": "tool_call", "toolCallId": format!("{child}:{call}"),
         "name": "run_command", "kind": "execute", "title": line, "status": status,
