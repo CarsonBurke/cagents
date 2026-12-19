@@ -87,13 +87,13 @@ impl Cagents {
         self.reconcile_completion_intent(card);
         let (intents, edits, auto_save) = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => {
-                let (intents, edits) = editor_assistance::take_updates(runtime);
+                let updates = editor_assistance::take_runtime_updates(card, runtime);
                 (
-                    intents,
-                    edits,
+                    updates.intents,
+                    updates.edits,
                     Task::batch([
-                        repository_task(runtime.auto_save_task(card)),
-                        repository_task(runtime.working_diff_task(card)),
+                        repository_task(updates.auto_save),
+                        repository_task(updates.working_diff),
                     ]),
                 )
             }

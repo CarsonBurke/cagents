@@ -268,20 +268,17 @@ impl Cagents {
         card: CardId,
         action: pull_request_review::Action,
     ) -> Task<Message> {
-        let action = match action {
-            pull_request_review::Action::Select(number) => {
-                let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
-                    return Task::none();
-                };
-                let Some(target) = pane.review.listed_target(number).or_else(|| {
-                    pane.project(&self.sidebar_model)
-                        .and_then(|project| self.pull_request_target(project, number))
-                }) else {
-                    return Task::none();
-                };
-                pull_request_review::Action::Open(target)
-            }
-            action => action,
+        let action = {
+            let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+                return Task::none();
+            };
+            let Some(action) = pane.review.resolve_action(action, |number| {
+                pane.project(&self.sidebar_model)
+                    .and_then(|project| self.pull_request_target(project, number))
+            }) else {
+                return Task::none();
+            };
+            action
         };
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
@@ -298,15 +295,12 @@ impl Cagents {
         ) {
             pane.pending_number = None;
         }
+        let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
         let mut tasks = vec![
-            pane.review
-                .update(action)
+            review_task
                 .map(move |action| Message::PullRequestReview { card, action })
                 .map(cosmic::Action::App),
         ];
-        let applied = pane
-            .review
-            .apply_repository_effects(card, &mut pane.runtime);
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
         let selection = applied
             .selection_changed

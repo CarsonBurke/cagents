@@ -2763,3 +2763,35 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
     assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));
     assert_eq!(applied.selection_changed, Some(Some(42)));
 }
+
+#[test]
+fn resolve_action_and_apply_action_drain_review_effects_together() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+        });
+    let (mut state, _) = state();
+    assert!(
+        state
+            .resolve_action(Action::Select(999), |_| None)
+            .is_none()
+    );
+    let fallback_target = target(77);
+    let resolved = state.resolve_action(Action::Select(77), |number| {
+        (number == 77).then(|| fallback_target.clone())
+    });
+    assert!(matches!(resolved, Some(Action::Open(ref target)) if target.pull_request.number == 77));
+
+    let url = Url::parse("https://github.com/org/repo/pull/77").unwrap();
+    let (_task, applied) = state.apply_action(
+        crate::model::CardId::new(),
+        Action::OpenUrl(url.clone()),
+        &mut runtime,
+    );
+    assert!(state.take_effects().is_empty());
+    assert_eq!(applied.open_urls, vec![url]);
+}
