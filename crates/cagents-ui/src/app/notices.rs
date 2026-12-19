@@ -635,6 +635,21 @@ impl TransientNotice {
     pub(super) fn error(message: impl Into<String>) -> Self {
         Self::new(NoticeSeverity::Error, message)
     }
+
+    /// A failure told in two parts: `message` says, in the reader's terms,
+    /// what didn't happen and what they can do about it; `cause` is the
+    /// failing component's own report, kept beneath it for a bug report or a
+    /// search. Raw error text never leads a notice built this way.
+    pub(super) fn failure(message: impl Into<String>, cause: impl std::fmt::Display) -> Self {
+        Self::error(message).with_cause(cause)
+    }
+
+    /// Keeps `cause`, a component's own report of what went wrong, beneath
+    /// the message. A lost daemon connection also says that trying again
+    /// once cagents reconnects is the way forward.
+    pub(super) fn with_cause(self, cause: impl std::fmt::Display) -> Self {
+        self.with_workspace_error(cause.to_string())
+    }
 }
 
 pub(super) fn unix_time_label(value: i64) -> String {

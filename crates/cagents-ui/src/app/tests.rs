@@ -3585,6 +3585,39 @@ fn successes_expire_and_failures_remain() {
     assert_eq!(log.next_expiry(), None);
 }
 
+/// A failure leads with what the reader can understand and keeps the raw
+/// report beneath it, adding when to retry if the daemon connection broke.
+#[test]
+fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
+    let notice = TransientNotice::failure(
+        "Couldn't save settings. Try again.",
+        "Permission denied (os error 13)",
+    );
+    assert_eq!(notice.severity, NoticeSeverity::Error);
+    assert_eq!(notice.message, "Couldn't save settings. Try again.");
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("Permission denied (os error 13)")
+    );
+
+    let notice = TransientNotice::failure("Couldn't load Work.", DAEMON_OUTAGE_ERROR);
+    assert_eq!(notice.message, "Couldn't load Work.");
+    assert_eq!(
+        notice.details.as_deref(),
+        Some(format!("Try again once cagents reconnects.\n{DAEMON_OUTAGE_ERROR}").as_str())
+    );
+    // The daemon banner still speaks for a transport failure nobody asked for.
+    assert!(notice.replaced_by(&DAEMON_OUTAGE));
+
+    let notice = TransientNotice::warning("Local Git changes are checked once a minute.")
+        .with_cause("inotify watch limit reached");
+    assert_eq!(notice.severity, NoticeSeverity::Warning);
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("inotify watch limit reached")
+    );
+}
+
 /// A burst of confirmations stays bounded without evicting a failure or a
 /// warning that nothing has resolved.
 #[test]
