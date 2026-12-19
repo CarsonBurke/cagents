@@ -642,7 +642,7 @@ IFS= read -r finish < finish
     let handle = Handle::start_remote_owned(
         spec,
         source.clone(),
-        prepared,
+        Some(prepared),
         BTreeMap::new(),
         move |update| {
             if let Some(instance) = callback_owner.get() {

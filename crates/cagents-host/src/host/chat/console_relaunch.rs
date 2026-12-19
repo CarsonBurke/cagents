@@ -131,7 +131,7 @@ pub(super) fn prepare(
             };
             if agent.closed
                 || agent.spec.surface != Surface::Terminal
-                || agent.spec.provider != Provider::Claude
+                || !chat::runtime::supports_retained_json_lines(agent.spec.provider)
                 || agent
                     .console
                     .as_ref()
