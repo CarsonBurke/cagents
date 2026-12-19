@@ -462,7 +462,6 @@ fn channel_title_admission_rejects_delayed_names_from_the_same_resident_actor() 
             paired_terminal: None,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -669,7 +668,6 @@ fn a_pane_that_has_not_recorded_its_conversation_takes_its_first_prompt_name() {
                     paired_terminal: None,
                     source_process: None,
                     completion_observed: false,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             });
@@ -4246,7 +4244,6 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });

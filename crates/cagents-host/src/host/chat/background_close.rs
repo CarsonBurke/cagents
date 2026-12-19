@@ -535,7 +535,6 @@ mod tests {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });

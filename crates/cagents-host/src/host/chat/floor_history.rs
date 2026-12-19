@@ -299,7 +299,6 @@ fn install(
                 source_process: None,
                 stream,
                 completion_observed: false,
-                returning_terminal: false,
             },
         );
         state.chat_added(id);
@@ -1219,7 +1218,6 @@ mod flow_tests {
                 paired_terminal: None,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });

@@ -1413,7 +1413,6 @@ fn committed_upgrade_fixture(inject_close_failure: bool) {
                     handle: __handle,
                     source_process: None,
                     completion_observed: true,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             });

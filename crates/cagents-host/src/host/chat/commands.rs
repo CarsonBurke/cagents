@@ -195,13 +195,7 @@ pub(in crate::host) fn answer_pending(
             chat::REVIEW_SUPERSEDED.into(),
         ))
     };
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&chat_id)
-        .map(|record| record.handle.clone())
-        .ok_or_else(gone)?;
+    let handle = host.chat_presentation().handle(chat_id).ok_or_else(gone)?;
     let expected = handle
         .requests()
         .into_iter()
@@ -606,26 +600,8 @@ pub(super) fn queue_recipient_scope(
     host: &SharedHost,
     session: &Session,
 ) -> Result<Option<[u8; 32]>, ProtocolError> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(session.proof.as_ref(), state.proof())?;
-    let Some(record) = state.chats.get(&session.id) else {
-        return Ok(None);
-    };
-    if !chat::runtime::supports_retained_json_lines(session.launch.provider)
-        || record.current_session() != *session
-        || record.returning_terminal
-        || !record.handle.is_ready()
-        || record.handle.is_completed()
-        || session.launch.session_id.is_none()
-        || record.handle.confirmed_session_id() != session.launch.session_id
-    {
-        return Ok(None);
-    }
-    Ok(record
-        .handle
-        .launch_account_scope()
-        .ok()
-        .map(crate::account::scope::LaunchAccountScope::queue_fingerprint))
+    validate_proof(session.proof.as_ref(), host.proof())?;
+    Ok(host.chat_presentation().queue_recipient_scope(session))
 }
 
 pub(super) fn capture_exited_queue(handle: &Handle) -> Option<chat::ExitedQueue> {
@@ -669,12 +645,7 @@ pub(super) fn completed_queue_owner(
     source: &Session,
     execution: Option<uuid::Uuid>,
 ) -> bool {
-    execution.is_none_or(|instance| instance == record.execution_instance)
-        && (&record.session == source || &record.current_session() == source)
-        && record.handle.is_completed()
-        && !record.handle.is_read_only_history()
-        && !record.returning_terminal
-        && !record.handle.is_close_only()
+    record.stream().completed_queue_owner(source, execution)
 }
 
 pub(super) fn completed_queue_source(
@@ -707,12 +678,7 @@ pub(super) fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let archive = host.exited_queue_archive();
     let verified = if completed_queue_source(source, host.proof())?.is_none() {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&source.id)
-            .filter(|record| completed_queue_owner(record, source, None))
-            .map(|record| (record.execution_instance, record.handle.clone()))
+        host.chat_presentation().completed_queue_owner(source, None)
     } else {
         None
     };
@@ -748,21 +714,19 @@ pub(super) fn completed_queue_page(
     // Capture the finished worker while holding the host's exact ownership
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
-    let current = |record: &&Record| completed_queue_owner(record, source, execution);
     let archive = host.exited_queue_archive();
     let mismatch = completed_queue_source(source, host.proof())?;
     let owner = if mismatch.is_none() {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let owner = state.chats.get(&source.id);
-        let resident = owner.filter(current);
-        if resident.is_none()
-            && execution.is_some_and(|execution| {
-                owner.is_some_and(|record| record.execution_instance == execution)
-            })
+        match host
+            .chat_presentation()
+            .completed_queue_lookup(source, execution)
         {
-            return Ok(None);
+            presentation::CompletedQueueLookup::Resident(instance, handle) => {
+                Some((instance, handle))
+            }
+            presentation::CompletedQueueLookup::SameExecutionNotOwner => return Ok(None),
+            presentation::CompletedQueueLookup::None => None,
         }
-        resident.map(|record| (record.execution_instance, record.handle.clone()))
     } else {
         None
     };
@@ -802,7 +766,7 @@ pub(super) fn completed_queue_page(
             capture_exited_queue(handle)
                 .map(|queue| queue_transfer::encode(&queue))
                 .transpose()?,
-            Some((instance, handle)),
+            Some((*instance, handle)),
         )
     } else {
         (None, None)
@@ -810,36 +774,19 @@ pub(super) fn completed_queue_page(
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let same_source = match used_resident {
-        Some((instance, handle)) => {
-            state
-                .chats
-                .get(&source.id)
-                .filter(current)
-                .is_some_and(|record| {
-                    record.execution_instance == *instance
-                        && record.handle.same_attachment(handle)
-                        && !archive.returned(*instance)
-                })
-        }
-        None => {
-            mismatch.is_some()
-                || execution.is_none_or(|execution| {
-                    state
-                        .chats
-                        .get(&source.id)
-                        .is_none_or(|record| record.execution_instance != execution)
-                })
-        }
-    };
-    if state.shutting_down() || !same_source {
+    let same_source = host.chat_presentation().verify_completed_queue_source(
+        source,
+        execution,
+        used_resident,
+        mismatch.is_some(),
+        |instance| archive.returned(instance),
+    );
+    if host.shutting_down() || !same_source {
         return Err(retryable_unavailable(
             "Native ownership changed while its exact queued input was loading",
         ));
     }
-    state
-        .exited_queue_transfers
+    host.exited_queue_transfers()
         .begin(client, source.id, bytes, Instant::now())
         .map(Some)
 }
@@ -861,15 +808,13 @@ pub(super) fn retired_queue_attestation_page(
         return Ok(None);
     };
     let bytes = queue_transfer::encode(&queue)?;
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(source.proof.as_ref(), state.proof())?;
-    if state.shutting_down() || state.chats.contains_key(&source.id) {
+    validate_proof(source.proof.as_ref(), host.proof())?;
+    if host.shutting_down() || host.chat_presentation().contains(source.id) {
         return Err(retryable_unavailable(
             "Native ownership changed while its retired queue evidence was loading",
         ));
     }
-    state
-        .exited_queue_transfers
+    host.exited_queue_transfers()
         .begin(client, source.id, bytes, Instant::now())
         .map(Some)
 }
@@ -1126,9 +1071,8 @@ pub(super) fn process_inner(
                 retained_actor::recover_cleanup_attachment_for_start(host, &session)
                     .map_err(setup_error)?;
             }
-            let missing = {
+            let missing = !host.chat_presentation().contains(session.id) && {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                validate_proof(session.proof.as_ref(), state.proof())?;
                 !state.chats.contains_key(&session.id)
                     && !state.chat_handoffs.contains_key(&session.id)
             };
@@ -1444,7 +1388,7 @@ pub(super) fn process_inner(
                     .chats
                     .get_mut(&chat_id)
                     .expect("validated exact attachment");
-                record.returning_terminal = true;
+                record.set_returning_terminal(true);
                 record.completion_observed = false;
                 state.inventory_changed();
             }
@@ -1479,7 +1423,7 @@ pub(super) fn process_inner(
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     owners.require_locked(&state, &closing)?;
                     let record = state.chats.get_mut(&chat_id).expect("checked actor");
-                    record.returning_terminal = false;
+                    record.set_returning_terminal(false);
                     let resume = snapshot
                         .permission_mode
                         .as_ref()

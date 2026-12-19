@@ -533,7 +533,7 @@ fn view_changed() -> ProtocolError {
 }
 
 fn live_chat(record: &crate::host::chat::Record) -> bool {
-    !record.returning_terminal
+    !record.returning_terminal()
         && !record.handle.is_completed()
         && !record.handle.is_read_only_history()
 }
@@ -568,23 +568,12 @@ fn successor_for_pane(
     if let Some(binding) = registry.pane_chat_start(pane.id).map_err(unavailable)? {
         candidates.insert(binding.current);
     }
-    let live = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        candidates
-            .into_iter()
-            .filter(|&id| id != old.id)
-            .filter_map(|id| {
-                state
-                    .chats
-                    .get(&id)
-                    .filter(|record| live_chat(record))
-                    .map(|record| (id, record.current_session()))
-            })
-            .collect::<Vec<_>>()
-    };
+    let live = host
+        .chat_presentation()
+        .live_chat_sessions(candidates, old.id);
     let mut found = None;
-    for (id, source) in live {
-        let placement = registry.chat_placement(id).map_err(unavailable)?;
+    for source in live {
+        let placement = registry.chat_placement(source.id).map_err(unavailable)?;
         if placement.predecessor && placement.panes.contains(&pane.id) {
             if found.is_some() {
                 return Err(refused(

@@ -2374,7 +2374,7 @@ impl<'a> RestartAttachment<'a> {
                 record.execution_instance == self.instance
                     && record.provider_running()
                     && !record.handle.is_close_only()
-                    && !record.returning_terminal
+                    && !record.returning_terminal()
                     && self.published.map_or_else(
                         || !state.chat_spawning.contains_key(&id),
                         |published| published.permits_adoption(state, record),

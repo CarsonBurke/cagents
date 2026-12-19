@@ -2210,7 +2210,7 @@ impl HostState {
                 !record.has_subscriber(client)
                     || (record.handle.is_completed()
                         && !record.handle.owns_work()
-                        && !record.returning_terminal)
+                        && !record.returning_terminal())
             })
         {
             return Err(not_found(chat));
@@ -3036,7 +3036,7 @@ impl HostState {
                 record.handle.owns_work()
                     && !paired.is_some_and(|terminal| {
                         record.accepts_execution_console(terminal)
-                            || (record.returning_terminal
+                            || (record.returning_terminal()
                                 && record.session.launch.provider == crate::agent::Provider::Codex)
                     })
             })
@@ -3137,7 +3137,7 @@ impl HostState {
             || self
                 .chats
                 .get(id)
-                .is_some_and(|record| record.handle.owns_work() || record.returning_terminal)
+                .is_some_and(|record| record.handle.owns_work() || record.returning_terminal())
             || self.chat_handoffs.contains_key(id)
             || self.native_actor_startups.contains_key(id)
             || self.native_closing.contains_key(id)
@@ -3588,7 +3588,7 @@ impl HostState {
         for record in self.chats.values_mut() {
             if !record.completion_observed
                 && !record.handle.owns_work()
-                && !record.returning_terminal
+                && !record.returning_terminal()
             {
                 record.completion_observed = true;
                 completed += 1;
@@ -3744,7 +3744,7 @@ impl HostState {
                 || self
                     .chats
                     .values()
-                    .any(|record| record.handle.owns_work() || record.returning_terminal))
+                    .any(|record| record.handle.owns_work() || record.returning_terminal()))
         {
             // Native chats own work, so this stop is refused for confirmation,
             // not because the caller demanded an empty daemon. Reporting

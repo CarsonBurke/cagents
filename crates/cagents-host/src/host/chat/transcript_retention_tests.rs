@@ -182,7 +182,6 @@ fn the_antigravity_roster_keeps_both_session_ids_across_home_overrides() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });

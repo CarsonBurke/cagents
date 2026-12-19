@@ -760,7 +760,6 @@ fn install_feedback_author(
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -1229,7 +1228,6 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });

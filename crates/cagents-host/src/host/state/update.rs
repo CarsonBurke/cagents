@@ -559,7 +559,7 @@ impl HostState {
     fn terminal_update_chat(&self, id: &TerminalId) -> Option<&super::super::chat::Record> {
         self.chats
             .get(id)
-            .filter(|chat| chat.handle.owns_work() || chat.returning_terminal)
+            .filter(|chat| chat.handle.owns_work() || chat.returning_terminal())
     }
 
     pub(super) fn terminal_keeps_running(&self, id: &TerminalId, record: &TerminalRecord) -> bool {
@@ -761,7 +761,7 @@ impl HostState {
         let idle = !record.handle.update_activity().0 && !hold.turn && hold.subagents.is_empty();
         record.handle.is_completed()
             && !record.handle.is_read_only_history()
-            && !record.returning_terminal
+            && !record.returning_terminal()
             && !self.native_closing.contains_key(&id)
             && (reconnects(&record.session.native_continuity)
                 || record.session.owns_codex_listener()
@@ -931,7 +931,7 @@ impl HostState {
         } = work;
         let provider_ended = self.provider_ended(id, record);
         if !(record.handle.owns_work()
-            || record.returning_terminal
+            || record.returning_terminal()
             || (provider_ended
                 && record.session.owns_codex_listener()
                 && record.handle.confirmed_session_id().is_some()))
@@ -1023,7 +1023,7 @@ impl HostState {
                 },
             })
         };
-        let (disposition, reason) = if record.returning_terminal {
+        let (disposition, reason) = if record.returning_terminal() {
             (Disposition::Blocked, SessionCause::ReturningToTerminal)
         } else if provider_ended {
             (Disposition::Resumes, SessionCause::ProviderEnded)
@@ -1453,7 +1453,6 @@ mod tests {
                         handle: __handle,
                         source_process: None,
                         completion_observed: false,
-                        returning_terminal: false,
                         stream: __stream,
                     }
                 });

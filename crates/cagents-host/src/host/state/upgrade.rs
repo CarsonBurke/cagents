@@ -274,7 +274,11 @@ pub(super) fn prepare_upgrade_with_carry_policy(
                 "checkpointing past a native-to-terminal handoff no client acknowledged"
             );
         }
-        if state.chats.values().any(|record| record.returning_terminal) {
+        if state
+            .chats
+            .values()
+            .any(|record| record.returning_terminal())
+        {
             return Err(upgrade_error(
                 "A native-to-terminal replacement is still pending and cannot be checkpointed",
             ));
@@ -2259,7 +2263,7 @@ pub(super) fn restore_upgrade_checkpoint(
                     if !super::super::chat::owns_codex_listener(&record.session) {
                         return false;
                     }
-                    record.returning_terminal = true;
+                    record.set_returning_terminal(true);
                     true
                 })
             };
@@ -2285,7 +2289,7 @@ pub(super) fn restore_upgrade_checkpoint(
             .map_err(|error| error.message)?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if paired && let Some(chat) = state.chats.get_mut(&terminal.source.id) {
-                chat.returning_terminal = false;
+                chat.set_returning_terminal(false);
                 chat.session.terminal = Some(Box::new(descriptor.session));
             }
             state

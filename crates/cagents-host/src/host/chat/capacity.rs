@@ -304,7 +304,7 @@ fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
         && handle
             .schedule_pending_until()
             .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default());
-    let untouched = !record.returning_terminal
+    let untouched = !record.returning_terminal()
         && record.paired_terminal.is_none()
         && no_live_terminal
         && !state.chat_spawning.contains_key(&id)
@@ -647,7 +647,7 @@ impl Reservation {
                 validate_proof(terminal_proof.or(source.proof.as_ref()), state.proof())?;
                 return Ok(None);
             }
-            if record.returning_terminal
+            if record.returning_terminal()
                 || (record.handle.owns_work()
                     && !replacing.is_some_and(|owner| owner.replaces_completed(record)))
             {
@@ -821,7 +821,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                 } else if state.chat_spawning.contains_key(&id)
                     || state.native_closing.contains_key(&id)
                     || state.chat_handoffs.contains_key(&id)
-                    || record.returning_terminal
+                    || record.returning_terminal()
                 {
                     Some("Ownership transition is pending".into())
                 } else if record.paired_terminal.is_some() || record.session.terminal.is_some() {
@@ -867,7 +867,7 @@ fn inspected_record(
         || state.native_closing.contains_key(&id)
         || state.native_actor_startups.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
-        || record.returning_terminal
+        || record.returning_terminal()
     {
         Some("A native ownership transition is pending")
     } else if record.handle.owns_work() {
@@ -1141,7 +1141,7 @@ pub(in crate::host) fn open_saved_history(
                 || !record.handle.is_read_only_history()
                 || record.handle.session_id() != session.launch.session_id
                 || record.handle.owns_work()
-                || record.returning_terminal
+                || record.returning_terminal()
             {
                 return Err(error("The exact saved-history reader changed"));
             }
@@ -1319,7 +1319,6 @@ fn install_saved_history(
                 source_process: None,
                 stream,
                 completion_observed: false,
-                returning_terminal: false,
             };
             let response =
                 session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?;
@@ -1390,7 +1389,7 @@ pub(super) fn prepare_saved_history(
             "The exact saved-history reader changed; no provider was started",
         ));
     }
-    if record.returning_terminal
+    if record.returning_terminal()
         || state.shutting_down()
         || state.chat_spawning.contains_key(&source.id)
         || state.native_closing.contains_key(&source.id)

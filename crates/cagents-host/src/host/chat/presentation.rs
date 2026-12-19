@@ -48,6 +48,9 @@ pub(in crate::host) struct ChatStream {
     pub(super) working_directory: PathBuf,
     pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
     pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
+    // A failed terminal spawn must keep the closed actor's execution context
+    // retryable and must not disappear through recovery or daemon upgrade.
+    pub(in crate::host) returning_terminal: bool,
 }
 
 impl ChatStream {
@@ -72,6 +75,7 @@ impl ChatStream {
             working_directory,
             subscribers,
             observations,
+            returning_terminal: false,
         }
     }
 
@@ -89,6 +93,32 @@ impl ChatStream {
             subscribers,
             observations,
         )))
+    }
+
+    pub(super) fn current_session(&self) -> crate::chat::Session {
+        let mut session = self.session.clone();
+        session.launch.session_id = self.handle.session_id();
+        session.native_continuity = self.handle.native_continuity();
+        session
+    }
+
+    pub(super) fn completed_queue_owner(
+        &self,
+        source: &crate::chat::Session,
+        execution: Option<uuid::Uuid>,
+    ) -> bool {
+        execution.is_none_or(|instance| instance == self.execution_instance)
+            && (&self.session == source || &self.current_session() == source)
+            && self.handle.is_completed()
+            && !self.handle.is_read_only_history()
+            && !self.returning_terminal
+            && !self.handle.is_close_only()
+    }
+
+    pub(super) fn is_live_chat(&self) -> bool {
+        !self.returning_terminal
+            && !self.handle.is_completed()
+            && !self.handle.is_read_only_history()
     }
 
     pub(super) fn require_attached(&self, client: ClientId) -> Result<(), ProtocolError> {
@@ -190,6 +220,12 @@ pub(in crate::host) struct SharedChatPresentation {
 pub(super) struct DetachOutcome {
     pub(super) recheck_history_readers: bool,
     pub(super) has_subscribers: bool,
+}
+
+pub(super) enum CompletedQueueLookup {
+    Resident(uuid::Uuid, Handle),
+    SameExecutionNotOwner,
+    None,
 }
 
 impl SharedChatPresentation {
@@ -438,6 +474,144 @@ impl SharedChatPresentation {
                 .session
                 .clone(),
         )
+    }
+
+    /// Returns the queue-recipient account scope fingerprint for `session`
+    /// when it matches a ready, non-completed retained JSON-lines chat,
+    /// without acquiring `HostMutex<HostState>`.
+    pub(super) fn queue_recipient_scope(&self, session: &crate::chat::Session) -> Option<[u8; 32]> {
+        if !crate::chat::runtime::supports_retained_json_lines(session.launch.provider)
+            || session.launch.session_id.is_none()
+        {
+            return None;
+        }
+        let stream = self.stream(session.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.current_session() != *session
+            || guard.returning_terminal
+            || !guard.handle.is_ready()
+            || guard.handle.is_completed()
+            || guard.handle.confirmed_session_id() != session.launch.session_id
+        {
+            return None;
+        }
+        guard
+            .handle
+            .launch_account_scope()
+            .ok()
+            .map(crate::account::scope::LaunchAccountScope::queue_fingerprint)
+    }
+
+    /// Returns the completed-queue owner's execution instance and handle for
+    /// `source` without acquiring `HostMutex<HostState>`.
+    pub(super) fn completed_queue_owner(
+        &self,
+        source: &crate::chat::Session,
+        execution: Option<uuid::Uuid>,
+    ) -> Option<(uuid::Uuid, Handle)> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .completed_queue_owner(source, execution)
+            .then(|| (guard.execution_instance, guard.handle.clone()))
+    }
+
+    /// Looks up a hosted completed-queue owner for `source`, distinguishing
+    /// when `execution` matches a resident chat that is not a completed queue
+    /// owner, without acquiring `HostMutex<HostState>`.
+    pub(super) fn completed_queue_lookup(
+        &self,
+        source: &crate::chat::Session,
+        execution: Option<uuid::Uuid>,
+    ) -> CompletedQueueLookup {
+        let Some(stream) = self.stream(source.id) else {
+            return CompletedQueueLookup::None;
+        };
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.completed_queue_owner(source, execution) {
+            return CompletedQueueLookup::Resident(guard.execution_instance, guard.handle.clone());
+        }
+        if execution.is_some_and(|execution| guard.execution_instance == execution) {
+            return CompletedQueueLookup::SameExecutionNotOwner;
+        }
+        CompletedQueueLookup::None
+    }
+
+    /// Re-verifies completed-queue ownership for `source` after reading its
+    /// bytes outside `HostState`, without acquiring `HostMutex<HostState>`.
+    pub(super) fn verify_completed_queue_source(
+        &self,
+        source: &crate::chat::Session,
+        execution: Option<uuid::Uuid>,
+        used_resident: Option<(uuid::Uuid, &Handle)>,
+        mismatch: bool,
+        archive_returned: impl FnOnce(uuid::Uuid) -> bool,
+    ) -> bool {
+        match used_resident {
+            Some((instance, handle)) => self.stream(source.id).is_some_and(|stream| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                guard.completed_queue_owner(source, execution)
+                    && guard.execution_instance == instance
+                    && guard.handle.same_attachment(handle)
+                    && !archive_returned(instance)
+            }),
+            None => {
+                mismatch
+                    || execution.is_none_or(|execution| {
+                        self.stream(source.id).is_none_or(|stream| {
+                            stream
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .execution_instance
+                                != execution
+                        })
+                    })
+            }
+        }
+    }
+
+    /// Checks whether a newly attached subscriber should receive exited-queue
+    /// announcements for `attached`, returning `(check_prior_execution,
+    /// announce_current)` without acquiring `HostMutex<HostState>`.
+    pub(super) fn exited_queue_attach_check(
+        &self,
+        client: ClientId,
+        requested: &crate::chat::Session,
+        attached: &crate::chat::Session,
+        resident: uuid::Uuid,
+    ) -> Option<(bool, bool)> {
+        let stream = self.stream(attached.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.execution_instance != resident
+            || guard.returning_terminal
+            || guard.handle.is_read_only_history()
+            || !guard.subscribers.contains_key(&client)
+        {
+            return None;
+        }
+        let check_prior = guard.handle.actor_identity().is_none();
+        let announce_current = guard.completed_queue_owner(requested, Some(resident))
+            && guard.completed_queue_owner(attached, Some(resident));
+        Some((check_prior, announce_current))
+    }
+
+    /// Captures current sessions for live, non-returning, non-history chats in
+    /// `candidates` (excluding `exclude`) without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn live_chat_sessions(
+        &self,
+        candidates: impl IntoIterator<Item = TerminalId>,
+        exclude: TerminalId,
+    ) -> Vec<crate::chat::Session> {
+        candidates
+            .into_iter()
+            .filter(|&id| id != exclude)
+            .filter_map(|id| {
+                let stream = self.stream(id)?;
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                guard.is_live_chat().then(|| guard.current_session())
+            })
+            .collect()
     }
 
     /// Whether `id` is hosted as a close-only cleanup attachment, checked
@@ -1082,7 +1256,6 @@ mod detach_tests {
                     handle,
                     source_process: None,
                     completion_observed: false,
-                    returning_terminal: false,
                     stream,
                 },
             );
@@ -1104,6 +1277,102 @@ mod detach_tests {
                 .detach_attached(client, chat_id)
                 .unwrap()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn queue_and_live_chat_reads_do_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let execution_instance = uuid::Uuid::new_v4();
+        let client: ClientId = 7;
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: Some("conv-leaf".into()),
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = Handle::fixture_waiting_remote();
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(client, true);
+        let stream = ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            subscribers,
+            Default::default(),
+        );
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(client);
+            state.chats.insert(
+                chat_id,
+                Record {
+                    execution_instance,
+                    console_recipe: None,
+                    paired_terminal: None,
+                    session: session.clone(),
+                    handle: handle.clone(),
+                    source_process: None,
+                    completion_observed: false,
+                    stream,
+                },
+            );
+            state.chat_added(chat_id);
+        }
+
+        // Hold HostMutex<HostState> across every leaf-locked read helper.
+        let mut guard = host.lock().unwrap();
+        assert!(host.chat_presentation().handle(chat_id).is_some());
+        assert_eq!(
+            super::super::commands::queue_recipient_scope(&host, &session).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::super::commands::completed_queue_page(
+                &host,
+                client,
+                &session,
+                Some(execution_instance),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::super::commands::retired_queue_attestation_page(&host, client, &session)
+                .unwrap(),
+            None
+        );
+        super::super::announce_exited_queues_after_attach(
+            &host,
+            client,
+            &session,
+            &session,
+            execution_instance,
+        );
+        let live = host
+            .chat_presentation()
+            .live_chat_sessions([chat_id], TerminalId::new());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, chat_id);
+
+        // Flipping returning_terminal on Record reflects immediately in ChatStream.
+        guard
+            .chats
+            .get_mut(&chat_id)
+            .unwrap()
+            .set_returning_terminal(true);
+        assert!(
+            host.chat_presentation()
+                .live_chat_sessions([chat_id], TerminalId::new())
+                .is_empty()
         );
     }
 }

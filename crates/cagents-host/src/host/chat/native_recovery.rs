@@ -760,7 +760,6 @@ fn restore_authenticated(
         source_process: None,
         stream,
         completion_observed: false,
-        returning_terminal: false,
     };
     drop(state);
     let response =

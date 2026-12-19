@@ -917,7 +917,6 @@ fn an_open_pane_whose_holder_died_names_what_runs_then_closes() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: true,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -1143,7 +1142,6 @@ fn a_finished_resident_whose_owner_ended_closes() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: true,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -1360,7 +1358,6 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
             handle: __handle,
             source_process: None,
             completion_observed: true,
-            returning_terminal: false,
             stream: __stream,
         }
     });
