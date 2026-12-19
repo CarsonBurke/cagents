@@ -105,7 +105,7 @@ impl Hosted {
                 title: record.conversation_title().map(str::to_owned),
                 display_title: record.display_title().map(str::to_owned),
                 handle: record.handle.clone(),
-                hook: state.terminal_hooks.get(&id).copied(),
+                hook: state.terminal_hooks.get(id),
             },
         }
     }

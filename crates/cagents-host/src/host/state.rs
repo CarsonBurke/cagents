@@ -363,6 +363,68 @@ impl SharedHistoryRetirement {
     }
 }
 
+/// Leaf-locked map of terminal hook proofs shared between [`HostLock`] and
+/// [`HostState`] so agent hook callbacks and hooked-terminal queries never
+/// serialize on `HostMutex<HostState>`.
+///
+/// Lock order: `HostMutex<HostState>` -> `SharedTerminalHooks`. Never acquire
+/// `HostMutex<HostState>` or `SharedPresentation` while holding this lock.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedTerminalHooks(
+    Arc<Mutex<BTreeMap<TerminalId, super::agent_execution::mailbox::TerminalHookProof>>>,
+);
+
+impl SharedTerminalHooks {
+    pub(in crate::host) fn get(
+        &self,
+        id: TerminalId,
+    ) -> Option<super::agent_execution::mailbox::TerminalHookProof> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    pub(in crate::host) fn insert(
+        &self,
+        id: TerminalId,
+        proof: super::agent_execution::mailbox::TerminalHookProof,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, proof);
+    }
+
+    pub(in crate::host) fn snapshot(
+        &self,
+    ) -> Vec<(
+        TerminalId,
+        super::agent_execution::mailbox::TerminalHookProof,
+    )> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(&id, &proof)| (id, proof))
+            .collect()
+    }
+
+    /// Removes `id` only if its stored proof still equals `expected`, so a
+    /// concurrent fresh hook proof is never discarded.
+    pub(in crate::host) fn remove_if_matching(
+        &self,
+        id: TerminalId,
+        expected: super::agent_execution::mailbox::TerminalHookProof,
+    ) {
+        let mut hooks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if hooks.get(&id).copied() == Some(expected) {
+            hooks.remove(&id);
+        }
+    }
+}
+
 fn announce_model_edit_parts(
     watchers: &watchers::SharedWatchers,
     history_retirement: &SharedHistoryRetirement,
@@ -449,6 +511,7 @@ pub(crate) struct HostLock {
     watchers_state: watchers::SharedWatchers,
     presentation: presentation::SharedPresentation,
     chat_presentation: super::chat::presentation::SharedChatPresentation,
+    terminal_hooks: SharedTerminalHooks,
     history_retirement: SharedHistoryRetirement,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
@@ -484,6 +547,7 @@ impl HostLock {
         let watchers_state = state.watchers_state.clone();
         let presentation = state.presentation.clone();
         let chat_presentation = state.chat_presentation.clone();
+        let terminal_hooks = state.terminal_hooks.clone();
         let history_retirement = state.history_retirement.clone();
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
@@ -517,6 +581,7 @@ impl HostLock {
             watchers_state,
             presentation,
             chat_presentation,
+            terminal_hooks,
             history_retirement,
             lifecycle,
             device_id,
@@ -689,6 +754,10 @@ impl HostLock {
         &self,
     ) -> &super::chat::presentation::SharedChatPresentation {
         &self.chat_presentation
+    }
+
+    pub(in crate::host) fn terminal_hooks(&self) -> &SharedTerminalHooks {
+        &self.terminal_hooks
     }
 
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
@@ -1168,8 +1237,7 @@ pub(crate) struct HostState {
     /// The provider process in each terminal that showed, by calling it, that
     /// it runs the hook cagents installs for it. Lost with the daemon; the
     /// provider's next hook call shows it again.
-    pub(super) terminal_hooks:
-        BTreeMap<TerminalId, super::agent_execution::mailbox::TerminalHookProof>,
+    pub(super) terminal_hooks: SharedTerminalHooks,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -1478,7 +1546,7 @@ impl HostState {
             chat_work_instances: BTreeMap::new(),
             stopped_automation_chats: BTreeMap::new(),
             retiring_providers: BTreeMap::new(),
-            terminal_hooks: BTreeMap::new(),
+            terminal_hooks: SharedTerminalHooks::default(),
             execution_startups: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),

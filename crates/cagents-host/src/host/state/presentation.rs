@@ -124,6 +124,10 @@ impl SharedPresentation {
         self.lock().workers.remove(&id);
     }
 
+    pub(in crate::host) fn worker_handle(&self, id: TerminalId) -> Option<TerminalHandle> {
+        self.lock().workers.get(&id).map(|w| w.handle.clone())
+    }
+
     pub(super) fn retire_worker(&self, id: TerminalId) {
         let mut inner = self.lock();
         inner.workers.remove(&id);
