@@ -1339,8 +1339,7 @@ impl Handle {
             Owner::Remote(remote) => remote.state().schedule.clone(),
         }
     }
-    /// See [`chat::BackgroundStops`]. A retained helper runs Claude, which
-    /// stops a subagent on its own and with its turn.
+    /// See [`chat::BackgroundStops`].
     pub fn background_stops(&self) -> chat::BackgroundStops {
         match &self.0 {
             Owner::Local(local) => local.background_stops(),
@@ -1348,8 +1347,8 @@ impl Handle {
                 let state = remote.state();
                 chat::BackgroundStops {
                     subagents: state.background_subagents.clone(),
-                    separately: true,
-                    with_turn: true,
+                    separately: state.stop_subagent,
+                    with_turn: state.interrupt_stops_background,
                     turn: state.busy,
                 }
             }

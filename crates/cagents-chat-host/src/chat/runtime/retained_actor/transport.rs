@@ -235,6 +235,9 @@ pub struct RetirementReceipt {
 pub(super) fn legacy_installed() -> bool {
     true
 }
+fn default_true() -> bool {
+    true
+}
 pub(super) fn is_installed(value: &bool) -> bool {
     *value
 }
@@ -303,6 +306,16 @@ pub struct Resident {
     pub confirmed_session: Option<String>,
     pub background_subagents: Vec<String>,
     pub interrupt_subagents: Vec<String>,
+    /// Whether the provider can stop a background subagent on its own; see
+    /// [`chat::Capabilities::stop_subagent`]. Legacy protocol-2 helpers ran
+    /// Claude only, so absent defaults to `true`.
+    #[serde(default = "default_true")]
+    pub stop_subagent: bool,
+    /// Whether the provider's interrupt also stops background subagents; see
+    /// [`chat::Capabilities::interrupt_stops_background`]. Legacy protocol-2
+    /// helpers ran Claude only, so absent defaults to `true`.
+    #[serde(default = "default_true")]
+    pub interrupt_stops_background: bool,
     /// See [`chat::Snapshot::background_tasks`]. A helper that predates it
     /// reports none.
     #[serde(default)]
@@ -840,6 +853,8 @@ impl RemoteActor {
             confirmed_session: None,
             background_subagents: Vec::new(),
             interrupt_subagents: Vec::new(),
+            stop_subagent: true,
+            interrupt_stops_background: true,
             background_tasks: Some(0),
             schedule_pending_until: None,
             schedule: Default::default(),
