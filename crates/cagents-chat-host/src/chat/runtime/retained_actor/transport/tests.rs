@@ -4812,3 +4812,130 @@ fn resident_background_stop_capabilities_default_true_for_legacy_helpers_and_rou
     assert!(!decoded.stop_subagent);
     assert!(!decoded.interrupt_stops_background);
 }
+
+#[test]
+fn non_claude_json_lines_providers_run_commit_and_reattach_in_retained_server() {
+    use crate::agent::Provider;
+
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    const CHILD: &str = "CAGENTS_RETAINED_NON_CLAUDE_SERVER_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    crate::daemon::adopted_orphans::become_sweeper();
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let cwd = root.path().join("cwd");
+    let agy_home = root.path().join("agy-home");
+    let muse_xdg = root.path().join("muse-xdg");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(muse_xdg.join("muse")).unwrap();
+
+    let boot_id = crate::daemon::read_boot_id().unwrap();
+    let proof = HostSessionProof {
+        boot_id,
+        host_session_id: crate::model::HostSessionId::new("non-claude-retained"),
+        host_incarnation: crate::model::HostIncarnation::new("first"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+
+    let cases: &[(Provider, &str, Vec<String>, BTreeMap<String, String>)] = &[
+        (Provider::Omp, "omp", Vec::new(), BTreeMap::new()),
+        (
+            Provider::Antigravity,
+            "agy",
+            vec![
+                crate::agent::antigravity::HOME_OPTION.into(),
+                agy_home.to_string_lossy().into_owned(),
+            ],
+            BTreeMap::new(),
+        ),
+        (
+            Provider::Muse,
+            "muse",
+            Vec::new(),
+            BTreeMap::from([(
+                "XDG_CONFIG_HOME".into(),
+                muse_xdg.to_string_lossy().into_owned(),
+            )]),
+        ),
+    ];
+
+    for (provider, program, extra_args, extra_env) in cases {
+        let mut source = fixture_source();
+        source.id = crate::model::TerminalId::new();
+        source.proof = Some(proof.clone());
+        source.launch.provider = *provider;
+        source.launch.recipe.program = (*program).into();
+        source.launch.recipe.arguments = extra_args.clone();
+        source.launch.recipe.working_directory = cwd.clone();
+        source.launch.recipe.environment = extra_env.clone();
+
+        let mut arguments = vec![
+            "-c".into(),
+            "exec /bin/sleep 600".into(),
+            "retained-fixture".into(),
+        ];
+        arguments.extend(extra_args.iter().cloned());
+        let mut spec = ProcessSpec::from(&source.launch.recipe);
+        spec.program = "/bin/sh".into();
+        spec.arguments = arguments;
+        spec.execution = Some(Arc::new(ExecutionContext::capture(&cwd).unwrap()));
+
+        let original =
+            RemoteActor::spawn(spec, source.clone(), None, BTreeMap::new(), |_| {}).unwrap();
+        assert_eq!(
+            original.state().native_continuity,
+            chat::NativeContinuity::ReconnectOnly
+        );
+        original.commit_installation().unwrap();
+        let identity = original.identity();
+        original.call::<()>("preserve", Value::Null).unwrap();
+        drop(original);
+
+        let expected_continuity = chat::NativeContinuity::RetainedActor { protocol: PROTOCOL };
+        assert_eq!(retained_continuity(*provider), expected_continuity);
+
+        let mut published = source.clone();
+        published.native_continuity = expected_continuity.clone();
+        let adopted =
+            RemoteActor::adopt(&identity.record, published, proof.clone(), |_| {}).unwrap();
+        assert_eq!(adopted.state().native_continuity, expected_continuity);
+        if *provider == Provider::Omp {
+            assert!(adopted.launch_account_scope().is_err());
+        } else {
+            let scope = adopted
+                .launch_account_scope()
+                .expect("scoped provider retains physical LaunchAccountScope");
+            assert_eq!(scope.provider, *provider);
+        }
+
+        adopted.close().unwrap();
+        adopted.finish_close().unwrap();
+        assert!(identity.record.holder.reaped());
+    }
+}
