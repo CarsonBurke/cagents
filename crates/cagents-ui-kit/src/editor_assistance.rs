@@ -188,6 +188,22 @@ impl AttachmentState {
         status
     }
 
+    /// Opens `request` in `manager` and attaches the resulting document ID to
+    /// `runtime` when supplied.
+    pub fn open_runtime_document(
+        &mut self,
+        manager: &mut LspManager,
+        request: OpenDocument<'_>,
+        runtime: Option<&mut RepositoryRuntime>,
+    ) -> LspStatus {
+        let id = request.id;
+        let status = self.open_document(manager, request);
+        if let Some(rt) = runtime {
+            rt.set_lsp_document(Some(id));
+        }
+        status
+    }
+
     pub fn save_document(&self, manager: &mut LspManager, text: &str) {
         if let Some(doc) = self.document {
             manager.save(doc, text);
@@ -201,6 +217,24 @@ impl AttachmentState {
             manager.close(doc);
         }
         self.clear_results();
+        document
+    }
+
+    /// Retires the manager document, drops pending answers, and detaches
+    /// `runtime` (clearing its document ID, diagnostics, and hover) when
+    /// supplied.
+    pub fn close_runtime_document(
+        &mut self,
+        manager: &mut LspManager,
+        runtime: Option<&mut RepositoryRuntime>,
+    ) -> Option<LspDocumentId> {
+        let document = self.close_document(manager);
+        self.invalidate_answers();
+        if let Some(rt) = runtime {
+            rt.set_lsp_document(None);
+            rt.set_editor_diagnostics(Vec::new());
+            rt.set_editor_hover(None, None);
+        }
         document
     }
 
@@ -304,6 +338,31 @@ impl AttachmentState {
             manager.cancel(request);
         }
         runtime.set_editor_diagnostics(self.results.diagnostics.clone());
+    }
+
+    /// Applies one `LspIntent::Change` against `manager` and `runtime` (when
+    /// mounted), cancelling any superseded completion and clearing transient
+    /// editor overlays (`dismiss_editor_results` when `dismiss_results` is
+    /// `true`, otherwise clearing hover).
+    pub fn apply_runtime_change(
+        &mut self,
+        manager: &mut LspManager,
+        runtime: Option<&mut RepositoryRuntime>,
+        version: i32,
+        edits: &[LspTextEdit],
+        text: LspChangeText,
+        dismiss_results: bool,
+    ) {
+        if let Some(rt) = runtime {
+            self.synchronize_runtime_change(manager, rt, version, edits, text);
+            if dismiss_results {
+                rt.dismiss_editor_results();
+            } else {
+                rt.set_editor_hover(None, None);
+            }
+        } else if let Some(pending) = self.synchronize_change(manager, version, edits, text) {
+            manager.cancel(pending);
+        }
     }
 
     /// Rebase only a current standing set through exact edits. An inexact
@@ -423,6 +482,13 @@ impl AttachmentState {
 
     pub const fn diagnostics_are_current(&self, document_version: Option<i32>) -> bool {
         diagnostics_are_current(self.diagnostics_version, document_version)
+    }
+
+    /// Whether the standing diagnostics still match `manager`'s current
+    /// version for this attachment's document.
+    pub fn diagnostics_are_current_in(&self, manager: &LspManager) -> bool {
+        let current = self.document.and_then(|doc| manager.document_version(doc));
+        self.diagnostics_are_current(current)
     }
 
     /// Admit only the pending request at its original caret. The shell then
@@ -678,6 +744,59 @@ pub fn language_server_failure(status: LspStatus) -> Option<String> {
             }
         }
         LspStatus::Disabled | LspStatus::Starting | LspStatus::Ready => None,
+    }
+}
+
+/// Converts a UTF-16 protocol position against `source` into scalar column
+/// coordinates without acquiring an LSP attachment or serializing unrelated
+/// lines of a native snapshot.
+pub fn scalar_position_in_text(
+    source: &LspChangeText,
+    at: LspPosition,
+) -> Result<LspPosition, String> {
+    let outside = || {
+        format!(
+            "line {} UTF-16 character {} is outside this buffer",
+            at.line, at.character
+        )
+    };
+    let convert = |line: &str| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut units = 0;
+        let mut scalars = 0;
+        for character in line.chars() {
+            if units == at.character {
+                return Ok(LspPosition::new(at.line, scalars));
+            }
+            let width = character.len_utf16() as u32;
+            if at.character > units && at.character < units + width {
+                return Err(format!(
+                    "UTF-16 offset {} on line {} splits a surrogate pair",
+                    at.character, at.line
+                ));
+            }
+            units += width;
+            scalars += 1;
+        }
+        if units == at.character {
+            Ok(LspPosition::new(at.line, scalars))
+        } else {
+            Err(outside())
+        }
+    };
+    let from_text = |text: &str| {
+        text.split('\n')
+            .nth(at.line as usize)
+            .ok_or_else(outside)
+            .and_then(convert)
+    };
+    match source {
+        LspChangeText::Text(text) => from_text(text),
+        LspChangeText::Snapshot(source) if source.protocol_compatible_lines() => source
+            .line(at.line as usize)
+            .ok_or_else(outside)
+            .and_then(|line| convert(&line.text)),
+        LspChangeText::Snapshot(source) => from_text(&source.text()),
     }
 }
 

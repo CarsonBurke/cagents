@@ -265,12 +265,6 @@ impl Tab {
         self.attachment.document = document;
         self.runtime.set_lsp_document(document);
     }
-
-    /// Share the standing diagnostics with native editor marks and navigation.
-    fn refresh_editor_diagnostics(&mut self) {
-        self.runtime
-            .set_editor_diagnostics(self.attachment.results.diagnostics.clone());
-    }
 }
 
 /// The GitHub repository a worktree's remotes name, `origin` first, for the
