@@ -159,18 +159,18 @@ impl Cagents {
             _ => None,
         };
         if matches!(target, OpenRow::Checkout { .. } | OpenRow::Channel { .. }) {
-            self.slots_arrived_empty = false;
+            self.slots_ui.arrived_empty = false;
             self.arrive_in_slots(slots::Arrival::ScopeFocus);
         }
         let (accepted, task) = self.open_sidebar_row_target(target);
         if accepted {
             self.report_empty_arrival(name);
         }
-        self.slots_arrived_empty = false;
+        self.slots_ui.arrived_empty = false;
         // An arrival no scope took, as when the row was refused, does not
         // wait for a later one, nor does a placement no slot took.
-        self.slots_arrival = None;
-        self.slots_placement = slots::Placement::default();
+        self.slots_ui.arrival = None;
+        self.slots_ui.placement = slots::Placement::default();
         (accepted, task)
     }
 
@@ -182,7 +182,7 @@ impl Cagents {
         row: SelectionRow,
         placement: slots::Placement,
     ) -> (bool, Task<Message>) {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return (false, Task::none());
         }
         // A checkout's row names a place rather than a pane; Put in slot N
@@ -201,7 +201,7 @@ impl Cagents {
         if self.refuse_slot_past_most(row, placement) {
             return (false, Task::none());
         }
-        self.slots_placement = placement;
+        self.slots_ui.placement = placement;
         self.open_sidebar_row(target)
     }
 
@@ -445,7 +445,7 @@ impl Cagents {
                 return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New).1);
             }
             SidebarAction::OpenPaletteResultInNewSlot(SelectionRow::Card(card))
-                if self.slots_installed =>
+                if self.slots_ui.installed =>
             {
                 if self.refuse_palette_pane(card)
                     || self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New)

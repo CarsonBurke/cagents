@@ -2688,12 +2688,12 @@ fn an_invisible_pending_close_does_not_block_the_whole_workspace() {
     assert!(!app.modal_is_open());
     assert!(app.dialog().is_none());
 
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     assert!(
         app.dialog().is_some(),
         "a hidden close cannot mask another dialog"
     );
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
 
     let intent = app.terminal_close.as_ref().unwrap();
     let (terminal, proof, generation) = (intent.terminal, intent.proof.clone(), intent.generation);
@@ -2894,7 +2894,7 @@ fn a_close_during_update_preparation_says_why_it_waits() {
 fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
     let (mut app, _) = retry_close_fixture();
     let settings = settings_beside(&mut app);
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     assert!(app.workspace.pending_close().is_none());

@@ -14836,7 +14836,7 @@ fn deferred_send_settles_attachments_under_updated_shell_gates() {
         let image = runtime.begin_image_paste();
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
 
-        app.settings_reset_confirm = modal;
+        app.settings_ui.reset_confirm = modal;
         app.window_exit.update_prepared = !modal;
         let result = Attachment::file("/fixture/image.png");
         drop(app.update(Message::ChatUi(Action::ImageSaved(
@@ -14851,7 +14851,7 @@ fn deferred_send_settles_attachments_under_updated_shell_gates() {
         assert_eq!(runtime.composer.text().trim_end(), "describe the image");
         assert!(runtime.composer_note().unwrap().contains("again"));
 
-        app.settings_reset_confirm = false;
+        app.settings_ui.reset_confirm = false;
         app.window_exit.update_prepared = false;
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
@@ -15263,7 +15263,7 @@ fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
             .pending_chooser()
             .unwrap(),
     );
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update(Message::ChatUi(Action::Attached(choice, Ok(None)))));
     assert!(!chat_runtime(&app, card).choosing_attachments());
 }

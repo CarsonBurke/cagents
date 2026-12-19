@@ -1046,7 +1046,7 @@ impl Cagents {
                     Ok(update) => {
                         // A slot's width is the workspace's, not the pane's.
                         if self.slots_shown() {
-                            self.slots.set_width(card, fraction);
+                            self.slots_ui.slots.set_width(card, fraction);
                             return self.apply_viewport(update, true, DurableChange::None);
                         }
                         let source = self.pane_is_shared(card)
@@ -1080,7 +1080,7 @@ impl Cagents {
                 match self.workspace.animate_card_width(card, width) {
                     Ok(update) if self.slots_shown() => {
                         if let CardWidth::Fraction(fraction) = width {
-                            self.slots.set_width(card, fraction);
+                            self.slots_ui.slots.set_width(card, fraction);
                         }
                         let update = self.apply_viewport(update, true, DurableChange::None);
                         Task::batch([update, self.save_window_view_soon()])
@@ -1256,7 +1256,7 @@ impl Cagents {
                     let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(Arc::make_mut(&mut self.settings_persistence.base));
-                    self.settings_draft.adopt_shared_preferences(&settings);
+                    self.settings_ui.draft.adopt_shared_preferences(&settings);
                     // An experiment another window turned on gives its
                     // shortcuts here their defaults too.
                     self.adopt_changed_shortcuts(&previous, |_| false);
@@ -1273,7 +1273,7 @@ impl Cagents {
                 match result {
                     Ok(saved) => {
                         if saved.generation >= self.settings_persistence.ack_generation {
-                            self.settings_save_error = None;
+                            self.settings_ui.save_error = None;
                         }
                         self.acknowledge_settings_save(saved);
                     }
@@ -1281,7 +1281,7 @@ impl Cagents {
                         self.status = Some(TransientNotice::warning(format!(
                             "Could not save settings: {error}"
                         )));
-                        self.settings_save_error = Some(error);
+                        self.settings_ui.save_error = Some(error);
                     }
                     Err(_) => {}
                 }
@@ -2603,22 +2603,22 @@ impl Cagents {
             }
             Message::SelectSettingsCategory(category) => {
                 self.palette.clear_pressed_key_filter();
-                self.settings_search.clear();
-                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                self.settings_category = category;
+                self.settings_ui.search.clear();
+                self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
+                self.settings_ui.category = category;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
-                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                self.settings_search = query;
+                self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
+                self.settings_ui.search = query;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
-                self.settings_category = SettingsCategory::Keyboard;
-                self.shortcut_conflict_layout = layout;
-                self.settings_search = "conflicts".into();
+                self.settings_ui.category = SettingsCategory::Keyboard;
+                self.settings_ui.shortcut_conflict_layout = layout;
+                self.settings_ui.search = "conflicts".into();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
@@ -2808,11 +2808,11 @@ impl Cagents {
                 task
             }
             Message::ResetSettings => {
-                if self.settings_reset_confirm {
+                if self.settings_ui.reset_confirm {
                     return Task::none();
                 }
-                self.settings_reset_confirm = true;
-                self.settings_reset_keyboard_nav = Some(self.core.keyboard_nav());
+                self.settings_ui.reset_confirm = true;
+                self.settings_ui.reset_keyboard_nav = Some(self.core.keyboard_nav());
                 self.core.set_keyboard_nav(false);
                 dialog_ui::Question::ResetSettings.focus(
                     widget::Id::new("dialog.reset-settings.cancel"),
@@ -2821,7 +2821,7 @@ impl Cagents {
             }
             Message::CancelResetSettings => self.close_settings_reset(),
             Message::ConfirmResetSettings => {
-                if !self.settings_reset_confirm {
+                if !self.settings_ui.reset_confirm {
                     return Task::none();
                 }
                 let close = self.close_settings_reset();

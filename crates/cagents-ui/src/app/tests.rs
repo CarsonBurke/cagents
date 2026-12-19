@@ -2793,9 +2793,9 @@ fn settings_autosave_rejects_stale_debounce_and_flushes_each_valid_field() {
     let path = writable_settings(&mut app, directory.path());
     let field = SettingsField::TerminalFontFamily;
     let _ = app.queue_setting_input(field, "Fira".into());
-    let stale = app.settings_generation;
+    let stale = app.settings_ui.generation;
     let _ = app.queue_setting_input(field, "Fira Code".into());
-    let latest = app.settings_generation;
+    let latest = app.settings_ui.generation;
     let _ = app.autosave_setting(field, stale);
     assert!(!path.exists());
     assert!(app.settings.terminal_font_family.is_empty());
@@ -2811,7 +2811,7 @@ fn settings_autosave_rejects_stale_debounce_and_flushes_each_valid_field() {
     // Closing the pane commits the draft still waiting out its debounce.
     let _ = app.update(Message::CloseCard(pane));
     let task = app.update(Message::CommitClose(pane));
-    assert!(app.settings_pending.is_empty());
+    assert!(app.settings_ui.pending.is_empty());
     settle_settings_task(&mut app, task);
     assert_eq!(
         settings::load(&path).unwrap().managed_worktree_directory,
@@ -2825,9 +2825,9 @@ fn settings_releasing_a_conflict_retries_the_other_rows_refused_draft() {
     let chord = app.settings.keyboard_shortcuts.command_palette[0].clone();
     let field = SettingsField::ShortcutToggleProjects;
     drop(app.apply_setting_input(field, chord.clone()));
-    assert!(app.settings_invalid.contains_key(&field));
+    assert!(app.settings_ui.invalid.contains_key(&field));
     drop(app.apply_setting_input(SettingsField::ShortcutCommandPalette, String::new()));
-    assert!(app.settings_invalid.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
     assert_eq!(app.settings.keyboard_shortcuts.toggle_projects, [chord]);
     assert!(app.settings.keyboard_shortcuts.command_palette.is_empty());
 }
@@ -2841,12 +2841,12 @@ fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let before = std::fs::read(&path).unwrap();
     let field = SettingsField::ShortcutNewTerminal;
     let _ = app.queue_setting_input(field, "Ctrl+".into());
-    let _ = app.autosave_setting(field, app.settings_generation);
+    let _ = app.autosave_setting(field, app.settings_ui.generation);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
     settle_settings_task(&mut app, task);
     assert!(matches!(
-        app.settings_feedback,
+        app.settings_ui.feedback,
         Some(SettingsFeedback::Invalid)
     ));
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
@@ -2856,7 +2856,8 @@ fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
     assert_ne!(app.utility_card(&CardKind::Settings), Some(pane));
     assert_eq!(
-        app.settings_draft
+        app.settings_ui
+            .draft
             .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal)
             .unwrap(),
         "Ctrl+"
@@ -2926,13 +2927,13 @@ fn leaving_the_settings_pane_commits_its_pending_drafts() {
         field: SettingsField::TerminalFontFamily,
         value: "Fira Code".into(),
     });
-    assert!(!app.settings_pending.is_empty());
+    assert!(!app.settings_ui.pending.is_empty());
     // Unrelated work while the pane keeps focus leaves the draft pending.
     let _ = app.update(Message::SelectSettingsCategory(SettingsCategory::Terminal));
-    assert!(!app.settings_pending.is_empty());
+    assert!(!app.settings_ui.pending.is_empty());
 
     let task = app.update(Message::FocusCard(terminal));
-    assert!(app.settings_pending.is_empty());
+    assert!(app.settings_ui.pending.is_empty());
     assert_eq!(app.settings.terminal_font_family, "Fira Code");
     settle_settings_task(&mut app, task);
     assert_eq!(
@@ -2958,16 +2959,16 @@ fn dropping_the_window_saves_settings_drafts_still_debouncing() {
 fn a_dialog_over_the_settings_pane_withholds_edits_behind_it() {
     let mut app = context_inspector_test_app(false);
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
-    app.settings_reset_confirm = true;
-    let before = app.settings_draft.clone();
+    app.settings_ui.reset_confirm = true;
+    let before = app.settings_ui.draft.clone();
     let _ = app.update(Message::SettingsDraftChanged {
         field: SettingsField::TerminalFontFamily,
         value: "typed at the dialog".into(),
     });
     let _ = app.update(Message::SettingsSearchChanged("typed".into()));
-    assert_eq!(app.settings_draft, before);
-    assert!(app.settings_search.is_empty());
-    assert!(app.settings_pending.is_empty());
+    assert_eq!(app.settings_ui.draft, before);
+    assert!(app.settings_ui.search.is_empty());
+    assert!(app.settings_ui.pending.is_empty());
 }
 
 #[test]
@@ -3037,14 +3038,14 @@ fn corrupt_settings_protection_retains_save_error_and_reset_cancels_pending_draf
     let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
     settle_settings_task(&mut app, task);
     assert!(matches!(
-        app.settings_feedback,
+        app.settings_ui.feedback,
         Some(SettingsFeedback::Error(_))
     ));
     let _ = app.queue_setting_input(SettingsField::TerminalFontFamily, "Unfinished".into());
-    let stale = app.settings_generation;
+    let stale = app.settings_ui.generation;
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not valid toml");
     assert!(matches!(
-        app.settings_feedback,
+        app.settings_ui.feedback,
         Some(SettingsFeedback::Error(_))
     ));
     let task = app.reset_settings();
@@ -6082,7 +6083,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
     app.card_state_mut(card).unwrap().kind = CardKind::Settings;
-    app.settings_category = SettingsCategory::General;
+    app.settings_ui.category = SettingsCategory::General;
     app.core.set_keyboard_nav(true);
     let task = app.update(Message::ResetSettings);
     assert_eq!(
@@ -6127,7 +6128,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
         event: press(keyboard::key::Named::Escape, false),
         captured: true,
     });
-    assert!(!app.settings_reset_confirm);
+    assert!(!app.settings_ui.reset_confirm);
     assert!(app.core.keyboard_nav());
     assert_eq!(focused(&app, task), Some(widget::Id::new("settings.reset")));
     // Backdrop and Cancel dispatch the same message and restore the same
@@ -6135,7 +6136,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
     let _ = app.update(Message::ResetSettings);
     let task = app.update(Message::CancelResetSettings);
     assert_eq!(focused(&app, task), Some(widget::Id::new("settings.reset")));
-    assert!(app.settings_reset_keyboard_nav.is_none());
+    assert!(app.settings_ui.reset_keyboard_nav.is_none());
 }
 
 #[test]
@@ -8553,7 +8554,7 @@ fn alt_tab_previews_workspace_history_and_commits_only_a_choice() {
     assert_eq!(app.active_workspace_destination(), Some(root));
     release(&mut app);
     assert_eq!(app.active_workspace_destination(), Some(root));
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update(next(alt)));
     assert_eq!(preview(&app), None);
     assert_eq!(app.active_workspace_destination(), Some(root));
@@ -13591,7 +13592,7 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
         drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
         assert_eq!(app.settings.sidebar_worktrees, expected);
         assert_eq!(
-            app.settings_draft.sidebar_worktrees(),
+            app.settings_ui.draft.sidebar_worktrees(),
             expected,
             "the settings page shows the same default"
         );
@@ -13887,7 +13888,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     for question in [StopWorkingChat, CloseActiveTerminal] {
         assert!(!app.asks(question), "{question:?} is adopted");
         assert_eq!(
-            app.settings_draft.confirmation(question).as_ref(),
+            app.settings_ui.draft.confirmation(question).as_ref(),
             Some(&false),
             "Settings shows {question:?} off"
         );
@@ -13984,7 +13985,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         session: None,
         save_health: None,
         session_recovery: session_recovery::State::default(),
-        settings_draft: SettingsDraft::from_settings(&settings),
+        settings_ui: settings_ui::State::from_settings(&settings),
         settings_persistence: settings_persistence::State::new(&settings),
         window_exit: window_lifecycle::ExitState::default(),
         document_tone: crate::theme::DocumentToneSync::default(),
@@ -14079,9 +14080,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         repository_pr_cancellations: HashMap::new(),
         repository_load_sequence: 0,
         worktree_dialog: None,
-        settings_reset_confirm: false,
         dont_ask_again: BTreeSet::new(),
-        settings_reset_keyboard_nav: None,
         pull_request_dialog: None,
         pull_request_dialog_generation: 0,
         dirty_repository_close: None,
@@ -14095,15 +14094,9 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         hidden_closes: HashSet::new(),
         held_close_answer: None,
         kept_panes: Vec::new(),
-        slots: slots::Slots::default(),
-        slots_installed: false,
-        slots_arrival: None,
-        slots_placement: slots::Placement::Marked,
-        slots_arrived_empty: false,
-        recent_panes: Vec::new(),
         // As before a window view is restored: tests that do not restore one
         // never show a workspace.
-        slots_ready: false,
+        slots_ui: slots::State::default(),
         terminal_close_generation: 0,
         closed_terminal_cards: HashSet::new(),
         proven_gone_cards: HashSet::new(),
@@ -14123,21 +14116,12 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         latency_fixture_started: false,
         pane_inspectors: pane_inspector::PaneInspectors::default(),
         context_sections: context_sections::Sections::default(),
-        settings_category: SettingsCategory::Appearance,
-        settings_search: String::new(),
-        shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
         keyboard_layout: None,
         tab_history: crate::tab_history::TabHistory::default(),
         workspace_history: crate::tab_history::TabHistory::default(),
         workspace_cycle_modifiers: keyboard::Modifiers::empty(),
         keyboard_modifiers: keyboard::Modifiers::empty(),
-        settings_feedback: None,
-        settings_pane_focused: false,
         reopen_utility: None,
-        settings_pending: HashMap::new(),
-        settings_generation: 0,
-        settings_invalid: HashMap::new(),
-        settings_save_error: None,
         status: None,
     }
 }
@@ -16899,7 +16883,7 @@ fn control_tab_uses_history_and_respects_blocking_surfaces() {
     ))));
     drop(app.update(next()));
     assert_eq!(app.workspace.focused(), Some(ids[2]));
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update(next()));
     assert_eq!(app.workspace.focused(), Some(ids[2]));
 }
@@ -17021,8 +17005,8 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     // visible settings nor any baseline used by a later save may regress.
     drop(app.update(stale));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.account_usage_display(), Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
+    assert_eq!(app.settings_ui.draft.account_usage_display(), Used);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Hidden);
     for settings in [&app.settings, &*app.settings_persistence.base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
@@ -17066,7 +17050,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         settings: Box::new(external),
     }));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees(), Grouped);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
 }
 
 #[test]
@@ -17092,7 +17076,7 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: Box::new(observed),
     }));
     assert_eq!(second.settings.account_usage_display, Used);
-    assert_eq!(second.settings_draft.account_usage_display(), Used);
+    assert_eq!(second.settings_ui.draft.account_usage_display(), Used);
     assert_eq!(second.settings_persistence.base.account_usage_display, Used);
 
     // A later unrelated save must retain the observed preference, including
@@ -17112,14 +17096,14 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
-    assert_eq!(second.settings_draft.account_usage_display(), Left);
+    assert_eq!(second.settings_ui.draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
         generation: first.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
-    assert_eq!(first.settings_draft.account_usage_display(), Left);
+    assert_eq!(first.settings_ui.draft.account_usage_display(), Left);
     assert_eq!(first.settings_persistence.base.account_usage_display, Left);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();
@@ -17154,7 +17138,7 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
         settings: Box::new(observed),
     }));
     assert!(second.settings.composer_status_bar.cost);
-    assert!(second.settings_draft.composer_status_bar().cost);
+    assert!(second.settings_ui.draft.composer_status_bar().cost);
     assert!(second.settings_persistence.base.composer_status_bar.cost);
 
     // An unrelated save in the sibling window retains the synced preference.
@@ -17176,7 +17160,7 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert!(!second.settings.composer_status_bar.cost);
-    assert!(!second.settings_draft.composer_status_bar().cost);
+    assert!(!second.settings_ui.draft.composer_status_bar().cost);
     settle_settings_task(&mut second, task);
 
     // Turning Branch on in the sibling window syncs back to the first window.
@@ -17190,7 +17174,7 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert!(first.settings.composer_status_bar.branch);
-    assert!(first.settings_draft.composer_status_bar().branch);
+    assert!(first.settings_ui.draft.composer_status_bar().branch);
     assert!(first.settings_persistence.base.composer_status_bar.branch);
     assert!(!first.settings.composer_status_bar.cost);
     first.save_settings_now().unwrap();
@@ -18540,7 +18524,7 @@ fn a_restored_pull_request_reopens_even_under_a_dialog() {
     if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) {
         pane.pending_number = Some(7);
     }
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     assert!(app.modal_is_open());
 
     let _ = app.open_pending_pull_requests(project);
@@ -18929,8 +18913,8 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.terminal_adoption
         .restored_agent_attaches
         .push_back(other);
-    app.recent_panes.push(card);
-    app.recent_panes.push(other);
+    app.slots_ui.recent_panes.push(card);
+    app.slots_ui.recent_panes.push(other);
     app.tab_history = crate::tab_history::TabHistory::from_recent([card, other]);
 
     app.teardown_removed_card(card);
@@ -18965,8 +18949,8 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
             .restored_agent_attaches
             .contains(&other)
     );
-    assert!(!app.recent_panes.contains(&card));
-    assert!(app.recent_panes.contains(&other));
+    assert!(!app.slots_ui.recent_panes.contains(&card));
+    assert!(app.slots_ui.recent_panes.contains(&other));
     assert!(!app.tab_history.recent().contains(&card));
     assert!(app.tab_history.recent().contains(&other));
 }

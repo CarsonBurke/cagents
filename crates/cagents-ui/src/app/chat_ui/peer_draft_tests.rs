@@ -2751,7 +2751,7 @@ fn a_send_past_a_menu_reaches_the_start() {
 fn a_send_under_a_dialog_says_so() {
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
-    peer.app.settings_reset_confirm = true;
+    peer.app.settings_ui.reset_confirm = true;
     assert!(peer.app.modal_is_open());
 
     let target = draft_runtime(&peer.app, peer.card).target;

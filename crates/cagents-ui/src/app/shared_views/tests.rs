@@ -5098,7 +5098,7 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     // Focus has already left Settings, while its debounced draft still
     // belongs to the common post-dispatch blur processing.
     drop(app.queue_setting_input(SettingsField::TerminalFontSize, "18".into()));
-    app.settings_pane_focused = true;
+    app.settings_ui.pane_focused = true;
     app.shared_views.structural_tail_count = 0;
     app.shared_views.selected_projection_count.set(0);
     app.shared_views.local_projection_count.set(0);
@@ -5106,7 +5106,7 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     assert_eq!(app.settings.terminal_font_size, 18.0);
     assert!(app.replica_capture.pending.is_none());
     assert!(app.replica_capture.captures > captures);
-    assert!(app.settings_pending.is_empty());
+    assert!(app.settings_ui.pending.is_empty());
     assert_eq!(app.shared_views.selected_projection_count.get(), 0);
     assert_eq!(app.shared_views.local_projection_count.get(), 1);
     assert_eq!(

@@ -580,13 +580,9 @@ pub struct Cagents {
     repository_pr_cancellations: HashMap<ProjectId, CancellationToken>,
     repository_load_sequence: u64,
     worktree_dialog: Option<WorktreeDialog>,
-    /// Resetting settings destroys every customization with no undo, so it
-    /// confirms first like every other destructive action in the shell.
-    settings_reset_confirm: bool,
     /// Routine questions whose open dialog has "Don't ask again" ticked. The
     /// tick is kept in settings only once the action goes ahead.
     dont_ask_again: BTreeSet<settings::Confirmation>,
-    settings_reset_keyboard_nav: Option<bool>,
     pull_request_dialog: Option<PullRequestDialog>,
     /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
     pull_request_dialog_generation: u64,
@@ -609,24 +605,8 @@ pub struct Cagents {
     /// The strip's change in bringing hidden panes back, applied at the end
     /// of the update.
     kept_panes: Vec<crate::workspace::ViewportUpdate>,
-    /// The window's workspace: its slots and whether it shows them.
-    slots: slots::Slots,
-    /// Whether the strip on screen is built from the workspace's slots.
-    slots_installed: bool,
-    /// What the next scope shown while the workspace is on puts in its
-    /// focused slot.
-    slots_arrival: Option<slots::Arrival>,
-    /// Which slot the pane being opened in the workspace goes into.
-    slots_placement: slots::Placement,
-    /// Whether the scope just installed in the workspace had no open pane
-    /// to put in a slot; see [`Self::report_empty_arrival`].
-    slots_arrived_empty: bool,
-    /// The panes focused in this window, most recent first, which the slot
-    /// picker lists the most recent of first.
-    recent_panes: Vec<CardId>,
-    /// Whether the window's saved view, which holds the workspace, has been
-    /// restored, so the strip may follow it.
-    slots_ready: bool,
+    /// Workspace-slots runtime state.
+    slots_ui: slots::State,
     terminal_close_attempts: HashSet<TerminalId>,
     terminal_close_generation: u64,
     closed_terminal_cards: HashSet<CardId>,
@@ -681,26 +661,16 @@ pub struct Cagents {
     latency_fixture_started: bool,
     pane_inspectors: pane_inspector::PaneInspectors,
     context_sections: context_sections::Sections,
-    settings_category: SettingsCategory,
-    settings_search: String,
-    shortcut_conflict_layout: cagents_ui_settings::ConflictLayout,
+    /// Settings pane editor, draft, validation, search, and reset state.
+    settings_ui: settings_ui::State,
     keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
     workspace_cycle_modifiers: keyboard::Modifiers,
     keyboard_modifiers: keyboard::Modifiers,
-    settings_draft: SettingsDraft,
-    settings_feedback: Option<SettingsFeedback>,
-    /// Whether the settings pane held focus after the last update, so the
-    /// update that moves focus away can flush the drafts typed into it.
-    settings_pane_focused: bool,
     /// A utility pane the user asked for while its only pane was mid-close;
     /// it opens afresh once that close commits.
     reopen_utility: Option<CardKind>,
-    settings_pending: HashMap<SettingsField, (u64, String)>,
-    settings_generation: u64,
-    settings_invalid: HashMap<SettingsField, String>,
-    settings_save_error: Option<String>,
     status: Option<TransientNotice>,
 }
 
@@ -998,7 +968,7 @@ impl Cagents {
         let restored = self.restore_window_view_and_scope(view, scope_project);
         // The scope was shown first, so a removed one falls back as it
         // would anywhere; then the workspace, if the window showed it.
-        self.slots_ready = true;
+        self.slots_ui.ready = true;
         let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
         Task::batch([restored, workspace])
     }
@@ -1011,7 +981,7 @@ impl Cagents {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
-            self.slots.clone_from(&view.slots);
+            self.slots_ui.slots.clone_from(&view.slots);
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
@@ -1047,9 +1017,9 @@ impl Cagents {
         // A page this build no longer has, such as Experimental once its
         // last experiment retires, leaves the current one.
         if let Some(category) = view.settings_category.filter(|category| category.shown()) {
-            self.settings_category = category;
+            self.settings_ui.category = category;
         }
-        self.settings_search = view.settings_search;
+        self.settings_ui.search = view.settings_search;
         // The first read was built before the view restored its file filter
         // and open folders, so it would list neither.
         let reload = match self.sidebar_state.active_worktree().cloned() {
@@ -1540,7 +1510,7 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let settings_draft = SettingsDraft::from_settings(&settings);
+        let settings_ui = settings_ui::State::from_settings(&settings);
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1708,9 +1678,7 @@ impl Application for Cagents {
             repository_pr_cancellations: HashMap::new(),
             repository_load_sequence: 0,
             worktree_dialog: None,
-            settings_reset_confirm: false,
             dont_ask_again: BTreeSet::new(),
-            settings_reset_keyboard_nav: None,
             pull_request_dialog: None,
             pull_request_dialog_generation: 0,
             dirty_repository_close: None,
@@ -1724,13 +1692,7 @@ impl Application for Cagents {
             hidden_closes: HashSet::new(),
             held_close_answer: None,
             kept_panes: Vec::new(),
-            slots: slots::Slots::default(),
-            slots_installed: false,
-            slots_arrival: None,
-            slots_placement: slots::Placement::Marked,
-            slots_arrived_empty: false,
-            recent_panes: Vec::new(),
-            slots_ready: false,
+            slots_ui: slots::State::default(),
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
@@ -1778,22 +1740,13 @@ impl Application for Cagents {
                 .map_or_else(context_sections::Sections::default, |view| {
                     view.context_sections
                 }),
-            settings_category: SettingsCategory::Appearance,
-            settings_search: String::new(),
-            shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+            settings_ui,
             keyboard_layout: None,
             tab_history: crate::tab_history::TabHistory::default(),
             workspace_history,
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
             keyboard_modifiers: keyboard::Modifiers::empty(),
-            settings_draft,
-            settings_feedback: None,
-            settings_pane_focused: false,
             reopen_utility: None,
-            settings_pending: HashMap::new(),
-            settings_generation: 0,
-            settings_invalid: HashMap::new(),
-            settings_save_error: None,
             status: status.map(TransientNotice::error),
             lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
             navigation_save: None,

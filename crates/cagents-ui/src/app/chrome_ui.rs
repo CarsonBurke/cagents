@@ -2230,7 +2230,7 @@ impl Cagents {
         // Same controls `workflow_header` mounts for the workspace view.
         let slots = if self.slots_enabled() {
             let toggle = design::PRIMARY_CONTROL_SIZE + 2.0;
-            let add = if self.slots_installed {
+            let add = if self.slots_ui.installed {
                 if self.slots_add_compact() {
                     design::PRIMARY_CONTROL_SIZE + 2.0
                 } else {

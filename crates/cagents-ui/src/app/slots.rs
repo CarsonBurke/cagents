@@ -18,6 +18,46 @@ use crate::model::ChannelId;
 use crate::settings::Experiment;
 use crate::sidebar::SelectionRow;
 
+/// Window-level workspace-slots runtime state owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct State {
+    /// The window's workspace: its slots and whether it shows them.
+    pub(super) slots: Slots,
+    /// Whether the strip on screen is built from the workspace's slots.
+    pub(super) installed: bool,
+    /// What the next scope shown while the workspace is on puts in its
+    /// focused slot.
+    pub(super) arrival: Option<Arrival>,
+    /// Which slot the pane being opened in the workspace goes into.
+    pub(super) placement: Placement,
+    /// Whether the scope just installed in the workspace had no open pane
+    /// to put in a slot; see [`Cagents::report_empty_arrival`].
+    pub(super) arrived_empty: bool,
+    /// The panes focused in this window, most recent first, which the slot
+    /// picker lists the most recent of first.
+    pub(super) recent_panes: Vec<CardId>,
+    /// Whether the window's saved view, which holds the workspace, has been
+    /// restored, so the strip may follow it.
+    pub(super) ready: bool,
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn default_state_starts_uninstalled_and_marked() {
+        let state = State::default();
+        assert!(state.slots.is_empty());
+        assert!(!state.installed);
+        assert!(state.arrival.is_none());
+        assert_eq!(state.placement, Placement::Marked);
+        assert!(!state.arrived_empty);
+        assert!(state.recent_panes.is_empty());
+        assert!(!state.ready);
+    }
+}
+
 /// The slots of a window's workspace, in order, and whether the window shows
 /// them. Saved with the window's view, so a window saved before the
 /// workspace existed loads with none, and an older build reading this window
@@ -539,7 +579,7 @@ impl Cagents {
         if !self.slots_enabled() {
             withheld.insert(GlobalShortcut::ToggleWorkspace);
         }
-        if !self.slots_enabled() || !self.slots_installed {
+        if !self.slots_enabled() || !self.slots_ui.installed {
             for slot in GlobalShortcut::ASSIGN_SLOTS {
                 withheld.insert(slot);
             }
@@ -569,22 +609,22 @@ impl Cagents {
 
     /// Whether the window is to show its workspace.
     pub(super) fn slots_on(&self) -> bool {
-        self.slots.active() && self.slots_enabled()
+        self.slots_ui.slots.active() && self.slots_enabled()
     }
 
     /// Whether the strip on screen is the workspace's.
     pub(super) fn slots_shown(&self) -> bool {
-        self.slots_installed
+        self.slots_ui.installed
     }
 
     /// The slot what is opened next goes into: the one last clicked or
     /// typed in, which its tab marks "Opens here". A pane the pointer only
     /// crossed on its way elsewhere does not take the mark.
     pub(super) fn slots_target(&self) -> Option<CardId> {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return None;
         }
-        let in_slot = |card: &CardId| self.slots.contains(*card);
+        let in_slot = |card: &CardId| self.slots_ui.slots.contains(*card);
         self.placement_anchor()
             .filter(in_slot)
             .or_else(|| self.workspace.focused().filter(in_slot))
@@ -592,7 +632,7 @@ impl Cagents {
 
     /// Whether `card` is one of the workspace's slots on screen.
     pub(super) fn is_workspace_slot(&self, card: CardId) -> bool {
-        self.slots_installed && self.slots.contains(card)
+        self.slots_ui.installed && self.slots_ui.slots.contains(card)
     }
 
     /// The message a pane's close control and the close shortcut send: in
@@ -612,32 +652,34 @@ impl Cagents {
         }
         match action {
             Action::Toggle => {
-                let entering = !self.slots.active();
+                let entering = !self.slots_ui.slots.active();
                 if entering {
                     // Slots whose panes closed since go first, so a
                     // workspace left with none open fills as a new one.
                     let durable = Arc::clone(&self.durable);
-                    self.slots.retain_open(|card| card_is_open(&durable, card));
+                    self.slots_ui
+                        .slots
+                        .retain_open(|card| card_is_open(&durable, card));
                     let shown = self.workspace.shown().collect::<Vec<_>>();
-                    self.slots.fill_if_empty(shown);
-                    self.slots.entered_from = Some(EnteredFrom {
+                    self.slots_ui.slots.fill_if_empty(shown);
+                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
                         channel: self.durable.active_channel,
                         path: self.active_workspace.clone(),
                     });
                 } else if let Some(card) = self.aim_leaving() {
                     return self.handle_slots(Action::OpenInChannel(card));
                 }
-                self.slots.set_active(entering);
+                self.slots_ui.slots.set_active(entering);
                 let strip = self.reconcile_slots().unwrap_or_else(Task::none);
                 Task::batch([strip, self.save_window_view_soon()])
             }
             Action::Remove(card) => {
-                if !self.slots.remove(card) {
+                if !self.slots_ui.slots.remove(card) {
                     return Task::none();
                 }
                 // Its pane goes on out of sight; the other slots' panes stay
                 // mounted, and share the window again.
-                let strip = if self.slots_installed {
+                let strip = if self.slots_ui.installed {
                     self.hide_departing_surface(card);
                     let removed = self.workspace.remove_cards(&HashSet::from([card]));
                     let removed = self.apply_viewport(removed, true, DurableChange::None);
@@ -653,13 +695,13 @@ impl Cagents {
                 if self.slot_home_label(card).is_none() {
                     return Task::none();
                 }
-                self.slots.set_active(false);
+                self.slots_ui.slots.set_active(false);
                 let leave = self.reconcile_slots().unwrap_or_else(Task::none);
                 let open = self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }));
                 Task::batch([leave, open, self.save_window_view_soon()])
             }
             Action::Assign { slot, row } => {
-                if !self.slots_installed {
+                if !self.slots_ui.installed {
                     return Task::none();
                 }
                 if let Some(row) = row {
@@ -668,11 +710,11 @@ impl Cagents {
                 let Some(card) = self
                     .workspace
                     .focused()
-                    .filter(|card| self.slots.contains(*card))
+                    .filter(|card| self.slots_ui.slots.contains(*card))
                 else {
                     return Task::none();
                 };
-                if !self.slots.place(card, Placement::Slot(slot), None) {
+                if !self.slots_ui.slots.place(card, Placement::Slot(slot), None) {
                     return Task::none();
                 }
                 Task::batch([self.install_slots(), self.save_window_view_soon()])
@@ -692,7 +734,12 @@ impl Cagents {
     /// gone since.
     pub(super) fn picked_slot(&self, pick: Pick) -> Option<usize> {
         match pick {
-            Pick::Replace(card) => self.slots.cards().iter().position(|id| *id == card),
+            Pick::Replace(card) => self
+                .slots_ui
+                .slots
+                .cards()
+                .iter()
+                .position(|id| *id == card),
             Pick::Add => None,
         }
     }
@@ -701,7 +748,7 @@ impl Cagents {
     /// with the reason in `status` when it cannot go there. Checked before
     /// the picker closes, so a refusal stays in it.
     pub(super) fn slot_pick_placement(&mut self, pick: Pick, card: CardId) -> Option<Placement> {
-        if !self.slots_installed || self.refuse_palette_pane(card) {
+        if !self.slots_ui.installed || self.refuse_palette_pane(card) {
             return None;
         }
         let placement = match pick {
@@ -747,12 +794,12 @@ impl Cagents {
         let Some(card) = self.workspace.focused() else {
             return;
         };
-        if self.recent_panes.first() == Some(&card) {
+        if self.slots_ui.recent_panes.first() == Some(&card) {
             return;
         }
-        self.recent_panes.retain(|id| *id != card);
-        self.recent_panes.insert(0, card);
-        self.recent_panes.truncate(RECENT_PANES);
+        self.slots_ui.recent_panes.retain(|id| *id != card);
+        self.slots_ui.recent_panes.insert(0, card);
+        self.slots_ui.recent_panes.truncate(RECENT_PANES);
     }
 
     /// Where the slot picker lists `card` when nothing is typed, smallest
@@ -776,6 +823,7 @@ impl Cagents {
             .and_then(|index| self.durable.cards.get(index))
             .is_some_and(|state| state.kind.is_utility());
         let recency = self
+            .slots_ui
             .recent_panes
             .iter()
             .position(|id| *id == card)
@@ -799,12 +847,12 @@ impl Cagents {
     /// the slot already showing its pane.
     pub(super) fn opens_a_new_slot(&self, row: SelectionRow) -> bool {
         self.arriving_pane(row)
-            .is_some_and(|card| !self.slots.contains(card))
+            .is_some_and(|card| !self.slots_ui.slots.contains(card))
     }
 
     /// Whether the workspace has as many slots as Panes side by side allows.
     pub(super) fn slots_full(&self) -> bool {
-        self.slots.cards().len() >= self.panes_side_by_side()
+        self.slots_ui.slots.cards().len() >= self.panes_side_by_side()
     }
 
     /// Whether opening `row` at `placement` would add a slot past the most
@@ -816,7 +864,7 @@ impl Cagents {
         row: SelectionRow,
         placement: Placement,
     ) -> bool {
-        let slots = self.slots.cards().len();
+        let slots = self.slots_ui.slots.cards().len();
         let adds = match placement {
             Placement::Marked => false,
             Placement::New => true,
@@ -846,7 +894,7 @@ impl Cagents {
     /// Starts Put in slot `slot`, counted from 0, which asks which sidebar
     /// row has keyboard focus before it chooses what to put there.
     pub(super) fn begin_assign_slot(&mut self, slot: usize) -> Task<Message> {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return Task::none();
         }
         // Every row drawn, and every channel and pane wherever its row is:
@@ -874,14 +922,14 @@ impl Cagents {
     /// pane (the palette, a notification, an automation) works as opening
     /// it does. Whether it did.
     pub(super) fn open_in_slot(&mut self, card: CardId) -> Option<Task<Message>> {
-        let placement = std::mem::take(&mut self.slots_placement);
+        let placement = std::mem::take(&mut self.slots_ui.placement);
         // Only a numbered slot moves a pane a slot already holds.
-        let held = self.slots.contains(card) && !matches!(placement, Placement::Slot(_));
-        if !self.slots_installed || held || !card_is_open(&self.durable, card) {
+        let held = self.slots_ui.slots.contains(card) && !matches!(placement, Placement::Slot(_));
+        if !self.slots_ui.installed || held || !card_is_open(&self.durable, card) {
             return None;
         }
         let target = self.slots_target();
-        if !self.slots.place(card, placement, target) {
+        if !self.slots_ui.slots.place(card, placement, target) {
             return None;
         }
         Some(Task::batch([
@@ -893,8 +941,8 @@ impl Cagents {
     /// Notes that the next scope installed while the workspace shows puts
     /// `arrival` in the focused slot rather than replacing the strip.
     pub(super) fn arrive_in_slots(&mut self, arrival: Arrival) {
-        if self.slots_installed {
-            self.slots_arrival = Some(arrival);
+        if self.slots_ui.installed {
+            self.slots_ui.arrival = Some(arrival);
         }
     }
 
@@ -902,11 +950,11 @@ impl Cagents {
     /// installed to take it, as when the pane's own scope was already the
     /// one the window returns to. Whether a slot changed.
     pub(super) fn settle_slots_arrival(&mut self) -> Task<Message> {
-        match self.slots_arrival.take() {
-            Some(Arrival::Card(card)) if self.slots_installed => {
+        match self.slots_ui.arrival.take() {
+            Some(Arrival::Card(card)) if self.slots_ui.installed => {
                 let target = self.slots_target();
-                let placement = std::mem::take(&mut self.slots_placement);
-                if self.slots.place(card, placement, target) {
+                let placement = std::mem::take(&mut self.slots_ui.placement);
+                if self.slots_ui.slots.place(card, placement, target) {
                     Task::batch([self.install_slots(), self.save_window_view_soon()])
                 } else {
                     Task::none()
@@ -920,9 +968,9 @@ impl Cagents {
     /// the pane arriving, if any, in the focused slot. `scope_focus` is the
     /// pane the scope being installed would have focused.
     pub(super) fn slots_strip(&mut self, scope_focus: Option<CardId>) -> (Workspace, bool) {
-        let before = self.slots.clone();
+        let before = self.slots_ui.slots.clone();
         let target = self.slots_target();
-        let arrival = self.slots_arrival.take();
+        let arrival = self.slots_ui.arrival.take();
         let arrived = match arrival {
             Some(Arrival::Card(card)) => Some(card),
             Some(Arrival::ScopeFocus) => scope_focus,
@@ -930,14 +978,17 @@ impl Cagents {
         };
         let durable = Arc::clone(&self.durable);
         let arrived = arrived.filter(|card| card_is_open(&durable, *card));
-        let placement = std::mem::take(&mut self.slots_placement);
+        let placement = std::mem::take(&mut self.slots_ui.placement);
         if let Some(card) = arrived {
-            self.slots.place(card, placement, target);
+            self.slots_ui.slots.place(card, placement, target);
         }
         // A slot whose pane was closed while the strip showed something
         // else, or before a restart, goes.
-        self.slots.retain_open(|card| card_is_open(&durable, card));
+        self.slots_ui
+            .slots
+            .retain_open(|card| card_is_open(&durable, card));
         let cards = self
+            .slots_ui
             .slots
             .cards()
             .iter()
@@ -945,7 +996,7 @@ impl Cagents {
             .map(Self::workspace_card)
             .collect::<Vec<_>>();
         let mut strip = Self::fitted_slots_strip(
-            &self.slots,
+            &self.slots_ui.slots,
             cards,
             self.workspace.viewport_width(),
             self.panes_side_by_side(),
@@ -953,11 +1004,11 @@ impl Cagents {
         if let Some(card) = arrived
             .or(target)
             .or_else(|| self.workspace.focused())
-            .filter(|card| self.slots.contains(*card))
+            .filter(|card| self.slots_ui.slots.contains(*card))
         {
             let _ = strip.focus(card);
         }
-        let changed = self.slots != before;
+        let changed = self.slots_ui.slots != before;
         (strip, changed)
     }
 
@@ -968,7 +1019,7 @@ impl Cagents {
         (strip, changed): (Workspace, bool),
         change: DurableChange,
     ) -> Task<Message> {
-        self.slots_installed = true;
+        self.slots_ui.installed = true;
         let installed = self.install_strip(strip, None, change);
         if changed {
             Task::batch([installed, self.save_window_view_soon()])
@@ -1014,18 +1065,18 @@ impl Cagents {
     /// what the strip's own machinery did to the slots. `None` when nothing
     /// changed.
     pub(super) fn reconcile_slots(&mut self) -> Option<Task<Message>> {
-        if !self.slots_ready {
+        if !self.slots_ui.ready {
             return None;
         }
         let on = self.slots_on();
-        if on != self.slots_installed {
+        if on != self.slots_ui.installed {
             return Some(if on {
                 // The scope keeps its camera, focus and order as the
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 // Back on after the experiment was off: entered from here.
-                let save = if self.slots.entered_from.is_none() {
-                    self.slots.entered_from = Some(EnteredFrom {
+                let save = if self.slots_ui.slots.entered_from.is_none() {
+                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
                         channel: self.durable.active_channel,
                         path: self.active_workspace.clone(),
                     });
@@ -1035,16 +1086,16 @@ impl Cagents {
                 };
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
-                self.slots_arrival = None;
+                self.slots_ui.arrival = None;
                 self.leave_slots()
             } else {
                 // The experiment was turned off with the workspace showing:
                 // the window leaves it as Leave workspace would.
-                self.slots_arrival = None;
+                self.slots_ui.arrival = None;
                 let open = self.aim_leaving();
                 // Turned back on, the workspace is entered from wherever the
                 // window is then.
-                self.slots.entered_from = None;
+                self.slots_ui.slots.entered_from = None;
                 let save = self.save_window_view_soon();
                 let leave = self.leave_slots();
                 let open = open.map_or_else(Task::none, |card| {
@@ -1057,22 +1108,23 @@ impl Cagents {
             || self
                 .workspace
                 .order()
-                .eq(self.slots.cards().iter().copied())
+                .eq(self.slots_ui.slots.cards().iter().copied())
         {
             return None;
         }
         let strip = self.workspace.order().collect::<Vec<_>>();
-        let slots = self.slots.cards().len();
+        let slots = self.slots_ui.slots.cards().len();
         let closing = self
             .workspace
             .pending_close()
             .map(|pending| pending.unmounting);
         let followed = self
+            .slots_ui
             .slots
             .follow_strip(&strip, self.workspace.focused(), closing);
         let rebuild = if followed.rebuild {
             self.install_slots()
-        } else if self.slots.cards().len() < slots {
+        } else if self.slots_ui.slots.cards().len() < slots {
             // A slot whose pane closed goes as a removed one does, and the
             // others share the window again.
             self.refit_slots()
@@ -1092,7 +1144,7 @@ impl Cagents {
     /// for the caller to open; or with no such pane, back to the place the
     /// workspace was entered from, which this makes the window's scope.
     fn aim_leaving(&mut self) -> Option<CardId> {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return None;
         }
         if let Some(card) = self
@@ -1101,7 +1153,7 @@ impl Cagents {
         {
             return Some(card);
         }
-        if let Some(EnteredFrom { channel, path }) = self.slots.entered_from.clone() {
+        if let Some(EnteredFrom { channel, path }) = self.slots_ui.slots.entered_from.clone() {
             let channel = channel.filter(|id| {
                 self.durable
                     .channels
@@ -1120,7 +1172,7 @@ impl Cagents {
     /// leaving lets the rest share the window.
     fn refit_slots(&mut self) -> Task<Message> {
         let most = self.panes_side_by_side();
-        let slots = &self.slots;
+        let slots = &self.slots_ui.slots;
         let Some(update) = self
             .workspace
             .fit_panes_keeping(most, |card| slots.width(card).is_some())
@@ -1144,7 +1196,7 @@ impl Cagents {
         };
         // Home, or a scope that refused to show, as a worktree being
         // deleted does.
-        if self.slots_installed {
+        if self.slots_ui.installed {
             return Task::batch([shown, self.restore_home(true, false)]);
         }
         shown
@@ -1221,7 +1273,7 @@ impl Cagents {
         if !self.slots_enabled() {
             return None;
         }
-        let shown = self.slots_installed;
+        let shown = self.slots_ui.installed;
         let tip = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::ToggleWorkspace,
             &self.settings.keyboard_shortcuts,
@@ -1244,7 +1296,7 @@ impl Cagents {
     /// workspace had no open pane to put in a slot, when it had none, as
     /// the slots then stay as they were.
     pub(super) fn report_empty_arrival(&mut self, name: Option<String>) {
-        if !std::mem::take(&mut self.slots_arrived_empty) || !self.slots_installed {
+        if !std::mem::take(&mut self.slots_ui.arrived_empty) || !self.slots_ui.installed {
             return;
         }
         let subject = name.map_or_else(
@@ -1269,7 +1321,7 @@ impl Cagents {
             .iter()
             .filter(|card| {
                 card.existence.is_open()
-                    && !self.slots.contains(card.id)
+                    && !self.slots_ui.slots.contains(card.id)
                     && !self.closes_out_of_sight(card.id)
             })
             .map(|card| card.id)
@@ -1447,12 +1499,12 @@ impl Cagents {
     /// Add slot, beside the workspace's control while the window shows it:
     /// chooses a pane for a new last slot, or says the workspace is full.
     pub(super) fn slots_add_control(&self) -> Option<Element<'_, Message>> {
-        if !self.slots_enabled() || !self.slots_installed {
+        if !self.slots_enabled() || !self.slots_ui.installed {
             return None;
         }
         let full = self.slots_full();
         let pressable = !full && !self.modal_is_open();
-        let used = self.slots.cards().len();
+        let used = self.slots_ui.slots.cards().len();
         let most = self.panes_side_by_side();
         let full_reason = format!(
             "Slots full ({used} of {most}): raise Panes side by side in Settings > Appearance"
@@ -1506,10 +1558,15 @@ impl Cagents {
     /// The slot `card` is in, and whether it is the marked one, while the
     /// window shows its workspace.
     fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             return None;
         }
-        let slot = self.slots.cards().iter().position(|id| *id == card)?;
+        let slot = self
+            .slots_ui
+            .slots
+            .cards()
+            .iter()
+            .position(|id| *id == card)?;
         Some((slot, self.slots_target() == Some(card)))
     }
 
@@ -1517,7 +1574,7 @@ impl Cagents {
     pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
         let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
         let (origin, project, place, home_label) = self.slot_frame_origin(card);
-        let has_trailing_rule = slot + 1 < self.slots.cards().len();
+        let has_trailing_rule = slot + 1 < self.slots_ui.slots.cards().len();
         SlotFrameProps {
             slot,
             target,

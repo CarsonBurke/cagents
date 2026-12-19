@@ -407,7 +407,7 @@ impl Cagents {
     pub(super) fn fit_panes(&mut self) -> Task<Message> {
         // The workspace's slots share the window by their own widths.
         if self.slots_shown() {
-            self.slots.clear_widths();
+            self.slots_ui.slots.clear_widths();
             let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
                 return Task::none();
             };
@@ -523,7 +523,7 @@ impl Cagents {
             }
             InspectorAction::ResizeFinished => {
                 // Settings, if open, steps from the dragged width.
-                self.settings_draft.set(
+                self.settings_ui.draft.set(
                     SettingsField::InspectorWidth,
                     self.settings.inspector_width.to_string(),
                 );

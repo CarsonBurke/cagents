@@ -1267,7 +1267,7 @@ impl Cagents {
                 .source_control
                 .as_ref()
                 .is_some_and(|source| source.busy())
-            || !self.settings_pending.is_empty()
+            || !self.settings_ui.pending.is_empty()
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
         {
@@ -1389,7 +1389,7 @@ impl Cagents {
 
     /// Whether a Settings pane the user can see shows the About page.
     fn about_visible(&self) -> bool {
-        self.settings_category == SettingsCategory::About
+        self.settings_ui.category == SettingsCategory::About
             && self.durable.cards.iter().any(|card| {
                 card.kind == CardKind::Settings
                     && card.existence.is_open()

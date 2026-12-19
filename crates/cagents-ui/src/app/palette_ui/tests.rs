@@ -319,7 +319,7 @@ fn palette_query_and_reopen_reveal_the_first_selected_result() {
 fn settings_category_and_query_changes_reveal_the_new_content_start() {
     use iced::advanced::widget::Tree;
     let mut app = settings_focus_fixture();
-    app.settings_category = SettingsCategory::Keyboard;
+    app.settings_ui.category = SettingsCategory::Keyboard;
     let mut tree = Tree::new(
         app.card_view(app.workspace.focused().unwrap(), true, false)
             .as_widget(),
@@ -1003,7 +1003,8 @@ fn captured_new_tab_shortcut_creates_a_thread_once_and_respects_modals() {
 fn closing_shortcut_recording_dismisses_the_modal_and_preserves_the_binding() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app
-        .settings_draft
+        .settings_ui
+        .draft
         .shortcut_value(Command::CommandPalette)
         .unwrap()
         .to_owned();
@@ -1012,7 +1013,8 @@ fn closing_shortcut_recording_dismisses_the_modal_and_preserves_the_binding() {
     let _ = app.update_palette(Action::Close);
     assert!(!app.palette.is_open());
     assert_eq!(
-        app.settings_draft
+        app.settings_ui
+            .draft
             .shortcut_value(Command::CommandPalette)
             .unwrap(),
         before

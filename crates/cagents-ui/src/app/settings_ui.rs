@@ -2,6 +2,89 @@ use super::*;
 pub(super) use cagents_ui_settings::record_shortcut_button;
 use notify::Watcher as _;
 
+/// Settings pane editor, draft, validation, search, and reset-confirmation
+/// state owned by [`Cagents`].
+pub(super) struct State {
+    pub(super) category: SettingsCategory,
+    pub(super) search: String,
+    pub(super) shortcut_conflict_layout: cagents_ui_settings::ConflictLayout,
+    pub(super) draft: SettingsDraft,
+    pub(super) feedback: Option<SettingsFeedback>,
+    /// Whether the settings pane held focus after the last update, so the
+    /// update that moves focus away can flush the drafts typed into it.
+    pub(super) pane_focused: bool,
+    pub(super) pending: HashMap<SettingsField, (u64, String)>,
+    pub(super) generation: u64,
+    pub(super) invalid: HashMap<SettingsField, String>,
+    pub(super) save_error: Option<String>,
+    /// Resetting settings destroys every customization with no undo, so it
+    /// confirms first like every other destructive action in the shell.
+    pub(super) reset_confirm: bool,
+    pub(super) reset_keyboard_nav: Option<bool>,
+}
+
+impl State {
+    pub(super) fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            category: SettingsCategory::Appearance,
+            search: String::new(),
+            shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+            draft: SettingsDraft::from_settings(settings),
+            feedback: None,
+            pane_focused: false,
+            pending: HashMap::new(),
+            generation: 0,
+            invalid: HashMap::new(),
+            save_error: None,
+            reset_confirm: false,
+            reset_keyboard_nav: None,
+        }
+    }
+
+    pub(super) fn refresh_feedback(&mut self, has_in_flight_save: bool) {
+        self.feedback = if let Some(error) = &self.save_error {
+            Some(SettingsFeedback::Error(error.clone()))
+        } else if !self.invalid.is_empty() {
+            Some(SettingsFeedback::Invalid)
+        } else if !self.pending.is_empty() || has_in_flight_save {
+            Some(SettingsFeedback::Pending)
+        } else {
+            Some(SettingsFeedback::Saved)
+        };
+    }
+}
+
+#[cfg(test)]
+mod settings_state_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_feedback_prioritizes_save_error_invalid_pending_and_saved() {
+        let mut state = State::from_settings(&AppSettings::default());
+        state.refresh_feedback(false);
+        assert!(matches!(state.feedback, Some(SettingsFeedback::Saved)));
+
+        state.refresh_feedback(true);
+        assert!(matches!(state.feedback, Some(SettingsFeedback::Pending)));
+
+        state.invalid.insert(SettingsField::UiScale, "bad".into());
+        state.refresh_feedback(true);
+        assert!(matches!(state.feedback, Some(SettingsFeedback::Invalid)));
+
+        state.save_error = Some("disk full".into());
+        state.refresh_feedback(true);
+        assert!(matches!(
+            state.feedback,
+            Some(SettingsFeedback::Error(ref message)) if message == "disk full"
+        ));
+
+        state.save_error = None;
+        state.invalid.clear();
+        state.refresh_feedback(false);
+        assert!(matches!(state.feedback, Some(SettingsFeedback::Saved)));
+    }
+}
+
 const SHARED_PREFERENCES_EVENT_KINDS: notify::EventKindMask = notify::EventKindMask::CREATE
     .union(notify::EventKindMask::REMOVE)
     .union(notify::EventKindMask::MODIFY_DATA)
@@ -584,15 +667,15 @@ impl Cagents {
         #[cfg(not(target_os = "linux"))]
         let browser_frames = None;
         cagents_ui_settings::settings_pane(
-            self.settings_category,
-            &self.settings_draft,
-            &self.settings_search,
+            self.settings_ui.category,
+            &self.settings_ui.draft,
+            &self.settings_ui.search,
             cagents_ui_settings::SettingsContext {
-                feedback: self.settings_feedback.as_ref(),
-                invalid: &self.settings_invalid,
+                feedback: self.settings_ui.feedback.as_ref(),
+                invalid: &self.settings_ui.invalid,
                 pressed_key: self.palette.pressed_key_filter(),
                 active_layout: self.keyboard_layout.as_deref(),
-                conflict_layout: self.shortcut_conflict_layout,
+                conflict_layout: self.settings_ui.shortcut_conflict_layout,
                 device: crate::device::selected().map(|device| device.name.as_str()),
                 accounts: self.default_account_choices(),
                 providers: crate::account::Account::REPORTED
@@ -668,9 +751,12 @@ fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
     drop(app.update(message(Action::SelectConflictLayout(
         ConflictLayout::French,
     ))));
-    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::French);
-    assert_eq!(app.settings_category, SettingsCategory::Keyboard);
-    assert_eq!(app.settings_search, "conflicts");
+    assert_eq!(
+        app.settings_ui.shortcut_conflict_layout,
+        ConflictLayout::French
+    );
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+    assert_eq!(app.settings_ui.search, "conflicts");
 
     let french = layout('-', '6');
     drop(app.update(Message::KeyboardLayoutChanged(
@@ -680,10 +766,16 @@ fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
     assert_eq!(app.keyboard_layout, us);
     drop(app.update(Message::KeyboardLayoutChanged(main, french.clone())));
     assert_eq!(app.keyboard_layout, french);
-    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::French);
+    assert_eq!(
+        app.settings_ui.shortcut_conflict_layout,
+        ConflictLayout::French
+    );
 
     drop(app.update(message(Action::SettingsSearchChanged(String::new()))));
-    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::Active);
+    assert_eq!(
+        app.settings_ui.shortcut_conflict_layout,
+        ConflictLayout::Active
+    );
     assert_eq!(app.keyboard_layout, french);
 }
 
@@ -708,7 +800,7 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
     );
     drop(app.update_palette(palette_ui::Action::FilterKey));
     drop(app.palette_key_event(&shifted));
-    assert_eq!(app.settings_search, "Ctrl+Shift+1");
+    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
     assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
 
     drop(app.update_palette(palette_ui::Action::FilterKey));
@@ -722,7 +814,7 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         repeat: false,
     }));
     assert!(!app.palette.is_open());
-    assert_eq!(app.settings_search, "Ctrl+Shift+1");
+    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
     assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
 
     let numpad = press(
@@ -750,7 +842,7 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
     ] {
         drop(app.update_palette(palette_ui::Action::FilterKey));
         drop(app.palette_key_event(event));
-        assert_eq!(app.settings_search, search);
+        assert_eq!(app.settings_ui.search, search);
         assert_eq!(app.palette.pressed_key_filter(), Some(event));
     }
 

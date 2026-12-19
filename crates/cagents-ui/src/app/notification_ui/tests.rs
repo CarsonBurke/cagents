@@ -731,7 +731,7 @@ fn attention_modal_visibility_updates_presence_and_invalidates_parent_dwell_with
     );
     let stale_epoch = app.attention_focus_epoch;
     let unchanged = Arc::as_ptr(&app.durable);
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.sync_visible_attention());
     app.sync_notification_presence();
     assert_eq!(Arc::as_ptr(&app.durable), unchanged);
@@ -762,7 +762,7 @@ fn attention_modal_visibility_updates_presence_and_invalidates_parent_dwell_with
     );
     assert!(app.sidebar_state.has_card_update(card));
     assert!(!app.notification_ui.acknowledged_for_test(id));
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     drop(app.sync_visible_attention());
     app.sync_notification_presence();
     assert_eq!(
@@ -2264,7 +2264,7 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
     let (mut app, agent) = scheduled_attention_fixture();
     let session = activation_session(&agent).unwrap().id();
     app.workspace_model.agents.push(agent.clone());
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
     let generation = app.notification_ui.activation_generation;
     drop(app.update_notifications(Action::SessionActivationExpired {
@@ -2273,7 +2273,7 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
     }));
     assert_eq!(app.notification_ui.session_activation, Some(session));
     assert!(app.durable.cards.is_empty());
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     drop(app.retry_notification_activation());
     let card = CardId::from_uuid(agent.id.as_uuid());
     app.complete_automation_pane_open_for_test(card);
@@ -2418,7 +2418,7 @@ fn attention_activation_waits_for_dialog_and_latest_target_wins() {
     let id = card.id;
     Arc::make_mut(&mut app.durable).cards.push(card);
     app.workspace = Cagents::rebuild_workspace(&app.durable);
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
     assert_eq!(app.workspace.focused(), previous);
     assert_eq!(app.notification_ui.session_activation, Some(session));
@@ -2432,7 +2432,7 @@ fn attention_activation_waits_for_dialog_and_latest_target_wins() {
         Some(session),
         "a long dialog must retain an existing actor's focus request"
     );
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     drop(app.retry_notification_activation());
     assert_eq!(app.workspace.focused(), Some(id));
     assert!(app.notification_ui.session_activation.is_none());
@@ -2615,7 +2615,7 @@ fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_ge
             .unwrap()
             .generation;
         match changed {
-            "modal" => app.settings_reset_confirm = true,
+            "modal" => app.settings_ui.reset_confirm = true,
             "draft" => {
                 drop(app.update_automation_ui(crate::automation_ui::Action::New));
             }
@@ -2656,12 +2656,12 @@ fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_ge
         }
     }
     let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     let cards = app.durable.cards.clone();
     drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
     assert!(app.notification_ui.lifecycle_activation.is_none());
     assert_eq!(app.durable.cards, cards);
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
     let first = app
         .notification_ui

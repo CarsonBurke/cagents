@@ -1222,7 +1222,7 @@ fn failed_first_start_checkpoint_restores_only_the_current_unclaimed_composer() 
                 let _ = app.workspace.take_widget_focus_request();
             }
             "other-window" => app.refresh_ui.focused = false,
-            "modal" => app.settings_reset_confirm = true,
+            "modal" => app.settings_ui.reset_confirm = true,
             "registry" => app.workspace_model.identity = uuid::Uuid::new_v4(),
             "writer" => app.session = None,
             "scope" => {
@@ -1784,9 +1784,9 @@ fn declined_first_start_leaves_a_provider_switch_its_expected_identity() {
     let task = app.start_chat_draft(target);
     let (target, attempt, result) = checkpoint(task);
     assert!(result.is_ok());
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.draft_start_checkpointed(target, attempt, result));
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     no_starter(&app, card);
     let switched = fresh_chat_session(
         Provider::Claude,
@@ -2437,9 +2437,9 @@ fn draft_source_is_fixed_while_its_first_save_is_in_flight() {
     assert!(matches!(&app.card_state(card).unwrap().kind, CardKind::Chat(s) if s == &source));
     let (target, attempt, result) = checkpoint(task);
     assert!(result.is_ok());
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     drop(app.draft_start_checkpointed(target, attempt, result));
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     app.persist();
     app.session
         .as_ref()

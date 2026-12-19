@@ -757,7 +757,7 @@ mod tests {
         let input = terminal.reserve_input().unwrap();
         let id = app.begin_transfer(card, input.clone(), "the pasted image");
         app.settings.confirm_multiline_paste = true;
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
 
         drop(app.handle_terminal_transfer(Action::Read {
             id,
