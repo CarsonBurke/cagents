@@ -742,7 +742,7 @@ fn palette_row_style(selected: bool) -> cosmic::theme::Button {
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
         // Every palette action is user input; none is a lifecycle completion.
-        if self.update_prepared || self.exit.is_some() {
+        if self.window_exit.update_prepared || self.window_exit.exit.is_some() {
             return Task::none();
         }
         match action {

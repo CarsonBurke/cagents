@@ -611,7 +611,7 @@ impl Cagents {
         if self.automation_approval.available.is_empty() {
             return Vec::new();
         }
-        let can_review = !self.modal_is_open() && !self.update_prepared;
+        let can_review = !self.modal_is_open() && !self.window_exit.update_prepared;
         self.automation_approval
             .requests_in(card)
             .map(|proposal| AutomationRequestProps {
@@ -632,18 +632,18 @@ impl Cagents {
             name: proposal.definition.name.clone(),
             schedule: request_schedule(proposal),
             runs: request_runs(proposal),
-            can_review: !self.modal_is_open() && !self.update_prepared,
+            can_review: !self.modal_is_open() && !self.window_exit.update_prepared,
         })
     }
 
     /// What opens the review of `proposal`, while one may open.
     fn review_message(&self, proposal: &Proposal) -> Option<Message> {
-        (!self.modal_is_open() && !self.update_prepared).then_some(Message::AutomationApproval(
-            Action::Open {
+        (!self.modal_is_open() && !self.window_exit.update_prepared).then_some(
+            Message::AutomationApproval(Action::Open {
                 id: proposal.id,
                 revision: proposal.revision,
-            },
-        ))
+            }),
+        )
     }
 
     /// A request of the project the workspace shows whose conversation no
@@ -808,7 +808,7 @@ impl Cagents {
     }
 
     fn approval_action_is_current(&self, id: uuid::Uuid, revision: u64, generation: u64) -> bool {
-        !self.update_prepared
+        !self.window_exit.update_prepared
             && self.update_ui.confirmation.is_none()
             && !self.automation_approval.deciding
             && self.automation_approval.generation == generation
@@ -826,7 +826,7 @@ impl Cagents {
         if let Some(restore) = state.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        if self.update_prepared || self.update_ui.confirmation.is_some() {
+        if self.window_exit.update_prepared || self.update_ui.confirmation.is_some() {
             return Task::none();
         }
         iced::widget::operation::focus(
@@ -958,7 +958,7 @@ impl Cagents {
                 self.read_owed_automation_requests()
             }
             Action::Open { id, revision } => {
-                if self.update_prepared
+                if self.window_exit.update_prepared
                     || self.modal_is_open()
                     || self.chrome_ui.workspace_preview_since.is_some()
                 {
@@ -2363,7 +2363,7 @@ mod tests {
         let current = app.automation_approval.generation;
         assert_ne!(old, current);
         for generation in [old, current] {
-            app.update_prepared = generation == current;
+            app.window_exit.update_prepared = generation == current;
             for action in [
                 Action::Dismiss {
                     id: proposal.id,
@@ -2382,7 +2382,7 @@ mod tests {
                 assert!(!app.automation_approval.deciding);
             }
         }
-        app.update_prepared = false;
+        app.window_exit.update_prepared = false;
         for (id, revision) in [
             (uuid::Uuid::new_v4(), proposal.revision),
             (proposal.id, proposal.revision + 1),

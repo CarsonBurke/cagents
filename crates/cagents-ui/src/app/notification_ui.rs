@@ -973,9 +973,9 @@ impl Cagents {
     fn can_open_lifecycle_notice(&self) -> bool {
         !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
-            && self.exit.is_none()
+            && self.window_exit.exit.is_none()
             && self.workspace.pending_close().is_none()
-            && !self.update_prepared
+            && !self.window_exit.update_prepared
             && self.automation_ui.can_open_lifecycle()
     }
 
@@ -1324,10 +1324,10 @@ impl Cagents {
         let Some(session) = self.notification_ui.session_activation else {
             return Task::none();
         };
-        let blocked = self.exit.is_some()
+        let blocked = self.window_exit.exit.is_some()
             || self.workspace_inputs_blocked()
             || self.focused_repository_is_saving()
-            || self.update_prepared;
+            || self.window_exit.update_prepared;
         if self
             .notification_ui
             .activation_attempt

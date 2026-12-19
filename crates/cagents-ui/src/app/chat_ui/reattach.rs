@@ -792,7 +792,7 @@ impl Cagents {
         }
         // What the pane's own Reconnect waits for, and an update about to
         // replace the daemon.
-        if self.update_prepared
+        if self.window_exit.update_prepared
             || !runtime.commands.is_idle()
             || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0

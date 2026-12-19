@@ -252,7 +252,7 @@ impl Cagents {
     pub(super) fn release_update_recovery(&mut self) -> Task<Message> {
         // While the window is preparing to close for another update, keep
         // the refusals. The watch will try again if the update is cancelled.
-        if self.update_prepared || self.chat_ui.update_recovery.wait.holds() {
+        if self.window_exit.update_prepared || self.chat_ui.update_recovery.wait.holds() {
             return Task::none();
         }
         if self.workspace_write_held() {

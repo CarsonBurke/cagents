@@ -520,7 +520,7 @@ impl Cagents {
     /// again once none of them hold.
     fn close_queue_held(&self) -> bool {
         self.closes_under_way().next().is_some()
-            || self.update_prepared
+            || self.window_exit.update_prepared
             || self.modal_is_open()
             || self.chrome_ui.is_open()
     }

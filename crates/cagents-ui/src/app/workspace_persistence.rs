@@ -565,7 +565,7 @@ impl Cagents {
     /// focused window, chosen rather than only passed over by the pointer,
     /// with nothing covering it. Its updates are read as they come.
     pub(super) fn pane_is_active(&self, card: CardId) -> bool {
-        self.exit.is_none()
+        self.window_exit.exit.is_none()
             && self.refresh_ui.focused
             && self.workspace.focused() == Some(card)
             && !self.hover_focused(card)
@@ -666,10 +666,10 @@ impl Cagents {
     }
 
     pub(super) fn focus_attention_card(&mut self, id: CardId) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || self.workspace_inputs_blocked()
             || self.focused_repository_is_saving()
-            || self.update_prepared
+            || self.window_exit.update_prepared
         {
             return Task::none();
         }

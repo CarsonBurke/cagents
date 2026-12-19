@@ -204,9 +204,9 @@ async fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
 
     let reply =
         window_close::close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     drop(app.update(reply));
-    assert!(app.exit.is_some());
+    assert!(app.window_exit.exit.is_some());
     drop(app);
 
     let (reopened, _) = SessionRuntime::open(database, boot).unwrap();

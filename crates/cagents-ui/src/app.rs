@@ -510,16 +510,7 @@ pub struct Cagents {
     session_recovery: session_recovery::State,
     settings: AppSettings,
     settings_persistence: settings_persistence::State,
-    update_prepared: bool,
-    update_flush_pending: bool,
-    update_generation: u64,
-    update_committed: bool,
-    window_close_save: Option<WindowCloseSave>,
-    window_close_attempt: u64,
-    verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,
-    /// Set once the application has committed to exiting. No later close
-    /// request may start the exit again.
-    exit: Option<ApplicationExit>,
+    window_exit: window_lifecycle::ExitState,
     /// A shell theme change has landed that the open document pages were not
     /// rendered for. It is recorded rather than acted on, because the notice
     /// arrives on a path whose returned task libcosmic discards, and it is
@@ -1690,14 +1681,7 @@ impl Application for Cagents {
             save_health,
             session_recovery: session_recovery::State::default(),
             settings_persistence: settings_persistence::State::new(&settings),
-            update_prepared: false,
-            update_flush_pending: false,
-            update_generation: 0,
-            update_committed: false,
-            window_close_save: None,
-            window_close_attempt: 0,
-            verified_exit_snapshot: None,
-            exit: None,
+            window_exit: window_lifecycle::ExitState::default(),
             document_tone_stale: false,
             settings,
             #[cfg(target_os = "linux")]
@@ -2661,7 +2645,7 @@ impl Application for Cagents {
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
         let channel_cleanup_paused =
-            self.update_prepared || self.workspace.pending_close().is_some();
+            self.window_exit.update_prepared || self.workspace.pending_close().is_some();
         let moves_only_camera = matches!(
             &message,
             Message::Frame(_)
@@ -2717,6 +2701,7 @@ impl Application for Cagents {
             },
         );
         let task = if self
+            .window_exit
             .window_close_save
             .as_ref()
             .is_some_and(|save| save.ready)
@@ -2756,6 +2741,7 @@ impl Drop for Cagents {
         // A verified exit already saved the workspace. Keep the last-chance
         // save for forced exits and any work that changed during teardown.
         if self
+            .window_exit
             .verified_exit_snapshot
             .take()
             .is_none_or(|(revision, verified)| {

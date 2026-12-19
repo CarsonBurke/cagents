@@ -1876,12 +1876,12 @@ fn an_update_holds_the_queue_until_it_lets_go() {
     let (mut app, first) = retry_close_fixture();
     let behind = queued_terminal(&mut app, first);
     app.queue_card_close(behind, false);
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     drop(app.next_queued_card_close());
     assert_eq!(app.queued_card_closes.len(), 1);
     assert!(app.terminal_close.is_none());
 
-    app.update_prepared = false;
+    app.window_exit.update_prepared = false;
     drop(app.next_queued_card_close());
     assert_eq!(
         app.terminal_close.as_ref().map(|intent| intent.card),
@@ -1965,7 +1965,7 @@ fn a_removal_dropped_for_an_update_is_given_up() {
     let (mut app, first) = retry_close_fixture();
     app.workspace.request_close(first).unwrap();
     app.closed_terminal_cards.insert(first);
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     drop(app.update(Message::CommitClose(first)));
     assert!(app.workspace.pending_close().is_none());
     assert!(app.card_state(first).unwrap().existence.is_open());
@@ -2879,7 +2879,7 @@ fn closing_again_still_waits_for_a_close_that_is_running() {
 fn a_close_during_update_preparation_says_why_it_waits() {
     let (mut app, _) = retry_close_fixture();
     let settings = settings_beside(&mut app);
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     let notice = app.status.as_ref().expect("the refusal is reported");

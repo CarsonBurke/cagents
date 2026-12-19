@@ -533,9 +533,9 @@ mod tests {
         assert!(app.chrome_tip.shown.is_none());
         assert!(app.chrome_tip.withheld.is_some());
 
-        app.update_prepared = true;
+        app.window_exit.update_prepared = true;
         drop(app.update(Message::WindowCloseRequested(menu)));
-        app.update_prepared = false;
+        app.window_exit.update_prepared = false;
         assert!(!app.chrome_tip_withheld());
         let surface = app
             .chrome_tip

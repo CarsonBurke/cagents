@@ -1467,7 +1467,7 @@ impl Cagents {
         if self.shared_views.reopening.is_some()
             || !message_matches
             || self.modal_is_open()
-            || (pending.automatic_account && self.update_prepared)
+            || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {

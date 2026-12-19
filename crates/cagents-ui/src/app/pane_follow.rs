@@ -133,10 +133,10 @@ impl Cagents {
     /// closing, saving or held still for an update, as when it goes to a
     /// pane asking for attention.
     fn may_follow(&self) -> bool {
-        self.exit.is_none()
+        self.window_exit.exit.is_none()
             && !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
-            && !self.update_prepared
+            && !self.window_exit.update_prepared
     }
 
     /// After the transfer is applied: follows the pane when this window was

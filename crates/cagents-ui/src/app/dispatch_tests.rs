@@ -317,11 +317,11 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
     // A command is not itself refused while an update is prepared, but the
     // focus move it stands for is.
     let (mut app, first, _) = two_pane_app();
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     assert!(!app.workspace_inputs_blocked());
     drop(app.update(Message::RunCommand(Command::FocusPane2)));
     assert_eq!(app.workspace.focused(), Some(first));
-    app.update_prepared = false;
+    app.window_exit.update_prepared = false;
     drop(app.update(Message::RunCommand(Command::FocusPane2)));
     assert_ne!(app.workspace.focused(), Some(first));
 }

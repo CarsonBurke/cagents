@@ -4,6 +4,58 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Update handoff, window-close save, and application exit state for [`Cagents`].
+#[derive(Default)]
+pub(super) struct ExitState {
+    pub(super) update_prepared: bool,
+    pub(super) update_flush_pending: bool,
+    pub(super) update_generation: u64,
+    pub(super) update_committed: bool,
+    pub(super) window_close_save: Option<WindowCloseSave>,
+    pub(super) window_close_attempt: u64,
+    pub(super) verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,
+    /// Set once the application has committed to exiting. No later close
+    /// request may start the exit again.
+    pub(super) exit: Option<ApplicationExit>,
+}
+
+impl ExitState {
+    pub(super) fn begin_update_prepare(&mut self) -> u64 {
+        self.update_prepared = true;
+        self.update_flush_pending = true;
+        self.update_committed = false;
+        self.update_generation = self.update_generation.wrapping_add(1);
+        self.update_generation
+    }
+
+    pub(super) fn cancel_update_prepare(&mut self) {
+        self.update_prepared = false;
+        self.update_flush_pending = false;
+        self.update_generation = self.update_generation.wrapping_add(1);
+    }
+
+    pub(super) fn begin_update_commit_flush(&mut self) -> Option<u64> {
+        if !self.update_prepared || self.update_flush_pending || self.update_committed {
+            return None;
+        }
+        self.update_flush_pending = true;
+        Some(self.update_generation)
+    }
+
+    pub(super) fn matches_active_update(&self, generation: u64) -> bool {
+        generation == self.update_generation && self.update_prepared
+    }
+
+    pub(super) fn should_watchdog_update(&self, generation: u64) -> bool {
+        self.update_prepared && !self.update_committed && generation == self.update_generation
+    }
+
+    pub(super) fn next_window_close_attempt(&mut self) -> u64 {
+        self.window_close_attempt = self.window_close_attempt.wrapping_add(1);
+        self.window_close_attempt
+    }
+}
+
 impl Cagents {
     /// How a notice names a pane: quoted, by the title its tab shows, so a
     /// terminal reads as its numbered tab rather than a name several tabs
@@ -464,9 +516,9 @@ impl Cagents {
 
     pub(super) fn begin_window_close_save(&mut self, window: window::Id) -> Task<Message> {
         if self.core.main_window_id() != Some(window)
-            || self.exit.is_some()
-            || self.window_close_save.is_some()
-            || self.update_prepared
+            || self.window_exit.exit.is_some()
+            || self.window_exit.window_close_save.is_some()
+            || self.window_exit.update_prepared
         {
             return Task::none();
         }
@@ -500,9 +552,8 @@ impl Cagents {
                 return Task::none();
             }
         };
-        self.window_close_attempt = self.window_close_attempt.wrapping_add(1);
-        let attempt = self.window_close_attempt;
-        self.window_close_save = Some(WindowCloseSave {
+        let attempt = self.window_exit.next_window_close_attempt();
+        self.window_exit.window_close_save = Some(WindowCloseSave {
             window,
             writer: writer.writer_identity(),
             snapshot,
@@ -539,10 +590,10 @@ impl Cagents {
     }
 
     pub(super) fn window_close_saved(&mut self, attempt: u64, result: Result<(), String>) {
-        let Some(save) = self.window_close_save.as_mut() else {
+        let Some(save) = self.window_exit.window_close_save.as_mut() else {
             return;
         };
-        if self.window_close_attempt != attempt {
+        if self.window_exit.window_close_attempt != attempt {
             return;
         }
         if self.core.main_window_id() != Some(save.window)
@@ -552,13 +603,13 @@ impl Cagents {
                 .is_some_and(|writer| writer.owns_writer(&save.writer))
             || self.durable.id != save.snapshot.id
         {
-            self.window_close_save = None;
+            self.window_exit.window_close_save = None;
             return;
         }
         match result {
             Ok(()) => save.ready = true,
             Err(error) => {
-                self.window_close_save = None;
+                self.window_exit.window_close_save = None;
                 self.report_window_close_save_error(error);
             }
         }
@@ -567,7 +618,11 @@ impl Cagents {
     // Run after the update tail, which can settle pane closes, commit drafts
     // and queue newer workspace snapshots.
     pub(super) fn finish_window_close_save(&mut self) -> Task<Message> {
-        let Some(save) = self.window_close_save.take_if(|save| save.ready) else {
+        let Some(save) = self
+            .window_exit
+            .window_close_save
+            .take_if(|save| save.ready)
+        else {
             return Task::none();
         };
         if self.dirty_repository_close.is_some() {
@@ -585,7 +640,7 @@ impl Cagents {
         if save.revision != self.replica_capture.generation || save.snapshot != current {
             return self.begin_window_close_save(save.window);
         }
-        self.verified_exit_snapshot = Some((save.revision, current));
+        self.window_exit.verified_exit_snapshot = Some((save.revision, current));
         self.close_application(None)
     }
 
@@ -593,7 +648,7 @@ impl Cagents {
         &mut self,
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             return Task::none();
         }
         self.persist();
@@ -620,7 +675,7 @@ impl Cagents {
         &mut self,
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
-        self.window_close_save = None;
+        self.window_exit.window_close_save = None;
         self.notices.resolve(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
@@ -644,7 +699,7 @@ impl Cagents {
         let permission_changes_finished = !self.prompt_answering.changes_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
-        self.exit = Some(ApplicationExit {
+        self.window_exit.exit = Some(ApplicationExit {
             closing: close.as_ref().map(|(window, _)| *window),
             servers_reaped: false,
             chats_closed,
@@ -683,7 +738,7 @@ impl Cagents {
         &mut self,
         advance: impl FnOnce(&mut ApplicationExit),
     ) -> Task<Message> {
-        let Some(exit) = self.exit.as_mut() else {
+        let Some(exit) = self.window_exit.exit.as_mut() else {
             return Task::none();
         };
         advance(exit);
@@ -1081,5 +1136,41 @@ impl Cagents {
         close.focused = next_dirty_close_control(close.focused, backwards, saving, discardable);
         iced::widget::operation::focus(dirty_close_control_id(close.card, close.focused))
             .map(cosmic::Action::App)
+    }
+}
+
+#[cfg(test)]
+mod exit_state_tests {
+    use super::ExitState;
+
+    #[test]
+    fn exit_state_enforces_update_prepare_commit_and_cancel_generations() {
+        let mut state = ExitState::default();
+        assert_eq!(state.begin_update_commit_flush(), None);
+
+        let gen1 = state.begin_update_prepare();
+        assert_eq!(gen1, 1);
+        assert!(state.update_prepared);
+        assert!(state.update_flush_pending);
+        assert!(state.matches_active_update(gen1));
+        assert!(state.should_watchdog_update(gen1));
+        // Commit is blocked while the initial prepare flush is still pending.
+        assert_eq!(state.begin_update_commit_flush(), None);
+
+        state.update_flush_pending = false;
+        assert_eq!(state.begin_update_commit_flush(), Some(gen1));
+        assert!(state.update_flush_pending);
+
+        // Cancelling invalidates the old generation and clears pending flags.
+        state.cancel_update_prepare();
+        assert!(!state.update_prepared);
+        assert!(!state.update_flush_pending);
+        assert!(!state.matches_active_update(gen1));
+        assert!(!state.should_watchdog_update(gen1));
+
+        let gen2 = state.begin_update_prepare();
+        assert!(gen2 > gen1);
+        assert_eq!(state.next_window_close_attempt(), 1);
+        assert_eq!(state.next_window_close_attempt(), 2);
     }
 }

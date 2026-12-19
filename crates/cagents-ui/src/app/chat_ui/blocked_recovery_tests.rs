@@ -2604,7 +2604,7 @@ fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
         // Keep the timer and reply path running even while the window is
         // preparing for an update. Reopen only once that preparation ends.
         for prepared in [true, false] {
-            app.update_prepared = prepared;
+            app.window_exit.update_prepared = prepared;
             let due = executor.block_on(recovery_message(&mut watch));
             assert!(matches!(&due, Message::ChatUi(Action::UpdateRecoveryDue)));
             assert!(into_stream(app.update(due)).is_some(), "ask the daemon");

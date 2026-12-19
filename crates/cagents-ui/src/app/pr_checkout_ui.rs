@@ -28,7 +28,7 @@ impl Cagents {
     }
 
     pub(super) fn pr_creation_origin_is_current(&self, origin: &PrCheckoutOrigin) -> bool {
-        !self.update_prepared
+        !self.window_exit.update_prepared
             && !self.project_ui.closing.contains_key(&origin.project)
             && self.sidebar_model.project(origin.project).is_some()
             && matches!(self.cards.get(&origin.card), Some(CardRuntime::PullRequests(pane))
@@ -132,7 +132,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        if self.update_prepared {
+        if self.window_exit.update_prepared {
             if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                 pane.review.report_checkout_error(
                     "Checkout preparation paused for the update. Prepare it again after cancelling the update."

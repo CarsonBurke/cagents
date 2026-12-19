@@ -816,7 +816,7 @@ impl Cagents {
         if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
             closing.retry.failures = 0;
         }
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             return self.finish_close_handoffs_for_exit();
         }
         self.read_close_receipt(target, receipt, false, Duration::ZERO)
@@ -844,7 +844,7 @@ impl Cagents {
             saved.close_receipt = None;
         }
         self.persist();
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             return self.finish_close_handoffs_for_exit();
         }
         self.retry_parked_stop_while_answering(target, device)
@@ -924,7 +924,7 @@ impl Cagents {
                 );
             }
             Ok(ChatCloseOutcome::Pending) => {
-                return if self.exit.is_none() {
+                return if self.window_exit.exit.is_none() {
                     self.read_close_receipt(target, receipt, false, Duration::ZERO)
                 } else {
                     drop(reader.take());
@@ -933,7 +933,7 @@ impl Cagents {
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read the outcome of a closed chat");
-                if self.exit.is_some() {
+                if self.window_exit.exit.is_some() {
                     return Task::none();
                 }
                 // Another device known not to answer is read again when it
@@ -983,7 +983,7 @@ impl Cagents {
     pub(in crate::app) fn acknowledge_saved_chat_closes(&mut self) -> Task<Message> {
         if self.chat_ui.chat_close_acknowledgements_pending
             || self.durable.pending_chat_close_acknowledgements.is_empty()
-            || self.exit.is_some()
+            || self.window_exit.exit.is_some()
             || !self.chat_close_acknowledgement_save_ready()
         {
             return Task::none();
@@ -1053,7 +1053,7 @@ impl Cagents {
             }
             self.save_snapshot();
         }
-        if retry && self.exit.is_none() {
+        if retry && self.window_exit.exit.is_none() {
             return cosmic::task::future(async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Message::ChatUi(Action::RetryChatCloseAcknowledgements)
@@ -1161,7 +1161,7 @@ impl Cagents {
                 .insert(closing.card, closing.session.clone());
         }
         self.persist();
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             // Nothing reopens on the way out. A refusal heard now is saved,
             // and reported when the window next opens.
             return self.finish_close_handoffs_for_exit();
@@ -1200,7 +1200,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn resume_workspace_background_reopens(&mut self) -> Task<Message> {
-        if self.workspace_write_held() || self.exit.is_some() {
+        if self.workspace_write_held() || self.window_exit.exit.is_some() {
             return Task::none();
         }
         let mut tasks = Vec::new();

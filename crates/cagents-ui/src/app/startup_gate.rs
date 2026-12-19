@@ -1570,7 +1570,10 @@ impl Cagents {
             return Task::none();
         }
         self.startup_gate.late_restore = None;
-        if self.update_prepared || self.exit.is_some() || !self.restore_owner_current(&restore) {
+        if self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || !self.restore_owner_current(&restore)
+        {
             return Task::none();
         }
         match inspection.outcome {
@@ -1830,7 +1833,10 @@ impl Cagents {
 
     #[cfg(target_os = "linux")]
     fn current_startup_verdict(&self) -> Result<Option<PaneNotes>, String> {
-        if self.update_prepared || self.exit.is_some() || !self.startup_gate.reported {
+        if self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || !self.startup_gate.reported
+        {
             return Err("the window is still changing its update state".into());
         }
         match self.inspect_startup_panes() {

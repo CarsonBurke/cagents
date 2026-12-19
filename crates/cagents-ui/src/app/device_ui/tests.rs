@@ -318,7 +318,7 @@ fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
         source_token: None,
     })));
     assert!(app.automation_ui.draft_dirty());
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
 }
 
 #[test]
@@ -358,7 +358,7 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     );
 
     drop(app.update(Message::Device(ready)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(window));
     assert_eq!(
         repository_runtime(&app, card).editor_text().as_deref(),
@@ -377,7 +377,7 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     // Selecting the same device again consults the retained switch.
     drop(app.update(Message::Device(Action::Device(0))));
     assert!(!app.device_ui.busy());
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     app.chrome_ui.close_popup(chrome_ui::Popup::Notices);
 
     drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
@@ -398,7 +398,7 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
             source_token: None,
         })),
     );
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert!(repository_runtime(&app, card).is_dirty());
 
     drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
@@ -410,7 +410,7 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
             source_token: None,
         })),
     );
-    assert!(app.exit.is_some());
+    assert!(app.window_exit.exit.is_some());
     assert!(app.core.main_window_id().is_none());
 }
 
@@ -3852,7 +3852,7 @@ fn window_close_preserves_device_edits_until_explicit_resolution() {
     let window = cosmic::iced::window::Id::unique();
     app.core.set_main_window_id(Some(window));
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.transient_work_close, Some(window));
     assert_eq!(app.device_ui.content.text(), "unsaved draft");
     drop(app.update(Message::ReturnToDeviceBeforeClose));
@@ -3861,7 +3861,7 @@ fn window_close_preserves_device_edits_until_explicit_resolution() {
     drop(app.update_device(Action::Save));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(
-        app.exit.is_none(),
+        app.window_exit.exit.is_none(),
         "an in-flight save must keep the UI alive"
     );
     drop(app.update_device(Action::Loaded {
@@ -3874,11 +3874,11 @@ fn window_close_preserves_device_edits_until_explicit_resolution() {
         "failed save must not clear the dirty buffer"
     );
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     drop(app.update(Message::CancelTransientWorkClose));
     drop(app.update_device(Action::DiscardChanges));
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_some());
+    assert!(app.window_exit.exit.is_some());
 }
 
 #[test]

@@ -595,7 +595,7 @@ impl Cagents {
         // background, where its rows may still be in view.
         let probe = self
             .lost_probe_deadline()
-            .filter(|_| !self.update_prepared)
+            .filter(|_| !self.window_exit.update_prepared)
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(LostProbeDeadline(deadline), lost_probe_stream)
             });
@@ -607,7 +607,7 @@ impl Cagents {
             .map_or_else(Subscription::none, |at| {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             return Subscription::batch([source, probe, lapse]);
         }
         let refresh = self
@@ -1003,7 +1003,7 @@ impl Cagents {
     /// the tick would not have made. Becoming visible again catches every pane
     /// up through [`Self::refresh`] instead.
     pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             // Nothing is read meanwhile, so every pane on screen counts as
             // shown again once reading resumes, and reads what fell due.
             self.refresh_ui.shown_reviews.clear();
@@ -1090,7 +1090,7 @@ impl Cagents {
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             return Task::none();
         }
         // Focus return may race a deadline which became due while unfocused.

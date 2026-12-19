@@ -4234,7 +4234,7 @@ fn a_closed_updater_pipe_after_surface_open_keeps_the_conversation_and_unsaved_d
         )),
         "report failure must not issue window exit or close: {effects:?}"
     );
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.durable.cards, cards);
     assert!(Arc::ptr_eq(
         chat_runtime(&app, card).handle().unwrap(),
@@ -11848,7 +11848,7 @@ fn window_close_protects_attachments_local_followups_and_request_answers() {
         let window = cosmic::iced::window::Id::unique();
         app.core.set_main_window_id(Some(window));
         drop(app.update(Message::WindowCloseRequested(window)));
-        assert!(app.exit.is_none());
+        assert!(app.window_exit.exit.is_none());
         assert_eq!(app.transient_work_close, Some(window));
         drop(app.update(Message::CancelTransientWorkClose));
         assert!(app.window_close_transient_blocker().is_some());
@@ -11856,7 +11856,10 @@ fn window_close_protects_attachments_local_followups_and_request_answers() {
             app.chat_ui.parked.insert(card, runtime);
         }
         drop(app.update(Message::WindowCloseRequested(window)));
-        assert!(app.exit.is_none(), "hidden chat input also blocks closing");
+        assert!(
+            app.window_exit.exit.is_none(),
+            "hidden chat input also blocks closing"
+        );
         assert_eq!(app.transient_work_close, Some(window));
     }
 }
@@ -14834,7 +14837,7 @@ fn deferred_send_settles_attachments_under_updated_shell_gates() {
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
 
         app.settings_reset_confirm = modal;
-        app.update_prepared = !modal;
+        app.window_exit.update_prepared = !modal;
         let result = Attachment::file("/fixture/image.png");
         drop(app.update(Message::ChatUi(Action::ImageSaved(
             image,
@@ -14849,7 +14852,7 @@ fn deferred_send_settles_attachments_under_updated_shell_gates() {
         assert!(runtime.composer_note().unwrap().contains("again"));
 
         app.settings_reset_confirm = false;
-        app.update_prepared = false;
+        app.window_exit.update_prepared = false;
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
         assert_eq!(
@@ -35982,7 +35985,7 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
         let _ = app.commit_application_exit(None);
         let _ = app.update(Message::WindowClosed(window));
         let _ = app.update(Message::LanguageServersReaped);
-        assert!(!app.exit.unwrap().is_complete());
+        assert!(!app.window_exit.exit.unwrap().is_complete());
 
         let _ = app.update(if acknowledged {
             Message::ChatUi(Action::ChatCloseAccepted(
@@ -35992,7 +35995,7 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
         } else {
             Message::ExitDaemonRequestsTimedOut
         });
-        assert!(app.exit.unwrap().is_complete());
+        assert!(app.window_exit.exit.unwrap().is_complete());
         assert!(
             app.chat_ui.closing_in_background(),
             "the stop has yet to settle"

@@ -299,7 +299,7 @@ fn an_update_does_not_retry_after_the_destination_has_opened() {
     drop(app.update(Message::DeviceUpdate(Action::Finished(Ok(success())))));
 
     assert!(!app.device_ui.busy());
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert!(app.device_update_ui.offer.is_none());
 }
 

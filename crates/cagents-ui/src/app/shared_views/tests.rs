@@ -10441,7 +10441,7 @@ fn a_kept_closed_pane_whose_stop_settles_at_exit_stays_saved() {
     let CardKind::Chat(session) = app.card_state(pane.id).unwrap().kind.clone() else {
         panic!("a chat pane");
     };
-    app.exit = Some(ApplicationExit {
+    app.window_exit.exit = Some(ApplicationExit {
         closing: None,
         servers_reaped: false,
         chats_closed: false,
@@ -10460,7 +10460,7 @@ fn a_kept_closed_pane_whose_stop_settles_at_exit_stays_saved() {
             .any(|stopping| stopping.session.id == session.id && stopping.refused.is_none()),
         "the next launch asks again"
     );
-    assert!(app.exit.is_some_and(|exit| exit.chats_closed));
+    assert!(app.window_exit.exit.is_some_and(|exit| exit.chats_closed));
     next_launch_takes_away(&mut app, &pane);
 }
 
