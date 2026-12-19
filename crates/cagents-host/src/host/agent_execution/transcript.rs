@@ -2145,6 +2145,20 @@ mod tests {
                     chat_id,
                     &crate::daemon::holder_registry::Process { pid: 1, start: 1 },
                 );
+            let agent_id = crate::model::AgentId::new();
+            let startup_ctx =
+                std::sync::Arc::new(crate::chat::protocol::ExecutionContext::new(None));
+            worker_host.execution_startups().insert(
+                agent_id,
+                (
+                    crate::agent_execution::HostedSession::Chat(session_for_worker.clone()),
+                    startup_ctx,
+                ),
+            );
+            let startup_roundtrip = worker_host.execution_startups().contains_key(&agent_id)
+                && worker_host.execution_startups().get(&agent_id).is_some()
+                && worker_host.execution_startups().remove(&agent_id).is_some()
+                && !worker_host.execution_startups().contains_key(&agent_id);
             let _ = done_tx.send((
                 resolved,
                 conversations,
@@ -2156,7 +2170,8 @@ mod tests {
                     && completed_instance
                     && session_present
                     && not_close_only
-                    && other_provider,
+                    && other_provider
+                    && startup_roundtrip,
             ));
         });
         let (resolved, conversations, live_source, ceiling_handle, exited, chat_reads_ok) = done_rx

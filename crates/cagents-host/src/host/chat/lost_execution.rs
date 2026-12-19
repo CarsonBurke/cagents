@@ -451,12 +451,10 @@ pub(super) fn what_holds_after_startup(
     };
     // A startup cleanup owner retained for the agent is a launch of this boot
     // whose teardown is unconfirmed.
-    if agent.as_ref().is_some_and(|agent| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_startups
-            .contains_key(&agent.id)
-    }) {
+    if agent
+        .as_ref()
+        .is_some_and(|agent| host.execution_startups().contains_key(&agent.id))
+    {
         return Ok(Some(Holds::LaunchUnconfirmed));
     }
     let mut owned_startup = None;

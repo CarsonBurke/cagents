@@ -183,7 +183,6 @@ pub(super) fn settle_startup_for_exit(
         }
         let managed = state
             .execution_startups
-            .iter()
             .find_map(|(agent, (source, context))| {
                 (Arc::ptr_eq(context, &startup.context) && source.id() == startup.requested.id)
                     .then(|| (*agent, source.clone()))

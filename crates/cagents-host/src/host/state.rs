@@ -567,6 +567,81 @@ impl SharedHistoryRetirement {
     }
 }
 
+pub(in crate::host) type ExecutionStartup = (
+    crate::agent_execution::HostedSession,
+    Arc<crate::chat::protocol::ExecutionContext>,
+);
+
+/// Leaf-locked map of in-flight and unconfirmed agent execution startup
+/// cleanup owners shared between [`HostLock`] and [`HostState`] so agent
+/// dispatch, close, Codex reconnect, and lost-execution checks never
+/// serialize on `HostMutex<HostState>`.
+///
+/// Lock order: `HostMutex<HostState>` -> `SharedExecutionStartups`. Never
+/// acquire `HostMutex<HostState>` while holding this lock.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedExecutionStartups(
+    Arc<Mutex<BTreeMap<crate::model::AgentId, ExecutionStartup>>>,
+);
+
+impl SharedExecutionStartups {
+    pub(in crate::host) fn insert(&self, agent: crate::model::AgentId, entry: ExecutionStartup) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(agent, entry);
+    }
+
+    pub(in crate::host) fn get(&self, agent: &crate::model::AgentId) -> Option<ExecutionStartup> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent)
+            .cloned()
+    }
+
+    pub(in crate::host) fn contains_key(&self, agent: &crate::model::AgentId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(agent)
+    }
+
+    pub(in crate::host) fn remove(
+        &self,
+        agent: &crate::model::AgentId,
+    ) -> Option<ExecutionStartup> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(agent)
+    }
+
+    pub(in crate::host) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+
+    pub(in crate::host) fn sessions(&self) -> Vec<crate::agent_execution::HostedSession> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    pub(in crate::host) fn find_map<T>(
+        &self,
+        mut f: impl FnMut((&crate::model::AgentId, &ExecutionStartup)) -> Option<T>,
+    ) -> Option<T> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find_map(&mut f)
+    }
+}
+
 /// Leaf-locked map of terminal hook proofs shared between [`HostLock`] and
 /// [`HostState`] so agent hook callbacks and hooked-terminal queries never
 /// serialize on `HostMutex<HostState>`.
@@ -716,6 +791,7 @@ pub(crate) struct HostLock {
     presentation: presentation::SharedPresentation,
     chat_presentation: super::chat::presentation::SharedChatPresentation,
     terminal_hooks: SharedTerminalHooks,
+    execution_startups: SharedExecutionStartups,
     history_retirement: SharedHistoryRetirement,
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
@@ -753,6 +829,7 @@ impl HostLock {
         let presentation = state.presentation.clone();
         let chat_presentation = state.chat_presentation.clone();
         let terminal_hooks = state.terminal_hooks.clone();
+        let execution_startups = state.execution_startups.clone();
         let history_retirement = state.history_retirement.clone();
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
@@ -788,6 +865,7 @@ impl HostLock {
             presentation,
             chat_presentation,
             terminal_hooks,
+            execution_startups,
             history_retirement,
             claude_settings,
             lifecycle,
@@ -1029,6 +1107,10 @@ impl HostLock {
 
     pub(in crate::host) fn terminal_hooks(&self) -> &SharedTerminalHooks {
         &self.terminal_hooks
+    }
+
+    pub(in crate::host) fn execution_startups(&self) -> &SharedExecutionStartups {
+        &self.execution_startups
     }
 
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
@@ -1505,13 +1587,7 @@ pub(crate) struct HostState {
     /// it runs the hook cagents installs for it. Lost with the daemon; the
     /// provider's next hook call shows it again.
     pub(super) terminal_hooks: SharedTerminalHooks,
-    pub(super) execution_startups: BTreeMap<
-        crate::model::AgentId,
-        (
-            crate::agent_execution::HostedSession,
-            Arc<crate::chat::protocol::ExecutionContext>,
-        ),
-    >,
+    pub(super) execution_startups: SharedExecutionStartups,
     /// Observers reading the last committed registry while its writer opens.
     /// They reconnect for a baseline that includes startup reconciliation.
     #[cfg(target_os = "linux")]
@@ -1813,7 +1889,7 @@ impl HostState {
                 chat_presentation.clone(),
             ),
             terminal_hooks: SharedTerminalHooks::default(),
-            execution_startups: BTreeMap::new(),
+            execution_startups: SharedExecutionStartups::default(),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
             watchers_state,
