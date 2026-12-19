@@ -1258,7 +1258,7 @@ pub(super) fn start_publishing(
                 failed_close: None,
             });
         }
-        let handle = if let Some(prepared_identity) = prepared_identity {
+        let handle = if remote {
             // The helper creates and owns the sole live reducer and Store.
             drop((adapter, initial, store));
             Handle::start_remote_owned(

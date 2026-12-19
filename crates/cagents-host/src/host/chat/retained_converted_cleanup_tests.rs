@@ -169,7 +169,8 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
         .unwrap();
     let environment = spec.environment.clone();
     let pending =
-        Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();
+        Handle::start_remote_owned(spec, source.clone(), Some(prepared), environment, |_| {})
+            .unwrap();
     let identity = pending.actor_identity().unwrap();
     cleanup.0.push(identity.record.clone());
     let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();

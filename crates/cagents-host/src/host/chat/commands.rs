@@ -293,7 +293,7 @@ pub(super) fn matches_pane_retry_owner(
     hosted: &Session,
 ) -> bool {
     let requested = &origin.source;
-    if requested.launch.provider != Provider::Claude
+    if !chat::runtime::supports_retained_json_lines(requested.launch.provider)
         || requested.launch.session_id.is_none()
         || requested.terminal.is_some()
         || requested.owned_codex_listener.is_some()
@@ -410,7 +410,7 @@ pub(super) fn prepare_resume(
     // Errors/unproved exit never fall back to treating it as live.
     let retirement = if unconfirmed {
         retained_resume::ResumeRetirement::Abandoned
-    } else if source.launch.provider == Provider::Claude {
+    } else if retained_resume::uses_retained_resume(&source) {
         retained_resume::inspect_resume_retirement_for_start(host, &source).map_err(setup_error)?
     } else {
         retained_resume::ResumeRetirement::Unclassified
@@ -503,7 +503,7 @@ pub(super) fn prepare_resume(
         if previous_boot || unconfirmed || unstarted == Some(retained_resume::Unstarted::InLineage)
         {
             true
-        } else if source.launch.provider == Provider::Claude {
+        } else if retained_resume::uses_retained_resume(&source) {
             retained_resume::prepare_resume_verified_for_start(host, &source, retirement.verified())
                 .map_err(setup_error)?
         } else {
@@ -535,7 +535,7 @@ pub(super) fn prepare_resume(
     }
     // A changed boot proves the old owner is gone, not that the
     // recorded launch still selects the account home it ran under.
-    if previous_boot && source.launch.provider == Provider::Claude {
+    if previous_boot && retained_resume::uses_retained_resume(&source) {
         retained_resume::ensure_prior_boot_account_for_start(host, &source).map_err(setup_error)?;
     }
     // The old process is proved ended, as after a daemon stop: its
@@ -611,7 +611,7 @@ pub(super) fn queue_recipient_scope(
     let Some(record) = state.chats.get(&session.id) else {
         return Ok(None);
     };
-    if session.launch.provider != Provider::Claude
+    if !chat::runtime::supports_retained_json_lines(session.launch.provider)
         || record.current_session() != *session
         || record.returning_terminal
         || !record.handle.is_ready()

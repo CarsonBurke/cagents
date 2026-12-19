@@ -217,14 +217,14 @@ impl Handle {
     pub fn start_remote_owned(
         spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: chat::protocol::claude::PreparedIdentity,
+        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         RemoteActor::spawn(
             spec,
             source,
-            Some(prepared_identity),
+            prepared_identity,
             recovery_environment,
             notify,
         )

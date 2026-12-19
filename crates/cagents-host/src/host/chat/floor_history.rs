@@ -380,7 +380,7 @@ pub(super) fn prepare_resume(
                 ));
             }
         }
-    } else if source.launch.provider == Provider::Claude {
+    } else if retained_resume::uses_retained_resume(source) {
         // The next ID has no ownership rows for the old account home.
         retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
     }
