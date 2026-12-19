@@ -78,6 +78,33 @@ impl Operation for ChatAccountRoute {
     type Reply = ChatAccountRouteReply;
 }
 
+/// Removes the name an agent gave a pane or channel, which then shows the
+/// person's name if they gave it one, or else its automatic title. Only the
+/// person may send it: an agent's connection is refused, and removes its own
+/// name with an ordinary `Rename` and an empty name. Removing it doesn't stop
+/// an agent from naming the pane or channel again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoveAgentName {
+    Pane(CardId),
+    Channel(crate::model::ChannelId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveAgentNameReply {
+    /// Whether an agent had named it; there was nothing to remove when not.
+    pub removed: bool,
+    /// The name the person gave it, which shows whether or not an agent's
+    /// name was removed.
+    pub person: Option<String>,
+    /// The model sequence that includes the removal.
+    pub sequence: u64,
+}
+
+impl Operation for RemoveAgentName {
+    const CAPABILITY: Capability = Capability::RemoveAgentName;
+    type Reply = RemoveAgentNameReply;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -941,6 +968,65 @@ mod tests {
                 assert_eq!(decoded.decode_payload::<String>().unwrap(), outcome);
             }
         }
+    }
+
+    #[test]
+    fn remove_agent_name_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/workspace.agent_name.remove.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RemoveAgentName::CAPABILITY;
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        let pane = RemoveAgentName::Pane(CardId::from_uuid(uuid::Uuid::from_u128(1)));
+        let channel =
+            RemoveAgentName::Channel(crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(2)));
+        let reply = RemoveAgentNameReply {
+            removed: true,
+            person: Some("Release notes".into()),
+            sequence: 9,
+        };
+        // A pane's request is recorded; a channel's differs only in its
+        // variant, the payload's first byte after the capability name.
+        let channel_envelope =
+            NamedEnvelope::new(311, 44, proof.clone(), feature, channel).unwrap();
+        assert_eq!(
+            channel_envelope
+                .decode_payload::<RemoveAgentName>()
+                .unwrap(),
+            channel
+        );
+        let request = NamedEnvelope::new(311, 44, proof.clone(), feature, pane).unwrap();
+        assert_eq!(request.decode_payload::<RemoveAgentName>().unwrap(), pane);
+        let response = NamedEnvelope::new(311, 44, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<RemoveAgentNameReply>().unwrap(),
+            reply
+        );
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

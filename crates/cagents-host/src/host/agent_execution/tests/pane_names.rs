@@ -7,7 +7,9 @@ use crate::{
         BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, ChannelId,
         ChannelTitleSource, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
-    terminal_ipc::{ProtocolError, ProtocolErrorCode, TerminalSpawnOptions},
+    terminal_ipc::{
+        ProtocolError, ProtocolErrorCode, TerminalSpawnOptions, named::RemoveAgentName,
+    },
     workspace_model::{
         ModelChannel, RenameTarget, Renamed, WorkspaceModel,
         views::{Change, Pane, Scope},
@@ -364,4 +366,45 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
     let message = refused(rename_as(PEER, RenameTarget::Channel(Some(other)), "Taken"));
     assert!(message.contains("can't rename it"), "{message}");
     assert_eq!(channel(other).agent_title, None);
+
+    // The person removes the name an agent gave, once its session no longer
+    // has to; an agent can't remove one for them.
+    let remove_as = |client: u64, target: RemoveAgentName| {
+        crate::host::workspace::remove_agent_name(&host, client, target)
+    };
+    rename_as(AGENT, RenameTarget::Pane(None), "Lead").unwrap();
+    let error = remove_as(AGENT, RemoveAgentName::Pane(own.id)).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert_eq!(saved(own.id).agent_title.as_deref(), Some("Lead"));
+    let removed = remove_as(USER, RemoveAgentName::Pane(own.id)).unwrap();
+    assert!(removed.removed);
+    assert_eq!(removed.person, None);
+    assert_eq!(saved(own.id).agent_title, None);
+    assert!(
+        !remove_as(USER, RemoveAgentName::Pane(own.id))
+            .unwrap()
+            .removed
+    );
+    // Under the person's own name, which stays.
+    rename_as(USER, RenameTarget::Pane(Some(own.id)), "Mine").unwrap();
+    rename_as(AGENT, RenameTarget::Pane(None), "Lead again").unwrap();
+    let removed = remove_as(USER, RemoveAgentName::Pane(own.id)).unwrap();
+    assert!(removed.removed);
+    assert_eq!(removed.person.as_deref(), Some("Mine"));
+    let current = saved(own.id);
+    assert_eq!(
+        (current.user_title.as_deref(), current.agent_title),
+        (Some("Mine"), None)
+    );
+    // An agent may name it again afterwards.
+    rename_as(AGENT, RenameTarget::Pane(None), "Lead later").unwrap();
+    assert_eq!(saved(own.id).agent_title.as_deref(), Some("Lead later"));
+    // A channel's goes back to the name it had without one.
+    assert_eq!(channel(home).agent_title.as_deref(), Some("Workers"));
+    let removed = remove_as(USER, RemoveAgentName::Channel(home)).unwrap();
+    assert!(removed.removed);
+    assert_eq!(removed.person, None);
+    let current = channel(home);
+    assert_eq!(current.agent_title, None);
+    assert_ne!(current.title_source, ChannelTitleSource::Agent);
 }

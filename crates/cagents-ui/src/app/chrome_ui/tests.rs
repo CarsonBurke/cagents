@@ -1014,7 +1014,7 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
         drop(app.update_chrome(Action::RenameChannel(id)));
         // No conversation here names the channel, so the copy says what
         // clearing does without promising a name.
-        let (placeholder, caption, submit) = app.channel_rename_copy(id, true);
+        let (placeholder, caption, submit) = app.channel_rename_copy(id, RenameDraft::Blank);
         assert_eq!(placeholder, "Channel name");
         assert_eq!(
             caption,
@@ -1022,7 +1022,7 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
         );
         assert_eq!(submit, given.then_some("Use automatic name"));
         assert_eq!(
-            app.channel_rename_copy(id, false).1,
+            app.channel_rename_copy(id, RenameDraft::Named).1,
             if given {
                 "Clear the name to use its conversation's name."
             } else {
@@ -1053,8 +1053,9 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
     }
 }
 
-/// A channel only an agent named says so, keeps the agent's name when
-/// the person submits it unchanged, and takes the person's name over it.
+/// A channel only an agent named says so, offers to remove the agent's
+/// name, lets the person keep it as their own by submitting it unchanged
+/// (#7837), and takes the person's name over it.
 #[test]
 fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
@@ -1076,28 +1077,62 @@ fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
     }];
     app.channel_ui.agent_names.insert(id, "Release".into());
     assert_eq!(
-        app.channel_rename_copy(id, true),
+        app.channel_rename_copy(id, RenameDraft::Blank),
         (
-            "Release".into(),
-            "Name cannot be blank. An agent named this channel; a name you give shows instead.",
-            None
+            "Channel name".into(),
+            "The channel stays unnamed until its conversation names it. An agent can name it again.",
+            Some("Remove agent's name")
         )
     );
     assert_eq!(
-        app.channel_rename_copy(id, false).1,
+        app.channel_rename_copy(id, RenameDraft::Named).1,
         "An agent named this channel. A name you give shows instead."
     );
+    assert_eq!(
+        app.channel_rename_copy(id, RenameDraft::AgentsName),
+        (
+            "Channel name".into(),
+            "An agent named this channel. Keep the name to make it yours, or clear it to remove the agent's name.",
+            Some("Keep name")
+        )
+    );
+
+    // Clearing the field removes the agent's name through the daemon, not
+    // the window's own model edits, which never change an agent's name.
     drop(app.update_chrome(Action::RenameChannel(id)));
-    assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Release");
+    drop(app.update_chrome(Action::RenameChanged(String::new())));
     drop(app.update_chrome(Action::RenameSubmit));
     assert!(app.chrome_ui.rename.is_none());
+    assert!(requests.try_recv().is_err());
+    assert_eq!(
+        app.durable.channels[0].title_source,
+        ChannelTitleSource::Agent,
+        "the registry's edge renames it"
+    );
+
+    // Submitting the agent's name unchanged keeps it as the person's.
+    drop(app.update_chrome(Action::RenameChannel(id)));
+    assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Release");
+    assert_eq!(
+        app.rename_draft(RenameTarget::Channel(id), " Release "),
+        RenameDraft::AgentsName
+    );
+    drop(app.update_chrome(Action::RenameSubmit));
+    assert!(app.chrome_ui.rename.is_none());
+    let sent = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
     assert!(
-        requests.try_recv().is_err(),
-        "the agent's name stays its own"
+        matches!(sent.as_slice(), [ModelEdit::RetitleChannel { id: channel, title }]
+            if *channel == id && title == "Release"),
+        "{sent:?}"
     );
     assert_eq!(
         app.durable.channels[0].title_source,
-        ChannelTitleSource::Agent
+        ChannelTitleSource::Manual
+    );
+    // Once it is the person's, the agent's matching name is an ordinary one.
+    assert_eq!(
+        app.rename_draft(RenameTarget::Channel(id), "Release"),
+        RenameDraft::Named
     );
 
     drop(app.update_chrome(Action::RenameChannel(id)));
@@ -1110,7 +1145,7 @@ fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
         "{sent:?}"
     );
     assert_eq!(
-        app.channel_rename_copy(id, true),
+        app.channel_rename_copy(id, RenameDraft::Blank),
         (
             "Release".into(),
             "The channel takes the name an agent gave it.",
@@ -1177,11 +1212,11 @@ fn a_blank_pane_rename_clears_a_given_name() {
 
     drop(app.update_chrome(Action::Rename(id)));
     assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Reviewer");
-    let (placeholder, caption, submit) = app.pane_rename_copy(id, false);
+    let (placeholder, caption, submit) = app.pane_rename_copy(id, RenameDraft::Named);
     assert_eq!(placeholder, own);
     assert_eq!(caption, "Clear the name to use the pane's automatic title.");
     assert_eq!(submit, Some("Rename"));
-    let (placeholder, caption, submit) = app.pane_rename_copy(id, true);
+    let (placeholder, caption, submit) = app.pane_rename_copy(id, RenameDraft::Blank);
     assert_eq!(placeholder, own);
     assert_eq!(caption, "The pane goes back to its automatic title.");
     assert_eq!(submit, Some("Use automatic name"));
@@ -1197,47 +1232,82 @@ fn a_blank_pane_rename_clears_a_given_name() {
     // With no name to clear, a blank draft does nothing.
     drop(app.update_chrome(Action::Rename(id)));
     assert_eq!(
-        app.pane_rename_copy(id, true),
+        app.pane_rename_copy(id, RenameDraft::Blank),
         (own.as_str().into(), "Name cannot be blank.", None)
     );
 }
 
 /// An agent's name shows under the person's: it titles a pane the
 /// person has not named, and clearing the person's name shows it again.
+/// The person may keep it as their own, or remove it (#7837).
 #[test]
 fn an_agents_pane_name_shows_until_the_person_names_the_pane() {
     let mut app = super::super::tests::context_inspector_test_app(true);
+    let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = tx;
     let id = app.workspace.focused().unwrap();
+    let own = app
+        .card_automatic_title(app.card_state(id).unwrap())
+        .into_owned();
     app.chrome_ui.agent_names.insert(id, "Lead".into());
     assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "Lead");
-    // The person has no name to clear: the agent's is not theirs.
+    // Clearing the field removes the agent's name, revealing the pane's
+    // automatic title.
     assert_eq!(
-        app.pane_rename_copy(id, true),
+        app.pane_rename_copy(id, RenameDraft::Blank),
         (
-            "Lead".into(),
-            "Name cannot be blank. An agent named this pane; a name you give shows instead.",
-            None
+            own.as_str().into(),
+            "The pane goes back to its automatic title. An agent can name it again.",
+            Some("Remove agent's name")
         )
     );
     assert_eq!(
-        app.pane_rename_copy(id, false).1,
+        app.pane_rename_copy(id, RenameDraft::Named).1,
         "An agent named this pane. A name you give shows instead."
     );
-
-    // Submitting the agent's name the field opened with keeps it the
-    // agent's.
+    assert_eq!(
+        app.pane_rename_copy(id, RenameDraft::AgentsName).1,
+        "An agent named this pane. Keep the name to make it yours, or clear it to remove the agent's name."
+    );
+    assert_eq!(
+        app.pane_rename_copy(id, RenameDraft::AgentsName).2,
+        Some("Keep name")
+    );
     drop(app.update_chrome(Action::Rename(id)));
-    assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Lead");
+    drop(app.update_chrome(Action::RenameChanged(" ".into())));
     drop(app.update_chrome(Action::RenameSubmit));
     assert!(app.chrome_ui.rename.is_none());
     assert!(!app.chrome_ui.user_titles.contains_key(&id));
+    assert!(
+        requests.try_recv().is_err(),
+        "the daemon removes it, not the window's own edits"
+    );
+
+    // Submitting the agent's name the field opened with makes it the
+    // person's.
+    drop(app.update_chrome(Action::Rename(id)));
+    assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Lead");
+    assert_eq!(
+        app.rename_draft(RenameTarget::Pane(id), "Lead"),
+        RenameDraft::AgentsName
+    );
+    drop(app.update_chrome(Action::RenameSubmit));
+    assert!(app.chrome_ui.rename.is_none());
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&id).map(String::as_str),
+        Some("Lead")
+    );
+    assert_eq!(
+        app.rename_draft(RenameTarget::Pane(id), "Lead"),
+        RenameDraft::Named
+    );
 
     drop(app.update_chrome(Action::Rename(id)));
     drop(app.update_chrome(Action::RenameChanged("Mine".into())));
     drop(app.update_chrome(Action::RenameSubmit));
     assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "Mine");
     assert_eq!(
-        app.pane_rename_copy(id, false),
+        app.pane_rename_copy(id, RenameDraft::Named),
         (
             "Lead".into(),
             "Clear the name to use the one an agent gave it.",
@@ -1245,7 +1315,7 @@ fn an_agents_pane_name_shows_until_the_person_names_the_pane() {
         )
     );
     assert_eq!(
-        app.pane_rename_copy(id, true),
+        app.pane_rename_copy(id, RenameDraft::Blank),
         (
             "Lead".into(),
             "The pane takes the name an agent gave it.",
@@ -1284,7 +1354,7 @@ fn a_name_the_card_also_took_is_forgotten_as_its_title_at_start() {
         app.card_display_title(app.card_state(id).unwrap()),
         "Old name"
     );
-    assert_eq!(app.pane_rename_copy(id, true).0, "fish · src");
+    assert_eq!(app.pane_rename_copy(id, RenameDraft::Blank).0, "fish · src");
     app.chrome_ui.rename = Some((RenameTarget::Pane(id), String::new()));
     drop(app.update_chrome(Action::RenameSubmit));
     assert_eq!(
@@ -1307,7 +1377,10 @@ fn pane_rename_placeholder_uses_terminal_process_title_ordinal_and_editor_file_n
         }
         _ => panic!("expected terminal card"),
     };
-    assert_eq!(app.pane_rename_copy(first, true).0, expected_process);
+    assert_eq!(
+        app.pane_rename_copy(first, RenameDraft::Blank).0,
+        expected_process
+    );
 
     // When a second terminal in the same worktree scope shares the same
     // automatic title, naming the second terminal still shows its
@@ -1328,7 +1401,7 @@ fn pane_rename_placeholder_uses_terminal_process_title_ordinal_and_editor_file_n
     app.chrome_ui.user_titles.insert(second, "Deploy".into());
     drop(app.sync_chrome());
     assert_eq!(
-        app.pane_rename_copy(second, true).0,
+        app.pane_rename_copy(second, RenameDraft::Blank).0,
         format!("{expected_process} (2)")
     );
 
@@ -1371,7 +1444,10 @@ fn pane_rename_placeholder_uses_terminal_process_title_ordinal_and_editor_file_n
     app.cards
         .insert(repo_id, CardRuntime::Repository(Box::new(runtime)));
     app.chrome_ui.user_titles.insert(repo_id, "Entry".into());
-    assert_eq!(app.pane_rename_copy(repo_id, true).0, "main.rs");
+    assert_eq!(
+        app.pane_rename_copy(repo_id, RenameDraft::Blank).0,
+        "main.rs"
+    );
 }
 
 #[test]

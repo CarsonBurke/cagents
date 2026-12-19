@@ -9,9 +9,9 @@ use crate::terminal_ipc::named::{
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
-    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
+    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -255,6 +255,30 @@ fn dispatch(
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+        }
+        Some(RemoveAgentName::CAPABILITY) => {
+            let target = payload::<RemoveAgentName>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the person's own rename of the same pane or channel.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Rename {
+                    target: match target {
+                        RemoveAgentName::Pane(id) => {
+                            crate::workspace_model::RenameTarget::Pane(Some(id))
+                        }
+                        RemoveAgentName::Channel(id) => {
+                            crate::workspace_model::RenameTarget::Channel(Some(id))
+                        }
+                    },
+                    name: String::new(),
+                },
+            )?;
+            let removed = super::super::workspace::remove_agent_name(host, client_id, target)?;
+            crate::daemon::wake();
+            reply::<RemoveAgentName>(frame, proof, removed, Vec::new())
         }
         Some(ChatAccountRoute::CAPABILITY) => {
             let request = payload::<ChatAccountRoute>(frame)?;

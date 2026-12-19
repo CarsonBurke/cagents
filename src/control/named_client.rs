@@ -32,6 +32,16 @@ impl ControlClient {
         )
     }
 
+    /// Removes the name an agent gave a pane or channel, as the person; see
+    /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn remove_agent_name(
+        &mut self,
+        target: crate::terminal_ipc::named::RemoveAgentName,
+    ) -> Result<Option<crate::terminal_ipc::named::RemoveAgentNameReply>, ControlError> {
+        self.request_named(target)
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts
