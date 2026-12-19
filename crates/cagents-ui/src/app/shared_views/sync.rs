@@ -1844,7 +1844,7 @@ impl Cagents {
             || !self.project_ui.closing.is_empty()
             || !self.project_ui.removing.is_empty()
             || !self.project_ui.reopening.is_empty()
-            || !self.queued_card_closes.is_empty()
+            || !self.terminal_close_state.queued.is_empty()
             || self.workspace.pending_close().is_some()
         {
             return Err("workspace lifecycle is unsettled");

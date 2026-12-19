@@ -1035,7 +1035,7 @@ impl Cagents {
         if terminal_continuity(self.card_state(id))
             .and_then(TerminalContinuity::live_proof)
             .is_some()
-            && !self.closed_terminal_cards.contains(&id)
+            && !self.terminal_close_state.closed_cards.contains(&id)
         {
             return self.begin_card_close(id);
         }
@@ -1191,6 +1191,7 @@ impl Cagents {
         self.pull_request_dialog.as_ref().is_some_and(|dialog| {
             dialog.can_submit()
                 && self
+                    .repository_load
                     .github_availability
                     .get(&dialog.project_id)
                     .and_then(GitHubAvailability::repository_key)

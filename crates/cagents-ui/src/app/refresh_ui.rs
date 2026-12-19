@@ -801,7 +801,8 @@ impl Cagents {
         // otherwise a GitHub backoff continually changes the one-shot id.
         let wall_now = crate::github::polling::now();
         self.refresh_ui.schedule.observe_host_ready(
-            self.review_repositories
+            self.repository_load
+                .review_repositories
                 .iter()
                 .map(|(&project, repository)| {
                     (
@@ -831,7 +832,7 @@ impl Cagents {
     pub(super) fn read_in_flight(&self) -> bool {
         !self.project_ui.resolving_picks.is_empty()
             || self.refresh_ui.projects.iter().any(|(id, cancellation)| {
-                self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+                self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
             })
     }
 
@@ -1099,7 +1100,7 @@ impl Cagents {
         self.refresh_ui.reconciliation_tick_fired();
         if crate::device::is_remote() {
             self.refresh_ui.projects.retain(|id, cancellation| {
-                self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+                self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
             });
             let projects = &self.sidebar_model.projects;
             self.refresh_ui
@@ -1162,7 +1163,7 @@ impl Cagents {
             .schedule
             .retain(|id| projects.iter().any(|project| project.id == id));
         self.refresh_ui.projects.retain(|id, cancellation| {
-            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+            self.repository_load.generations.contains_key(id) && !cancellation.is_cancelled()
         });
         // A focus-regain poll of the existing row must not supersede a
         // picker read under another ID. Wait through discovery and the read,
@@ -2127,7 +2128,7 @@ mod tests {
                 crate::github::polling::now() + 120,
             ),
         };
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.update(Message::GitUi(git_ui::Action::Remote {
             project,
             generation: 1,
@@ -2168,7 +2169,9 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
         let key = GitHubRepoKey::new("review-project-backoff.invalid", None, "o", "r").unwrap();
-        app.review_repositories.insert(project, key.clone());
+        app.repository_load
+            .review_repositories
+            .insert(project, key.clone());
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -2181,10 +2184,10 @@ mod tests {
             &key.authority(),
             &crate::github::GitHubError::Inspection("offline".into()),
         );
-        let sequence = app.repository_load_sequence;
+        let sequence = app.repository_load.sequence;
         drop(app.github_read_task(project));
-        assert_eq!(app.repository_load_sequence, sequence);
-        assert!(app.repository_generations.is_empty());
+        assert_eq!(app.repository_load.sequence, sequence);
+        assert!(app.repository_load.generations.is_empty());
         assert!(app.refresh_ui.projects.is_empty());
     }
 
@@ -2194,7 +2197,9 @@ mod tests {
         app.refresh_ui.focused = true;
         let project = ProjectId::new();
         let key = GitHubRepoKey::new("refresh-deadline-backoff.invalid", None, "o", "r").unwrap();
-        app.review_repositories.insert(project, key.clone());
+        app.repository_load
+            .review_repositories
+            .insert(project, key.clone());
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -2298,7 +2303,7 @@ mod tests {
     fn stale_repository_completion_preserves_the_current_poll_fence() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
-        app.repository_generations.insert(project, 2);
+        app.repository_load.generations.insert(project, 2);
         app.refresh_ui
             .projects
             .insert(project, CancellationToken::new());
@@ -2319,7 +2324,8 @@ mod tests {
             (paused, "review-scheduler-paused.invalid"),
             (ready, "review-scheduler-ready.invalid"),
         ] {
-            app.review_repositories
+            app.repository_load
+                .review_repositories
                 .insert(project, GitHubRepoKey::new(host, None, "o", "r").unwrap());
             app.sidebar_model.projects.push(SidebarProject::new(
                 project,

@@ -98,7 +98,9 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
     )];
     // The device's navigation reply establishes where the main checkout lives.
     let generation = 1;
-    app.repository_generations.insert(project_id, generation);
+    app.repository_load
+        .generations
+        .insert(project_id, generation);
     drop(app.update(Message::DeviceProjectLoaded {
         project_id,
         generation,

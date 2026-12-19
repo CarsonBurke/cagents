@@ -337,10 +337,10 @@ fn an_ended_terminal_closes_at_once_after_a_restart() {
     drop(app.update(Message::CloseCard(card)));
     assert!(!kept(&app), "held as shared, it closes all the same");
     assert_eq!(
-        app.completed_release, None,
+        app.terminal_close_state.completed_release, None,
         "nothing is asked of the daemon"
     );
-    assert!(app.closed_terminal_cards.contains(&card));
+    assert!(app.terminal_close_state.closed_cards.contains(&card));
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     let release = owed(&app, card).expect("its release is owed");
@@ -367,7 +367,7 @@ fn an_ended_terminal_closes_at_once_after_a_restart() {
     drop(app.update(Message::CloseCard(card)));
     assert!(!kept(&app));
     assert_eq!(
-        app.completed_release,
+        app.terminal_close_state.completed_release,
         Some(card),
         "its terminal is released and the pane closes"
     );
@@ -415,8 +415,8 @@ fn source_refusal_is_definitive_but_unknown_cleanup_remains_uncertain() {
 fn dismissing_an_unconfirmed_close_allows_fresh_close_of_the_replacement() {
     let (mut app, card) = retry_close_fixture();
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
-    assert!(app.terminal_close_attempts.contains(&intent.terminal));
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
+    assert!(app.terminal_close_state.attempts.contains(&intent.terminal));
     drop(app.terminal_close_finished(
         card,
         intent.terminal,
@@ -425,10 +425,10 @@ fn dismissing_an_unconfirmed_close_allows_fresh_close_of_the_replacement() {
         CloseOutcome::Unreachable("reply lost".into()),
     ));
     assert!(
-        app.terminal_close_attempts.contains(&intent.terminal),
+        app.terminal_close_state.attempts.contains(&intent.terminal),
         "nothing resends while the question is open"
     );
-    let question = app.terminal_close.as_ref().unwrap();
+    let question = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(question.unconfirmed);
     assert_eq!(question.title(), "Close a terminal that may be running?");
     assert_eq!(question.body(), super::UNCONFIRMED_CLOSE);
@@ -439,15 +439,15 @@ fn dismissing_an_unconfirmed_close_allows_fresh_close_of_the_replacement() {
     assert!(app.terminal_close_dialog().is_some());
     assert!(app.card_state(card).unwrap().existence.is_open());
     drop(app.cancel_terminal_close());
-    assert!(app.terminal_close_attempts.is_empty());
-    assert!(owed(&app, card).is_none() && !app.closed_terminal_cards.contains(&card));
+    assert!(app.terminal_close_state.attempts.is_empty());
+    assert!(owed(&app, card).is_none() && !app.terminal_close_state.closed_cards.contains(&card));
     let CardKind::Terminal(source) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!()
     };
     source.launch.arguments.push("replacement".into());
     let replacement = source.clone();
     drop(app.begin_card_close(card));
-    let fresh = app.terminal_close.as_ref().unwrap();
+    let fresh = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(fresh.pending);
     assert_eq!(fresh.saved_source.as_ref(), Some(&replacement));
 }
@@ -462,9 +462,11 @@ fn a_probe_only_close_stops_its_terminal_only_once_the_person_confirms() {
         let (mut app, card) = retry_close_fixture();
         app.settings.confirm_terminal_close = true;
         let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-        app.uncertain_terminal_proofs.insert(card, proof);
+        app.terminal_close_state
+            .uncertain_proofs
+            .insert(card, proof);
         drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
+        let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
         assert!(intent.probe_only, "it is only proved gone");
         assert!(!intent.unconfirmed);
         drop(app.terminal_close_finished(
@@ -474,7 +476,11 @@ fn a_probe_only_close_stops_its_terminal_only_once_the_person_confirms() {
             intent.generation,
             CloseOutcome::Unreachable("reply lost".into()),
         ));
-        let question = app.terminal_close.as_ref().expect("Close asks");
+        let question = app
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .expect("Close asks");
         assert!(question.unconfirmed);
         assert!(app.card_state(card).unwrap().existence.is_open());
         if confirm {
@@ -503,9 +509,11 @@ fn a_close_not_to_ask_about_closes_a_terminal_it_cant_reach_at_once() {
     let (mut app, card) = retry_close_fixture();
     app.settings.confirm_terminal_close = false;
     let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
-    app.uncertain_terminal_proofs.insert(card, proof.clone());
+    app.terminal_close_state
+        .uncertain_proofs
+        .insert(card, proof.clone());
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     assert!(intent.probe_only && intent.pending);
     drop(app.terminal_close_finished(
         card,
@@ -514,7 +522,10 @@ fn a_close_not_to_ask_about_closes_a_terminal_it_cant_reach_at_once() {
         intent.generation,
         CloseOutcome::Unreachable("reply lost".into()),
     ));
-    assert!(app.terminal_close.is_none(), "nothing is asked");
+    assert!(
+        app.terminal_close_state.intent.is_none(),
+        "nothing is asked"
+    );
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     let release = owed(&app, card).expect("its release is owed");
@@ -533,9 +544,14 @@ fn a_close_not_to_ask_about_closes_a_terminal_it_cant_reach_at_once() {
         },
         retryable: true,
     };
-    app.uncertain_terminal_proofs.insert(card, proof);
+    app.terminal_close_state
+        .uncertain_proofs
+        .insert(card, proof);
     drop(app.begin_card_close(card));
-    assert!(app.terminal_close.is_none(), "nothing is asked");
+    assert!(
+        app.terminal_close_state.intent.is_none(),
+        "nothing is asked"
+    );
     assert!(app.terminal_close_dialog().is_none());
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -557,7 +573,7 @@ fn a_confirmed_unreachable_close_asks_at_once_once_the_daemon_answers() {
             };
         }
         drop(app.begin_card_close(card));
-        let intent = app.terminal_close.as_ref().unwrap().clone();
+        let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
         drop(app.terminal_close_finished(
             card,
             intent.terminal,
@@ -565,7 +581,13 @@ fn a_confirmed_unreachable_close_asks_at_once_once_the_daemon_answers() {
             intent.generation,
             CloseOutcome::Unreachable("reply lost".into()),
         ));
-        assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
+        assert!(
+            app.terminal_close_state
+                .intent
+                .as_ref()
+                .unwrap()
+                .unconfirmed
+        );
         drop(app.update(Message::ConfirmTerminalClose));
         drop(app.update(Message::CommitClose(card)));
         assert!(owed(&app, card).is_some());
@@ -584,7 +606,7 @@ fn a_confirmed_unreachable_close_asks_at_once_once_the_daemon_answers() {
 fn confirming_an_unconfirmed_close_of_a_changed_terminal_closes_nothing() {
     let (mut app, card) = retry_close_fixture();
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     drop(app.terminal_close_finished(
         card,
         intent.terminal,
@@ -592,13 +614,23 @@ fn confirming_an_unconfirmed_close_of_a_changed_terminal_closes_nothing() {
         intent.generation,
         CloseOutcome::Unreachable("reply lost".into()),
     ));
-    assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .unwrap()
+            .unconfirmed
+    );
     let CardKind::Terminal(source) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!()
     };
     source.id = TerminalId::new();
     drop(app.update(Message::ConfirmTerminalClose));
-    let report = app.terminal_close.as_ref().expect("the dialog stays");
+    let report = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("the dialog stays");
     assert!(!report.unconfirmed);
     assert_eq!(
         report.detail.as_deref(),
@@ -636,7 +668,7 @@ fn a_pane_closing_despite_a_refused_receipt_isnt_said_to_be_kept() {
     let session = session.clone();
     drop(app.ask_completed_terminal_close(card, session, proof.clone(), None));
     drop(app.update(Message::ConfirmTerminalClose));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     assert!(intent.pending && intent.allow_active);
     let mut receipt = app.terminal_cleanup_authority(card).receipt(
         crate::workspace_model::views::TerminalRemovalBasis::Absent {
@@ -653,7 +685,7 @@ fn a_pane_closing_despite_a_refused_receipt_isnt_said_to_be_kept() {
         intent.generation,
         CloseOutcome::ClosedWithBasis(receipt),
     ));
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(
@@ -673,7 +705,7 @@ fn only_a_release_that_may_stop_its_terminal_follows_its_adoption() {
     let (mut app, card) = retry_close_fixture();
     app.settings.confirm_terminal_close = false;
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     let mut release = app.owed_release_for(&intent);
     release.probe_only = false;
     assert!(super::may_follow_adoption(&release));
@@ -920,11 +952,20 @@ fn a_confirmed_close_never_asked_of_the_daemon_releases_at_once() {
         },
         retryable: true,
     };
-    app.uncertain_terminal_proofs.insert(card, proof);
+    app.terminal_close_state
+        .uncertain_proofs
+        .insert(card, proof);
     drop(app.begin_card_close(card));
-    let question = app.terminal_close.as_ref().expect("Close asks first");
+    let question = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("Close asks first");
     assert!(question.unconfirmed && !question.pending);
-    assert!(app.terminal_close_attempts.is_empty(), "nothing was sent");
+    assert!(
+        app.terminal_close_state.attempts.is_empty(),
+        "nothing was sent"
+    );
     drop(app.update(Message::ConfirmTerminalClose));
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -944,7 +985,7 @@ fn a_confirmed_close_never_asked_of_the_daemon_releases_at_once() {
 fn the_question_for_a_terminal_only_proved_gone_says_it_keeps_running() {
     let (mut app, card) = retry_close_fixture();
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_mut().unwrap();
+    let intent = app.terminal_close_state.intent.as_mut().unwrap();
     intent.pending = false;
     intent.unconfirmed = true;
     intent.leaves_running = true;
@@ -965,7 +1006,7 @@ fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
     let (mut app, card) = retry_close_fixture();
     assert!(!app.source_changed_elsewhere(card));
     drop(app.begin_card_close(card));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     drop(app.terminal_close_finished(
         card,
         intent.terminal,
@@ -973,11 +1014,15 @@ fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
         intent.generation,
         CloseOutcome::SourceChanged,
     ));
-    let report = app.terminal_close.as_ref().expect("it says why");
+    let report = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("it says why");
     assert_eq!(report.detail.as_deref(), Some(super::TERMINAL_CHANGED));
-    assert!(app.terminal_close_attempts.is_empty());
+    assert!(app.terminal_close_state.attempts.is_empty());
     assert!(!app.closes_here_only(card));
-    assert!(!app.closed_terminal_cards.contains(&card));
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(owed(&app, card).is_none(), "nothing is owed for it");
 
@@ -988,7 +1033,7 @@ fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
     app.cards.insert(card, CardRuntime::Completed);
     let session = terminal_source(&app, card);
     drop(app.update(Message::CloseCard(card)));
-    assert_eq!(app.completed_release, Some(card));
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
     drop(app.update(Message::CompletedTerminalClosed {
         card,
         session: Box::new(session),
@@ -1040,7 +1085,7 @@ fn a_pane_that_refuses_its_turn_does_not_strand_the_queue() {
     assert!(!app.terminal_close_in_progress(moving));
     assert!(!app.pane_close_owned(moving));
     assert!(app.pane_close_owned(next), "the next pane got its turn");
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert!(
         app.status
             .as_ref()
@@ -1061,11 +1106,15 @@ fn a_turn_abandoned_without_settling_still_advances_the_queue() {
     assert!(app.terminal_close_pending(turn));
 
     drop(app.update(Message::DismissStatus));
-    assert_eq!(app.queued_card_closes.len(), 1, "its owner still has it");
+    assert_eq!(
+        app.terminal_close_state.queued.len(),
+        1,
+        "its owner still has it"
+    );
 
-    app.terminal_close = None;
+    app.terminal_close_state.intent = None;
     drop(app.update(Message::DismissStatus));
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert!(app.terminal_close_pending(behind));
 }
 
@@ -1080,7 +1129,11 @@ fn a_live_pane_closed_on_its_turn_hands_the_queue_on_when_its_exit_won_the_race(
     app.queue_card_close(turn, true);
     app.queue_card_close(behind, true);
     drop(app.next_queued_card_close());
-    let intent = app.terminal_close.clone().expect("the turn is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the turn is running");
     assert_eq!(intent.card, turn);
 
     app.retire_ended_terminal(turn, 0, None, true);
@@ -1096,11 +1149,14 @@ fn a_live_pane_closed_on_its_turn_hands_the_queue_on_when_its_exit_won_the_race(
     assert!(!app.card_state(turn).unwrap().existence.is_open());
     assert!(!app.pane_close_owned(turn));
     assert!(
-        !app.terminal_close_attempts.contains(&intent.terminal),
+        !app.terminal_close_state.attempts.contains(&intent.terminal),
         "a settled close leaves no fence behind"
     );
     assert_eq!(
-        app.terminal_close.as_ref().map(|intent| intent.card),
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card),
         Some(behind),
         "the pane behind it gets its turn"
     );
@@ -1112,7 +1168,11 @@ fn a_live_pane_closed_on_its_turn_hands_the_queue_on_when_its_exit_won_the_race(
 fn a_second_close_while_the_removal_commits_asks_the_daemon_nothing() {
     let (mut app, first) = retry_close_fixture();
     drop(app.update(Message::CloseCard(first)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     drop(app.update(Message::TerminalCloseFinished {
         card: first,
         terminal: intent.terminal,
@@ -1120,9 +1180,12 @@ fn a_second_close_while_the_removal_commits_asks_the_daemon_nothing() {
         generation: intent.generation,
         outcome: Box::new(CloseOutcome::Closed),
     }));
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
     drop(app.update(Message::CloseCard(first)));
-    assert!(app.terminal_close.is_none(), "no second request");
+    assert!(
+        app.terminal_close_state.intent.is_none(),
+        "no second request"
+    );
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
 }
@@ -1133,9 +1196,17 @@ fn a_second_close_while_the_removal_commits_asks_the_daemon_nothing() {
 fn a_second_close_while_its_own_close_runs_starts_nothing() {
     let (mut app, card) = retry_close_fixture();
     drop(app.update(Message::CloseCard(card)));
-    let running = app.terminal_close.clone().expect("the close is running");
+    let running = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     assert_eq!(app.close_card_as(card, false, false).units(), 0);
-    let after = app.terminal_close.clone().expect("the close still runs");
+    let after = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close still runs");
     assert_eq!(after.generation, running.generation);
     assert_eq!(after.pending, running.pending);
 }
@@ -1147,7 +1218,7 @@ fn a_second_close_while_its_own_release_runs_starts_nothing() {
     app.retire_ended_terminal(card, 0, None, false);
     app.cards.insert(card, CardRuntime::Completed);
     assert!(app.close_card_as(card, false, false).units() > 0);
-    assert_eq!(app.completed_release, Some(card));
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
     assert_eq!(app.close_card_as(card, false, false).units(), 0);
 }
 
@@ -1158,7 +1229,11 @@ fn a_pane_refused_after_its_terminal_closed_can_be_closed_again() {
     let (mut app, first) = retry_close_fixture();
     let holder = queued_terminal(&mut app, first);
     drop(app.update(Message::CloseCard(first)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     let _ = app.workspace.request_close(holder).unwrap();
 
     app.retire_ended_terminal(first, 0, None, true);
@@ -1211,7 +1286,11 @@ fn a_closed_terminal_pane_leaves_before_the_daemon_answers() {
     assert!(in_sight(&app, card));
 
     drop(app.update(Message::CloseCard(card)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     assert!(intent.pending, "the daemon has not answered");
     assert!(!in_sight(&app, card), "the pane has gone");
     assert_eq!(
@@ -1243,7 +1322,7 @@ fn a_closed_terminal_pane_leaves_before_the_daemon_answers() {
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(app.workspace.card(card).is_none());
-    assert!(app.hidden_closes.is_empty());
+    assert!(app.terminal_close_state.hidden.is_empty());
     assert_eq!(app.workspace.focused(), Some(next));
     assert!(
         app.notices.entries.is_empty() && app.status.is_none(),
@@ -1261,7 +1340,11 @@ fn a_terminal_close_that_may_ask_keeps_its_pane_until_the_daemon_answers() {
     let _neighbour = queued_terminal(&mut app, card);
     drop(app.update(Message::FocusCard(card)));
     drop(app.update(Message::CloseCard(card)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     assert!(intent.pending);
     assert!(in_sight(&app, card), "the pane stays while it may ask");
     assert_eq!(app.workspace.focused(), Some(card));
@@ -1276,7 +1359,11 @@ fn a_terminal_close_that_may_ask_keeps_its_pane_until_the_daemon_answers() {
     assert!(in_sight(&app, card));
     assert!(app.terminal_close_dialog_visible(), "it asks");
     assert_eq!(
-        app.terminal_close.as_ref().unwrap().restore_card,
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .unwrap()
+            .restore_card,
         Some(card)
     );
 }
@@ -1301,7 +1388,11 @@ fn a_terminal_close_that_finds_its_terminal_changed_or_unreadable_brings_its_pan
         let neighbour = queued_terminal(&mut app, card);
         drop(app.update(Message::FocusCard(card)));
         drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         assert!(!in_sight(&app, card));
 
         let outcome = outcome();
@@ -1315,13 +1406,17 @@ fn a_terminal_close_that_finds_its_terminal_changed_or_unreadable_brings_its_pan
         }));
         assert!(in_sight(&app, card), "{label}: the pane is back");
         assert_eq!(app.workspace.pending_close(), None, "{label}");
-        assert!(app.hidden_closes.is_empty(), "{label}");
+        assert!(app.terminal_close_state.hidden.is_empty(), "{label}");
         assert_eq!(app.workspace.focused(), Some(card), "{label}");
         assert!(app.terminal_close_dialog_visible(), "{label}: it says why");
         assert!(app.card_state(card).unwrap().existence.is_open(), "{label}");
         assert!(app.workspace.card(neighbour).is_some(), "{label}");
         assert_eq!(
-            app.terminal_close.as_ref().unwrap().restore_card,
+            app.terminal_close_state
+                .intent
+                .as_ref()
+                .unwrap()
+                .restore_card,
             Some(card),
             "{label}: dismissing the dialog returns to the pane"
         );
@@ -1348,7 +1443,11 @@ fn an_unasked_close_the_daemon_cannot_finish_closes_and_owes_its_release() {
         let neighbour = queued_terminal(&mut app, card);
         drop(app.update(Message::FocusCard(card)));
         drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         let source = terminal_source(&app, card);
 
         let outcome = outcome();
@@ -1362,8 +1461,8 @@ fn an_unasked_close_the_daemon_cannot_finish_closes_and_owes_its_release() {
         }));
         assert!(!in_sight(&app, card), "{label}: the pane stays gone");
         assert!(!app.terminal_close_dialog_visible(), "{label}");
-        assert!(app.terminal_close.is_none(), "{label}");
-        assert!(app.terminal_close_attempts.is_empty(), "{label}");
+        assert!(app.terminal_close_state.intent.is_none(), "{label}");
+        assert!(app.terminal_close_state.attempts.is_empty(), "{label}");
         assert!(owed(&app, card).is_none(), "{label}: owed once it is gone");
         drop(app.update(Message::CommitClose(card)));
         assert!(
@@ -1398,10 +1497,10 @@ fn a_pane_hidden_for_a_close_that_was_dropped_comes_back() {
     drop(app.update(Message::FocusCard(card)));
     drop(app.update(Message::CloseCard(card)));
     assert!(!in_sight(&app, card));
-    app.terminal_close = None;
+    app.terminal_close_state.intent = None;
     drop(app.update(Message::DismissStatus));
     assert!(in_sight(&app, card));
-    assert!(app.hidden_closes.is_empty());
+    assert!(app.terminal_close_state.hidden.is_empty());
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
@@ -1416,7 +1515,7 @@ fn an_ended_terminal_pane_leaves_before_its_release_is_confirmed() {
         drop(app.update(Message::FocusCard(card)));
         app.retire_ended_terminal(card, 0, None, true);
         drop(app.update(Message::CloseCard(card)));
-        assert_eq!(app.completed_release, Some(card));
+        assert_eq!(app.terminal_close_state.completed_release, Some(card));
         assert!(!in_sight(&app, card), "the pane has gone");
         assert_ne!(app.workspace.focused(), Some(card));
         assert!(in_sight(&app, neighbour));
@@ -1456,7 +1555,7 @@ fn an_ended_terminal_pane_leaves_before_its_release_is_confirmed() {
     drop(app.update(Message::FocusCard(card)));
     app.retire_ended_terminal(card, 0, None, true);
     drop(app.update(Message::CloseCard(card)));
-    assert_eq!(app.completed_release, Some(card));
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
     assert!(
         in_sight(&app, card),
         "a release that may ask keeps its pane"
@@ -1484,7 +1583,11 @@ fn a_chat_closed_while_a_terminal_closes_leaves_at_once() {
     drop(app.update(Message::FocusCard(terminal)));
     assert!(in_sight(&app, terminal));
     drop(app.update(Message::CloseCard(terminal)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     assert!(intent.pending);
     assert!(!in_sight(&app, terminal));
 
@@ -1492,7 +1595,7 @@ fn a_chat_closed_while_a_terminal_closes_leaves_at_once() {
     assert!(app.workspace.card(chat).is_none(), "the chat left at once");
     assert!(!app.card_state(chat).unwrap().existence.is_open());
     assert!(
-        !app.queued_card_closes.contains(chat),
+        !app.terminal_close_state.queued.contains(chat),
         "nothing waits for the terminal"
     );
     assert!(!in_sight(&app, terminal), "the terminal is still hidden");
@@ -1508,7 +1611,7 @@ fn a_chat_closed_while_a_terminal_closes_leaves_at_once() {
     drop(app.update(Message::CommitClose(terminal)));
     assert!(app.workspace.card(terminal).is_none());
     assert!(!app.card_state(terminal).unwrap().existence.is_open());
-    assert!(app.hidden_closes.is_empty());
+    assert!(app.terminal_close_state.hidden.is_empty());
 }
 
 /// A hidden pane whose terminal closes while another pane's removal holds
@@ -1521,7 +1624,11 @@ fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
     let other = queued_terminal(&mut app, card);
     drop(app.update(Message::FocusCard(card)));
     drop(app.update(Message::CloseCard(card)));
-    let intent = app.terminal_close.clone().expect("the close is running");
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
     assert!(app.workspace.is_hidden(card));
     // Another removal takes the strip meanwhile.
     app.workspace.request_close(other).unwrap();
@@ -1553,7 +1660,7 @@ fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
     drop(app.update(Message::CommitClose(card)));
     assert!(app.workspace.card(card).is_none());
     assert!(!app.card_state(card).unwrap().existence.is_open());
-    assert!(app.hidden_closes.is_empty());
+    assert!(app.terminal_close_state.hidden.is_empty());
 }
 
 /// A hidden pane whose close comes back with something to say waits for
@@ -1568,7 +1675,11 @@ fn a_hidden_pane_brings_its_report_back_after_another_dialog() {
         let _other = queued_terminal(&mut app, card);
         drop(app.update(Message::FocusCard(card)));
         drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         app.resume_ui.open = true;
         assert!(app.modal_is_open());
         let outcome = if replaced {
@@ -1622,7 +1733,10 @@ fn a_hidden_pane_brings_its_report_back_after_another_dialog() {
             app.terminal_close_dialog_visible(),
             "replaced={replaced}: with what happened"
         );
-        assert!(app.held_close_answer.is_none(), "replaced={replaced}");
+        assert!(
+            app.terminal_close_state.held_answer.is_none(),
+            "replaced={replaced}"
+        );
     }
 }
 
@@ -1639,7 +1753,11 @@ fn a_hidden_pane_closed_as_asked_goes_beside_another_dialog() {
         let _other = queued_terminal(&mut app, card);
         drop(app.update(Message::FocusCard(card)));
         drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         app.resume_ui.open = true;
         let label = format!("{outcome:?}");
         drop(app.update(Message::TerminalCloseFinished {
@@ -1649,10 +1767,16 @@ fn a_hidden_pane_closed_as_asked_goes_beside_another_dialog() {
             generation: intent.generation,
             outcome: Box::new(outcome),
         }));
-        assert!(app.held_close_answer.is_none(), "{label}: nothing waits");
-        assert!(app.terminal_close.is_none(), "{label}: the close is over");
         assert!(
-            app.closed_terminal_cards.contains(&card),
+            app.terminal_close_state.held_answer.is_none(),
+            "{label}: nothing waits"
+        );
+        assert!(
+            app.terminal_close_state.intent.is_none(),
+            "{label}: the close is over"
+        );
+        assert!(
+            app.terminal_close_state.closed_cards.contains(&card),
             "{label}: and the pane goes"
         );
     }
@@ -1675,7 +1799,11 @@ fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
         let _other = queued_terminal(&mut app, card);
         drop(app.update(Message::FocusCard(card)));
         drop(app.update(Message::CloseCard(card)));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         assert!(in_sight(&app, card), "it stays while the daemon checks");
         drop(app.update(Message::TerminalCloseFinished {
             card,
@@ -1687,7 +1815,11 @@ fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
         assert!(app.terminal_close_dialog_visible(), "it asks");
 
         drop(app.update(Message::ConfirmTerminalClose));
-        let intent = app.terminal_close.clone().expect("the close is running");
+        let intent = app
+            .terminal_close_state
+            .intent
+            .clone()
+            .expect("the close is running");
         assert!(intent.pending);
         assert!(app.workspace.is_hidden(card), "{outcome:?}: it leaves");
         assert!(
@@ -1704,12 +1836,15 @@ fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
         }));
         drop(app.settle_close_queue());
         assert!(
-            app.held_close_answer.is_none(),
+            app.terminal_close_state.held_answer.is_none(),
             "{outcome:?}: nothing waits"
         );
         if unreachable {
             assert!(app.workspace.is_hidden(card), "{outcome:?}: it stays gone");
-            assert!(app.terminal_close.is_none(), "{outcome:?}: nothing to say");
+            assert!(
+                app.terminal_close_state.intent.is_none(),
+                "{outcome:?}: nothing to say"
+            );
             assert!(!app.terminal_close_dialog_visible());
             drop(app.update(Message::CommitClose(card)));
             assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -1721,7 +1856,8 @@ fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
             assert!(!app.workspace.is_hidden(card), "{outcome:?}: it is back");
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert!(
-                app.terminal_close
+                app.terminal_close_state
+                    .intent
                     .as_ref()
                     .is_some_and(|intent| !intent.pending && intent.detail.is_some()),
                 "{outcome:?}: with what happened"
@@ -1833,7 +1969,7 @@ fn ended_panes_closed_together_each_wait_their_turn() {
     }
     app.chrome_ui.closing_group = vec![first, second];
     drop(app.close_pane_group());
-    assert_eq!(app.completed_release, Some(first));
+    assert_eq!(app.terminal_close_state.completed_release, Some(first));
     assert!(app.terminal_close_in_progress(second));
 
     let session = terminal_source(&app, first);
@@ -1845,7 +1981,7 @@ fn ended_panes_closed_together_each_wait_their_turn() {
     }));
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
-    assert_eq!(app.completed_release, Some(second));
+    assert_eq!(app.terminal_close_state.completed_release, Some(second));
     assert!(app.status.is_none(), "neither pane was refused");
 }
 
@@ -1858,13 +1994,16 @@ fn an_open_dialog_holds_the_queue_instead_of_turning_panes_away() {
     app.queue_card_close(behind, false);
     app.device_ui.open = true;
     drop(app.next_queued_card_close());
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     assert!(app.status.is_none());
 
     app.device_ui.open = false;
     drop(app.update(Message::DismissStatus));
     assert_eq!(
-        app.terminal_close.as_ref().map(|intent| intent.card),
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card),
         Some(behind)
     );
 }
@@ -1878,13 +2017,16 @@ fn an_update_holds_the_queue_until_it_lets_go() {
     app.queue_card_close(behind, false);
     app.window_exit.update_prepared = true;
     drop(app.next_queued_card_close());
-    assert_eq!(app.queued_card_closes.len(), 1);
-    assert!(app.terminal_close.is_none());
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
+    assert!(app.terminal_close_state.intent.is_none());
 
     app.window_exit.update_prepared = false;
     drop(app.next_queued_card_close());
     assert_eq!(
-        app.terminal_close.as_ref().map(|intent| intent.card),
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card),
         Some(behind)
     );
     assert!(app.status.is_none());
@@ -1929,18 +2071,20 @@ fn a_pane_waiting_in_a_dirty_close_or_a_group_is_owned() {
 fn a_delivered_commit_is_given_up_only_once_nothing_is_closing_the_pane() {
     let (mut app, first) = retry_close_fixture();
     app.workspace.request_close(first).unwrap();
-    app.queued_card_closes.update(Transition::CommitDelivered {
-        card: first,
-        reserved: Some(first),
-    });
-    app.completed_release = Some(first);
+    app.terminal_close_state
+        .queued
+        .update(Transition::CommitDelivered {
+            card: first,
+            reserved: Some(first),
+        });
+    app.terminal_close_state.completed_release = Some(first);
     drop(app.settle_close_queue());
     assert!(app.workspace.pending_close().is_some());
 
-    app.completed_release = None;
+    app.terminal_close_state.completed_release = None;
     drop(app.settle_close_queue());
     assert!(app.workspace.pending_close().is_none());
-    assert!(!app.queued_card_closes.commit_delivered_for(first));
+    assert!(!app.terminal_close_state.queued.commit_delivered_for(first));
 }
 
 /// A close finishing after its first commit sends another, which the first
@@ -1949,10 +2093,12 @@ fn a_delivered_commit_is_given_up_only_once_nothing_is_closing_the_pane() {
 fn a_fresh_commit_is_not_mistaken_for_the_delivered_one() {
     let (mut app, first) = retry_close_fixture();
     app.workspace.request_close(first).unwrap();
-    app.queued_card_closes.update(Transition::CommitDelivered {
-        card: first,
-        reserved: Some(first),
-    });
+    app.terminal_close_state
+        .queued
+        .update(Transition::CommitDelivered {
+            card: first,
+            reserved: Some(first),
+        });
     drop(app.request_card_removal(first));
     drop(app.settle_close_queue());
     assert!(app.workspace.pending_close().is_some());
@@ -1964,12 +2110,12 @@ fn a_fresh_commit_is_not_mistaken_for_the_delivered_one() {
 fn a_removal_dropped_for_an_update_is_given_up() {
     let (mut app, first) = retry_close_fixture();
     app.workspace.request_close(first).unwrap();
-    app.closed_terminal_cards.insert(first);
+    app.terminal_close_state.closed_cards.insert(first);
     app.window_exit.update_prepared = true;
     drop(app.update(Message::CommitClose(first)));
     assert!(app.workspace.pending_close().is_none());
     assert!(app.card_state(first).unwrap().existence.is_open());
-    assert!(!app.closed_terminal_cards.contains(&first));
+    assert!(!app.terminal_close_state.closed_cards.contains(&first));
     assert!(
         app.status.is_some(),
         "the pane stays, so the reader is told"
@@ -1992,12 +2138,18 @@ fn a_discarded_edit_closes_ahead_of_the_panes_already_queued() {
     drop(app.update(Message::DiscardAndCloseRepository(first)));
     assert!(app.dirty_repository_close.is_none());
     assert_eq!(
-        app.terminal_close.as_ref().map(|intent| intent.card),
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card),
         Some(first),
         "the discarded pane's close starts at once"
     );
     assert_eq!(
-        app.queued_card_closes.front().map(|queued| queued.card),
+        app.terminal_close_state
+            .queued
+            .front()
+            .map(|queued| queued.card),
         Some(behind)
     );
 }
@@ -2014,7 +2166,7 @@ fn panes_turned_away_together_are_reported_together() {
         app.queue_card_close(card, true);
     }
     drop(app.next_queued_card_close());
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert!(
         moving
             .iter()
@@ -2057,7 +2209,7 @@ fn a_visible_dialog_holds_the_queue_until_it_is_dismissed() {
     let (mut app, first) = retry_close_fixture();
     let next = queued_terminal(&mut app, first);
     drop(app.update(Message::CloseCardUnasked(first)));
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     // The terminal changed, so the pane comes back with a report.
     drop(app.update(Message::TerminalCloseFinished {
         card: first,
@@ -2069,10 +2221,10 @@ fn a_visible_dialog_holds_the_queue_until_it_is_dismissed() {
     assert!(app.terminal_close_dialog_visible());
     app.queue_card_close(next, true);
     drop(app.next_queued_card_close());
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     assert!(app.status.is_none());
     drop(app.update(Message::CancelTerminalClose));
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert!(app.pane_close_owned(next));
 }
 
@@ -2081,13 +2233,13 @@ fn a_close_with_nothing_to_settle_still_advances_the_queue() {
     let (mut app, first) = retry_close_fixture();
     let next = queued_terminal(&mut app, first);
     let unknown = CardId::new();
-    app.closed_terminal_cards.insert(unknown);
+    app.terminal_close_state.closed_cards.insert(unknown);
     app.queue_card_close(next, true);
     drop(app.request_card_removal(unknown));
-    assert!(!app.closed_terminal_cards.contains(&unknown));
+    assert!(!app.terminal_close_state.closed_cards.contains(&unknown));
     assert!(app.status.is_some());
     assert!(app.pane_close_owned(next), "the next pane got its turn");
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
 
     // A completed terminal's answer that arrives after its pane changed.
     let (mut app, first) = retry_close_fixture();
@@ -2101,7 +2253,10 @@ fn a_close_with_nothing_to_settle_still_advances_the_queue() {
         true,
         Ok(CompletedCloseOutcome::Closed),
     ));
-    assert!(app.queued_card_closes.is_empty(), "the queue moved on");
+    assert!(
+        app.terminal_close_state.queued.is_empty(),
+        "the queue moved on"
+    );
     assert!(app.pane_close_owned(next));
 
     // A release the daemon couldn't complete closes its pane all the
@@ -2112,7 +2267,7 @@ fn a_close_with_nothing_to_settle_still_advances_the_queue() {
     app.queue_card_close(next, true);
     let reason = "the daemon closed the connection before responding";
     drop(app.completed_terminal_closed(first, current, true, Err(reason.into())));
-    assert_eq!(app.completed_release, None);
+    assert_eq!(app.terminal_close_state.completed_release, None);
     assert_eq!(
         app.workspace
             .pending_close()
@@ -2123,7 +2278,10 @@ fn a_close_with_nothing_to_settle_still_advances_the_queue() {
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
     assert!(owed(&app, first).is_some());
-    assert!(app.queued_card_closes.is_empty(), "the queue moved on");
+    assert!(
+        app.terminal_close_state.queued.is_empty(),
+        "the queue moved on"
+    );
     assert!(app.pane_close_owned(next));
 }
 
@@ -2131,13 +2289,16 @@ fn a_close_with_nothing_to_settle_still_advances_the_queue() {
 fn a_removal_refused_at_commit_still_advances_the_queue() {
     let (mut app, first) = retry_close_fixture();
     let next = queued_terminal(&mut app, first);
-    app.closed_terminal_cards.insert(first);
+    app.terminal_close_state.closed_cards.insert(first);
     app.queue_card_close(next, true);
     // Nothing reserved this removal, so the workspace turns it down.
     drop(app.update(Message::CommitClose(first)));
     assert!(app.card_state(first).unwrap().existence.is_open());
-    assert!(!app.closed_terminal_cards.contains(&first));
-    assert!(app.queued_card_closes.is_empty(), "the queue moved on");
+    assert!(!app.terminal_close_state.closed_cards.contains(&first));
+    assert!(
+        app.terminal_close_state.queued.is_empty(),
+        "the queue moved on"
+    );
     assert!(app.pane_close_owned(next));
 }
 
@@ -2162,7 +2323,7 @@ fn a_refusal_leaves_the_view_where_it_is() {
     };
     drop(app.update(Message::CloseCard(other)));
     assert_eq!(app.workspace.focused(), Some(first), "still only checking");
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     assert_eq!(intent.card, other);
     drop(app.update(Message::TerminalCloseFinished {
         card: other,
@@ -2206,7 +2367,10 @@ fn queued_close_keeps_its_original_terminal_when_completion_offers_retry() {
         unasked: true,
         preserve_source: false,
     };
-    assert_eq!(app.queued_card_closes.front(), Some(&queued_intent));
+    assert_eq!(
+        app.terminal_close_state.queued.front(),
+        Some(&queued_intent)
+    );
     // Both clicks were taken, and neither pane has a dialog to say so.
     assert!(app.terminal_close_in_progress(first));
     assert!(app.terminal_close_in_progress(queued));
@@ -2227,7 +2391,10 @@ fn queued_close_keeps_its_original_terminal_when_completion_offers_retry() {
         Some(CardRuntime::Completed)
     ));
     assert!(!app.terminal_start_in_flight(queued));
-    assert_eq!(app.queued_card_closes.front(), Some(&queued_intent));
+    assert_eq!(
+        app.terminal_close_state.queued.front(),
+        Some(&queued_intent)
+    );
     assert!(app.terminal_close_pending(first));
 
     // A different completed pane still permits an explicit restart.
@@ -2254,7 +2421,7 @@ fn completed_release_owns_retry_through_a_failed_release() {
     drop(app.update(Message::CloseCard(card)));
     assert!(app.terminal_close_pending(card));
     assert!(app.pane_close_owned(card));
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
     drop(app.update(Message::CancelTerminalClose));
     drop(app.update(Message::RetryCard(card)));
     assert_eq!(terminal_source(&app, card), source);
@@ -2309,7 +2476,7 @@ fn a_completed_terminal_proven_gone_is_excluded_from_recently_closed() {
             ),
         ))),
     }));
-    assert!(app.proven_gone_cards.contains(&card));
+    assert!(app.terminal_close_state.proven_gone_cards.contains(&card));
 }
 
 #[test]
@@ -2333,14 +2500,14 @@ fn a_completed_terminal_offers_to_close_beside_unreadable_processes() {
             },
         })),
     }));
-    let intent = app.terminal_close.as_ref().unwrap();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(app.terminal_close_dialog_visible());
     assert!(intent.offers_leaving());
     assert!(!intent.active);
     assert!(app.card_state(card).unwrap().existence.is_open());
 
     drop(app.update(Message::ConfirmTerminalClose));
-    let intent = app.terminal_close.as_ref().unwrap();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(intent.pending);
     assert_eq!(intent.completed_source.as_ref(), Some(&source));
     assert_eq!(intent.leave, [process]);
@@ -2393,13 +2560,16 @@ fn cancelling_one_close_acquires_the_next_before_a_delayed_retry() {
     app.settings.confirm_terminal_close = true;
     drop(app.update(Message::CloseCardUnasked(first)));
     drop(app.update(Message::CloseCardUnasked(queued)));
-    assert_eq!(app.queued_card_closes.front().unwrap().card, queued);
+    assert_eq!(
+        app.terminal_close_state.queued.front().unwrap().card,
+        queued
+    );
     app.retire_ended_terminal(queued, 0, None, false);
     app.cards.insert(queued, CardRuntime::Completed);
     let source = terminal_source(&app, queued);
 
     // The first owner declines, allowing its normal confirmation/Cancel.
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     drop(app.update(Message::TerminalCloseFinished {
         card: first,
         terminal: intent.terminal,
@@ -2409,8 +2579,8 @@ fn cancelling_one_close_acquires_the_next_before_a_delayed_retry() {
     }));
     assert!(app.terminal_close_dialog_visible());
     drop(app.update(Message::CancelTerminalClose));
-    assert!(app.queued_card_closes.is_empty());
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.queued.is_empty());
+    assert!(app.terminal_close_state.intent.is_none());
     assert!(app.terminal_close_pending(queued));
     assert!(app.pane_close_owned(queued));
 
@@ -2429,7 +2599,7 @@ fn cancelling_one_close_acquires_the_next_before_a_delayed_retry() {
         allow_active: true,
         result: Ok(Box::new(CompletedCloseOutcome::Closed)),
     }));
-    assert!(app.closed_terminal_cards.contains(&queued));
+    assert!(app.terminal_close_state.closed_cards.contains(&queued));
     assert_eq!(terminal_source(&app, queued), source);
     assert!(!app.terminal_start_in_flight(queued));
     drop(app.update(Message::CommitClose(queued)));
@@ -2469,7 +2639,7 @@ fn completed_close_owes_a_failed_release_and_ignores_a_replaced_card() {
         result: Err("holder unavailable".into()),
     });
     assert!(!app.terminal_close_pending(card));
-    assert!(app.closed_terminal_cards.contains(&card));
+    assert!(app.terminal_close_state.closed_cards.contains(&card));
     let _ = app.update(Message::CommitClose(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert_eq!(
@@ -2492,7 +2662,7 @@ fn completed_close_owes_a_failed_release_and_ignores_a_replaced_card() {
         result: Ok(Box::new(CompletedCloseOutcome::Closed)),
     });
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(!app.closed_terminal_cards.contains(&card));
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
     assert!(owed(&app, card).is_none());
 }
 
@@ -2539,7 +2709,7 @@ fn completed_terminal_with_live_conversation_uses_fenced_close_confirmation() {
         ));
         assert!(app.card_state(card).unwrap().existence.is_open());
         let _ = app.update(Message::ConfirmTerminalClose);
-        let intent = app.terminal_close.as_ref().unwrap().clone();
+        let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
         assert!(intent.pending);
         assert_eq!(intent.completed_source, Some(source));
         assert_eq!(intent.proof, proof);
@@ -2561,8 +2731,11 @@ fn completed_terminal_with_live_conversation_uses_fenced_close_confirmation() {
             generation: intent.generation,
             outcome: Box::new(outcome),
         });
-        assert!(app.closed_terminal_cards.contains(&card));
-        assert_eq!(app.proven_gone_cards.contains(&card), proven_gone);
+        assert!(app.terminal_close_state.closed_cards.contains(&card));
+        assert_eq!(
+            app.terminal_close_state.proven_gone_cards.contains(&card),
+            proven_gone
+        );
     }
 }
 
@@ -2609,7 +2782,7 @@ fn close_dialog_over_a_popup_restores_the_readers_keyboard_nav() {
     );
 
     let _ = app.update(Message::CancelTerminalClose);
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
     assert!(!app.chrome_ui.is_open());
     assert!(
         app.core.keyboard_nav(),
@@ -2647,7 +2820,7 @@ fn completed_confirmation_cannot_close_a_relaunched_card() {
         result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
     });
     let _ = app.update(Message::ConfirmTerminalClose);
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     assert!(intent.pending);
     let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!()
@@ -2661,8 +2834,15 @@ fn completed_confirmation_cannot_close_a_relaunched_card() {
         outcome: Box::new(CloseOutcome::Closed),
     });
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(!app.closed_terminal_cards.contains(&card));
-    assert!(app.terminal_close.as_ref().unwrap().detail.is_some());
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .unwrap()
+            .detail
+            .is_some()
+    );
 }
 
 #[test]
@@ -2695,7 +2875,7 @@ fn an_invisible_pending_close_does_not_block_the_whole_workspace() {
     );
     app.settings_ui.reset_confirm = false;
 
-    let intent = app.terminal_close.as_ref().unwrap();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
     let (terminal, proof, generation) = (intent.terminal, intent.proof.clone(), intent.generation);
     app.core.set_keyboard_nav(false);
     let _dialog =
@@ -2737,7 +2917,7 @@ fn queued_login_cancellation_keeps_its_unasked_intent() {
     let _ = app.close_card_unasked(login);
 
     assert_eq!(
-        app.queued_card_closes.front().copied(),
+        app.terminal_close_state.queued.front().copied(),
         Some(QueuedCardClose {
             card: login,
             unasked: true,
@@ -2745,11 +2925,11 @@ fn queued_login_cancellation_keeps_its_unasked_intent() {
         }),
         "a later explicit cancellation upgrades a queued ordinary close"
     );
-    app.terminal_close = None;
+    app.terminal_close_state.intent = None;
     // Its pane comes back, and the queue moves on.
     drop(app.settle_close_queue());
-    assert!(app.queued_card_closes.is_empty());
-    let next = app.terminal_close.as_ref().unwrap();
+    assert!(app.terminal_close_state.queued.is_empty());
+    let next = app.terminal_close_state.intent.as_ref().unwrap();
     assert_eq!((next.card, next.terminal), (login, login_terminal));
     assert_eq!(
         next.proof,
@@ -2782,7 +2962,7 @@ fn waiting_notice(app: &Cagents, card: CardId) -> Option<String> {
 fn a_close_queued_behind_another_says_what_it_waits_for() {
     let (mut app, first) = retry_close_fixture();
     let settings = settings_beside(&mut app);
-    app.completed_release = Some(first);
+    app.terminal_close_state.completed_release = Some(first);
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     let title = app.card_state(first).unwrap().title.clone();
@@ -2790,9 +2970,9 @@ fn a_close_queued_behind_another_says_what_it_waits_for() {
     assert!(notice.contains(&title), "{notice}");
     assert!(notice.contains("terminal to stop"), "{notice}");
 
-    app.completed_release = None;
+    app.terminal_close_state.completed_release = None;
     drop(app.next_queued_card_close());
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert!(!app.close_waiting_its_turn(settings));
     assert_eq!(
         app.workspace
@@ -2835,19 +3015,19 @@ fn closing_again_stops_waiting_for_a_stranded_removal() {
             .map(|pending| pending.unmounting),
         Some(settings)
     );
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     // The given-up pane's late commit starts nothing of its own: no
     // terminal close, and no place in the queue.
     drop(app.update(Message::CommitClose(first)));
     assert!(app.card_state(first).unwrap().existence.is_open());
-    assert!(app.terminal_close.is_none());
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(app.terminal_close_state.queued.is_empty());
     drop(app.update(Message::CommitClose(settings)));
     assert!(!app.card_state(settings).unwrap().existence.is_open());
     assert!(app.card_state(first).unwrap().existence.is_open());
     assert!(app.workspace.order().any(|card| card == first));
-    assert!(app.terminal_close.is_none());
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert_eq!(waiting_notice(&app, settings), None);
 }
 
@@ -2858,7 +3038,7 @@ fn closing_again_still_waits_for_a_close_that_is_running() {
     let (mut app, first) = retry_close_fixture();
     let settings = settings_beside(&mut app);
     app.workspace.request_close(first).unwrap();
-    app.completed_release = Some(first);
+    app.terminal_close_state.completed_release = Some(first);
     for _ in 0..2 {
         drop(app.update(Message::CloseCard(settings)));
         assert_eq!(
@@ -2871,7 +3051,7 @@ fn closing_again_still_waits_for_a_close_that_is_running() {
         assert!(!notice.contains("again to close it now"), "{notice}");
         assert!(app.close_waiting_its_turn(settings));
     }
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
 }
 
 /// A Close turned away by an update being prepared says why.

@@ -741,9 +741,11 @@ impl Cagents {
         project_id: ProjectId,
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
-        self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
-        let generation = self.repository_load_sequence;
-        self.repository_generations.insert(project_id, generation);
+        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
+        let generation = self.repository_load.sequence;
+        self.repository_load
+            .generations
+            .insert(project_id, generation);
         self.device_project_read_task(
             repository,
             project_id,
@@ -792,9 +794,9 @@ impl Cagents {
         };
         let (id, repository, kind) = (project.id, project.repository.clone(), project.kind);
         self.device_ui.probe.started(id, now);
-        self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
-        let generation = self.repository_load_sequence;
-        self.repository_generations.insert(id, generation);
+        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
+        let generation = self.repository_load.sequence;
+        self.repository_load.generations.insert(id, generation);
         Some(self.device_project_read_task(repository, id, generation, Some(kind), Duration::ZERO))
     }
 
@@ -871,7 +873,7 @@ impl Cagents {
         generation: u64,
         result: Result<crate::device_service::Navigation, ReadFailure>,
     ) -> Task<Message> {
-        if self.repository_generations.get(&project_id) != Some(&generation) {
+        if self.repository_load.generations.get(&project_id) != Some(&generation) {
             return Task::none();
         }
         self.refresh_ui.projects.remove(&project_id);
@@ -1333,7 +1335,8 @@ impl Cagents {
                 recreating.path == path
                     && (!recreating.reloading
                         || self
-                            .repository_generations
+                            .repository_load
+                            .generations
                             .contains_key(&recreating.project_id))
             })
     }

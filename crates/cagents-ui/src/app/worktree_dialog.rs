@@ -2026,10 +2026,11 @@ mod tests {
                 CancellationToken::new(),
             )
             .unwrap();
-            fixture.app.repository_load_sequence = 1;
+            fixture.app.repository_load.sequence = 1;
             fixture
                 .app
-                .repository_generations
+                .repository_load
+                .generations
                 .insert(fixture.project, 1);
             drop(fixture.app.update(Message::RepositoryLoaded {
                 open_cards: false,

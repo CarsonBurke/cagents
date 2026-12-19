@@ -59,10 +59,11 @@ impl Cagents {
         if let Some(device) = self.card_elsewhere_device(card) {
             let link = pane.project(&self.sidebar_model).and_then(|project| {
                 let repository = self
+                    .repository_load
                     .github_availability
                     .get(&project)
                     .and_then(GitHubAvailability::repository_key)
-                    .or_else(|| self.review_repositories.get(&project))?;
+                    .or_else(|| self.repository_load.review_repositories.get(&project))?;
                 device_refusals::github_pull_requests_url(repository, pane.pending_number)
             });
             if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -77,10 +78,11 @@ impl Cagents {
         let source = pane
             .project(&self.sidebar_model)
             .and_then(|id| {
-                self.github_availability
+                self.repository_load
+                    .github_availability
                     .get(&id)
                     .and_then(GitHubAvailability::repository_key)
-                    .or_else(|| self.review_repositories.get(&id))
+                    .or_else(|| self.repository_load.review_repositories.get(&id))
             })
             .map(|repository| pull_request_review::ReviewSource {
                 repository: repository.clone(),
@@ -88,7 +90,7 @@ impl Cagents {
             });
         let reason = pane
             .project(&self.sidebar_model)
-            .and_then(|id| self.github_availability.get(&id))
+            .and_then(|id| self.repository_load.github_availability.get(&id))
             .map(GitHubAvailability::guidance);
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
@@ -112,7 +114,7 @@ impl Cagents {
             return Task::none();
         };
         let Some(GitHubAvailability::Ready { pull_requests, .. }) =
-            self.github_availability.get(&project.id)
+            self.repository_load.github_availability.get(&project.id)
         else {
             return Task::none();
         };
@@ -508,6 +510,7 @@ impl Cagents {
         // only a changed key or a completed refresh that revoked
         // authority may reject the submission.
         if self
+            .repository_load
             .github_availability
             .get(&dialog.project_id)
             .and_then(GitHubAvailability::repository_key)

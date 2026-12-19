@@ -742,7 +742,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
             kind: ProjectKind::Git,
             ordinal: 1,
         });
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     let loaded = LoadedRepository {
         name_from_checkout: true,
         project: ProjectState {

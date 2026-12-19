@@ -1329,7 +1329,7 @@ async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_select
         ],
     );
     let project = app.sidebar_model.projects[0].id;
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     let read = app.read_passive_owners(project, 1, root.clone());
     assert_eq!(app.worktree_owners[&shell.id], root);
     app.channel_ui.strip_adoption_pending = true;
@@ -1351,7 +1351,7 @@ async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_select
     let read = app.read_passive_owners(project, 1, nested.clone());
     let first = pending_owner_request(&app);
     for generation in [2, 3] {
-        app.repository_generations.insert(project, generation);
+        app.repository_load.generations.insert(project, generation);
         let reload = app.read_passive_owners(project, generation, nested.clone());
         assert!(iced::runtime::task::into_stream(reload).is_none());
         assert_eq!(pending_owner_request(&app), first);
@@ -1402,7 +1402,7 @@ async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_select
     drop(app.select_channel(selected));
     std::fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&next_root, &alias).unwrap();
-    app.repository_generations.insert(project, 4);
+    app.repository_load.generations.insert(project, 4);
     let adoption = app.apply_passive_owners(*stale);
     assert!(app.channel_ui.pending_worktree_owners.is_some());
     assert!(app.channel_ui.strip_adoption_pending);
@@ -1452,19 +1452,19 @@ async fn a_reload_can_finish_while_an_obsolete_owner_read_is_still_pending() {
     register_worktrees(&mut app, &[root.to_str().unwrap()]);
     let project = app.sidebar_model.projects[0].id;
     drop(app.select_worktree(root.clone(), false));
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     let obsolete = app.read_passive_owners(project, 1, root.clone());
     let old_request = pending_owner_request(&app);
 
     Arc::make_mut(&mut app.durable).cards = vec![second].into();
-    app.repository_generations.insert(project, 2);
+    app.repository_load.generations.insert(project, 2);
     let replacement = app.read_passive_owners(project, 2, root.clone());
     assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
     let replacement_request = pending_owner_request(&app);
     assert_ne!(replacement_request, old_request);
 
     Arc::make_mut(&mut app.durable).cards = Vec::new().into();
-    app.repository_generations.insert(project, 3);
+    app.repository_load.generations.insert(project, 3);
     let queued = app.read_passive_owners(project, 3, root.clone());
     assert!(iced::runtime::task::into_stream(queued).is_none());
     assert_eq!(pending_owner_request(&app), replacement_request);
@@ -2816,7 +2816,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
     let shell = terminal(worktree_paths[3].to_str().unwrap());
     let nested_shell = terminal(subdir.to_str().unwrap());
     Arc::make_mut(&mut app.durable).cards = vec![shell.clone(), nested_shell.clone()].into();
-    app.repository_generations.insert(project_id, 1);
+    app.repository_load.generations.insert(project_id, 1);
 
     // Initial RepositoryLoaded seeds all 12 worker-canonicalized worktrees
     // without calling canonicalize on the UI thread.
@@ -2849,7 +2849,9 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
     // Repeated RepositoryLoaded for the unchanged root set performs zero
     // UI-thread canonicalize calls and spawns no passive owner worker.
     for generation in 2..=4 {
-        app.repository_generations.insert(project_id, generation);
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
         drop(app.update(Message::RepositoryLoaded {
             open_cards: false,
             project_id,
@@ -3006,7 +3008,7 @@ async fn passive_folder_load_during_inflight_owner_read_drains_after_stale_compl
     Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
     let project = app.sidebar_model.projects[0].id;
     drop(app.select_worktree(repo.clone(), false));
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
 
     // Start an in-flight passive owner read for `repo`.
     let inflight = app.read_passive_owners(project, 1, repo.clone());

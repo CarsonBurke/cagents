@@ -173,9 +173,15 @@ fn missing_worker_receipt_can_only_probe_a_shared_live_terminal() {
         host_incarnation: "fixture-incarnation".into(),
     };
     let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(CardKind::Terminal(source)));
-    app.uncertain_terminal_proofs.remove(&pane.id);
+    app.terminal_close_state.uncertain_proofs.remove(&pane.id);
     drop(app.begin_card_close(pane.id));
-    assert!(app.terminal_close.as_ref().unwrap().is_probe_only());
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .unwrap()
+            .is_probe_only()
+    );
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
 }
 
@@ -1508,7 +1514,8 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
     app.workspace_model_tx = tx;
     drop(app.update(Message::CloseCard(card)));
     let intent = app
-        .terminal_close
+        .terminal_close_state
+        .intent
         .clone()
         .expect("the Close asks the daemon to end the terminal");
     let authority = app.terminal_cleanup_authority(card);
@@ -1541,11 +1548,11 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
         "nothing attaches the closed terminal"
     );
     assert!(
-        !app.closed_terminal_cards.contains(&card) && !app.terminal_close_pending(card),
+        !app.terminal_close_state.closed_cards.contains(&card) && !app.terminal_close_pending(card),
         "the closed pane is no longer closing"
     );
     assert!(
-        app.terminal_close.is_none(),
+        app.terminal_close_state.intent.is_none(),
         "the daemon is not asked again"
     );
     assert_eq!(resent_close(&app, card, operation), None);
@@ -1663,7 +1670,7 @@ fn shared_pane_owing_its_release() -> (
     app.workspace_model_tx = tx;
 
     drop(app.update(Message::CloseCard(pane.id)));
-    assert_eq!(app.completed_release, Some(pane.id));
+    assert_eq!(app.terminal_close_state.completed_release, Some(pane.id));
     assert!(matches!(
         app.terminal_cleanup_authority(pane.id),
         TerminalCleanupAuthority::Shared { .. }
@@ -2451,7 +2458,10 @@ fn a_running_listed_terminal_whose_capture_is_refused_stays() {
         );
         assert!(app.workspace.pending_close().is_none(), "{change}");
         assert!(!app.closes_here_only(pane.id), "{change}");
-        assert!(!app.closed_terminal_cards.contains(&pane.id), "{change}");
+        assert!(
+            !app.terminal_close_state.closed_cards.contains(&pane.id),
+            "{change}"
+        );
         assert!(
             notices(&app).iter().any(|notice| notice == PANE_KEPT),
             "{change}: it says so: {:?}",

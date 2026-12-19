@@ -27,7 +27,7 @@ impl Cagents {
         let pull_requests_lapse_at = self.hold_pull_requests(now);
         let projects_rev = crate::sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         let listed_rev = self.refresh_ui.listed_revision();
-        let github_rev = self.github_availability.revision();
+        let github_rev = self.repository_load.github_availability.revision();
         let board_cached = self.refresh_ui.board_refresh_cache.is_some_and(
             |(cached_projects, cached_listed, cached_github, cached_at, cached_lapse)| {
                 cached_projects == projects_rev
@@ -38,7 +38,7 @@ impl Cagents {
             },
         );
         if !board_cached {
-            let github = &self.github_availability;
+            let github = &self.repository_load.github_availability;
             let refresh = &self.refresh_ui;
             self.pull_request_board.refresh(
                 &self.sidebar_model.projects,

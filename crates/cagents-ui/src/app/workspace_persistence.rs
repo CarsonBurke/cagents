@@ -456,8 +456,8 @@ impl Cagents {
         if let Some(state) = self.card_state_mut(card) {
             state.kind = CardKind::Terminal(session.clone());
         }
-        self.closed_terminal_cards.remove(&card);
-        self.proven_gone_cards.remove(&card);
+        self.terminal_close_state.closed_cards.remove(&card);
+        self.terminal_close_state.proven_gone_cards.remove(&card);
         self.cards.insert(card, CardRuntime::Loading);
         self.card_chrome.remove(&card);
         let saved = self.shared_window_snapshot();

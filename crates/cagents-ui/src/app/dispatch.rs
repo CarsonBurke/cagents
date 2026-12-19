@@ -632,7 +632,7 @@ impl Cagents {
                         })
                     })
                     .collect::<Vec<_>>();
-                if self.repository_generations.get(&project_id) == Some(&generation)
+                if self.repository_load.generations.get(&project_id) == Some(&generation)
                     && let Some(project) = self
                         .sidebar_model
                         .projects
@@ -1647,7 +1647,7 @@ impl Cagents {
                     }
                     self.commit_card_removal(id, None).unwrap_or_else(Task::none)
                 } else {
-                    self.queued_card_closes.update(close_queue::Transition::CommitDelivered {
+                    self.terminal_close_state.queued.update(close_queue::Transition::CommitDelivered {
                         card: id,
                         reserved: self.workspace.pending_close().map(|pending| pending.unmounting),
                     });

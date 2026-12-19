@@ -443,7 +443,7 @@ fn opening_a_pull_request_does_not_guess_main_or_the_first_branch() {
     let mut app = context_inspector_test_app(false);
     let project_id = ProjectId::new();
     let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-    app.github_availability.insert(
+    app.repository_load.github_availability.insert(
         project_id,
         GitHubAvailability::Ready {
             repository_key: repository,
@@ -4962,7 +4962,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
 }
 
 fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
-    app.github_availability.insert(
+    app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
@@ -5798,8 +5798,8 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let dialog = submitted_pull_request(&mut app);
     let generation = app.pull_request_dialog_generation;
     let project_id = ProjectId::new();
-    app.repository_generations.insert(project_id, 0);
-    app.github_availability.insert(
+    app.repository_load.generations.insert(project_id, 0);
+    app.repository_load.github_availability.insert(
         project_id,
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
@@ -9090,7 +9090,7 @@ fn repository_load_result(
 fn an_extracted_handler_returning_early_skips_the_projection() {
     let mut app = context_inspector_test_app(true);
     let project = ProjectId::new();
-    app.repository_generations.insert(project, 2);
+    app.repository_load.generations.insert(project, 2);
     let loaded = |generation| Message::RepositoryLoaded {
         open_cards: false,
         project_id: project,
@@ -9102,7 +9102,7 @@ fn an_extracted_handler_returning_early_skips_the_projection() {
         !projection_oracle::projected(),
         "a superseded load returns before projecting"
     );
-    assert_eq!(app.repository_generations.get(&project), Some(&2));
+    assert_eq!(app.repository_load.generations.get(&project), Some(&2));
     drop(app.update(loaded(2)));
     assert!(
         projection_oracle::projected(),
@@ -9227,8 +9227,8 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         restored_sidebar_project(healthy, "healthy", &healthy_path),
     ];
     app.sidebar_model.data_state = SidebarDataState::Loading;
-    app.repository_generations.insert(broken, 1);
-    app.repository_generations.insert(healthy, 1);
+    app.repository_load.generations.insert(broken, 1);
+    app.repository_load.generations.insert(healthy, 1);
     let loaded = LoadedRepository {
         name_from_checkout: true,
         project: ProjectState {
@@ -9282,7 +9282,7 @@ fn failed_sidebar_refresh_finishes_loading_with_an_error() {
     let mut app = context_inspector_test_app(false);
     let picked = ProjectId::new();
     app.sidebar_model.data_state = SidebarDataState::Loading;
-    app.repository_generations.insert(picked, 1);
+    app.repository_load.generations.insert(picked, 1);
 
     drop(app.update(repository_load_result(picked, Err("refresh failed".into()))));
 
@@ -14014,7 +14014,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         window_geometry: window_lifecycle::WindowGeometry::default(),
         core,
         settings_path: None,
-        uncertain_terminal_proofs: HashMap::new(),
         rejoining_terminals: super::terminal_rejoin::Rejoins::default(),
         terminal_releases: super::terminal_release::Releases::default(),
         terminal_recovery_attempts: HashSet::new(),
@@ -14073,12 +14072,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         pull_request_board: chat_ui::PullRequestBoard::default(),
         workspace_view_generation: 0,
         workspace_scroll_id: widget::Id::new("workspace-strip-0"),
-        github_availability: window_state::GitHubAvailabilityMap::default(),
-        review_repositories: HashMap::new(),
-        review_watches: HashMap::new(),
-        repository_generations: HashMap::new(),
-        repository_pr_cancellations: HashMap::new(),
-        repository_load_sequence: 0,
+        repository_load: review_request_ui::RepositoryLoadState::default(),
         worktree_dialog: None,
         dont_ask_again: BTreeSet::new(),
         pull_request_dialog: None,
@@ -14087,19 +14081,10 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chat_close_confirm: None,
         transient_work_close: None,
         automation_close_generation: 0,
-        terminal_close: None,
-        queued_card_closes: close_queue::State::default(),
-        terminal_close_attempts: HashSet::new(),
-        completed_release: None,
-        hidden_closes: HashSet::new(),
-        held_close_answer: None,
-        kept_panes: Vec::new(),
+        terminal_close_state: terminal_close::State::default(),
         // As before a window view is restored: tests that do not restore one
         // never show a workspace.
         slots_ui: slots::State::default(),
-        terminal_close_generation: 0,
-        closed_terminal_cards: HashSet::new(),
-        proven_gone_cards: HashSet::new(),
         worktree_operations: HashMap::new(),
         preparing_pr_checkouts: HashMap::new(),
         pending_panel_open: None,
@@ -15320,14 +15305,14 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
             true,
         ))));
         assert!(
-            !app.repository_generations.contains_key(&project),
+            !app.repository_load.generations.contains_key(&project),
             "focus must not outrank the unresolved picker"
         );
         drop(app.update(task_app_message(picker)));
-        let generation = app.repository_generations[&picked];
+        let generation = app.repository_load.generations[&picked];
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
         assert!(
-            !app.repository_generations.contains_key(&project),
+            !app.repository_load.generations.contains_key(&project),
             "periodic polling must also defer during a slow picker read"
         );
         if cancelled {
@@ -15342,7 +15327,7 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
         }
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
         assert!(
-            app.repository_generations.contains_key(&project),
+            app.repository_load.generations.contains_key(&project),
             "normal refresh must resume after the open settles"
         );
         assert!(!app.refresh_ui.projects.contains_key(&picked));
@@ -15544,7 +15529,7 @@ fn a_folder_s_section_saved_closed_opens_on_the_first_press() {
     .unwrap();
     let project = loaded.project.id;
     let mut app = context_inspector_test_app(false);
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     drop(app.update(repository_load_result(project, Ok(loaded))));
     drop(app.select_worktree(root, false));
     assert_eq!(app.workspace_view(), WorkspaceView::Files);
@@ -15576,7 +15561,7 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     assert!(loaded.worktrees.is_empty());
     let project = loaded.project.id;
     let mut app = context_inspector_test_app(false);
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     drop(app.update(repository_load_result(project, Ok(loaded))));
     drop(app.select_worktree(root.clone(), false));
     assert_eq!(app.active_workspace.as_ref(), Some(&root));
@@ -15716,7 +15701,7 @@ fn repeated_repository_add_reconciles_aliases_and_concurrent_linked_loads() {
     Arc::make_mut(&mut app.durable).cards = cards.into();
     let first_id = first.project.id;
     for loaded in [&first, &aliased, &linked_load] {
-        app.repository_generations.insert(loaded.project.id, 1);
+        app.repository_load.generations.insert(loaded.project.id, 1);
     }
     let complete = |loaded: LoadedRepository, generation| Message::RepositoryLoaded {
         open_cards: true,
@@ -15744,9 +15729,9 @@ fn repeated_repository_add_reconciles_aliases_and_concurrent_linked_loads() {
 
     // Re-adding is selection, not refresh; neither it nor a stale explicit
     // refresh may clear newer project data or change its generation fence.
-    app.repository_generations.insert(first_id, 2);
+    app.repository_load.generations.insert(first_id, 2);
     drop(app.update(Message::RepositorySelected(Ok(root))));
-    assert_eq!(app.repository_generations[&first_id], 2);
+    assert_eq!(app.repository_load.generations[&first_id], 2);
     drop(app.update(complete(first, 1)));
     assert_eq!(*app.sidebar_model.projects, vec![expected_project]);
     assert_eq!(app.active_workspace.as_ref(), Some(&canonical_linked));
@@ -17968,7 +17953,9 @@ pub(super) fn pull_request_test_app(numbers: &[u64]) -> (Cagents, ProjectId) {
         read: None,
     };
     app.update_review_binding(project, &availability, None);
-    app.github_availability.insert(project, availability);
+    app.repository_load
+        .github_availability
+        .insert(project, availability);
     (app, project)
 }
 
@@ -18283,8 +18270,8 @@ fn pull_request_panes_stay_in_the_worktree_where_the_user_opened_them() {
     assert_eq!(app.workspace.focused(), Some(other.id));
     // Repository refreshes reselect the active worktree after discovery.
     drop(app.select_worktree(other_path.clone(), false));
-    app.repository_generations.insert(project, 1);
-    let availability = app.github_availability[&project].clone();
+    app.repository_load.generations.insert(project, 1);
+    let availability = app.repository_load.github_availability[&project].clone();
     drop(app.update(Message::GitUi(git_ui::Action::Remote {
         project,
         generation: 1,
@@ -18378,13 +18365,15 @@ fn a_restored_pull_request_card_reopens_its_pull_request_when_github_loads() {
 fn a_restored_review_can_read_its_cache_when_the_sidebar_list_is_offline() {
     let (mut app, project) = pull_request_test_app(&[]);
     let key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
-    app.github_availability.insert(
+    app.repository_load.github_availability.insert(
         project,
         GitHubAvailability::Failed {
             detail: "offline".into(),
         },
     );
-    app.review_repositories.insert(project, key.clone());
+    app.repository_load
+        .review_repositories
+        .insert(project, key.clone());
     let (card, _) = app.add_pull_requests_card("/repo".into());
     if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) {
         pane.pending_number = Some(42);
@@ -18402,7 +18391,9 @@ fn a_restored_review_can_read_its_cache_when_the_sidebar_list_is_offline() {
         "exact cache lookup was dispatched"
     );
     assert!(
-        app.github_availability[&project].repository_key().is_none(),
+        app.repository_load.github_availability[&project]
+            .repository_key()
+            .is_none(),
         "local read identity never grants sidebar mutation authority"
     );
 }
@@ -18886,12 +18877,14 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.terminal_adoption
         .crash_notices
         .insert(card, proof.clone());
-    app.uncertain_terminal_proofs.insert(card, proof);
+    app.terminal_close_state
+        .uncertain_proofs
+        .insert(card, proof);
     app.preparing_pr_checkouts
         .insert(card, crate::model::OperationId::new());
-    app.hidden_closes.insert(card);
-    app.closed_terminal_cards.insert(card);
-    app.proven_gone_cards.insert(card);
+    app.terminal_close_state.hidden.insert(card);
+    app.terminal_close_state.closed_cards.insert(card);
+    app.terminal_close_state.proven_gone_cards.insert(card);
     app.pull_request_inspector
         .searches
         .insert(card, "filter".into());
@@ -18928,11 +18921,15 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     assert!(!app.released_repository_navigation.contains_key(&card));
     assert!(!app.held_workspace_resizes.contains_key(&card));
     assert!(!app.terminal_adoption.crash_notices.contains_key(&card));
-    assert!(!app.uncertain_terminal_proofs.contains_key(&card));
+    assert!(
+        !app.terminal_close_state
+            .uncertain_proofs
+            .contains_key(&card)
+    );
     assert!(!app.preparing_pr_checkouts.contains_key(&card));
-    assert!(!app.hidden_closes.contains(&card));
-    assert!(!app.closed_terminal_cards.contains(&card));
-    assert!(!app.proven_gone_cards.contains(&card));
+    assert!(!app.terminal_close_state.hidden.contains(&card));
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
+    assert!(!app.terminal_close_state.proven_gone_cards.contains(&card));
     assert!(!app.pull_request_inspector.searches.contains_key(&card));
     assert!(app.pull_request_inspector.searches.contains_key(&other));
     assert_eq!(app.input_focus.keyboard_owed, None);

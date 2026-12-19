@@ -1107,11 +1107,11 @@ impl Cagents {
         self.released_repository_navigation.remove(&card);
         self.held_workspace_resizes.remove(&card);
         self.terminal_adoption.crash_notices.remove(&card);
-        self.uncertain_terminal_proofs.remove(&card);
+        self.terminal_close_state.uncertain_proofs.remove(&card);
         self.preparing_pr_checkouts.remove(&card);
-        self.hidden_closes.remove(&card);
-        self.closed_terminal_cards.remove(&card);
-        self.proven_gone_cards.remove(&card);
+        self.terminal_close_state.hidden.remove(&card);
+        self.terminal_close_state.closed_cards.remove(&card);
+        self.terminal_close_state.proven_gone_cards.remove(&card);
         if self.input_focus.keyboard_owed == Some(card) {
             self.input_focus.keyboard_owed = None;
         }

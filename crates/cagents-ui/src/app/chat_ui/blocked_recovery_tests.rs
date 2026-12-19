@@ -249,7 +249,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
         ],
         "Fresh leads, Close follows, and no Retry is offered"
     );
-    app.completed_release = Some(card);
+    app.terminal_close_state.completed_release = Some(card);
     assert!(app.terminal_close_in_progress(card));
     let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
     assert_eq!(

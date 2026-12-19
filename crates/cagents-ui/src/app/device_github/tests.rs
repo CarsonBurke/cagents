@@ -63,7 +63,8 @@ impl Device {
             ..Default::default()
         };
         self.app
-            .repository_generations
+            .repository_load
+            .generations
             .insert(self.project_id, generation);
         drop(self.app.device_project_loaded(
             self.project_id,
@@ -133,6 +134,7 @@ fn a_device_checkout_shows_its_pull_request_through_reloads() {
     assert_eq!(
         device
             .app
+            .repository_load
             .github_availability
             .get(&device.project_id)
             .and_then(GitHubAvailability::repository_key),
@@ -186,6 +188,7 @@ fn an_older_device_says_to_update_it() {
     assert!(
         !device
             .app
+            .repository_load
             .github_availability
             .contains_key(&device.project_id)
     );
@@ -368,6 +371,7 @@ fn a_device_read_of_a_closed_project_is_dropped() {
     assert!(
         !device
             .app
+            .repository_load
             .github_availability
             .contains_key(&device.project_id)
     );
