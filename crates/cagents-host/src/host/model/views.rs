@@ -1844,7 +1844,7 @@ impl<'a> PrimaryConversation<'a> {
             (Some(_), None) => false,
             (None, _) => {
                 chat.id == next_chat.id
-                    || chat.has_unnamed_retained_claude_actor()
+                    || chat.has_unnamed_retained_actor()
                         && (crate::chat::is_retained_resume_commit(chat, next_chat)
                             || crate::chat::is_retained_resume_successor(chat, next_chat))
             }

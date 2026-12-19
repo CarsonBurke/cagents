@@ -219,7 +219,7 @@ impl RecoveredChat {
     #[cfg(any(feature = "host", test))]
     fn continues_launch(&self, previous: &Self) -> bool {
         same_recovery_launch(&self.evidence.launch, &previous.evidence.launch)
-            || (previous.replacement.has_unnamed_retained_claude_actor()
+            || (previous.replacement.has_unnamed_retained_actor()
                 && self.evidence.source.native_continuity.retains_provider()
                 && self.evidence.previous_sources.iter().any(|alias| {
                     alias.source == previous.replacement

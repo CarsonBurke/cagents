@@ -370,7 +370,7 @@ pub(super) fn prepare_resume(
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .clone();
-    let unnamed = source.has_unnamed_retained_claude_actor();
+    let unnamed = source.has_unnamed_retained_actor();
     if !source.has_valid_native_continuity() || (source.launch.session_id.is_none() && !unnamed) {
         return Err(error("Saved conversation has invalid continuity evidence"));
     }

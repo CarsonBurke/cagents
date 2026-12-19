@@ -87,8 +87,8 @@ pub fn is_upgrade_recovery(source: &Session, replacement: &Session) -> bool {
     let Some((old, new)) = source.proof.as_ref().zip(replacement.proof.as_ref()) else {
         return false;
     };
-    let unnamed_retained = source.has_unnamed_retained_claude_actor()
-        && replacement.has_unnamed_retained_claude_actor();
+    let unnamed_retained =
+        source.has_unnamed_retained_actor() && replacement.has_unnamed_retained_actor();
     if !old.is_complete()
         || !new.is_complete()
         || old == new
@@ -149,7 +149,7 @@ pub fn is_retained_resume_successor(source: &Session, successor: &Session) -> bo
     // A pane whose actor never reported its conversation resumes the one the
     // daemon proved that actor confirmed, or, when it confirmed none, starts
     // one: either way nothing else of its launch changes.
-    let launch = if source.has_unnamed_retained_claude_actor()
+    let launch = if source.has_unnamed_retained_actor()
         && successor.launch.session_id.as_ref().is_none_or(valid)
     {
         Launch {
@@ -163,7 +163,7 @@ pub fn is_retained_resume_successor(source: &Session, successor: &Session) -> bo
         && source.has_valid_native_continuity()
         && source.launch.provider == Provider::Claude
         && (source.launch.session_id.as_ref().is_some_and(valid)
-            || source.has_unnamed_retained_claude_actor())
+            || source.has_unnamed_retained_actor())
         && successor.id != source.id
         && launch == source.launch
         && successor.proof.is_none()
@@ -299,7 +299,7 @@ pub fn is_first_stable_identity_update(source: &Session, replacement: &Session) 
 pub fn is_upgrade_identity_learning(source: &Session, replacement: &Session) -> bool {
     if source.launch.session_id.is_some()
         || (replacement.native_continuity.is_retained_actor()
-            && !source.has_unnamed_retained_claude_actor())
+            && !source.has_unnamed_retained_actor())
         || source.launch.recipe != replacement.launch.recipe
         || !source.has_valid_native_continuity()
         || source.owned_codex_listener.is_some() && !source.owns_codex_listener()
@@ -473,5 +473,117 @@ mod continuity_api_tests {
         assert!(!older.is_supported_retained_actor());
         assert!(older.retains_provider());
         assert_eq!(older.retained_actor_protocol(), Some(1));
+
+        let generic = NativeContinuity::RetainedActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        assert!(generic.is_retained_actor());
+        assert!(generic.is_supported_retained_actor());
+        assert!(generic.retains_provider());
+        assert_eq!(
+            generic.retained_actor_protocol(),
+            Some(NativeContinuity::RETAINED_ACTOR_PROTOCOL)
+        );
+        assert_eq!(
+            NativeContinuity::retained_actor_for(crate::agent::Provider::Claude),
+            supported
+        );
+        for provider in [
+            crate::agent::Provider::Omp,
+            crate::agent::Provider::Antigravity,
+            crate::agent::Provider::Muse,
+        ] {
+            assert_eq!(NativeContinuity::retained_actor_for(provider), generic);
+        }
+        assert_eq!(
+            NativeContinuity::retained_actor_for(crate::agent::Provider::Codex),
+            NativeContinuity::ReconnectOnly
+        );
+    }
+
+    #[test]
+    fn session_validates_provider_agnostic_retained_actor_continuity() {
+        use crate::agent::Provider;
+        use crate::model::{
+            BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalId,
+        };
+        use std::collections::BTreeMap;
+
+        let complete_proof = Some(HostSessionProof {
+            boot_id: BootId::new("boot"),
+            host_session_id: HostSessionId::new("session"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        });
+
+        let make =
+            |provider: Provider, session_id: Option<&str>, continuity: NativeContinuity| Session {
+                id: TerminalId::new(),
+                launch: crate::chat::Launch {
+                    provider,
+                    recipe: LaunchRecipe {
+                        program: provider.executable().into(),
+                        arguments: Vec::new(),
+                        working_directory: "/tmp".into(),
+                        environment: BTreeMap::new(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: session_id.map(str::to_owned),
+                    draft_model: None,
+                },
+                proof: complete_proof.clone(),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: continuity,
+            };
+
+        for provider in [
+            Provider::Claude,
+            Provider::Omp,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
+            let continuity = NativeContinuity::retained_actor_for(provider);
+            let unnamed = make(provider, None, continuity.clone());
+            assert!(
+                unnamed.has_valid_native_continuity(),
+                "unnamed {provider:?} retained actor should be valid"
+            );
+            assert!(
+                unnamed.has_unnamed_retained_actor(),
+                "unnamed {provider:?} retained actor should be recognized"
+            );
+
+            let valid_id = if provider == Provider::Muse {
+                "muse-session-1"
+            } else {
+                "550e8400-e29b-41d4-a716-446655440000"
+            };
+            let named = make(provider, Some(valid_id), continuity.clone());
+            assert!(named.has_valid_native_continuity());
+            assert!(!named.has_unnamed_retained_actor());
+
+            let encoded = serde_json::to_string(&continuity).unwrap();
+            let decoded: NativeContinuity = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, continuity);
+        }
+
+        // Non-UUID session IDs are rejected for UUID-based providers under RetainedActor.
+        let bad_omp = make(
+            Provider::Omp,
+            Some("not-a-uuid"),
+            NativeContinuity::retained_actor_for(Provider::Omp),
+        );
+        assert!(!bad_omp.has_valid_native_continuity());
+
+        // Codex cannot use RetainedActor continuity.
+        let bad_codex = make(
+            Provider::Codex,
+            None,
+            NativeContinuity::RetainedActor {
+                protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            },
+        );
+        assert!(!bad_codex.has_valid_native_continuity());
+        assert!(!bad_codex.has_unnamed_retained_actor());
     }
 }

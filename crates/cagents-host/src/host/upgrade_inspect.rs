@@ -980,7 +980,7 @@ impl ExecutionEvidence {
         let Some(proof) = source.proof.as_ref().filter(|proof| proof.is_complete()) else {
             return self.classify(source);
         };
-        if !source.has_unnamed_retained_claude_actor() {
+        if !source.has_unnamed_retained_actor() {
             return self.classify(source);
         }
         let Ok(census) = &self.census else {

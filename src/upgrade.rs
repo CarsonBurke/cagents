@@ -1869,9 +1869,7 @@ pub mod handoff {
                 }
                 source_proof(chat.source.proof.clone(), &mut proofs)?;
                 validate_chat_source(&chat.source, &chat.launch)?;
-                if chat.source.has_unnamed_retained_claude_actor()
-                    && chat.launch.session_id.is_none()
-                {
+                if chat.source.has_unnamed_retained_actor() && chat.launch.session_id.is_none() {
                     // Exact actor adoption, never recipe replay, resolves pre-ID panes.
                     continue;
                 }
@@ -2082,7 +2080,7 @@ pub mod handoff {
         {
             return Err("Upgrade native confirmed identity is inconsistent".into());
         }
-        if source.has_unnamed_retained_claude_actor() && launch.session_id.is_none() {
+        if source.has_unnamed_retained_actor() && launch.session_id.is_none() {
             if source.launch != *launch {
                 return Err("Unnamed retained Claude source recipe is inconsistent".into());
             }
