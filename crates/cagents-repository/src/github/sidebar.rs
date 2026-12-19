@@ -619,6 +619,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 now_unix,
                 REPOSITORY_FOR.as_secs(),
             );
+            super::branch_heads::record_discovered_pull_requests(
+                repository,
+                pull_requests.iter(),
+                cancellation,
+            );
         }
         Ok(SidebarListing {
             pull_requests,

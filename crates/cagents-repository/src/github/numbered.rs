@@ -109,6 +109,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
             }
         }
+        super::branch_heads::record_discovered_pull_requests(
+            repository,
+            answers.iter().filter_map(|answer| match answer {
+                Numbered::PullRequest(pr) => Some(pr.as_ref()),
+                _ => None,
+            }),
+            cancellation,
+        );
         (answers, failure)
     }
 
