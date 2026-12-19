@@ -1554,19 +1554,11 @@ impl Cagents {
         self.shared_views.unqueued_creations.remove(&id);
         self.shared_views.default_requests.remove(&id);
         self.shared_chat_detach(id);
-        self.retire_lsp_card(id);
-        #[cfg(target_os = "linux")]
-        if let Some(CardRuntime::Browser(browser)) = self.cards.remove(&id) {
-            self.begin_browser_teardown(browser.handle);
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.cards.remove(&id);
-        self.lifecycle.remove(id);
+        self.teardown_removed_card(id);
         if let Some(card) = self.card_state_mut(id) {
             card.existence =
                 super::super::project_ui::removed_existence("pane closed in another client");
         }
-        self.sidebar_state.forget_card_attention(id);
         self.shared_views.strip_detached.insert(id);
     }
 

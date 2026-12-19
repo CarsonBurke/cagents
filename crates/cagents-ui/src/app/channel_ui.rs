@@ -3168,8 +3168,6 @@ impl Cagents {
             {
                 self.channel_ui.deleted_cards.insert(card);
             }
-            self.retire_lsp_card(card);
-            self.sidebar_state.forget_card_attention(card);
             if passive {
                 self.shared_chat_detach(card);
                 // Nothing started in a pane still reopening; its late answer
@@ -3184,8 +3182,7 @@ impl Cagents {
                 }
                 self.chat_discard(card);
             }
-            self.cards.remove(&card);
-            self.lifecycle.remove(card);
+            self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
                 state.existence = super::project_ui::removed_existence("channel deleted by user");
             }

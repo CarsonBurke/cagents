@@ -18868,3 +18868,66 @@ fn a_message_stays_within_its_size_budget() {
          budget."
     );
 }
+
+#[test]
+fn teardown_removed_card_clears_all_per_card_side_tables() {
+    let (mut app, ids) = four_terminals();
+    let card = ids[0];
+    let other = ids[1];
+    let proof = HostSessionProof {
+        boot_id: "boot-1".into(),
+        host_session_id: crate::model::HostSessionId::new("sess-1"),
+        host_incarnation: crate::model::HostIncarnation::new("inc-1"),
+    };
+    app.terminal_working_directories
+        .insert(card, PathBuf::from("/tmp/card"));
+    app.terminal_working_directories
+        .insert(other, PathBuf::from("/tmp/other"));
+    app.terminal_find.insert(card, terminal_ui::Find::default());
+    app.card_chrome.insert(
+        card,
+        CardChrome::new(card, "Terminal", "shell", "/tmp/card"),
+    );
+    app.presence.insert(card, PanePresence::default());
+    app.released_repository_navigation.insert(
+        card,
+        crate::model::RepositoryNavigation {
+            project: ProjectId::new(),
+            worktree: PathBuf::from("/tmp/card"),
+            selected_file: None,
+            editor: None,
+        },
+    );
+    app.held_workspace_resizes.insert(
+        card,
+        (
+            uuid::Uuid::new_v4(),
+            app.card_state(card).unwrap().kind.clone(),
+            640.0,
+        ),
+    );
+    app.terminal_crash_notices.insert(card, proof.clone());
+    app.uncertain_terminal_proofs.insert(card, proof);
+    app.preparing_pr_checkouts
+        .insert(card, crate::model::OperationId::new());
+    app.hidden_closes.insert(card);
+    app.closed_terminal_cards.insert(card);
+    app.proven_gone_cards.insert(card);
+
+    app.teardown_removed_card(card);
+
+    assert!(!app.cards.contains_key(&card));
+    assert!(!app.terminal_working_directories.contains_key(&card));
+    assert!(app.terminal_working_directories.contains_key(&other));
+    assert!(!app.terminal_find.contains_key(&card));
+    assert!(!app.card_chrome.contains_key(&card));
+    assert!(!app.presence.contains_key(&card));
+    assert!(!app.released_repository_navigation.contains_key(&card));
+    assert!(!app.held_workspace_resizes.contains_key(&card));
+    assert!(!app.terminal_crash_notices.contains_key(&card));
+    assert!(!app.uncertain_terminal_proofs.contains_key(&card));
+    assert!(!app.preparing_pr_checkouts.contains_key(&card));
+    assert!(!app.hidden_closes.contains(&card));
+    assert!(!app.closed_terminal_cards.contains(&card));
+    assert!(!app.proven_gone_cards.contains(&card));
+}

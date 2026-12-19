@@ -1062,6 +1062,65 @@ impl Cagents {
             }
     }
 
+    /// Removes a tombstoned or detached card's live runtime and clears every
+    /// per-card presentation, lifecycle, find, resize, checkout, crash-notice,
+    /// and uncertain-proof side-table entry so closed cards cannot leak state
+    /// or keep wake/rejoin probes active.
+    pub(super) fn teardown_removed_card(&mut self, card: CardId) {
+        self.retire_lsp_card(card);
+        self.sidebar_state.forget_card_attention(card);
+        if let Some(runtime) = self.cards.remove(&card) {
+            match runtime {
+                CardRuntime::Terminal(_handle) => {
+                    // Explicit confirmation already obtained the daemon acknowledgement.
+                    // Dropping the surface only detaches; never send a second shutdown.
+                }
+                #[cfg(target_os = "linux")]
+                CardRuntime::Browser(browser) => {
+                    self.begin_browser_teardown(browser.handle);
+                }
+                // A reopened board starts from the daemon's, not this one.
+                CardRuntime::Work => {
+                    self.work_ui.reset();
+                    self.worktrees_ui.reset();
+                    self.candidates_ui.reset();
+                }
+                CardRuntime::Loading
+                | CardRuntime::Failed(_)
+                | CardRuntime::Completed
+                | CardRuntime::Repository(_)
+                | CardRuntime::Chat(_)
+                | CardRuntime::PullRequests(_)
+                | CardRuntime::Settings
+                | CardRuntime::Accounts
+                | CardRuntime::Automations => {}
+            }
+        }
+        self.lifecycle.remove(card);
+        self.terminal_working_directories.remove(&card);
+        self.terminal_find.remove(&card);
+        self.card_chrome.remove(&card);
+        self.presence.remove(&card);
+        self.released_repository_navigation.remove(&card);
+        self.held_workspace_resizes.remove(&card);
+        self.terminal_crash_notices.remove(&card);
+        self.uncertain_terminal_proofs.remove(&card);
+        self.preparing_pr_checkouts.remove(&card);
+        self.hidden_closes.remove(&card);
+        self.closed_terminal_cards.remove(&card);
+        self.proven_gone_cards.remove(&card);
+        if self
+            .terminal_paste
+            .as_ref()
+            .is_some_and(|(target, _)| *target == card)
+        {
+            self.terminal_paste = None;
+            if let Some(input) = self.terminal_paste_input.take() {
+                input.discard();
+            }
+        }
+    }
+
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {
         let failure = self.terminal_failure_payload(card, message.clone());
         self.fail_runtime_with(card, message, failure);

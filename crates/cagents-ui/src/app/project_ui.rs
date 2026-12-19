@@ -1417,12 +1417,9 @@ impl Cagents {
             .collect::<Vec<_>>();
         let mut kept = false;
         for card in cards {
-            self.retire_lsp_card(card);
-            self.sidebar_state.forget_card_attention(card);
             kept |= self.keep_unsent_on_close(card);
             self.chat_discard(card);
-            self.cards.remove(&card);
-            self.lifecycle.remove(card);
+            self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
                 state.existence = removed_existence("project removed by user");
             }
@@ -2351,11 +2348,9 @@ impl Cagents {
                         // a second close request: dropping a runtime only detaches.
                         let mut kept = false;
                         for &id in &ids {
-                            self.sidebar_state.forget_card_attention(id);
                             kept |= self.keep_unsent_on_close(id);
                             self.chat_discard(id);
-                            self.cards.remove(&id);
-                            self.lifecycle.remove(id);
+                            self.teardown_removed_card(id);
                             if let Some(card) = self.card_state_mut(id) {
                                 card.existence = removed_existence(WORKTREE_REMOVED);
                             }
