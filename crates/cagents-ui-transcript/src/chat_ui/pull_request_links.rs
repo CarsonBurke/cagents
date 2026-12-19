@@ -73,16 +73,24 @@ use crate::work::{
 use cosmic::iced;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Weak},
 };
 
-static GLOBAL_TOOLED_REVISION: AtomicU64 = AtomicU64::new(0);
-static GLOBAL_INSPECTED_REVISION: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static TOOLED_REVISION: Cell<u64> = const { Cell::new(0) };
+    static INSPECTED_REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump_tooled_revision() {
+    TOOLED_REVISION.with(|rev| rev.set(rev.get().wrapping_add(1)));
+}
+
+fn bump_inspected_revision() {
+    INSPECTED_REVISION.with(|rev| rev.set(rev.get().wrapping_add(1)));
+}
 use unicode_segmentation::UnicodeSegmentation;
 
 mod card;
@@ -321,7 +329,7 @@ impl Tooled {
         }
         if changed {
             self.revision += 1;
-            GLOBAL_TOOLED_REVISION.fetch_add(1, Ordering::Relaxed);
+            bump_tooled_revision();
         }
         changed
     }
@@ -400,7 +408,7 @@ impl Tooled {
     /// its [`Self::revision`], letting update postludes skip scanning all chats
     /// when no tool-named pull requests moved.
     pub fn global_revision() -> u64 {
-        GLOBAL_TOOLED_REVISION.load(Ordering::Relaxed)
+        TOOLED_REVISION.with(Cell::get)
     }
 
     /// What the calls name for a chat of `own` repository. A pull request
@@ -933,21 +941,21 @@ impl Inspected {
             && *self.numbered == numbered
         {
             if lapses_changed {
-                GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
+                bump_inspected_revision();
             }
             return false;
         }
         self.repository = repository;
         self.facts = Arc::new(facts);
         self.numbered = Arc::new(numbered);
-        GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
+        bump_inspected_revision();
         true
     }
 
     /// Monotonic counter incremented whenever any [`Inspected`] instance
     /// accepts a different list or lapses.
     pub fn global_revision() -> u64 {
-        GLOBAL_INSPECTED_REVISION.load(Ordering::Relaxed)
+        INSPECTED_REVISION.with(Cell::get)
     }
 
     /// When the next state the list holds stops showing.
@@ -965,7 +973,7 @@ impl Inspected {
         };
         self.facts = Arc::new(Facts::of_conversation(list, now));
         self.lapses_at = lapses_at(list, now);
-        GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
+        bump_inspected_revision();
     }
 }
 

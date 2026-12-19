@@ -230,16 +230,21 @@ fn runtime_hover_desync_and_completion_share_one_guarded_contract() {
     state.hover_requested(LspRequestId(12), caret);
     assert!(state.apply_hover_for_runtime(LspRequestId(12), Some("fn main"), true, &mut runtime));
 
-    // Desync clears diagnostics, answers, and pending requests atomically.
+    // Desync with `clear_diagnostics = false` drops answers/requests while keeping standing diagnostics.
     state.navigation_requested(LspRequestId(13));
     state.completion_requested(LspRequestId(14), caret);
-    state.apply_desync_for_runtime(&mut runtime);
-    assert!(state.results.diagnostics.is_empty());
-    assert_eq!(state.diagnostics_version, None);
+    state.apply_desync_for_runtime(false, &mut runtime);
+    assert_eq!(state.results.diagnostics.len(), 1);
+    assert_eq!(state.diagnostics_version, Some(4));
     assert!(state.results.locations.is_none());
     assert!(state.results.completions.is_empty());
     assert!(state.navigation_request.is_none());
     assert!(state.completion_request.is_none());
+
+    // Desync with `clear_diagnostics = true` clears diagnostics as well.
+    state.apply_desync_for_runtime(true, &mut runtime);
+    assert!(state.results.diagnostics.is_empty());
+    assert_eq!(state.diagnostics_version, None);
 
     // Completion list publication + verifiable application.
     let item = LspCompletionItem {
@@ -288,6 +293,7 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
     let policy = RuntimeEventPolicy {
         inline_completion_popup: true,
         hover_requires_caret_match: false,
+        clear_diagnostics_on_desync: false,
     };
 
     // Unmatched document is ignored cleanly.
@@ -407,7 +413,7 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
         }
     );
 
-    // Desync clears diagnostics and standing answers atomically.
+    // Desync with `clear_diagnostics_on_desync = false` drops standing answers while keeping diagnostics.
     assert!(matches!(
         state.apply_runtime_event(
             card,
@@ -422,6 +428,26 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
         ),
         RuntimeEventOutcome::Desynced(LspError::InconsistentEdits)
     ));
-    assert!(state.results.diagnostics.is_empty());
+    assert_eq!(state.results.diagnostics.len(), 1);
     assert!(state.results.locations.is_none());
+
+    // Desync with `clear_diagnostics_on_desync = true` clears standing diagnostics too.
+    assert!(matches!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::DocumentDesynced {
+                doc,
+                version: 2,
+                error: LspError::InconsistentEdits,
+            },
+            RuntimeEventPolicy {
+                clear_diagnostics_on_desync: true,
+                ..policy
+            },
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Desynced(LspError::InconsistentEdits)
+    ));
+    assert!(state.results.diagnostics.is_empty());
 }

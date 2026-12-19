@@ -549,6 +549,7 @@ impl Cagents {
             RuntimeEventPolicy {
                 inline_completion_popup: true,
                 hover_requires_caret_match: false,
+                clear_diagnostics_on_desync: false,
             },
             runtime,
         );
@@ -579,8 +580,8 @@ impl Cagents {
             }
             RuntimeEventOutcome::Desynced(error) => {
                 // The buffer is intact and the manager has already resent it;
-                // what is gone is every answer and diagnostic computed against
-                // the text the two sides disagreed about.
+                // transient answers computed against the disagreed text are
+                // dropped while standing diagnostics remain version-checked.
                 state.failure = Some(format!(
                     "resynchronised with the language server after {error}"
                 ));

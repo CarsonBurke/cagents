@@ -91,6 +91,9 @@ pub struct RuntimeEventPolicy {
     /// Whether hover requires the editor caret to still match the request
     /// position when the response arrives.
     pub hover_requires_caret_match: bool,
+    /// Whether `DocumentDesynced` clears standing diagnostics (`ceditor`) or
+    /// preserves them to be refused by version at point of use (`cagents-ui`).
+    pub clear_diagnostics_on_desync: bool,
 }
 
 /// Outcome of routing one document-scoped [`LspEvent`] through
@@ -116,8 +119,9 @@ pub enum RuntimeEventOutcome {
     Progress(Option<String>),
     /// A non-cancelled request failed.
     RequestFailed(LspError),
-    /// The buffer desynchronized; standing answers, diagnostics, and runtime
-    /// overlays have already been cleared.
+    /// The buffer desynchronized; standing answers and runtime overlays (plus
+    /// diagnostics when `clear_diagnostics_on_desync` is set) have already
+    /// been cleared.
     Desynced(LspError),
     /// No shell action needed (unmatched document, stale response, cancelled
     /// request, or resource telemetry).
@@ -512,12 +516,19 @@ impl AttachmentState {
         CompletionApplyOutcome::Applied
     }
 
-    /// Clears every standing answer, diagnostic, hover, and editor overlay
-    /// after a `DocumentDesynced` recovery event.
-    pub fn apply_desync_for_runtime(&mut self, runtime: &mut RepositoryRuntime) {
+    /// Clears standing answers, hover, and editor overlays after a
+    /// `DocumentDesynced` recovery event, and also clears standing diagnostics
+    /// when `clear_diagnostics` is `true`.
+    pub fn apply_desync_for_runtime(
+        &mut self,
+        clear_diagnostics: bool,
+        runtime: &mut RepositoryRuntime,
+    ) {
         self.invalidate_answers();
-        self.clear_diagnostics();
-        runtime.set_editor_diagnostics(Vec::new());
+        if clear_diagnostics {
+            self.clear_diagnostics();
+            runtime.set_editor_diagnostics(Vec::new());
+        }
         runtime.set_editor_hover(None, None);
         runtime.dismiss_editor_results();
     }
@@ -621,10 +632,12 @@ impl AttachmentState {
                 }
                 LspEvent::DocumentDesynced { error, .. } => {
                     if let Some(rt) = runtime {
-                        self.apply_desync_for_runtime(rt);
+                        self.apply_desync_for_runtime(policy.clear_diagnostics_on_desync, rt);
                     } else {
                         self.invalidate_answers();
-                        self.clear_diagnostics();
+                        if policy.clear_diagnostics_on_desync {
+                            self.clear_diagnostics();
+                        }
                     }
                     RuntimeEventOutcome::Desynced(error)
                 }

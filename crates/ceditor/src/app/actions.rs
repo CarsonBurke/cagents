@@ -1352,6 +1352,7 @@ impl Editor {
             RuntimeEventPolicy {
                 inline_completion_popup: false,
                 hover_requires_caret_match: true,
+                clear_diagnostics_on_desync: true,
             },
             Some(&mut tab.runtime),
         );

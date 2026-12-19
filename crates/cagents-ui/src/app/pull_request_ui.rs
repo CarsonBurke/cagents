@@ -2695,6 +2695,10 @@ mod workload {
     #[test]
     fn sync_pull_request_labels_skips_card_scan_on_steady_state_updates() {
         let (mut app, panes) = super::tests::conversation_app();
+        let CardKind::Chat(session) = app.card_state(panes.chat).unwrap().kind.clone() else {
+            panic!("expected chat card");
+        };
+        drop(app.open_chat(panes.chat, session, crate::chat::Intent::Restore));
         app.sync_pull_request_labels();
         let scans_after_initial = app.refresh_ui.labels_card_scans;
         assert_eq!(scans_after_initial, 1);
@@ -2708,9 +2712,10 @@ mod workload {
         );
 
         // Marking a chat for relabel invalidates the scan cache immediately.
-        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&panes.chat) {
-            runtime.relabel_pull_requests();
-        }
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&panes.chat) else {
+            panic!("expected mounted chat runtime");
+        };
+        runtime.relabel_pull_requests();
         app.sync_pull_request_labels();
         assert_eq!(app.refresh_ui.labels_card_scans, scans_after_initial + 1);
 
