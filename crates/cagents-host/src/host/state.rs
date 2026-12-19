@@ -1415,7 +1415,7 @@ pub(crate) struct HostState {
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
     pub(super) codex_listeners: super::chat::SharedCodexListenerRoots,
-    pub(super) terminals: BTreeMap<TerminalId, TerminalRecord>,
+    pub(super) terminals: presentation::TerminalRecords,
     terminal_completions: retention::Completions,
     pub(super) terminal_retirements: TerminalRetirements,
     spawning: BTreeSet<TerminalId>,
@@ -1768,7 +1768,7 @@ impl HostState {
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
             ),
-            terminals: BTreeMap::new(),
+            terminals: presentation::TerminalRecords::new(presentation.clone()),
             terminal_completions: retention::Completions::default(),
             terminal_retirements: TerminalRetirements::new(presentation.clone()),
             spawning: BTreeSet::new(),
@@ -3180,15 +3180,6 @@ impl HostState {
             crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
         self.inventory_changed();
         self.terminal_completions.watch(terminal_id, &handle);
-        let execution_launch = execution_recipe.as_ref().unwrap_or(&session.launch).clone();
-        self.presentation.register_worker(
-            terminal_id,
-            handle.clone(),
-            session.launch.working_directory.clone(),
-            execution_launch,
-            session.resume_hint.clone(),
-            crate::agent_execution::console_agent(&session.launch).is_some(),
-        );
         self.terminals.insert(
             terminal_id,
             TerminalRecord {

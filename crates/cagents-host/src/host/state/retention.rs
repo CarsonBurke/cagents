@@ -167,7 +167,6 @@ impl HostState {
         self.terminal_completions.observed.remove(&id);
         let removed = self.terminals.remove(&id);
         if removed.is_some() {
-            self.presentation.remove_worker(id);
             self.inventory_changed();
         }
         removed
