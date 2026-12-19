@@ -356,39 +356,14 @@ impl Cagents {
         area: crate::repository::ChangeArea,
         opener: Option<CardId>,
     ) -> Task<Message> {
-        use crate::repository::ChangeArea;
         if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
-        let Some(source) = self.source_control_model(&key) else {
+        let Some((file, basis)) = self
+            .source_control_model(&key)
+            .and_then(|source| source.working_diff_target(&path, area))
+        else {
             return Task::none();
-        };
-        let find = |area| {
-            source
-                .group(area)
-                .and_then(|group| group.rows().iter().find(|row| row.entry.path == path))
-        };
-        if find(area).is_none() {
-            return Task::none();
-        }
-        let staged = find(ChangeArea::Staged);
-        let unstaged = find(ChangeArea::Unstaged)
-            .or_else(|| find(ChangeArea::Untracked))
-            .or_else(|| find(ChangeArea::Conflict));
-        let file = crate::repository_widget::RepositoryFile {
-            path: path.as_path().to_owned(),
-            staged: staged.is_some(),
-            unstaged: unstaged.is_some(),
-            staged_old_path: staged
-                .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
-            unstaged_old_path: unstaged
-                .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
-            ..Default::default()
-        };
-        let basis = if area == ChangeArea::Staged {
-            DiffBasis::HeadToIndex
-        } else {
-            DiffBasis::IndexToWorktree
         };
         let origin = path.as_path().to_owned();
         let (task, card) =

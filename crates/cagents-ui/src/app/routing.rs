@@ -182,77 +182,7 @@ pub(super) fn answers_discard_confirmation(action: &SidebarAction) -> bool {
     )
 }
 
-/// What one worktree mutation is reported as, or `None` when it did all of
-/// what it was asked.
-///
-/// A partial application is a failure with a known good half, and an unknown
-/// outcome is not a success: both are said out loud, because the alternative
-/// is a panel that refreshes and silently shows fewer paths staged than the
-/// user selected.
-pub(super) fn mutation_report(
-    label: &str,
-    outcome: Result<MutationOutcome, String>,
-) -> Option<String> {
-    match outcome {
-        Ok(MutationOutcome::Applied { .. }) => None,
-        Ok(MutationOutcome::PartiallyApplied { paths, failures }) => Some(format!(
-            "{label} applied to {} path(s); {}",
-            paths.len(),
-            join_failures(&failures)
-        )),
-        Ok(MutationOutcome::NotApplied { failure }) => Some(format!("{label} failed: {failure}")),
-        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "{label} may or may not have run: {failure}. Checking what Git holds now."
-        )),
-        Err(error) => Some(format!("{label} could not run: {error}")),
-    }
-}
-
-/// The commit report, and whether a commit was actually created. Only a
-/// created commit may clear the message input.
-pub(super) fn commit_report(outcome: Result<CommitOutcome, String>) -> (Option<String>, bool) {
-    match outcome {
-        Ok(CommitOutcome::Created { warnings, .. }) if warnings.is_empty() => (None, true),
-        Ok(CommitOutcome::Created { warnings, .. }) => (
-            Some(format!("Commit created, but {}", join_failures(&warnings))),
-            true,
-        ),
-        Ok(CommitOutcome::NotCreated { failure }) => {
-            (Some(format!("Commit failed: {failure}")), false)
-        }
-        Ok(CommitOutcome::OutcomeUnknown { failure }) => (
-            Some(format!(
-                "Commit may or may not have been created: {failure}. Checking what Git holds now."
-            )),
-            false,
-        ),
-        Err(error) => (Some(format!("Commit could not run: {error}")), false),
-    }
-}
-
-pub(super) fn push_report(outcome: Result<PushOutcome, String>) -> Option<String> {
-    match outcome {
-        Ok(PushOutcome::Pushed { .. }) => None,
-        Ok(PushOutcome::NotPushed { failure }) => Some(format!("Push failed: {failure}")),
-        Ok(PushOutcome::OutcomeUnknown {
-            failure: crate::repository::MutationFailure::Reconciliation { reason },
-        }) => Some(format!(
-            "Push completed, but its published commit is uncertain: {reason}. Checking what Git holds now."
-        )),
-        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
-        )),
-        Err(error) => Some(format!("Push could not run: {error}")),
-    }
-}
-
-pub(super) fn join_failures(failures: &[crate::repository::MutationFailure]) -> String {
-    failures
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
-}
+pub(super) use sidebar::{commit_report, mutation_report, push_report};
 
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {

@@ -21,8 +21,7 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, CompletionTarget, HunkStaging, LspIntent, OldPath, RepositoryAction, RepositoryFile,
-        RepositoryRuntime,
+        self, CompletionTarget, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,

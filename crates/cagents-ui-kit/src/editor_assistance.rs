@@ -64,6 +64,56 @@ pub fn take_runtime_updates(card: CardId, runtime: &mut RepositoryRuntime) -> Ru
     }
 }
 
+/// Maps `F3` / `Shift+F3` (with no primary/alt modifiers) onto the repository
+/// widget's `FindNext` / `FindPrevious` action.
+pub fn find_next_key_action(
+    card: CardId,
+    event: &cosmic::iced::keyboard::Event,
+) -> Option<crate::repository_widget::RepositoryAction> {
+    use cosmic::iced::keyboard;
+    let keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::F3),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    Some(if modifiers.shift() {
+        crate::repository_widget::RepositoryAction::FindPrevious { card }
+    } else {
+        crate::repository_widget::RepositoryAction::FindNext { card }
+    })
+}
+
+/// Maps non-input Find navigation keys (`Escape` when uncaptured, `F3`, and
+/// `Shift+F3`) onto the matching [`crate::repository_widget::RepositoryAction`].
+pub fn find_key_action(
+    card: CardId,
+    event: &cosmic::iced::keyboard::Event,
+    captured: bool,
+) -> Option<crate::repository_widget::RepositoryAction> {
+    if let Some(action) = find_next_key_action(card, event) {
+        return Some(action);
+    }
+    use cosmic::iced::keyboard;
+    let keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if captured || modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    Some(crate::repository_widget::RepositoryAction::CloseFind { card })
+}
+
 pub struct OpenDocument<'a> {
     pub id: LspDocumentId,
     pub path: &'a Path,

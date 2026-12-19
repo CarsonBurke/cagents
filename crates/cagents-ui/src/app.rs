@@ -263,11 +263,11 @@ use crate::{
     },
     pull_request_review,
     repository::{
-        CancellationToken, ChangeArea, CommitOutcome, CommitRequest, CommitSummary,
-        CreateWorktreeRequest, DiffBasis, HistoryRequest, HistoryRevision, MutationOutcome,
-        PathSelection, PushOutcome, PushRequest, RepoPath, RepositoryId, RepositoryInfo,
-        RepositoryReply, RepositoryRequest, RepositoryService, RepositorySnapshot, SnapshotRead,
-        StageRequest, StatusSnapshot, UnstageRequest, WorktreeRecord,
+        CancellationToken, ChangeArea, CommitRequest, CommitSummary, CreateWorktreeRequest,
+        DiffBasis, HistoryRequest, HistoryRevision, MutationOutcome, PathSelection, PushRequest,
+        RepoPath, RepositoryId, RepositoryInfo, RepositoryReply, RepositoryRequest,
+        RepositoryService, RepositorySnapshot, SnapshotRead, StageRequest, StatusSnapshot,
+        UnstageRequest, WorktreeRecord,
     },
     repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
     session::{
@@ -2995,5 +2995,7 @@ fn same_file(candidate: &Path, target: &Path) -> bool {
                 .is_some_and(|(candidate, target)| candidate == target))
 }
 
+#[cfg(test)]
+use crate::repository::CommitOutcome;
 #[cfg(test)]
 mod tests;

@@ -518,3 +518,37 @@ async fn runtime_document_lifecycle_and_scalar_position_share_one_contract() {
         Ok(LspPosition::new(1, 6))
     );
 }
+
+#[test]
+fn find_key_action_routes_f3_shift_f3_and_uncaptured_escape() {
+    use crate::repository_widget::RepositoryAction;
+    use cosmic::iced::keyboard::{self, Event, Key, Location, Modifiers, key::Named};
+
+    let card = CardId::new();
+    let press = |named: Named, modifiers: Modifiers| Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+
+    assert!(matches!(
+        find_next_key_action(card, &press(Named::F3, Modifiers::empty())),
+        Some(RepositoryAction::FindNext { card: c }) if c == card
+    ));
+    assert!(matches!(
+        find_next_key_action(card, &press(Named::F3, Modifiers::SHIFT)),
+        Some(RepositoryAction::FindPrevious { card: c }) if c == card
+    ));
+    assert!(find_next_key_action(card, &press(Named::F3, Modifiers::CTRL)).is_none());
+    assert!(matches!(
+        find_key_action(card, &press(Named::Escape, Modifiers::empty()), false),
+        Some(RepositoryAction::CloseFind { card: c }) if c == card
+    ));
+    assert!(find_key_action(card, &press(Named::Escape, Modifiers::empty()), true).is_none());
+}

@@ -1527,45 +1527,17 @@ impl Application for Editor {
                     self.finish_mutation(id, notice)
                 }
                 Message::Committed(id, submitted, result) => {
-                    let notice = match result {
-                        Ok(CommitOutcome::Created { warnings, .. }) => {
-                            if let Some(tab) = self.tab_mut(id)
-                                && tab.navigation.commit_message() == submitted
-                            {
-                                tab.navigation.clear_commit_message();
-                            }
-                            (!warnings.is_empty()).then(|| {
-                                format!(
-                                    "Commit created, but {}",
-                                    warnings
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join("; ")
-                                )
-                            })
-                        }
-                        Ok(CommitOutcome::NotCreated { failure }) => {
-                            Some(format!("Commit failed: {failure}"))
-                        }
-                        Ok(CommitOutcome::OutcomeUnknown { failure }) => Some(format!(
-                            "Commit may or may not have been created: {failure}. Checking what Git holds now."
-                        )),
-                        Err(error) => Some(format!("Commit could not run: {error}")),
-                    };
+                    let (notice, created) = sidebar::commit_report(result);
+                    if created
+                        && let Some(tab) = self.tab_mut(id)
+                        && tab.navigation.commit_message() == submitted
+                    {
+                        tab.navigation.clear_commit_message();
+                    }
                     self.finish_mutation(id, notice)
                 }
                 Message::Pushed(id, result) => {
-                    let notice = match result {
-                        Ok(PushOutcome::Pushed { .. }) => None,
-                        Ok(PushOutcome::NotPushed { failure }) => {
-                            Some(format!("Push failed: {failure}"))
-                        }
-                        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
-                            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
-                        )),
-                        Err(error) => Some(format!("Push could not run: {error}")),
-                    };
+                    let notice = sidebar::push_report(result);
                     self.finish_mutation(id, notice)
                 }
                 Message::Settings => {

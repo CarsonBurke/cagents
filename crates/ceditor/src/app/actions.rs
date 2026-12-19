@@ -1099,7 +1099,6 @@ impl Editor {
         area: cagents::repository::ChangeArea,
         origin: OpenOrigin,
     ) -> Task<Message> {
-        use cagents::repository::ChangeArea;
         // An open that was already in flight belongs to the previous
         // selection. The same fence `request_file` raises. A tab opening
         // in the background selects nothing.
@@ -1147,35 +1146,13 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let file = {
-            let Some(source) = tab.sidebar.source_control.as_ref() else {
-                return Task::none();
-            };
-            let find = |area| {
-                source
-                    .group(area)
-                    .and_then(|group| group.rows().iter().find(|row| &row.entry.path == path))
-            };
-            if find(area).is_none() {
-                return Task::none();
-            }
-            let staged = find(ChangeArea::Staged);
-            let unstaged = find(ChangeArea::Unstaged)
-                .or_else(|| find(ChangeArea::Untracked))
-                .or_else(|| find(ChangeArea::Conflict));
-            RepositoryFile {
-                path: path.as_path().to_owned(),
-                staged: staged.is_some(),
-                unstaged: unstaged.is_some(),
-                staged_old_path: staged.and_then(|row| OldPath::from_changed_path(&row.entry)),
-                unstaged_old_path: unstaged.and_then(|row| OldPath::from_changed_path(&row.entry)),
-                ..Default::default()
-            }
-        };
-        let basis = if area == ChangeArea::Staged {
-            DiffBasis::HeadToIndex
-        } else {
-            DiffBasis::IndexToWorktree
+        let Some((file, basis)) = tab
+            .sidebar
+            .source_control
+            .as_ref()
+            .and_then(|source| source.working_diff_target(path, area))
+        else {
+            return Task::none();
         };
         let file_name = path
             .as_path()
@@ -2067,29 +2044,7 @@ impl Editor {
         if !tab.runtime.find_is_open() {
             return None;
         }
-        let card = tab.id;
-        let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modifiers,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        if modifiers.control() || modifiers.alt() || modifiers.logo() {
-            return None;
-        }
-        let action = match key {
-            keyboard::key::Named::Escape if !captured => RepositoryAction::CloseFind { card },
-            keyboard::key::Named::F3 => {
-                if modifiers.shift() {
-                    RepositoryAction::FindPrevious { card }
-                } else {
-                    RepositoryAction::FindNext { card }
-                }
-            }
-            _ => return None,
-        };
+        let action = editor_assistance::find_key_action(tab.id, event, captured)?;
         Some(self.update(Message::Repository(action)))
     }
 
