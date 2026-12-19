@@ -3615,8 +3615,10 @@ fn color(value: Rgb) -> Color {
     Color::from_rgb8(value.red, value.green, value.blue)
 }
 
-// Ghostty's default faint-opacity is 0.5, rounded up to an 8-bit alpha.
-const FAINT_ALPHA: u8 = 128;
+// Ghostty's default faint-opacity is 0.5, rounded up to an 8-bit alpha;
+// shared with `LegibleInk` (which composites in linear light to match GPU
+// alpha blending on sRGB render targets).
+use cagents::terminal::FAINT_ALPHA;
 
 /// Draws one grid row's quads: backgrounds and decorations.
 ///

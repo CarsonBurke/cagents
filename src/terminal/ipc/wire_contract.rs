@@ -11,8 +11,8 @@ use super::{
     PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
     READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
     ServerEnvelope, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL,
-    TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    WORKTREE_HEAD_COMPARISON,
+    TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
+    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -45,6 +45,13 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::terminal::ipc::types::TerminalDescriptor",
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    // `TerminalSpawnOptions` has a serde field alias (`max_scrollback`), so
+    // `wire_shape` records its fields by position (`"0"`..`"7"`).
+    (
+        "cagents::terminal::ipc::types::TerminalSpawnOptions",
+        &["7"],
+        TERMINAL_MINIMUM_CONTRAST,
     ),
     (
         "cagents::account::info::UsageReading",
@@ -230,12 +237,20 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
 /// such a client's requests in `decoding_from` scope, where each field's
 /// decoder reads nothing and takes its default. The wire format proof accepts
 /// exactly these.
-const REQUEST_FIELDS_DECODED_WITHOUT: &[(&str, &str, &[&str], u16)] = &[(
-    "cagents::workspace_model::ModelEdit",
-    "CreateChannel",
-    &["checkout"],
-    CHANNEL_CHECKOUT,
-)];
+const REQUEST_FIELDS_DECODED_WITHOUT: &[(&str, &str, &[&str], u16)] = &[
+    (
+        "cagents::workspace_model::ModelEdit",
+        "CreateChannel",
+        &["checkout"],
+        CHANNEL_CHECKOUT,
+    ),
+    (
+        "cagents::terminal::ipc::ClientRequest",
+        "SetTheme",
+        &["minimum_contrast"],
+        TERMINAL_MINIMUM_CONTRAST,
+    ),
+];
 
 /// Fields a later protocol added to a struct that this side reads a message
 /// from an update source, or a request from an older client, before it
@@ -252,6 +267,13 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         "cagents::terminal::ipc::types::TerminalDescriptor",
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    // `TerminalSpawnOptions` has a serde field alias (`max_scrollback`), so
+    // `wire_shape` records its fields by position (`"0"`..`"7"`).
+    (
+        "cagents::terminal::ipc::types::TerminalSpawnOptions",
+        &["7"],
+        TERMINAL_MINIMUM_CONTRAST,
     ),
     (
         "cagents::chat::file_change::FileChange",

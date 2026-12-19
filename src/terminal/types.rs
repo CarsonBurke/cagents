@@ -4,7 +4,10 @@ use thiserror::Error;
 const DEFAULT_COMMAND_CAPACITY: usize = 256;
 const DEFAULT_PTY_CAPACITY: usize = 64;
 const DEFAULT_TRANSCRIPT_CAPACITY: usize = 64;
-use super::{DEFAULT_TRANSCRIPT_MAX_BYTES, theme::TerminalTheme};
+use super::{
+    DEFAULT_TRANSCRIPT_MAX_BYTES,
+    theme::{TerminalMinimumContrast, TerminalTheme},
+};
 
 #[derive(Clone, Debug)]
 pub struct TerminalConfig {
@@ -16,6 +19,7 @@ pub struct TerminalConfig {
     pub max_scrollback_bytes: usize,
     pub initially_visible: bool,
     pub theme: TerminalTheme,
+    pub minimum_contrast: TerminalMinimumContrast,
     pub command_capacity: usize,
     pub pty_capacity: usize,
     pub transcript_capacity: usize,
@@ -55,6 +59,7 @@ impl Default for TerminalConfig {
             max_scrollback_bytes: Self::DEFAULT_SCROLLBACK_BYTES,
             initially_visible: true,
             theme: TerminalTheme::default(),
+            minimum_contrast: TerminalMinimumContrast::default(),
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             pty_capacity: DEFAULT_PTY_CAPACITY,
             transcript_capacity: DEFAULT_TRANSCRIPT_CAPACITY,

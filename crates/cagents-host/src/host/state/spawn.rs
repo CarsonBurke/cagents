@@ -946,6 +946,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         max_scrollback_bytes: options.max_scrollback_bytes,
         initially_visible: options.initially_visible,
         theme: options.theme,
+        minimum_contrast: options.minimum_contrast,
         execution_environment,
         adoption,
         holder_recovery,

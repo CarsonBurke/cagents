@@ -56,6 +56,12 @@ pub struct TerminalSpawnOptions {
     pub max_scrollback_bytes: usize,
     pub initially_visible: bool,
     pub theme: TerminalTheme,
+    #[serde(
+        default,
+        skip_serializing_if = "super::before_terminal_minimum_contrast",
+        deserialize_with = "super::terminal_minimum_contrast_wire"
+    )]
+    pub minimum_contrast: crate::terminal::TerminalMinimumContrast,
 }
 
 impl Default for TerminalSpawnOptions {
@@ -68,6 +74,7 @@ impl Default for TerminalSpawnOptions {
             max_scrollback_bytes: TerminalConfig::DEFAULT_SCROLLBACK_BYTES,
             initially_visible: true,
             theme: TerminalTheme::default(),
+            minimum_contrast: crate::terminal::TerminalMinimumContrast::default(),
         }
     }
 }
@@ -82,6 +89,7 @@ impl From<TerminalConfig> for TerminalSpawnOptions {
             max_scrollback_bytes: value.max_scrollback_bytes,
             initially_visible: value.initially_visible,
             theme: value.theme,
+            minimum_contrast: value.minimum_contrast,
         }
     }
 }

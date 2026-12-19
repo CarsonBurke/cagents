@@ -578,6 +578,7 @@ impl Worker {
             terminal,
             scrollback_compression,
             theme,
+            minimum_contrast: config.minimum_contrast,
             key_encoder,
             mouse_encoder,
             effects,
@@ -1165,6 +1166,7 @@ impl Worker {
                 &mut self.terminal,
                 &self.published.snapshot.load_full(),
                 holder::MAX_SCREEN,
+                self.minimum_contrast,
             );
             if let Ok(history) = &history {
                 if matches!(
@@ -1480,7 +1482,13 @@ impl Worker {
                         self.viewport_anchors
                             .resolve(&self.terminal, &position, rows)
                             .and_then(|offset| {
-                                visual::capture_viewport(&self.terminal, &base, offset, rows)
+                                visual::capture_viewport(
+                                    &self.terminal,
+                                    &base,
+                                    offset,
+                                    rows,
+                                    self.minimum_contrast,
+                                )
                             })
                             .map_err(|error| error.to_string())
                     });
@@ -1664,6 +1672,7 @@ impl Worker {
                             hint: self.resume_hint.clone(),
                             size: self.current_size,
                             theme: self.theme.get(),
+                            minimum_contrast: self.minimum_contrast,
                             active,
                             family,
                         })
@@ -1765,36 +1774,49 @@ impl Worker {
                     self.publish_snapshot(false);
                 }
             }
-            Command::SetTheme(theme) => {
+            Command::SetTheme(theme, minimum_contrast) => {
                 let previous = self.theme.get();
-                if previous != theme {
+                let theme_changed = previous != theme;
+                let contrast_changed = self.minimum_contrast != minimum_contrast;
+                if theme_changed || contrast_changed {
                     self.viewport_cache.clear();
-                    match apply_theme(&mut self.terminal, theme) {
-                        Ok(()) => {
-                            self.theme.set(theme);
-                            if let Some(recorder) = &mut self.crash_history {
-                                // Replay cannot repeat a theme change; start
-                                // again from the themed screen.
-                                recorder.invalidate();
-                                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
-                            }
-                            // A palette following the app's pane changes
-                            // with the desktop's colors; only a change of
-                            // tone is news to a program that asked.
-                            if previous.palette().light != theme.palette().light
-                                && self
-                                    .terminal
-                                    .mode(Mode::COLOR_SCHEME_REPORT)
-                                    .unwrap_or(false)
-                            {
-                                let mut buffer = [0; 32];
-                                if let Ok(len) = theme_scheme(theme).encode_report(&mut buffer) {
-                                    self.write_pty(&buffer[..len], "report terminal color scheme");
+                    if theme_changed {
+                        match apply_theme(&mut self.terminal, theme) {
+                            Ok(()) => {
+                                self.theme.set(theme);
+                                self.minimum_contrast = minimum_contrast;
+                                if let Some(recorder) = &mut self.crash_history {
+                                    // Replay cannot repeat a theme change; start
+                                    // again from the themed screen.
+                                    recorder.invalidate();
+                                    recorder
+                                        .checkpoint(&mut self.terminal, self.applied_parser_size);
                                 }
+                                // A palette following the app's pane changes
+                                // with the desktop's colors; only a change of
+                                // tone is news to a program that asked.
+                                if previous.palette().light != theme.palette().light
+                                    && self
+                                        .terminal
+                                        .mode(Mode::COLOR_SCHEME_REPORT)
+                                        .unwrap_or(false)
+                                {
+                                    let mut buffer = [0; 32];
+                                    if let Ok(len) = theme_scheme(theme).encode_report(&mut buffer)
+                                    {
+                                        self.write_pty(
+                                            &buffer[..len],
+                                            "report terminal color scheme",
+                                        );
+                                    }
+                                }
+                                self.publish_snapshot(true);
                             }
-                            self.publish_snapshot(true);
+                            Err(error) => self.error("set terminal theme", error.to_string()),
                         }
-                        Err(error) => self.error("set terminal theme", error.to_string()),
+                    } else {
+                        self.minimum_contrast = minimum_contrast;
+                        self.publish_snapshot(true);
                     }
                 }
             }
@@ -2201,6 +2223,7 @@ impl Worker {
             next_generation,
             self.force_capture,
             activity,
+            self.minimum_contrast,
         );
         if let Some(started) = capture_started {
             tracing::trace!(target: "cagents::terminal_pipeline", stage = "capture",
@@ -2233,7 +2256,7 @@ impl Worker {
         let reuse_published = self
             .visual
             .as_ref()
-            .is_some_and(|visual| visual.can_reuse_published_rows(&base));
+            .is_some_and(|visual| visual.can_reuse_published_rows(&base, self.minimum_contrast));
         for request in std::mem::take(&mut self.viewport_reads) {
             let rows = request.rows.unwrap_or(base.rows);
             let result = self
@@ -2247,6 +2270,7 @@ impl Worker {
                         rows,
                         request.share_rows,
                         reuse_published,
+                        self.minimum_contrast,
                     )
                 });
             let _ = request
@@ -2558,6 +2582,7 @@ impl Worker {
             Ok(Carried {
                 size: self.current_size,
                 theme: self.theme.get(),
+                minimum_contrast: self.minimum_contrast,
                 hint: self.resume_hint.clone(),
             })
         })();

@@ -227,7 +227,7 @@ enum Command {
     Focus(bool),
     Resize(TerminalSize),
     Scroll(ScrollCommand),
-    SetTheme(TerminalTheme),
+    SetTheme(TerminalTheme, crate::terminal::TerminalMinimumContrast),
     ClearScrollback,
     CopySelection {
         request: uuid::Uuid,
@@ -359,6 +359,7 @@ pub struct UpgradeSnapshot {
     pub active: bool,
     pub size: TerminalSize,
     pub theme: TerminalTheme,
+    pub minimum_contrast: crate::terminal::TerminalMinimumContrast,
     family: FrozenFamily,
 }
 
@@ -424,6 +425,7 @@ impl UpgradeView for UpgradePreview {
 pub struct Carried {
     pub size: TerminalSize,
     pub theme: TerminalTheme,
+    pub minimum_contrast: crate::terminal::TerminalMinimumContrast,
     /// The conversation its agent was last seen in, as of the carry.
     pub hint: Option<String>,
 }
@@ -1122,7 +1124,7 @@ impl PublishedState {
                 | Command::CopySelection { .. }
                 | Command::Scroll(_)
                 | Command::Resize(_)
-                | Command::SetTheme(_)
+                | Command::SetTheme(..)
                 | Command::ClearScrollback
                 | Command::Hide
                 | Command::Hibernate
@@ -1148,7 +1150,7 @@ impl PublishedState {
                 }
                 Command::Scroll(_)
                 | Command::Resize(_)
-                | Command::SetTheme(_)
+                | Command::SetTheme(..)
                 | Command::ClearScrollback => return Ok(()),
                 Command::CopySelection { request, .. } => Some(TerminalEvent::ClipboardText {
                     request,
@@ -1213,7 +1215,11 @@ impl PublishedState {
                     }
                     Command::Scroll(scroll) => history.scroll(&scroll),
                     Command::Resize(size) => history.resize(size),
-                    Command::SetTheme(theme) => history.set_theme(theme),
+                    Command::SetTheme(theme, minimum_contrast) => {
+                        if !history.set_theme(theme, minimum_contrast) {
+                            return Ok(());
+                        }
+                    }
                     Command::ClearScrollback => history.clear(),
                     _ => return Err(TerminalSendError::Closed),
                 }
@@ -1628,7 +1634,7 @@ fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
             Some(key_storage_bound(input).and_then(|bound| bound.checked_add(128)))
         }
         Command::Key(input) => Some(key_storage_bound(input)),
-        Command::Mouse(_) | Command::Focus(_) | Command::SetTheme(_) => Some(Some(128)),
+        Command::Mouse(_) | Command::Focus(_) | Command::SetTheme(..) => Some(Some(128)),
         _ => None,
     }
 }
@@ -1758,6 +1764,7 @@ struct Worker {
     terminal: Terminal<'static>,
     scrollback_compression: Option<scrollback_compression::IdleCompression>,
     theme: Rc<Cell<TerminalTheme>>,
+    minimum_contrast: crate::terminal::TerminalMinimumContrast,
     key_encoder: KeyEncoder,
     mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,

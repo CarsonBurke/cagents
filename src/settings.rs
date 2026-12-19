@@ -998,6 +998,8 @@ pub struct AppSettings {
     pub terminal_cursor_style: TerminalCursorStyle,
     #[serde(default)]
     pub terminal_theme: crate::terminal::TerminalTheme,
+    #[serde(default)]
+    pub terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_terminal_theme: Option<crate::terminal::TerminalPalette>,
     pub terminal_font_size: f32,
@@ -1338,6 +1340,7 @@ impl Default for AppSettings {
             terminal_scroll_size: default_terminal_scroll_size(),
             terminal_cursor_style: TerminalCursorStyle::default(),
             terminal_theme: crate::terminal::TerminalTheme::default(),
+            terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast::default(),
             custom_terminal_theme: None,
             terminal_font_size: 14.0,
             terminal_font_family: String::new(),

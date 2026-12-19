@@ -482,6 +482,12 @@ impl Cagents {
                 self.cards.insert(card, CardRuntime::Terminal(handle));
                 tasks.push(self.drain_terminal(card, 0));
                 if self.ended_terminal(card).is_some() {
+                    if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) {
+                        let _ = handle.set_theme(
+                            self.effective_terminal_theme(),
+                            self.settings.terminal_minimum_contrast,
+                        );
+                    }
                     // The daemon can report a session that already
                     // ended without a queued event to drain, and a card
                     // registered as hydrating has nothing else left to
@@ -500,7 +506,10 @@ impl Cagents {
                     tasks.push(self.finish_terminal_start(card));
                     return Task::batch(tasks);
                 };
-                if let Err(error) = handle.set_theme(self.effective_terminal_theme()) {
+                if let Err(error) = handle.set_theme(
+                    self.effective_terminal_theme(),
+                    self.settings.terminal_minimum_contrast,
+                ) {
                     self.status = Some(TransientNotice::error(format!(
                         "Could not apply terminal theme: {error}"
                     )));
@@ -578,6 +587,7 @@ impl Cagents {
             initially_visible: visible,
             max_scrollback_bytes: self.settings.terminal_scrollback_mib * 1024 * 1024,
             theme: self.effective_terminal_theme(),
+            minimum_contrast: self.settings.terminal_minimum_contrast,
             ..TerminalConfig::default()
         }
     }

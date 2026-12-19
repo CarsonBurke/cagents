@@ -1190,6 +1190,21 @@ fn settings_category_controls<'a>(
                         "×",
                     ),
                     terminal_theme_choice(&draft.terminal_theme, draft.has_custom_terminal_theme),
+                    settings_choice(
+                        "Minimum text contrast",
+                        "3:1 is the default. Raise low-contrast and dim terminal text to at least 3:1 or 4.5:1 against its cell background, or choose Off to show exact program colors. Box-drawing lines stay as designed.",
+                        SettingsField::TerminalMinimumContrast,
+                        cagents::terminal::TerminalMinimumContrast::ALL.map(|level| {
+                            (
+                                level.label(),
+                                level.key(),
+                                draft.terminal_minimum_contrast == level.key(),
+                            )
+                        }),
+                    )
+                    .keywords(
+                        "terminal_minimum_contrast contrast wcag dim faint legibility readability",
+                    ),
                     settings_widgets::toggle(
                         "Confirm multiline paste",
                         "Warn before pasting multiple lines when the program does not support bracketed paste.",

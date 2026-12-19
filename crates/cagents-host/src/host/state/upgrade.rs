@@ -499,7 +499,12 @@ pub(super) fn prepare_upgrade_with_carry_policy(
                 "upgrade checkpoints a terminal"
             );
         }
-        apply_size(&mut options, snapshot.size, snapshot.theme);
+        apply_size(
+            &mut options,
+            snapshot.size,
+            snapshot.theme,
+            snapshot.minimum_contrast,
+        );
         options.initially_visible = false;
         saved.push(Terminal {
             source,
@@ -926,7 +931,12 @@ pub(super) fn carry_terminals(
         {
             Ok(state) => {
                 tracing::info!(terminal = %id, "upgrade carries a terminal to the next daemon");
-                apply_size(&mut terminal.options, state.size, state.theme);
+                apply_size(
+                    &mut terminal.options,
+                    state.size,
+                    state.theme,
+                    state.minimum_contrast,
+                );
                 terminal.source.resume_hint = state.hint;
                 carried.push(terminal);
                 continue;
@@ -977,7 +987,12 @@ pub(super) fn carry_terminals(
                 tracing::warn!(terminal = %id, %error, program = %recipe.program,
                     "upgrade could not carry a terminal; the next daemon restarts it");
                 let mut options = terminal.options;
-                apply_size(&mut options, snapshot.size, snapshot.theme);
+                apply_size(
+                    &mut options,
+                    snapshot.size,
+                    snapshot.theme,
+                    snapshot.minimum_contrast,
+                );
                 checkpoint
                     .terminals
                     .push(crate::upgrade::handoff::Terminal {
@@ -1012,12 +1027,14 @@ pub(super) fn apply_size(
     options: &mut TerminalSpawnOptions,
     size: crate::terminal::TerminalSize,
     theme: crate::terminal::TerminalTheme,
+    minimum_contrast: crate::terminal::TerminalMinimumContrast,
 ) {
     options.columns = size.columns;
     options.rows = size.rows;
     options.cell_width_px = size.cell_width_px;
     options.cell_height_px = size.cell_height_px;
     options.theme = theme;
+    options.minimum_contrast = minimum_contrast;
 }
 
 /// Runs while HostLease is held, before accepting clients on the public listener.

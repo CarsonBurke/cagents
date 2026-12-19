@@ -1063,8 +1063,12 @@ impl TerminalHandle {
         self.try_command(Command::Scroll(ScrollCommand::Row(row)))
     }
 
-    pub fn set_theme(&self, theme: TerminalTheme) -> Result<(), TerminalSendError> {
-        self.try_command(Command::SetTheme(theme))
+    pub fn set_theme(
+        &self,
+        theme: TerminalTheme,
+        minimum_contrast: crate::terminal::TerminalMinimumContrast,
+    ) -> Result<(), TerminalSendError> {
+        self.try_command(Command::SetTheme(theme, minimum_contrast))
     }
     pub fn clear_scrollback(&self) -> Result<(), TerminalSendError> {
         self.try_command(Command::ClearScrollback)
@@ -1767,7 +1771,7 @@ impl TerminalHandle {
                     | Command::Focus(_)
                     | Command::Resize(_)
                     | Command::Scroll(_)
-                    | Command::SetTheme(_)
+                    | Command::SetTheme(..)
                     | Command::Hide
                     | Command::Reveal
                     | Command::Hibernate

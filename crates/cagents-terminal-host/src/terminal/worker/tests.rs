@@ -1159,7 +1159,12 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
     );
     assert_eq!(handle.snapshot().rows, 5);
     let old_background = handle.snapshot().background;
-    handle.set_theme(TerminalTheme::Light).unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Light,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
     assert_ne!(handle.snapshot().background, old_background);
     handle.clear_scrollback().unwrap();
     handle.search(4, "row000".into(), true).unwrap();
@@ -1190,12 +1195,34 @@ fn the_color_scheme_is_reported_when_the_tone_changes_and_only_then() {
     )
     .unwrap();
     wait_for_text(&handle, "ready");
-    handle.set_theme(TerminalTheme::Light).unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Light,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
     wait_for_text(&handle, "[?997;2n first");
     let mut retinted = TerminalTheme::Light.palette();
     retinted.background = crate::terminal::ThemeColor::from_rgb(0xd7, 0xd7, 0xd7);
-    handle.set_theme(TerminalTheme::Custom(retinted)).unwrap();
-    handle.set_theme(TerminalTheme::Dark).unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Custom(retinted),
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+    // Changing only minimum contrast must not emit a spurious COLOR_SCHEME_REPORT.
+    handle
+        .set_theme(
+            TerminalTheme::Custom(retinted),
+            crate::terminal::TerminalMinimumContrast::Off,
+        )
+        .unwrap();
+    handle
+        .set_theme(
+            TerminalTheme::Dark,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
     let text = wait_for_text(&handle, " second");
     assert!(text.contains("[?997;1n second"), "{text}");
     handle.shutdown().unwrap();
@@ -2171,11 +2198,29 @@ fn changing_parser_theme_preserves_truecolor_and_osc_overrides_and_queries() {
     // backgrounds, so neither capture lifts it.
     terminal.vt_write(b"\x1b[38;2;52;120;190mT\x1b[0mD\x1b[31mR\x1b[0m");
     let mut visual = VisualResources::new().unwrap();
-    let dark = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+    let dark = visual
+        .capture(
+            &terminal,
+            1,
+            true,
+            None,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
+        .unwrap();
     terminal.vt_write(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07");
     let dark_queries = std::mem::take(&mut *replies.borrow_mut());
     apply_theme(&mut terminal, TerminalTheme::Light).unwrap();
-    let light = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+    let light = visual
+        .capture(
+            &terminal,
+            2,
+            true,
+            None,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
+        .unwrap();
     let truecolor = dark.lines[0].cells[0].foreground;
     assert_eq!(
         (truecolor.red, truecolor.green, truecolor.blue),
@@ -3625,14 +3670,28 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
             .all(|(before, after)| Arc::ptr_eq(before, after))
     );
     let base = worker.published.snapshot.load_full();
-    let independent = visual::capture_viewport(&worker.terminal, &base, Some(7), 16).unwrap();
+    let independent = visual::capture_viewport(
+        &worker.terminal,
+        &base,
+        Some(7),
+        16,
+        crate::terminal::TerminalMinimumContrast::default(),
+    )
+    .unwrap();
     assert_eq!(adjacent, independent);
 
     worker.published.acknowledge(worker.generation);
     assert!(!worker.handle_command(Command::ClearScrollback));
     let cleared = read_worker_viewport(&mut worker, Some(3), 18, true);
     let base = worker.published.snapshot.load_full();
-    let independent = visual::capture_viewport(&worker.terminal, &base, Some(3), 18).unwrap();
+    let independent = visual::capture_viewport(
+        &worker.terminal,
+        &base,
+        Some(3),
+        18,
+        crate::terminal::TerminalMinimumContrast::default(),
+    )
+    .unwrap();
     assert!(cleared.scroll.total < first.scroll.total);
     assert_eq!(cleared, independent);
     assert!(!Arc::ptr_eq(&first.lines[0], &cleared.lines[0]));
@@ -3683,7 +3742,14 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
     assert!(resized.generation > recolored.generation);
     assert_eq!(
         resized,
-        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+        visual::capture_viewport(
+            &worker.terminal,
+            &base,
+            offset,
+            20,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
     );
 
     // An in-band erase can replace every row at the same absolute offsets
@@ -3698,7 +3764,14 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
     assert_ne!(replaced.lines, resized.lines);
     assert_eq!(
         replaced,
-        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+        visual::capture_viewport(
+            &worker.terminal,
+            &base,
+            offset,
+            20,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap()
     );
     worker.run();
 }
@@ -4094,7 +4167,12 @@ fn completed_without_history_presentation_refresh_does_not_repeat_loss() {
                     cell_height_px: 16,
                 })
                 .unwrap();
-            handle.set_theme(TerminalTheme::Light).unwrap();
+            handle
+                .set_theme(
+                    TerminalTheme::Light,
+                    crate::terminal::TerminalMinimumContrast::default(),
+                )
+                .unwrap();
             handle.scroll_to_top().unwrap();
             handle.clear_scrollback().unwrap();
             assert!(

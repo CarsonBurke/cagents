@@ -859,7 +859,10 @@ enum ClientCommand {
     Focus(bool),
     Resize(TerminalSize),
     Scroll(TerminalScroll),
-    SetTheme(cagents::terminal::TerminalTheme),
+    SetTheme(
+        cagents::terminal::TerminalTheme,
+        cagents::terminal::TerminalMinimumContrast,
+    ),
     ClearScrollback,
     CopySelection {
         request: uuid::Uuid,
@@ -891,7 +894,7 @@ impl ClientCommand {
             Self::Focus(_) => "set terminal focus",
             Self::Resize(_) => "resize terminal",
             Self::Scroll(_) => "scroll terminal",
-            Self::SetTheme(_) => "set terminal theme",
+            Self::SetTheme(..) => "set terminal theme",
             Self::ClearScrollback => "clear terminal scrollback",
             Self::CopySelection { .. } => "copy terminal selection",
             Self::Search { .. } => "search terminal",
@@ -931,7 +934,11 @@ impl ClientCommand {
                 terminal_id,
                 scroll,
             },
-            Self::SetTheme(theme) => ClientRequest::SetTheme { terminal_id, theme },
+            Self::SetTheme(theme, minimum_contrast) => ClientRequest::SetTheme {
+                terminal_id,
+                theme,
+                minimum_contrast,
+            },
             Self::ClearScrollback => ClientRequest::ClearTerminalScrollback { terminal_id },
             Self::CopySelection { request, selection } => ClientRequest::CopyTerminalSelection {
                 terminal_id,
@@ -1427,8 +1434,9 @@ impl HostedTerminalHandle {
     pub fn set_theme(
         &self,
         theme: cagents::terminal::TerminalTheme,
+        minimum_contrast: cagents::terminal::TerminalMinimumContrast,
     ) -> Result<(), TerminalSendError> {
-        self.try_command(ClientCommand::SetTheme(theme))
+        self.try_command(ClientCommand::SetTheme(theme, minimum_contrast))
     }
 
     pub fn search(

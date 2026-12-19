@@ -1325,6 +1325,7 @@ fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
                 "terminal_padding",
                 "terminal_cursor_style",
                 "terminal_theme",
+                "terminal_minimum_contrast",
             ]
             .iter()
             .any(|key| line.starts_with(key))
@@ -1333,6 +1334,22 @@ fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
         .join("\n");
     fs::write(&path, document).unwrap();
     assert_eq!(load(&path).unwrap(), settings);
+}
+
+#[test]
+fn terminal_minimum_contrast_persists_all_levels_and_defaults_to_standard() {
+    use crate::terminal::TerminalMinimumContrast;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for contrast in TerminalMinimumContrast::ALL {
+        let settings = AppSettings {
+            terminal_minimum_contrast: contrast,
+            ..AppSettings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap().terminal_minimum_contrast, contrast);
+    }
 }
 
 #[test]
