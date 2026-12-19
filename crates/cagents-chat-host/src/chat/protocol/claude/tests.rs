@@ -20210,8 +20210,7 @@ fn claude_codes_task_tools_keep_the_conversations_plan() {
             plan_step("Count to four", Active),
         ]]
     );
-    // A task the plan doesn't know, such as one from an earlier page of
-    // history, changes nothing.
+    // A task the plan doesn't know changes nothing until TaskList resyncs it.
     assert!(
         run(
             "g",
@@ -20221,6 +20220,119 @@ fn claude_codes_task_tools_keep_the_conversations_plan() {
         )
         .is_empty()
     );
+    // TaskList with structured tasks resyncs the plan, including tasks that
+    // were created earlier, so subsequent TaskUpdate calls apply to them.
+    let resynced = run(
+        "h",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "#9 [pending] Restore older task\n#10 [in_progress] Verify resync",
+            "structured": {
+                "tasks": [
+                    {"id": "9", "subject": "Restore older task", "status": "pending"},
+                    {"id": "10", "subject": "Verify resync", "status": "in_progress"},
+                    {"id": "11", "subject": "Already deleted", "status": "deleted"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(
+        resynced,
+        [vec![
+            plan_step("Restore older task", Pending),
+            plan_step("Verify resync", Active),
+        ]]
+    );
+    let updated_after_resync = run(
+        "i",
+        "TaskUpdate",
+        json!({"taskId":"9","status":"completed"}),
+        updated("9"),
+    );
+    assert_eq!(
+        updated_after_resync,
+        [vec![
+            plan_step("Restore older task", Done),
+            plan_step("Verify resync", Active),
+        ]]
+    );
+    // Text-only TaskList results also resync, strip trailing metadata without
+    // corrupting subject parentheses, and ignore harness framing.
+    let text_resynced = run(
+        "j",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "#12 [completed] Fix CI (blocked by upstream) (v2)\n#13 [pending] Ship fix (blocked by upstream) (owner: lead) (blocked by #12)\n<system-reminder>Internal note</system-reminder>",
+            "structured": null
+        }),
+    );
+    assert_eq!(
+        text_resynced,
+        [vec![
+            plan_step("Fix CI (blocked by upstream) (v2)", Done),
+            plan_step("Ship fix (blocked by upstream)", Pending),
+        ]]
+    );
+    // Unrecognized TaskList output leaves the current plan intact.
+    assert!(
+        run(
+            "k",
+            "TaskList",
+            json!({}),
+            json!({"text": "Unexpected output", "structured": null})
+        )
+        .is_empty()
+    );
+    // TodoWrite clears prior TaskCreate/TaskList tasks so stale TaskUpdate
+    // cannot resurrect them.
+    let replaced = run(
+        "tw",
+        "TodoWrite",
+        json!({"todos": [{"content": "Fresh list", "status": "in_progress"}]}),
+        json!({"text": "Todos modified", "structured": null}),
+    );
+    assert_eq!(replaced, [vec![plan_step("Fresh list", Active)]]);
+    assert!(
+        run(
+            "stale-tu",
+            "TaskUpdate",
+            json!({"taskId": "12", "status": "pending"}),
+            updated("12"),
+        )
+        .is_empty()
+    );
+    // Text-only "No tasks found." with harness framing clears the plan.
+    let cleared = run(
+        "l",
+        "TaskList",
+        json!({}),
+        json!({
+            "text": "No tasks found.\n<system-reminder>Done</system-reminder>",
+            "structured": null
+        }),
+    );
+    assert_eq!(cleared, [Vec::<chat::PlanStep>::new()]);
+    // Failed TaskList leaves the current plan intact.
+    run(
+        "m",
+        "TaskCreate",
+        json!({"subject": "Keep on error", "description": "Keep."}),
+        create("Keep on error", "20"),
+    );
+    adapter
+        .receive(scoped_call(
+            None,
+            "err-call",
+            "err-tl",
+            "TaskList",
+            json!({}),
+        ))
+        .unwrap();
+    let mut failed_frame = scoped_result(None, "err-result", "err-tl", true);
+    failed_frame["message"]["content"][0]["content"] = json!("No tasks found");
+    assert!(plans_in(&adapter.receive(failed_frame).unwrap()).is_empty());
 }
 
 /// A queued message whose attachment no longer fits beside those already

@@ -1,8 +1,9 @@
 use super::*;
 
 /// A call of one of Claude Code's to-do tools, which together keep the
-/// conversation's plan: `TodoWrite` replaces the whole list, and its
-/// successors `TaskCreate` and `TaskUpdate` add one task or change one.
+/// conversation's plan: `TodoWrite` replaces the whole list, its successors
+/// `TaskCreate` and `TaskUpdate` add one task or change one, and `TaskList`
+/// resyncs the list from Claude Code's current task snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PlanCall {
     Replace(Vec<chat::PlanStep>),
@@ -15,6 +16,11 @@ pub(super) enum PlanCall {
         /// `None` leaves the status; `Some(None)` deletes the task.
         status: Option<Option<chat::PlanState>>,
     },
+    List,
+}
+
+pub(super) fn is_plan_tool(name: &str) -> bool {
+    matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList")
 }
 
 /// A to-do item's state as Claude Code names it.
@@ -70,6 +76,7 @@ impl PlanCall {
                     .as_str()
                     .map(|status| (status != "deleted").then(|| todo_state(status))),
             }),
+            "TaskList" => Some(Self::List),
             _ => None,
         }
     }
@@ -92,7 +99,10 @@ impl PlanTasks {
         said: &str,
     ) -> Option<Vec<chat::PlanStep>> {
         match call {
-            PlanCall::Replace(steps) => return Some(steps),
+            PlanCall::Replace(steps) => {
+                self.tasks.clear();
+                return Some(steps);
+            }
             PlanCall::Create { subject } => {
                 // Claude Code numbers the task in its result:
                 // {"task":{"id":"1",…}}, or "Task #1 created successfully".
@@ -136,9 +146,135 @@ impl PlanTasks {
                     }
                 }
             }
+            PlanCall::List => {
+                let parsed = parse_task_list(result, said)?;
+                self.tasks.clear();
+                for (id, step) in parsed {
+                    match self.tasks.iter_mut().find(|(known, _)| *known == id) {
+                        Some((_, known)) => *known = step,
+                        None => {
+                            if self.tasks.len() >= MAX_PLAN_TASKS {
+                                self.tasks.remove(0);
+                            }
+                            self.tasks.push((id, step));
+                        }
+                    }
+                }
+            }
         }
         Some(self.tasks.iter().map(|(_, step)| step.clone()).collect())
     }
+}
+
+/// Parses a `TaskList` tool result from its structured `tasks` array or text
+/// listing (`#<id> [<status>] <subject>`), returning `None` if neither form is
+/// recognized so an unfamiliar output never wipes an existing plan.
+fn parse_task_list(result: &Value, said: &str) -> Option<Vec<(String, chat::PlanStep)>> {
+    if let Some(entries) = result["tasks"].as_array() {
+        if entries.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut parsed = Vec::new();
+        let mut recognized = false;
+        for entry in entries {
+            let Some(id) = task_id(&entry["id"]) else {
+                continue;
+            };
+            let status = entry["status"].as_str().unwrap_or_default();
+            if status == "deleted" {
+                recognized = true;
+                continue;
+            }
+            let Some(subject) = entry["subject"]
+                .as_str()
+                .map(str::trim)
+                .filter(|subject| !subject.is_empty())
+            else {
+                continue;
+            };
+            recognized = true;
+            parsed.push((
+                id,
+                chat::PlanStep {
+                    text: subject.to_owned(),
+                    status: todo_state(status),
+                },
+            ));
+        }
+        if recognized {
+            return Some(parsed);
+        }
+    }
+    let cleaned = harness_framing(said.to_owned());
+    let trimmed = cleaned.trim();
+    let empty_text = trimmed.trim_end_matches('.');
+    if empty_text.eq_ignore_ascii_case("No tasks found")
+        || empty_text.eq_ignore_ascii_case("No tasks")
+    {
+        return Some(Vec::new());
+    }
+    let mut parsed = Vec::new();
+    let mut recognized = false;
+    for line in trimmed.lines() {
+        match parse_task_list_line(line) {
+            Some(Some(task)) => {
+                recognized = true;
+                parsed.push(task);
+            }
+            Some(None) => recognized = true,
+            None => {}
+        }
+    }
+    recognized.then_some(parsed)
+}
+
+/// Returns `Some(Some(task))` for a live task line, `Some(None)` for a
+/// `[deleted]` line, and `None` for an unrecognized line.
+fn parse_task_list_line(line: &str) -> Option<Option<(String, chat::PlanStep)>> {
+    let rest = line.trim().strip_prefix('#')?;
+    let (id, rest) = rest.split_once(char::is_whitespace)?;
+    if id.is_empty() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix('[')?;
+    let (status, rest) = rest.split_once(']')?;
+    let status = match status.trim() {
+        "completed" => Some(chat::PlanState::Done),
+        "in_progress" => Some(chat::PlanState::Active),
+        "pending" => Some(chat::PlanState::Pending),
+        "deleted" => None,
+        _ => return None,
+    };
+    let mut subject = rest.trim();
+    loop {
+        let Some(without_paren) = subject.strip_suffix(')') else {
+            break;
+        };
+        let Some((head, tail)) = without_paren.rsplit_once(" (") else {
+            break;
+        };
+        if tail.contains(')') || !(tail.starts_with("blocked by #") || tail.starts_with("owner: "))
+        {
+            break;
+        }
+        let head = head.trim_end();
+        if head.is_empty() {
+            break;
+        }
+        subject = head;
+    }
+    if subject.is_empty() {
+        return None;
+    }
+    Some(status.map(|status| {
+        (
+            id.to_owned(),
+            chat::PlanStep {
+                text: subject.to_owned(),
+                status,
+            },
+        )
+    }))
 }
 
 /// The most tasks a conversation's plan keeps; past it the oldest go.

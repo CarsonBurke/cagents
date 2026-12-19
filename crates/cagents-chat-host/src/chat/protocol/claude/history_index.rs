@@ -53,6 +53,13 @@ pub(super) struct History {
     /// tool-result carriers never advance the current failure scope.
     pub(super) latest_prompt: Option<u64>,
     pub(super) opening_title: Option<crate::chat::OpeningTitle>,
+    /// Active-branch `(call_offset, block_index)` sites for top-level plan tool
+    /// calls (`TodoWrite`, `TaskCreate`, `TaskUpdate`, `TaskList`), consumed
+    /// once at startup to seed tasks created before the newest history page.
+    pub(super) plan_call_sites: HashSet<(u64, usize)>,
+    /// Active-branch record offsets carrying a `tool_result` correlated via
+    /// `result_calls` to a `plan_call_sites` entry, consumed once at startup.
+    pub(super) plan_result_records: HashSet<u64>,
     pub(super) background_agent_tools: HashSet<String>,
     /// How the background work other calls started ended, by call, as the
     /// transcript's notifications recorded it. One entry per notified call,
