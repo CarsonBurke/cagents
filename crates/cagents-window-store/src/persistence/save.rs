@@ -1366,7 +1366,7 @@ pub fn chat_identity_change(
     {
         Some("chat card {card} changed conversation identity (source terminal)")
     } else if stored.launch.session_id != session.launch.session_id
-        && (stored.launch.session_id.is_some() || stored.has_unnamed_retained_claude_actor())
+        && (stored.launch.session_id.is_some() || stored.has_unnamed_retained_actor())
         && (stored.proof.is_none() || stored.proof != session.proof)
     {
         Some("chat card {card} changed conversation identity (provider conversation)")

@@ -2040,7 +2040,7 @@ fn a_close_of_an_unnamed_claude_source_keeps_its_starting_successor_in_the_pane(
     let mut proof = fixture.host.lock().unwrap().proof().clone();
     proof.boot_id = BootId::new("previous-boot");
     source.proof = Some(proof);
-    assert!(source.has_unnamed_retained_claude_actor());
+    assert!(source.has_unnamed_retained_actor());
 
     let from_saved_view = update(&fixture, &fixture.request.source, &source);
     let writer = crate::host::workspace::writer(&fixture.host).unwrap();

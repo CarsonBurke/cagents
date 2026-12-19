@@ -5243,7 +5243,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     // The card saved the descriptor before its provider named anything, as a
     // card does whose UI never saw the conversation ID.
     let unnamed = host.lock().unwrap().chats[&id].session.clone();
-    assert!(unnamed.has_unnamed_retained_claude_actor());
+    assert!(unnamed.has_unnamed_retained_actor());
     let mut conversation = None;
     if mode != "unconfirmed" {
         handle

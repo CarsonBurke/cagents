@@ -680,7 +680,7 @@ pub(super) fn unnamed_conversation_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<Option<String>, SetupError> {
-    if !source.has_unnamed_retained_claude_actor() {
+    if !source.has_unnamed_retained_actor() {
         return Err("Only an unnamed retained Claude pane resumes without its conversation".into());
     }
     let proof = host

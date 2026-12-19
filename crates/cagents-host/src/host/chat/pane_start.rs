@@ -290,7 +290,7 @@ pub(in crate::host) fn guard_predecessor_removal(
     };
     // An ended Claude actor can name its conversation in the retirement
     // receipt after the last pane descriptor was saved.
-    let unnamed_claude = source.has_unnamed_retained_claude_actor();
+    let unnamed_claude = source.has_unnamed_retained_actor();
     let possible_successor = |session: &Session| {
         session.id != source.id
             && (same_conversation(&source.launch, &session.launch)

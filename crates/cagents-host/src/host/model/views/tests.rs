@@ -837,7 +837,7 @@ fn resuming_an_unnamed_retained_claude_chat_keeps_its_channel_title() {
         chat.launch.provider = crate::agent::Provider::Claude;
         chat.launch.recipe.program = "/usr/bin/claude".into();
         chat.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
-        assert!(chat.has_unnamed_retained_claude_actor());
+        assert!(chat.has_unnamed_retained_actor());
         let original_chat = chat.clone();
         seed(&mut registry, channel, vec![original.clone()]);
         let mut next = original.clone();

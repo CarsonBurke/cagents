@@ -2104,8 +2104,7 @@ impl RemoteActor {
                 // revisions. A state RPC issued before commit can arrive
                 // after its ACK with equal changed/generation values.
                 || (state.installed && !resident.installed)
-                || (matches!(state.native_continuity,
-                    chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL })
+                || (state.native_continuity.is_supported_retained_actor()
                     && resident.native_continuity != state.native_continuity)
             {
                 return false;

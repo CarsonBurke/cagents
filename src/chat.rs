@@ -649,17 +649,40 @@ pub enum NativeContinuity {
     RetainedClaudeActor {
         protocol: u32,
     },
+    /// A JSON-lines provider's exact reducer, Store and pipes remain in an
+    /// authenticated out-of-process helper, including before the provider
+    /// reports a conversation ID.
+    RetainedActor {
+        protocol: u32,
+    },
 }
 
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
+    /// Returns the retained-actor continuity marker for `provider`, preserving
+    /// the legacy `RetainedClaudeActor` variant for Claude wire/disk
+    /// compatibility and using `RetainedActor` for other JSON-lines providers.
+    pub fn retained_actor_for(provider: Provider) -> Self {
+        match provider {
+            Provider::Claude => Self::RetainedClaudeActor {
+                protocol: Self::RETAINED_ACTOR_PROTOCOL,
+            },
+            Provider::Omp | Provider::Antigravity | Provider::Muse => Self::RetainedActor {
+                protocol: Self::RETAINED_ACTOR_PROTOCOL,
+            },
+            Provider::Codex => Self::ReconnectOnly,
+        }
+    }
+
     /// Returns the retained-actor protocol version if this continuity is
     /// backed by an out-of-process retained actor helper.
     pub fn retained_actor_protocol(&self) -> Option<u32> {
         match self {
-            Self::RetainedClaudeActor { protocol } => Some(*protocol),
+            Self::RetainedClaudeActor { protocol } | Self::RetainedActor { protocol } => {
+                Some(*protocol)
+            }
             Self::ReconnectOnly | Self::Durable { .. } => None,
         }
     }
@@ -746,14 +769,14 @@ impl Session {
 
     /// A typed descriptor shape, never proof of an authenticated live helper.
     /// Adoption and persistence callers must also resolve its exact actor owner.
-    pub fn has_unnamed_retained_claude_actor(&self) -> bool {
+    pub fn has_unnamed_retained_actor(&self) -> bool {
         self.launch.session_id.is_none()
             && self.native_continuity.is_supported_retained_actor()
             && self.has_valid_native_continuity()
             && std::path::Path::new(&self.launch.recipe.program)
                 .file_name()
                 .and_then(|name| name.to_str())
-                == Some(Provider::Claude.executable())
+                == Some(self.launch.provider.executable())
     }
 
     pub fn has_valid_native_continuity(&self) -> bool {
@@ -812,7 +835,7 @@ impl Session {
         match continuity {
             NativeContinuity::ReconnectOnly => true,
             NativeContinuity::RetainedClaudeActor { protocol } => {
-                *protocol == 2
+                *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
                     && self.launch.provider == Provider::Claude
                     && self.owned_codex_listener.is_none()
                     && self
@@ -824,6 +847,25 @@ impl Session {
                         .session_id
                         .as_ref()
                         .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
+            }
+            NativeContinuity::RetainedActor { protocol } => {
+                *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
+                    && matches!(
+                        self.launch.provider,
+                        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse
+                    )
+                    && self.owned_codex_listener.is_none()
+                    && self
+                        .proof
+                        .as_ref()
+                        .is_some_and(crate::model::HostSessionProof::is_complete)
+                    && self.launch.session_id.as_ref().is_none_or(|id| {
+                        if self.launch.provider == Provider::Muse {
+                            !id.is_empty() && id.len() <= 1024
+                        } else {
+                            uuid::Uuid::parse_str(id).is_ok()
+                        }
+                    })
             }
             NativeContinuity::Durable { provider_version } => {
                 self.owns_codex_listener()
