@@ -922,7 +922,7 @@ impl Editor {
 
     /// Moves the caret in the file `card` shows to `target`, now or, while
     /// it is still opening, once it opens.
-    fn go_to_line_here(&mut self, card: CardId, target: LineTarget) -> Task<Message> {
+    pub(super) fn go_to_line_here(&mut self, card: CardId, target: LineTarget) -> Task<Message> {
         let Some(tab) = self.tab_mut(card) else {
             return Task::none();
         };

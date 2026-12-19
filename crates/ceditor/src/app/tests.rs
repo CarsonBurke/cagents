@@ -9,188 +9,6 @@ use cagents_ui_kit::{
 const NATIVE_FIND_FIXTURE_SETTINGS: &str =
     "schema_version = 3\neditor_auto_save = false\nlanguage_servers = []\n";
 
-fn completion_pointer_step<M: Clone>(
-    mut row: Element<'_, M>,
-    tree: &mut iced::advanced::widget::Tree,
-    renderer: &cosmic::Renderer,
-    event: iced::mouse::Event,
-) -> Vec<M> {
-    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Operation};
-    use iced::{Event, Rectangle, Size, mouse};
-    struct Bounds(Option<Rectangle>);
-    impl Operation for Bounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn focusable(
-            &mut self,
-            _: Option<&widget::Id>,
-            bounds: Rectangle,
-            _: &mut dyn iced::advanced::widget::operation::Focusable,
-        ) {
-            assert!(
-                self.0.replace(bounds).is_none(),
-                "one actual completion button"
-            );
-        }
-    }
-    tree.diff(row.as_widget_mut());
-    let viewport = Rectangle::with_size(Size::new(360.0, 100.0));
-    let node = row.as_widget_mut().layout(
-        tree,
-        renderer,
-        &layout::Limits::new(Size::ZERO, viewport.size()),
-    );
-    let mut bounds = Bounds(None);
-    row.as_widget_mut()
-        .operate(tree, Layout::new(&node), renderer, &mut bounds);
-    let point = bounds
-        .0
-        .expect("production completion is a focusable button")
-        .center();
-    let mut messages = Vec::new();
-    row.as_widget_mut().update(
-        tree,
-        &Event::Mouse(event),
-        Layout::new(&node),
-        mouse::Cursor::Available(point),
-        renderer,
-        &mut clipboard::Null,
-        &mut Shell::new(&mut messages),
-        &viewport,
-    );
-    messages
-}
-
-#[test]
-fn standalone_completion_press_and_held_intent_cannot_cross_a_response() {
-    use cagents_ui_kit::lsp::LspCompletionItem;
-    use iced::advanced::{renderer::Headless, widget::Tree};
-    use iced::mouse::{Button, Event};
-    let renderer = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(cosmic::Renderer::new(
-            iced::Font::default(),
-            iced::Pixels(14.0),
-            Some("tiny-skia"),
-        ))
-        .unwrap();
-    for replacement in [None, Some("old"), Some("new")] {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("code.rs"), "foo\n").unwrap();
-        let mut app = editor();
-        let id = add(
-            &mut app,
-            directory.path().to_str().unwrap(),
-            Some("code.rs"),
-        );
-        load_selected(&mut app, id);
-        assert_eq!(
-            app.tab(id).unwrap().runtime.editor_text().as_deref(),
-            Some("foo\n")
-        );
-        let item = LspCompletionItem {
-            label: "same label".into(),
-            kind: None,
-            detail: None,
-            documentation: None,
-            sort_text: None,
-            filter_text: None,
-            preselect: false,
-            deprecated: false,
-            edit: cagents_ui_kit::lsp::LspCompletionEdit {
-                range: cagents_ui_kit::lsp::LspRange {
-                    start: LspPosition::new(0, 0),
-                    end: LspPosition::new(0, 3),
-                },
-                replace_range: None,
-                new_text: "old".into(),
-                snippet: None,
-            },
-            additional_edits: vec![],
-        };
-        let install = |app: &mut Editor, item| {
-            let tab = app.tab_mut(id).unwrap();
-            tab.set_lsp_document(Some(LspDocumentId(41)));
-            tab.runtime.set_editor_completion_list(vec![item]);
-            tab.attachment.results.completions = tab.runtime.editor_completion_targets(id);
-        };
-        install(&mut app, item.clone());
-        let held = app.tab(id).unwrap().attachment.results.completions[0].clone();
-        let row = completion_row(app.tab(id).unwrap(), 0).unwrap();
-        let mut tree = Tree::new(row.as_widget());
-        drop(row);
-        assert!(
-            completion_pointer_step(
-                completion_row(app.tab(id).unwrap(), 0).unwrap(),
-                &mut tree,
-                &renderer,
-                Event::ButtonPressed(Button::Left)
-            )
-            .is_empty()
-        );
-        if let Some(text) = replacement {
-            let mut changed = item.clone();
-            changed.edit.new_text = text.into();
-            install(&mut app, changed);
-            drop(app.update(Message::Completion(id, 0, held)));
-            assert_eq!(
-                app.tab(id).unwrap().runtime.editor_text().as_deref(),
-                Some("foo\n")
-            );
-        }
-        let messages = completion_pointer_step(
-            completion_row(app.tab(id).unwrap(), 0).unwrap(),
-            &mut tree,
-            &renderer,
-            Event::ButtonReleased(Button::Left),
-        );
-        let mut messages = if replacement.is_some() {
-            assert!(
-                messages.is_empty(),
-                "the old native press cannot select the replacement"
-            );
-            assert!(
-                completion_pointer_step(
-                    completion_row(app.tab(id).unwrap(), 0).unwrap(),
-                    &mut tree,
-                    &renderer,
-                    Event::ButtonPressed(Button::Left)
-                )
-                .is_empty()
-            );
-            completion_pointer_step(
-                completion_row(app.tab(id).unwrap(), 0).unwrap(),
-                &mut tree,
-                &renderer,
-                Event::ButtonReleased(Button::Left),
-            )
-        } else {
-            messages
-        };
-        assert_eq!(messages.len(), 1);
-        drop(app.update(messages.pop().unwrap()));
-        assert_eq!(
-            app.tab(id).unwrap().runtime.editor_text().as_deref(),
-            Some(if replacement == Some("new") {
-                "new\n"
-            } else {
-                "old\n"
-            })
-        );
-        assert!(
-            app.tab(id)
-                .unwrap()
-                .attachment
-                .results
-                .completions
-                .is_empty()
-        );
-    }
-}
-
 #[test]
 fn native_find_fixture_settings_load_and_disable_runtime_autosave() {
     use std::os::unix::fs::PermissionsExt;
@@ -2664,6 +2482,14 @@ fn language_actions_wait_for_the_buffer_and_a_diagnostic_click_shows_it() {
     );
 }
 
+/// The completion popup's choice of row `index`, as the editor sends it.
+fn choose(card: CardId, index: usize, target: CompletionTarget) -> Message {
+    Message::Repository(RepositoryAction::Language {
+        card,
+        action: cagents_ui_kit::repository_widget::EditorLspAction::Choose { index, target },
+    })
+}
+
 fn completion_item_for_find(label: &str) -> cagents_ui_kit::lsp::LspCompletionItem {
     cagents_ui_kit::lsp::LspCompletionItem {
         label: label.into(),
@@ -2732,6 +2558,225 @@ fn navigate_find_key(app: &mut Editor, backwards: bool) {
     )));
 }
 
+fn language(card: CardId, action: cagents_ui_kit::repository_widget::EditorLspAction) -> Message {
+    Message::Repository(RepositoryAction::Language { card, action })
+}
+
+/// One location in `path`, as a server's definition or references answer
+/// names it once converted against the open buffer.
+fn location_at(path: &Path, line: u32, character: u32) -> cagents_ui_kit::lsp::LspLocation {
+    cagents_ui_kit::lsp::LspLocation {
+        target: cagents_ui_kit::lsp::LspTarget::Workspace {
+            path: path.to_path_buf(),
+        },
+        range: cagents_ui_kit::lsp::LspRange::new(
+            LspPosition::new(line, character),
+            LspPosition::new(line, character + 4),
+        ),
+        coordinates: cagents_ui_kit::lsp::LspCoordinates::Scalar,
+    }
+}
+
+/// #7817: go to definition, Ctrl+click, references and the pointer's hover
+/// reach the language server, and only the newest request of each kind can
+/// change what is on screen.
+#[test]
+fn definition_references_and_hover_apply_only_the_current_reply() {
+    use cagents_ui_kit::lsp::LocationKind;
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, _directory, card, doc) = completion_find_fixture();
+    let path = app.tab(card).unwrap().lsp_path.clone().unwrap();
+    let generation = app.lsp.generation();
+    let locations = |request, kind, items| {
+        Message::Lsp(
+            generation,
+            Some(LspEvent::Locations {
+                request,
+                doc,
+                kind,
+                items,
+            }),
+        )
+    };
+    assert_eq!(caret(&app, card), Some((1, 1)));
+
+    // F12, then a Ctrl+click elsewhere, which supersedes it.
+    drop(app.update(language(card, Action::Definition(None))));
+    let first = app.tab(card).unwrap().attachment.pending_requests().0;
+    let first = first.expect("F12 asks the server where the symbol is defined");
+    drop(app.update(language(
+        card,
+        Action::Definition(Some(LspPosition::new(0, 6))),
+    )));
+    let second = app.tab(card).unwrap().attachment.pending_requests().0;
+    let second = second.expect("Ctrl+click asks again");
+    assert_ne!(first, second);
+    drop(app.update(locations(
+        first,
+        LocationKind::Definition,
+        vec![location_at(&path, 0, 7)],
+    )));
+    assert_eq!(
+        caret(&app, card),
+        Some((1, 1)),
+        "a superseded answer moves nothing"
+    );
+    drop(app.update(locations(
+        second,
+        LocationKind::Definition,
+        vec![location_at(&path, 0, 5)],
+    )));
+    assert_eq!(
+        caret(&app, card),
+        Some((1, 6)),
+        "the definition is jumped to"
+    );
+    assert!(app.tab(card).unwrap().locations.is_none());
+
+    // Shift+F12 lists every reference under the editor; Escape closes it.
+    drop(app.update(language(card, Action::References)));
+    let references = app.tab(card).unwrap().attachment.pending_requests().1;
+    let references = references.expect("Shift+F12 asks for references");
+    let items = vec![location_at(&path, 0, 0), location_at(&path, 0, 5)];
+    drop(app.update(locations(
+        references,
+        LocationKind::References,
+        items.clone(),
+    )));
+    let tab = app.tab(card).unwrap();
+    assert_eq!(
+        tab.locations.as_ref().map(|list| (list.kind, &list.items)),
+        Some((LocationKind::References, &items))
+    );
+    assert_eq!(
+        language::location_rows(tab).len(),
+        3,
+        "a heading and two rows"
+    );
+    drop(app.update(Message::OpenLocation(card, items[0].clone())));
+    assert_eq!(caret(&app, card), Some((1, 1)));
+    assert!(
+        app.tab(card).unwrap().locations.is_some(),
+        "the list stays to open the next"
+    );
+    drop(app.update(Message::Key(
+        named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        false,
+    )));
+    assert!(app.tab(card).unwrap().locations.is_none());
+
+    // Resting the pointer asks about the symbol under it, not the caret.
+    let pointer = LspPosition::new(0, 7);
+    drop(app.update(language(card, Action::Hover(Some(pointer)))));
+    let hover = app.tab(card).unwrap().attachment.pending_requests().2;
+    let (hover, at) = hover.expect("a dwell asks for symbol information");
+    assert_eq!(at, pointer);
+    drop(app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Hover {
+            request: hover,
+            doc,
+            markdown: Some("`tail`".into()),
+            range: None,
+        }),
+    )));
+    assert!(
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .pending_requests()
+            .2
+            .is_none()
+    );
+    assert!(app.tab(card).unwrap().lsp_error.is_none());
+}
+
+/// #7817: a reply superseded by a newer document version, or by a newer
+/// request, is not an error; a real failure is, and clears once the server
+/// reports it is answering again.
+#[test]
+fn only_real_request_failures_show_and_they_clear_when_the_server_recovers() {
+    use cagents_ui_kit::lsp::LspError;
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (manager, fixture) =
+        executor.block_on(cagents_ui_kit::lsp::test_support::progress_fixture());
+    let _entered = executor.enter();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("code.rs"), "abc\n").unwrap();
+    let mut app = editor();
+    let card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("code.rs"),
+    );
+    load_selected(&mut app, card);
+    app.lsp = manager;
+    app.tab_mut(card)
+        .unwrap()
+        .set_lsp_document(Some(fixture.doc));
+    let doc = fixture.doc;
+    let generation = app.lsp.generation();
+    let failed = |request, error| {
+        Message::Lsp(
+            generation,
+            Some(LspEvent::RequestFailed {
+                request,
+                doc,
+                error,
+            }),
+        )
+    };
+    let pending = |app: &Editor| app.tab(card).unwrap().attachment.pending_requests();
+
+    for error in [
+        LspError::StaleVersion {
+            result: 1,
+            current: 2,
+        },
+        LspError::ContentModified,
+        LspError::Cancelled,
+    ] {
+        drop(app.update(language(card, Action::Definition(None))));
+        let request = pending(&app).0.unwrap();
+        drop(app.update(failed(request, error)));
+        assert!(app.tab(card).unwrap().lsp_error.is_none());
+        assert!(pending(&app).0.is_none());
+    }
+
+    // A real failure of a request the user has moved past is not shown.
+    drop(app.update(language(card, Action::References)));
+    let older = pending(&app).1.unwrap();
+    drop(app.update(language(card, Action::References)));
+    let current = pending(&app).1.unwrap();
+    drop(app.update(failed(older, LspError::Protocol("internal error".into()))));
+    assert!(app.tab(card).unwrap().lsp_error.is_none());
+    // ...but one of the request still waited on is.
+    drop(app.update(failed(current, LspError::Protocol("internal error".into()))));
+    assert!(
+        app.tab(card)
+            .unwrap()
+            .lsp_error
+            .as_deref()
+            .is_some_and(|error| error.contains("internal error"))
+    );
+
+    drop(app.update(Message::Lsp(generation, Some(fixture.ready.clone()))));
+    assert!(
+        app.tab(card).unwrap().lsp_error.is_none(),
+        "the server answering again clears its failure"
+    );
+    app.lsp.shutdown();
+}
+
 #[test]
 fn standalone_completion_callback_cannot_apply_to_an_inactive_tab() {
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -2758,7 +2803,7 @@ fn standalone_completion_callback_cannot_apply_to_an_inactive_tab() {
         app.tab(card).unwrap().attachment.results.completions,
         vec![target.clone()]
     );
-    drop(app.update(Message::Completion(card, 0, target.clone())));
+    drop(app.update(choose(card, 0, target.clone())));
     assert_eq!(app.active, Some(other));
     assert_eq!(
         app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -2781,7 +2826,7 @@ fn standalone_completion_callback_cannot_apply_to_an_inactive_tab() {
     let fresh = request_completion_for_find(&mut app, card);
     completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
     let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
-    drop(app.update(Message::Completion(card, 0, target)));
+    drop(app.update(choose(card, 0, target)));
     assert_eq!(app.active, Some(card));
     assert_eq!(
         app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -2840,7 +2885,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
     );
     assert_eq!(app.lsp.document_version(doc), version);
     completion_reply_for_find(&mut app, doc, old.0, "late");
-    drop(app.update(Message::Completion(card, 0, target)));
+    drop(app.update(choose(card, 0, target)));
     assert_eq!(
         app.tab(card).unwrap().runtime.editor_text().as_deref(),
         Some("tail tail\n")
@@ -2883,7 +2928,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
         app.tab(card).unwrap().attachment.results.completions,
         vec![target.clone()]
     );
-    drop(app.update(Message::Completion(card, 0, target)));
+    drop(app.update(choose(card, 0, target)));
     assert_eq!(
         app.tab(card).unwrap().runtime.editor_text().as_deref(),
         Some("freshtail tail\n")
@@ -2961,7 +3006,7 @@ fn standalone_history_change_retires_queued_completion_at_the_same_caret() {
     let fresh = request_completion_for_find(&mut app, card);
     completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
     let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
-    drop(app.update(Message::Completion(card, 0, target)));
+    drop(app.update(choose(card, 0, target)));
     assert_eq!(
         app.tab(card).unwrap().runtime.editor_text().as_deref(),
         Some("freshhead tail\n")

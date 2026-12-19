@@ -1419,16 +1419,9 @@ impl RepositoryRuntime {
 
     pub fn set_editor_completions(&mut self, items: Vec<LspCompletionItem>) {
         self.language.selected = items.iter().position(|item| item.preselect).unwrap_or(0);
-        self.language.completion_popup = true;
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
         self.language.hide_hover();
-    }
-
-    /// Cache the same response for a host that renders its own completion list.
-    pub fn set_editor_completion_list(&mut self, items: Vec<LspCompletionItem>) {
-        self.set_editor_completions(items);
-        self.language.completion_popup = false;
     }
 
     pub fn editor_completion_targets(&self, card: CardId) -> Vec<CompletionTarget> {

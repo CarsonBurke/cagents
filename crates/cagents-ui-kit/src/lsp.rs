@@ -1296,6 +1296,26 @@ async fn perform(
     }
 }
 
+/// Names a failed request for the editor. A server that dropped the request
+/// because the text changed or the request was cancelled has said nothing
+/// about the server's health, so those codes keep their meaning rather than
+/// becoming an opaque protocol error a shell would have to show.
+fn request_error(error: async_lsp::Error) -> LspError {
+    use async_lsp::ErrorCode;
+    match error {
+        async_lsp::Error::Response(response) if response.code == ErrorCode::CONTENT_MODIFIED => {
+            LspError::ContentModified
+        }
+        async_lsp::Error::Response(response)
+            if response.code == ErrorCode::REQUEST_CANCELLED
+                || response.code == ErrorCode::SERVER_CANCELLED =>
+        {
+            LspError::Cancelled
+        }
+        error => LspError::Protocol(error.to_string()),
+    }
+}
+
 struct SessionContext {
     key: SessionKey,
     launch: LaunchSpec,
@@ -2102,7 +2122,7 @@ impl SessionState {
                 Err(error) => LspEvent::RequestFailed {
                     request: request.id,
                     doc: request.doc,
-                    error: LspError::Protocol(error.to_string()),
+                    error: request_error(error),
                 },
             };
             events.emit(event).await;
@@ -3974,7 +3994,7 @@ impl LspManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    fn open_for_test(
+    pub(crate) fn open_for_test(
         &mut self,
         doc: LspDocumentId,
         path: &Path,

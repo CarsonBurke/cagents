@@ -231,6 +231,34 @@ impl Editor {
         })
     }
 
+    /// Opens `file`, which lies outside `id`'s folder, in a new tab beside
+    /// `id` with the caret at `line`, as a definition in a library does.
+    pub(super) fn open_file_beside(
+        &mut self,
+        id: CardId,
+        file: PathBuf,
+        line: LineTarget,
+    ) -> Task<Message> {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return Task::none();
+        };
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        let epoch = self.selection_epoch;
+        let placement = Placement {
+            after: Some(id),
+            index: index + 1,
+            change: None,
+            line: Some(line),
+        };
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || Self::resolve_open(file))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            Message::OpenedAt(epoch, placement, result)
+        })
+    }
+
     /// Whether `id` can leave the file it shows: at once, or once the save
     /// this starts lands, when saving alone stands in the way. `None` when
     /// something needs the reader first, such as a conflict, a failed save,

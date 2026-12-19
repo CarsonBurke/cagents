@@ -5,6 +5,7 @@
 //! which buffers to open and how to present server state.
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::{
     lsp::{
@@ -13,8 +14,14 @@ use crate::{
         shift_diagnostics,
     },
     model::CardId,
-    repository_widget::{CompletionTarget, LspChangeText, LspIntent, RepositoryRuntime},
+    repository_widget::{
+        CompletionTarget, EditorLspAction, LspChangeText, LspIntent, RepositoryRuntime,
+    },
 };
+
+/// How long a typed trigger character waits before asking for completions,
+/// so a burst of typing asks once, about the text it ends on.
+pub const COMPLETION_TRIGGER_DELAY: Duration = Duration::from_millis(150);
 
 /// Outcome of attempting to apply a completion item chosen from [`Results::completions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,12 +164,6 @@ pub enum DocumentUpdate {
 /// [`AttachmentState::apply_runtime_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeEventPolicy {
-    /// Whether received completions open an inline popup (`cagents-ui`) or
-    /// populate the standalone completion list (`ceditor`).
-    pub inline_completion_popup: bool,
-    /// Whether hover requires the editor caret to still match the request
-    /// position when the response arrives.
-    pub hover_requires_caret_match: bool,
     /// Whether `DocumentDesynced` clears standing diagnostics (`ceditor`) or
     /// preserves them to be refused by version at point of use (`cagents-ui`).
     pub clear_diagnostics_on_desync: bool,
@@ -174,13 +175,14 @@ pub struct RuntimeEventPolicy {
 pub enum RuntimeEventOutcome {
     /// Diagnostics were accepted and applied to `runtime` (when supplied).
     DiagnosticsUpdated { has_diagnostics: bool },
-    /// Completions were accepted and published to `runtime` (when supplied).
+    /// Completions were accepted and published to `runtime`'s inline popup
+    /// (when supplied).
     CompletionsApplied,
     /// Hover arrived and was evaluated against `runtime` (when supplied).
     HoverApplied,
-    /// Locations arrived and were stored in [`Results::locations`].
-    /// `definition_jump` is `Some` when an active go-to-definition navigation
-    /// request matched.
+    /// The answer to this buffer's pending definition or references request
+    /// arrived and was stored in [`Results::locations`]. `definition_jump` is
+    /// `Some` for a definition answer, which the shell navigates to.
     Locations {
         kind: LocationKind,
         definition_jump: Option<Vec<LspLocation>>,
@@ -189,14 +191,17 @@ pub enum RuntimeEventOutcome {
     Status(LspStatus),
     /// Server progress changed (`Some(label)` while active, `None` when done).
     Progress(Option<String>),
-    /// A non-cancelled request failed.
+    /// A request this buffer is still waiting on failed for a reason the
+    /// user should see. Failures of superseded requests, and the routine
+    /// failures [`LspError::is_superseded`] names, are [`Self::Ignored`].
     RequestFailed(LspError),
     /// The buffer desynchronized; standing answers and runtime overlays (plus
     /// diagnostics when `clear_diagnostics_on_desync` is set) have already
     /// been cleared.
     Desynced(LspError),
-    /// No shell action needed (unmatched document, stale response, cancelled
-    /// request, or resource telemetry).
+    /// No shell action needed (unmatched document, a reply to a request
+    /// this buffer no longer waits on, a stale or cancelled request, or
+    /// resource telemetry).
     Ignored,
 }
 
@@ -224,8 +229,27 @@ pub struct AttachmentState {
     completion_request: Option<(LspRequestId, LspPosition)>,
     /// Last observed runtime intent; a request is captured against this value.
     completion_intent: u64,
-    hover_request: Option<(LspRequestId, LspPosition)>,
+    hover_request: Option<HoverRequest>,
     navigation_request: Option<LspRequestId>,
+    references_request: Option<LspRequestId>,
+}
+
+/// The one hover this buffer is waiting on, and what it was asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HoverRequest {
+    request: LspRequestId,
+    at: LspPosition,
+    anchor: HoverAnchor,
+}
+
+/// What a hover request describes, which decides whether its answer still
+/// applies when it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverAnchor {
+    /// The symbol under a resting pointer: shown where it was asked about.
+    Pointer,
+    /// The symbol at the caret: shown only while the caret is still there.
+    Caret,
 }
 
 impl AttachmentState {
@@ -362,6 +386,9 @@ impl AttachmentState {
 
     /// Drops every answer that describes text the buffer no longer holds.
     ///
+    /// Every pending request is forgotten with it, so a reply that was
+    /// already on its way is answered by nothing rather than applied.
+    ///
     /// Diagnostics are kept and re-dated instead of dropped: the server
     /// replaces them wholesale on its own schedule, and blanking them on each
     /// keystroke would make the list flicker empty while the user typed. They
@@ -372,6 +399,7 @@ impl AttachmentState {
         self.completion_request = None;
         self.hover_request = None;
         self.navigation_request = None;
+        self.references_request = None;
     }
 
     /// Synchronize the manager before rebasing the standing diagnostics.
@@ -490,7 +518,7 @@ impl AttachmentState {
 
     /// Retire the pending hover so the shell can cancel it before asking again.
     pub fn take_hover_request(&mut self) -> Option<LspRequestId> {
-        self.hover_request.take().map(|(request, _)| request)
+        self.hover_request.take().map(|hover| hover.request)
     }
 
     /// Cancel any pending hover request at the manager boundary.
@@ -502,11 +530,25 @@ impl AttachmentState {
 
     /// Record the hover request answering the pointer at `at`.
     pub fn hover_requested(&mut self, request: LspRequestId, at: LspPosition) {
-        self.hover_request = Some((request, at));
+        self.hover_request = Some(HoverRequest {
+            request,
+            at,
+            anchor: HoverAnchor::Pointer,
+        });
     }
 
-    /// Cancel any previous hover request, issue a new hover request at `at`,
-    /// and record it on this attachment.
+    /// Record the hover request answering the caret at `at`; its answer is
+    /// shown only while the caret is still there.
+    pub fn caret_hover_requested(&mut self, request: LspRequestId, at: LspPosition) {
+        self.hover_request = Some(HoverRequest {
+            request,
+            at,
+            anchor: HoverAnchor::Caret,
+        });
+    }
+
+    /// Cancel any previous hover request, ask about the symbol under the
+    /// resting pointer at `at`, and record it on this attachment.
     pub fn request_hover_for(
         &mut self,
         manager: &mut LspManager,
@@ -519,9 +561,120 @@ impl AttachmentState {
         request
     }
 
+    /// As [`Self::request_hover_for`], for the symbol at the caret.
+    pub fn request_caret_hover_for(
+        &mut self,
+        manager: &mut LspManager,
+        doc: LspDocumentId,
+        at: LspPosition,
+    ) -> LspRequestId {
+        self.cancel_hover(manager);
+        let request = manager.request_hover(doc, at);
+        self.caret_hover_requested(request, at);
+        request
+    }
+
     /// Record the definition request whose answer may move the caret.
     pub fn navigation_requested(&mut self, request: LspRequestId) {
         self.navigation_request = Some(request);
+    }
+
+    /// Ask where the symbol at `at` is defined. Only the newest such request
+    /// may navigate; an older one's answer is dropped when it arrives.
+    pub fn request_definition_for(
+        &mut self,
+        manager: &mut LspManager,
+        doc: LspDocumentId,
+        at: LspPosition,
+    ) -> LspRequestId {
+        let request = manager.request_definition(doc, at);
+        self.navigation_requested(request);
+        request
+    }
+
+    /// Record the references request whose answer replaces the standing
+    /// location list.
+    pub fn references_requested(&mut self, request: LspRequestId) {
+        self.references_request = Some(request);
+    }
+
+    /// Ask for every reference to the symbol at `at`. Only the newest such
+    /// request's answer is listed.
+    pub fn request_references_for(
+        &mut self,
+        manager: &mut LspManager,
+        doc: LspDocumentId,
+        at: LspPosition,
+    ) -> LspRequestId {
+        let request = manager.request_references(doc, at);
+        self.references_requested(request);
+        request
+    }
+
+    /// The completion request a typed `character` asks for, deferred by
+    /// [`COMPLETION_TRIGGER_DELAY`] and re-checked by
+    /// [`Self::wants_completion_at`] when it is due. `None` when the
+    /// server does not complete on that character, or the buffer has no
+    /// caret or document to ask about.
+    #[must_use]
+    pub fn typed_completion(
+        &self,
+        manager: &LspManager,
+        runtime: &RepositoryRuntime,
+        character: char,
+    ) -> Option<EditorLspAction> {
+        let doc = self.document?;
+        if !manager.completion_trigger(doc, character) {
+            return None;
+        }
+        Some(EditorLspAction::CompleteAt {
+            doc,
+            version: manager.document_version(doc)?,
+            at: runtime.cursor_position()?,
+        })
+    }
+
+    /// Whether a deferred [`EditorLspAction::CompleteAt`] still describes
+    /// this buffer: the same document, unedited since, with the caret where
+    /// it was. Typing on, or moving away, makes the request answer nothing
+    /// the user is looking at.
+    #[must_use]
+    pub fn wants_completion_at(
+        &self,
+        manager: &LspManager,
+        runtime: &RepositoryRuntime,
+        doc: LspDocumentId,
+        version: i32,
+        at: LspPosition,
+    ) -> bool {
+        self.document == Some(doc)
+            && manager.document_version(doc) == Some(version)
+            && runtime.editable_surface_visible()
+            && runtime.cursor_position() == Some(at)
+    }
+
+    /// Forget `request` if this buffer is waiting on it, reporting whether
+    /// it was. A request the buffer has already moved past (superseded by a
+    /// newer one of its kind, or dropped by an edit) is not.
+    fn retire_request(&mut self, request: LspRequestId) -> bool {
+        if self
+            .completion_request
+            .is_some_and(|(pending, _)| pending == request)
+        {
+            self.completion_request = None;
+        } else if self
+            .hover_request
+            .is_some_and(|hover| hover.request == request)
+        {
+            self.hover_request = None;
+        } else if self.navigation_request == Some(request) {
+            self.navigation_request = None;
+        } else if self.references_request == Some(request) {
+            self.references_request = None;
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Refuse a delayed publication without erasing a newer standing set.
@@ -552,6 +705,22 @@ impl AttachmentState {
         self.completion_request
     }
 
+    /// The definition, references and hover requests this buffer waits on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_requests(
+        &self,
+    ) -> (
+        Option<LspRequestId>,
+        Option<LspRequestId>,
+        Option<(LspRequestId, LspPosition)>,
+    ) {
+        (
+            self.navigation_request,
+            self.references_request,
+            self.hover_request.map(|hover| (hover.request, hover.at)),
+        )
+    }
+
     pub const fn diagnostics_are_current(&self, document_version: Option<i32>) -> bool {
         diagnostics_are_current(self.diagnostics_version, document_version)
     }
@@ -580,50 +749,45 @@ impl AttachmentState {
     /// The shell places a matching hover at the request's captured position.
     pub fn hover_position(&self, request: LspRequestId) -> Option<LspPosition> {
         self.hover_request
-            .filter(|(expected, _)| request == *expected)
-            .map(|(_, at)| at)
+            .filter(|hover| hover.request == request)
+            .map(|hover| hover.at)
     }
 
     /// Accepts a matching hover response and displays it on `runtime` if the
-    /// editable surface is still visible (and, when `require_caret_match` is
-    /// true for caret-triggered hover, the caret is still at the requested
-    /// position). Always retires the matching hover request so a late answer
-    /// cannot linger.
+    /// editable surface is still visible (and, for a caret hover, the caret
+    /// is still at the requested position). Always retires the matching
+    /// hover request so a late answer cannot linger.
     pub fn apply_hover_for_runtime(
         &mut self,
         request: LspRequestId,
         markdown: Option<&str>,
-        require_caret_match: bool,
         runtime: &mut RepositoryRuntime,
     ) -> bool {
-        let Some(at) = self.hover_position(request) else {
+        let Some(HoverRequest { at, anchor, .. }) =
+            self.hover_request.filter(|hover| hover.request == request)
+        else {
             return false;
         };
-        let _ = self.take_hover_request();
+        self.hover_request = None;
         if !runtime.editable_surface_visible() {
             return false;
         }
-        if require_caret_match && runtime.cursor_position() != Some(at) {
+        if anchor == HoverAnchor::Caret && runtime.cursor_position() != Some(at) {
             return false;
         }
         runtime.set_editor_hover(markdown, Some(at));
         true
     }
 
-    /// Publishes received completion items into `runtime` (with or without an
-    /// inline popup) and captures their verifiable targets on this attachment.
+    /// Publishes received completion items into `runtime`'s inline popup
+    /// and captures their verifiable targets on this attachment.
     pub fn apply_completions_for_runtime(
         &mut self,
         card: CardId,
         items: Vec<LspCompletionItem>,
-        inline_popup: bool,
         runtime: &mut RepositoryRuntime,
     ) {
-        if inline_popup {
-            runtime.set_editor_completions(items);
-        } else {
-            runtime.set_editor_completion_list(items);
-        }
+        runtime.set_editor_completions(items);
         self.results.completions = runtime.editor_completion_targets(card);
     }
 
@@ -705,12 +869,7 @@ impl AttachmentState {
             }
             Some(DocumentUpdate::Completions(items)) => {
                 if let Some(rt) = runtime {
-                    self.apply_completions_for_runtime(
-                        card,
-                        items,
-                        policy.inline_completion_popup,
-                        rt,
-                    );
+                    self.apply_completions_for_runtime(card, items, rt);
                 }
                 RuntimeEventOutcome::CompletionsApplied
             }
@@ -722,13 +881,14 @@ impl AttachmentState {
                 LspEvent::Hover {
                     request, markdown, ..
                 } => {
-                    if let Some(rt) = runtime {
-                        self.apply_hover_for_runtime(
-                            request,
-                            markdown.as_deref(),
-                            policy.hover_requires_caret_match,
-                            rt,
-                        );
+                    if self.hover_position(request).is_none() {
+                        return RuntimeEventOutcome::Ignored;
+                    }
+                    match runtime {
+                        Some(rt) => {
+                            self.apply_hover_for_runtime(request, markdown.as_deref(), rt);
+                        }
+                        None => self.hover_request = None,
                     }
                     RuntimeEventOutcome::HoverApplied
                 }
@@ -738,9 +898,17 @@ impl AttachmentState {
                     request,
                     ..
                 } => {
-                    let definition_jump = (kind == LocationKind::Definition
-                        && self.accept_navigation(request))
-                    .then(|| items.clone());
+                    let current = match kind {
+                        LocationKind::Definition => self.accept_navigation(request),
+                        LocationKind::References => {
+                            self.references_request == Some(request)
+                                && self.references_request.take().is_some()
+                        }
+                    };
+                    if !current {
+                        return RuntimeEventOutcome::Ignored;
+                    }
+                    let definition_jump = (kind == LocationKind::Definition).then(|| items.clone());
                     self.results.locations = Some((kind, items));
                     RuntimeEventOutcome::Locations {
                         kind,
@@ -761,11 +929,14 @@ impl AttachmentState {
                     });
                     RuntimeEventOutcome::Progress(label)
                 }
-                LspEvent::RequestFailed { error, .. } => {
-                    if matches!(error, LspError::Cancelled) {
-                        RuntimeEventOutcome::Ignored
-                    } else {
+                LspEvent::RequestFailed { request, error, .. } => {
+                    // Correlated by request identity first: a failure of a
+                    // request this buffer has moved past says nothing about
+                    // what is on screen, whatever its reason.
+                    if self.retire_request(request) && !error.is_superseded() {
                         RuntimeEventOutcome::RequestFailed(error)
+                    } else {
+                        RuntimeEventOutcome::Ignored
                     }
                 }
                 LspEvent::DocumentDesynced { error, .. } => {

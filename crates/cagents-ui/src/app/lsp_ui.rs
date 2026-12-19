@@ -614,8 +614,6 @@ impl Cagents {
             &mut self.lsp_ui.manager,
             event,
             RuntimeEventPolicy {
-                inline_completion_popup: true,
-                hover_requires_caret_match: false,
                 clear_diagnostics_on_desync: false,
             },
             runtime,
@@ -893,7 +891,14 @@ impl Cagents {
                 .context
                 .attachment
                 .request_completion_for(&mut self.lsp_ui.manager, doc, at),
-            LspRequestKind::References => self.lsp_ui.manager.request_references(doc, at),
+            LspRequestKind::References => self
+                .lsp_ui
+                .contexts
+                .entry(card)
+                .or_default()
+                .context
+                .attachment
+                .request_references_for(&mut self.lsp_ui.manager, doc, at),
         };
         Task::none()
     }
@@ -907,9 +912,13 @@ impl Cagents {
         match action {
             Action::Complete => self.request_lsp(card, LspRequestKind::Completion),
             Action::CompleteAt { doc, version, at }
-                if self.lsp_document(card) == Some(doc)
-                    && self.lsp_ui.manager.document_version(doc) == Some(version)
-                    && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.cursor_position() == Some(at)) =>
+                if matches!(
+                    (self.lsp_ui.contexts.get(&card), self.cards.get(&card)),
+                    (Some(state), Some(CardRuntime::Repository(runtime)))
+                        if state.context.attachment.wants_completion_at(
+                            &self.lsp_ui.manager, runtime, doc, version, at,
+                        )
+                ) =>
             {
                 self.request_lsp(card, LspRequestKind::Completion)
             }
@@ -946,14 +955,14 @@ impl Cagents {
                     _ => None,
                 });
                 if let Some(at) = at {
-                    let request = self.lsp_ui.manager.request_definition(doc, at);
-                    self.lsp_ui
+                    let _ = self
+                        .lsp_ui
                         .contexts
                         .entry(card)
                         .or_default()
                         .context
                         .attachment
-                        .navigation_requested(request);
+                        .request_definition_for(&mut self.lsp_ui.manager, doc, at);
                 }
                 Task::none()
             }

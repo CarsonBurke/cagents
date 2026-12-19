@@ -199,18 +199,17 @@ impl Cagents {
         }
         tasks.push(self.restore_repository_editor_focus());
         if let Some(character) = completion_character
-            && let Some(doc) = self.lsp_document(card)
-            && self.lsp_ui.manager.completion_trigger(doc, character)
-            && let Some(version) = self.lsp_ui.manager.document_version(doc)
+            && let Some(state) = self.lsp_ui.contexts.get(&card)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
-            && let Some(at) = runtime.cursor_position()
+            && let Some(action) =
+                state
+                    .context
+                    .attachment
+                    .typed_completion(&self.lsp_ui.manager, runtime, character)
         {
             tasks.push(cosmic::task::future(async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                Message::Repository(RepositoryAction::Language {
-                    card,
-                    action: repository_widget::EditorLspAction::CompleteAt { doc, version, at },
-                })
+                tokio::time::sleep(editor_assistance::COMPLETION_TRIGGER_DELAY).await;
+                Message::Repository(RepositoryAction::Language { card, action })
             }));
         }
         let selected_view = match self.cards.get(&card) {

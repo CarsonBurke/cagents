@@ -58,6 +58,7 @@ const SETTINGS_UNWRITABLE: &str =
 
 mod checkout;
 mod chrome;
+mod language;
 mod navigation;
 mod tabs;
 use navigation::{Direction, History};
@@ -240,6 +241,8 @@ struct Tab {
     note: bool,
     attachment: AttachmentState,
     lsp_error: Option<String>,
+    /// The definitions or references listed under the editor.
+    locations: Option<language::LocationList>,
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
     snapshot_refresh_pending: bool,
@@ -391,8 +394,12 @@ pub enum Message {
     OperationRecovery(cagents_ui_kit::operation_recovery::Action),
     Complete,
     Hover,
-    Completion(CardId, usize, CompletionTarget),
     Jump(CardId, LspPosition),
+    /// A row of the definition or references list was chosen.
+    OpenLocation(CardId, cagents_ui_kit::lsp::LspLocation),
+    /// The file a chosen location names was found, for the open it was.
+    LocationResolved(CardId, u64, Result<language::ResolvedLocation, String>),
+    CloseLocations(CardId),
     Key(keyboard::Event, bool),
     ClipboardReadFailed,
     DismissClipboardRead,
@@ -1822,20 +1829,6 @@ impl Editor {
             Message::Settings,
         )
     }
-}
-
-fn completion_row(tab: &Tab, index: usize) -> Option<Element<'_, Message>> {
-    let target = tab.attachment.results.completions.get(index)?;
-    let row = widget::button::text(&target.item().label).on_press(Message::Completion(
-        tab.id,
-        index,
-        target.clone(),
-    ));
-    Some(
-        widget::container(cagents_ui_kit::ui_controls::owned(target.native_key(), row))
-            .width(Length::Fill)
-            .into(),
-    )
 }
 
 #[cfg(test)]

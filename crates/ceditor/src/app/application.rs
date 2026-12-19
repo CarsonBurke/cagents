@@ -223,13 +223,6 @@ impl Application for Editor {
                 | Message::Repository(RepositoryAction::ChooseLanguage { .. })
         );
         let task = (|| {
-            if self
-                .current()
-                .is_some_and(|tab| tab.mutation == Some(MutationKind::Discard))
-                && matches!(&message, Message::Completion(..))
-            {
-                return Task::none();
-            }
             if self.settings_open
                 && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
                     &message
@@ -284,6 +277,13 @@ impl Application for Editor {
                     }
                     return self.update(Message::Settings);
                 }
+                if !*captured
+                    && let Some(tab) = self.current()
+                    && tab.locations.is_some()
+                {
+                    let card = tab.id;
+                    return self.close_locations(card);
+                }
                 if !*captured && self.find_is_open() {
                     let card = self.active.unwrap();
                     return self.update(Message::Repository(RepositoryAction::CloseFind { card }));
@@ -321,7 +321,7 @@ impl Application for Editor {
                         | Message::CloseTab(_)
                         | Message::Complete
                         | Message::Hover
-                        | Message::Completion(..)
+                        | Message::OpenLocation(..)
                         | Message::Jump(..)
                         | Message::Sidebar(_)
                         | Message::ToggleSidebar
@@ -754,6 +754,9 @@ impl Application for Editor {
                     }
                     if let RepositoryAction::CopyImage { card } = action {
                         return self.copy_image(card);
+                    }
+                    if let RepositoryAction::Language { card, action } = action {
+                        return self.editor_language(card, action);
                     }
                     if let RepositoryAction::Save { card, .. } = &action
                         && self.tab(*card).is_some_and(|tab| self.tab_is_untitled(tab))
@@ -1778,7 +1781,10 @@ impl Application for Editor {
                                 tab.lsp_error = Some(error);
                             }
                         }
-                        Some(RoutedEvent::Document(event)) => self.apply_lsp_event(event),
+                        Some(RoutedEvent::Document(event)) => {
+                            let task = self.apply_lsp_event(event);
+                            return Task::batch([task, self.lsp_next()]);
+                        }
                         None => {}
                     }
                     self.lsp_next()
@@ -1787,59 +1793,35 @@ impl Application for Editor {
                     if self.modal_open() {
                         return Task::none();
                     }
-                    // Both ask about the caret, which only Edit shows: in
-                    // Preview or Diff the answer would describe a place the
-                    // reader cannot see, and a completion would edit it.
-                    let target = self.current().and_then(|tab| {
-                        Some((
-                            tab.id,
-                            tab.attachment.document?,
-                            tab.runtime
-                                .editable_surface_visible()
-                                .then(|| tab.runtime.cursor_position())??,
-                        ))
-                    });
-                    let Some((id, doc, at)) = target else {
+                    let Some(id) = self.active else {
                         return Task::none();
                     };
-                    self.reconcile_completion_intent(id);
-                    if matches!(message, Message::Complete) {
-                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                            let _ = tab
-                                .attachment
-                                .request_completion_for(&mut self.lsp, doc, at);
-                        }
-                        return Task::none();
-                    }
-                    let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
-                        return Task::none();
+                    let request = if matches!(message, Message::Complete) {
+                        self.request_completion(id)
+                    } else {
+                        self.request_caret_hover(id)
                     };
-                    let _ = tab.attachment.request_hover_for(&mut self.lsp, doc, at);
-                    // The information replaces the completion list, and opens
-                    // beside the caret, where Escape dismisses it: give the
-                    // buffer back the keyboard the toolbar button took.
-                    tab.attachment.results.completions.clear();
-                    tab.runtime.dismiss_editor_results();
-                    tab.runtime.focus_editor(id).map(cosmic::Action::App)
+                    // The answer opens beside the caret, where the keyboard
+                    // chooses from it or Escape dismisses it: give the buffer
+                    // back the keyboard a toolbar button took.
+                    let focus = self
+                        .current()
+                        .filter(|tab| tab.runtime.editable_surface_visible())
+                        .map_or_else(Task::none, |tab| {
+                            tab.runtime.focus_editor(id).map(cosmic::Action::App)
+                        });
+                    Task::batch([request, focus])
                 }
-                Message::Completion(id, index, target) => {
-                    if self.active != Some(id) || self.modal_open() {
+                Message::OpenLocation(id, location) => {
+                    if self.active != Some(id) {
                         return Task::none();
                     }
-                    if let Some(tab) = self.tab_mut(id)
-                        && tab.attachment.apply_completion_for_runtime(
-                            id,
-                            index,
-                            &target,
-                            false,
-                            &mut tab.runtime,
-                        ) == editor_assistance::CompletionApplyOutcome::Applied
-                    {
-                        let focus = tab.runtime.focus_editor(id).map(cosmic::Action::App);
-                        return Task::batch([self.drain(id), focus]);
-                    }
-                    self.drain(id)
+                    self.open_location(id, location)
                 }
+                Message::LocationResolved(id, epoch, resolved) => {
+                    self.location_resolved(id, epoch, resolved)
+                }
+                Message::CloseLocations(id) => self.close_locations(id),
                 Message::Jump(id, at) => {
                     // The diagnostics list is this message's only producer.
                     // Diagnostics are unsolicited and replace each other
@@ -1896,6 +1878,8 @@ impl Application for Editor {
                         ..
                     } = &event
                         && !self.modal_open()
+                        // The editor's own binding has already asked.
+                        && !captured
                         && is_completion_chord(key, *physical_key, *modifiers)
                     {
                         return self.update(Message::Complete);
@@ -2148,27 +2132,20 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
-            // Completions insert at the caret; outside Edit they wait for
-            // it, rather than offering an edit nobody can see.
-            let completions = if tab.runtime.editable_surface_visible() {
-                tab.attachment.results.completions.len()
-            } else {
-                0
-            };
+            let locations = language::location_rows(tab);
             // A file with no problems gives the panel no room; one that has
             // had some keeps it until the file closes.
             // A Reload that lands as something other than text leaves no
             // file for the panel to be about.
-            if completions != 0
+            if !locations.is_empty()
                 || !tab.attachment.results.diagnostics.is_empty()
                 || (tab.problems_shown
                     && (tab.attachment.document.is_some() || tab.runtime.retains_reload_buffer()))
             {
-                let mut results = Vec::new();
-                for index in 0..completions {
-                    if let Some(row) = completion_row(tab, index) {
-                        results.push(row);
-                    }
+                let listed = !locations.is_empty();
+                let mut results = locations;
+                if listed && !tab.attachment.results.diagnostics.is_empty() {
+                    results.push(design::caption("Problems").into());
                 }
                 let presented = cagents_ui_kit::inspector::diagnostic_rows(
                     &tab.attachment.results.diagnostics,
