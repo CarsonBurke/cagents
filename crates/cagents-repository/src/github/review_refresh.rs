@@ -57,6 +57,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .transpose()?;
         let metadata: PullRequest = decode_value(pr)?;
         validate_pull_request(&metadata, &key.repository)?;
+        super::record_discovered_pull_requests(&key.repository, [&metadata], cancellation);
         Ok(ReviewRefresh {
             files: PullRequestFilePage {
                 files: connection.nodes,
@@ -123,5 +124,43 @@ mod tests {
             FileViewedState::Viewed
         );
         assert_eq!(refresh.metadata.unwrap().updated_at, "2026-10-14T00:00:00Z");
+
+        // Verify review_refresh_snapshot warmed the shared numbered-items cache so
+        // a second process resolves PR #1 without making any GitHub request.
+        struct NoCall;
+        impl ProcessExecutor for NoCall {
+            fn execute(
+                &self,
+                _command: &CommandSpec,
+                _cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                panic!("expected shared numbered-items cache hit after review_refresh_snapshot");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        struct Restore(Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+        let _ = service
+            .review_refresh_snapshot(&key, &CancellationToken::new())
+            .unwrap();
+        let reader = GitHubService::new("gh", Arc::new(NoCall));
+        let (items, failure) = reader.view_numbered(
+            &key.repository,
+            &[1],
+            std::time::Duration::from_secs(5),
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(matches!(
+            &items[0],
+            numbered::Numbered::PullRequest(pr) if pr.number == 1 && pr.title == "Review"
+        ));
     }
 }

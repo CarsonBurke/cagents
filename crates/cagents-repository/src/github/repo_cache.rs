@@ -80,6 +80,8 @@ struct ChecksDiskCache {
 pub(super) struct CachedPrChecks {
     pub(super) recorded_at: u64,
     pub(super) expires_at: u64,
+    #[serde(default)]
+    pub(super) pull_request_key: Option<String>,
     pub(super) checks: Vec<PullRequestCheck>,
 }
 
@@ -589,6 +591,27 @@ pub(super) fn record_branch_heads(
     Ok(())
 }
 
+fn write_atomic_private(root: &Path, prefix: &str, path: &Path, payload: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::Builder::new().prefix(prefix).tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(payload)?;
+    temp.flush()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Computes an opaque SHA-256 identity key for `(repository, number)` used to
+/// invalidate cached check runs for a pull request without writing cleartext
+/// repository names to disk.
+pub(super) fn pull_request_identity_fingerprint(repository: &GitHubRepoKey, number: u64) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-pr-identity-v1");
+    hash_repo(&mut hasher, repository);
+    update_bytes(&mut hasher, &number.to_le_bytes());
+    finish_hex(hasher)
+}
+
 /// Computes an opaque SHA-256 key over credential fingerprint, pull request
 /// identity, `updatedAt`, and `headRefOid` so `cagentsd`, `cagents-ui`,
 /// `ceditor`, and `cagents-cli` share PR check results across processes.
@@ -697,15 +720,43 @@ pub(super) fn record_checks(
     if payload.len() as u64 > MAX_CHECKS_CACHE_BYTES {
         return Ok(());
     }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".pr-checks.")
-        .tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&payload)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
+    write_atomic_private(root, ".pr-checks.", &path, &payload)
+}
+
+/// Evicts every shared check-run cache entry belonging to `(repository, number)`
+/// (plus any expired or legacy untagged entries) so manual refreshes and retries
+/// across processes observe fresh CI status immediately.
+pub(super) fn invalidate_checks(
+    root: &Path,
+    repository: &GitHubRepoKey,
+    number: u64,
+    now_unix: u64,
+) -> io::Result<()> {
+    let path = root.join(CHECKS_CACHE_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_EX)?;
+    let Some(mut cache) = read_checks_cache(&path) else {
+        return Ok(());
+    };
+    let target = pull_request_identity_fingerprint(repository, number);
+    let before = cache.entries.len();
+    cache.entries.retain(|_, entry| {
+        entry.expires_at > now_unix
+            && entry
+                .pull_request_key
+                .as_deref()
+                .is_some_and(|key| key != target)
+    });
+    if cache.entries.len() == before {
+        return Ok(());
+    }
+    let payload = serde_json::to_vec(&cache).map_err(io::Error::other)?;
+    if payload.len() as u64 > MAX_CHECKS_CACHE_BYTES {
+        return Ok(());
+    }
+    write_atomic_private(root, ".pr-checks.", &path, &payload)
 }
 
 /// Computes an opaque SHA-256 key over credential fingerprint, repository
@@ -981,7 +1032,7 @@ mod tests {
         assert!(lookup_branch_heads(&root, &[bh_key], 400)[0].is_none());
 
         let pr_key = PullRequestKey {
-            repository: repo,
+            repository: repo.clone(),
             number: 42,
         };
         let ck_key = checks_fingerprint("cred-a", &pr_key, "2026-12-18T00:00:00Z", "abc123");
@@ -991,6 +1042,7 @@ mod tests {
             CachedPrChecks {
                 recorded_at: 100,
                 expires_at: 130,
+                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 42)),
                 checks: Vec::new(),
             },
             100,
@@ -1006,5 +1058,39 @@ mod tests {
         );
         assert!(lookup_checks(&root, &ck_key, 120).is_some());
         assert!(lookup_checks(&root, &ck_key, 130).is_none());
+
+        // Cross-process invalidation evicts matching PR entries without disturbing other PRs.
+        let other_pr = PullRequestKey {
+            repository: repo.clone(),
+            number: 99,
+        };
+        let other_ck = checks_fingerprint("cred-a", &other_pr, "2026-12-18T00:00:00Z", "def456");
+        record_checks(
+            &root,
+            ck_key.clone(),
+            CachedPrChecks {
+                recorded_at: 200,
+                expires_at: 500,
+                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 42)),
+                checks: Vec::new(),
+            },
+            200,
+        )
+        .unwrap();
+        record_checks(
+            &root,
+            other_ck.clone(),
+            CachedPrChecks {
+                recorded_at: 200,
+                expires_at: 500,
+                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 99)),
+                checks: Vec::new(),
+            },
+            200,
+        )
+        .unwrap();
+        invalidate_checks(&root, &repo, 42, 210).unwrap();
+        assert!(lookup_checks(&root, &ck_key, 210).is_none());
+        assert!(lookup_checks(&root, &other_ck, 210).is_some());
     }
 }
