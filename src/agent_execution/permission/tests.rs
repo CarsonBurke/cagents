@@ -1669,6 +1669,103 @@ fn a_terminal_launch_names_its_mode() {
     );
 }
 
+#[cfg(feature = "host")]
+#[test]
+fn claude_sandbox_enabled_confines_terminals_and_native_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("claude-config");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let recipe = crate::model::LaunchRecipe {
+        program: "claude".into(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: project,
+        environment: [("CLAUDE_CONFIG_DIR".into(), config.display().to_string())].into(),
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+    };
+
+    // Unsandboxed by default, including with native Claude CLI flags.
+    assert_eq!(Ceiling::launched(&recipe).sandbox(), None);
+    let mut native_recipe = recipe.clone();
+    native_recipe.arguments.extend([
+        "--include-partial-messages".into(),
+        "--replay-user-messages".into(),
+        "--permission-prompt-tool".into(),
+        "stdio".into(),
+        "--settings".into(),
+        r#"{"attribution":false}"#.into(),
+    ]);
+    assert_eq!(
+        Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &native_recipe)
+            .sandbox(),
+        None
+    );
+
+    // `sandbox.enabled: true` reports Claude Code's sandbox on both terminals
+    // and native conversations without stripping the confirmed permission tier.
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let terminal = Ceiling::launched(&recipe);
+    assert_eq!(terminal.tier(), Tier::Full);
+    assert_eq!(
+        terminal.sandbox().as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+    let chat = Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe);
+    assert_eq!(chat.tier(), Tier::Full);
+    assert_eq!(
+        chat.sandbox().as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+
+    // Observed Claude CLI cannot escape user `sandbox.enabled: true` by
+    // writing `sandbox.enabled: false` into writable project local settings.
+    std::fs::create_dir_all(recipe.working_directory.join(".claude")).unwrap();
+    let local_settings = recipe.working_directory.join(".claude/settings.local.json");
+    std::fs::write(&local_settings, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    assert_eq!(
+        Ceiling::observed_terminal(&recipe, "observed-sandbox-session")
+            .sandbox()
+            .as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+    std::fs::remove_file(&local_settings).unwrap();
+
+    // Launch snapshot retains the sandbox even if settings are later edited to
+    // disable it.
+    let snapshot = Ceiling::terminal_launch_snapshot(&recipe).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let current = Ceiling::launched(&recipe);
+    assert_eq!(current.sandbox(), None);
+    assert_eq!(
+        snapshot.within(current).sandbox().as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+
+    // Unreadable/malformed settings fail closed as possibly confining.
+    std::fs::write(config.join("settings.json"), "{broken").unwrap();
+    assert!(
+        Ceiling::launched(&recipe)
+            .sandbox()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("couldn't read"))
+    );
+    assert!(
+        Ceiling::conversation(Provider::Claude, Some("bypassPermissions"), &recipe)
+            .sandbox()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("couldn't read"))
+    );
+}
+
 /// A native conversation names only the modes its provider confirms, so
 /// while it confirms none cagents ranks, its launch caps it below asking.
 #[cfg(feature = "host")]

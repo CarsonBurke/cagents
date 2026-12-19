@@ -855,3 +855,242 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         );
     }
 }
+
+#[test]
+fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edit() {
+    if isolated("host::agent_execution::tests::person_shell::claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edit").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    let claude_dir = root.join("claude-sandbox-config");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let claude_settings = claude_dir.join("settings.json");
+    std::fs::write(&claude_settings, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+
+    host.lock().unwrap().register_client(USER);
+    host.lock().unwrap().register_client(LEAD);
+    host.lock().unwrap().register_client(GUEST);
+
+    let claude_recipe = LaunchRecipe {
+        program: root.join("bin/claude").to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: project.clone(),
+        environment: [("CLAUDE_CONFIG_DIR".into(), claude_dir.display().to_string())].into(),
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+    };
+    let sandboxed_terminal = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: claude_recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: claude_recipe.clone(),
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+    let term_auth = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(sandboxed_terminal.id)
+        .unwrap();
+    assert_eq!(
+        caller_ceiling(&host, &term_auth)
+            .unwrap()
+            .unwrap()
+            .sandbox()
+            .as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+    assert!(!super::terminals::may_drive_browsers(&host, &term_auth));
+
+    process_request(
+        &host,
+        LEAD,
+        ClientRequest::Authenticate {
+            authority: term_auth.clone(),
+        },
+    )
+    .unwrap();
+    let shell_recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: project.clone(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let spawn_shell_as = |client: u64| {
+        process_request(
+            &host,
+            client,
+            ClientRequest::Spawn {
+                session: TerminalSession {
+                    owned_codex_listener: None,
+                    recovery_origin: None,
+                    predecessor: None,
+                    id: TerminalId::new(),
+                    launch: shell_recipe.clone(),
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe: shell_recipe.clone(),
+                        last_exit: None,
+                    },
+                },
+                options: TerminalSpawnOptions::default(),
+            },
+        )
+    };
+    let err = spawn_shell_as(LEAD).unwrap_err();
+    assert!(
+        err.message.contains("inside Claude Code's sandbox"),
+        "expected sandbox refusal, got: {err:?}"
+    );
+
+    // Editing sandbox.enabled to false after launch must not unsandbox the
+    // running Claude terminal.
+    std::fs::write(&claude_settings, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    assert!(!super::terminals::may_drive_browsers(&host, &term_auth));
+    let err = spawn_shell_as(LEAD).unwrap_err();
+    assert!(
+        err.message.contains("inside Claude Code's sandbox"),
+        "post-launch settings edit must not lift terminal sandbox, got: {err:?}"
+    );
+
+    // Native Claude chat launched with project `.claude/settings.local.json`
+    // enabling sandbox.enabled stays sandboxed even after the file is removed.
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let local_settings = project.join(".claude/settings.local.json");
+    std::fs::write(&local_settings, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let chat_agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap();
+    let HostedSession::Chat(chat_session) = chat_agent.session.unwrap() else {
+        panic!("expected native chat session");
+    };
+    let chat_auth = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(chat_session.id)
+        .unwrap();
+    assert_eq!(
+        caller_ceiling(&host, &chat_auth)
+            .unwrap()
+            .unwrap()
+            .sandbox()
+            .as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+    assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
+
+    std::fs::remove_file(&local_settings).unwrap();
+    assert_eq!(
+        caller_ceiling(&host, &chat_auth)
+            .unwrap()
+            .unwrap()
+            .sandbox()
+            .as_deref(),
+        Some("inside Claude Code's sandbox"),
+        "removing sandbox.enabled after launch must not unsandbox a running native Claude chat"
+    );
+    assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
+    // Verify the native chat is also refused ClientRequest::Spawn through the
+    // real request handler after the local settings file is removed.
+    process_request(
+        &host,
+        GUEST,
+        ClientRequest::Authenticate {
+            authority: chat_auth.clone(),
+        },
+    )
+    .unwrap();
+    let err = spawn_shell_as(GUEST).unwrap_err();
+    assert!(
+        err.message.contains("inside Claude Code's sandbox"),
+        "expected native chat terminal spawn refusal, got: {err:?}"
+    );
+
+    // Observed Claude CLI running inside a person's shell with user
+    // `sandbox.enabled: true` cannot escape by writing
+    // `.claude/settings.local.json` `{"sandbox":{"enabled":false}}`.
+    std::fs::write(&claude_settings, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+    std::fs::write(&local_settings, r#"{"sandbox":{"enabled":false}}"#).unwrap();
+    let person_shell = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: shell_recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: shell_recipe.clone(),
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session,
+        other => panic!("unexpected shell spawn reply {other:?}"),
+    };
+    let mut observed_auth = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(person_shell.id)
+        .unwrap();
+    observed_auth.presented_by(Arc::new(Presenter {
+        terminal: person_shell.id,
+        agents: vec![claude_recipe],
+        root_is_agent: false,
+        person: false,
+    }));
+    assert_eq!(
+        caller_ceiling(&host, &observed_auth)
+            .unwrap()
+            .unwrap()
+            .sandbox()
+            .as_deref(),
+        Some("inside Claude Code's sandbox")
+    );
+    assert!(!super::terminals::may_drive_browsers(&host, &observed_auth));
+
+    for id in [sandboxed_terminal.id, person_shell.id] {
+        let _ = process_request(
+            &host,
+            USER,
+            ClientRequest::ShutdownTerminal { terminal_id: id },
+        );
+    }
+    let _ = process(
+        &host,
+        Authority::default(),
+        Operation::Close(accepted.agent.id),
+    );
+}

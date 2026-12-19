@@ -540,6 +540,10 @@ impl Ceiling {
             return Self::unknown();
         };
         let muse_sandboxed = muse_sandbox(provider, arguments);
+        let observed = matches!(claude_settings_policy, ClaudeSettings::CappedAtAsk);
+        let sandbox = muse_sandboxed
+            .or_else(|| claude_sandbox(provider, recipe, arguments, observed))
+            .and_then(|restriction| restriction.sandbox(Some(provider)));
         let mut ceiling = Self {
             provider: Some(provider),
             mode: launched_mode(
@@ -552,7 +556,7 @@ impl Ceiling {
             ),
             capped: None,
             reported: None,
-            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
+            sandbox,
             provider_sandbox: muse_sandboxed.is_some(),
         };
         if provider == Provider::Antigravity {
@@ -577,8 +581,11 @@ impl Ceiling {
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
         let muse_sandboxed = muse_sandbox(provider, &recipe.arguments);
+        let sandbox = muse_sandboxed
+            .or_else(|| claude_sandbox(provider, recipe, &recipe.arguments, false))
+            .and_then(|restriction| restriction.sandbox(Some(provider)));
         let confirmed = Self {
-            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
+            sandbox,
             provider_sandbox: muse_sandboxed.is_some(),
             ..Self::confirmed(provider, confirmed)
         };
@@ -612,6 +619,30 @@ impl Ceiling {
             ceiling = ceiling.restricted(restriction);
         }
         ceiling
+    }
+
+    /// The Claude Code sandbox restriction present when a native conversation
+    /// launches (#7865), snapshotted so later settings edits cannot remove it.
+    #[cfg(feature = "host")]
+    pub fn conversation_launch_sandbox(
+        provider: Provider,
+        recipe: &crate::model::LaunchRecipe,
+    ) -> Option<String> {
+        claude_sandbox(provider, recipe, &recipe.arguments, false)
+            .and_then(|restriction| restriction.sandbox(Some(provider)))
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    /// Preserves a launch-time sandbox restriction if this ceiling does not
+    /// already report one.
+    #[cfg(feature = "host")]
+    pub fn with_sandbox(mut self, sandbox: Option<String>) -> Self {
+        if self.sandbox().is_none()
+            && let Some(sandbox) = sandbox
+        {
+            self.sandbox = Some(sandbox.into());
+        }
+        self
     }
 
     /// This ceiling under `restriction`, which the provider's reported mode
@@ -709,15 +740,17 @@ impl Ceiling {
     }
 
     /// Where a sandbox confines the session's own commands, as in "inside
-    /// Codex's workspace-write sandbox", or why cagents can't rule one out;
-    /// `None` when its provider runs them unsandboxed. A terminal or browser
-    /// pane the daemon starts for the session runs outside any sandbox, so
-    /// it is the session's own to start only when nothing confines it: its
-    /// provider already approved the `cagents` command that asks, as it
-    /// would have approved running the program itself, but a sandbox the
-    /// daemon's socket is reachable from would be escaped. Claude and Oh My
-    /// Pi modes keep no sandbox; Muse keeps one whatever its mode unless its
-    /// launch turns it off; a session cagents doesn't recognise, such as a
+    /// Codex's workspace-write sandbox" or "inside Claude Code's sandbox", or
+    /// why cagents can't rule one out; `None` when its provider runs them
+    /// unsandboxed. A terminal or browser pane the daemon starts for the
+    /// session runs outside any sandbox, so it is the session's own to start
+    /// only when nothing confines it: its provider already approved the
+    /// `cagents` command that asks, as it would have approved running the
+    /// program itself, but a sandbox the daemon's socket is reachable from
+    /// would be escaped. Oh My Pi modes keep no sandbox; Claude Code is
+    /// sandboxed when `sandbox.enabled` is true in its settings layers (or
+    /// when a layer cannot be read); Muse keeps one whatever its mode unless
+    /// its launch turns it off; a session cagents doesn't recognise, such as a
     /// plain shell, may run in one.
     pub fn sandbox(&self) -> Option<String> {
         if let Some(sandbox) = &self.sandbox {
@@ -1382,13 +1415,33 @@ fn launched_mode(
     }
 }
 
+#[cfg(feature = "host")]
+fn claude_sandbox(
+    provider: Provider,
+    recipe: &crate::model::LaunchRecipe,
+    arguments: &[String],
+    observed: bool,
+) -> Option<Restriction> {
+    if provider != Provider::Claude {
+        return None;
+    }
+    match crate::chat::claude_settings_sandbox(recipe, arguments, observed) {
+        crate::chat::ClaudeSandbox::Disabled => None,
+        crate::chat::ClaudeSandbox::Enabled => Some(Restriction::Sandbox),
+        crate::chat::ClaudeSandbox::Unreadable => Some(Restriction::UnreadableSettings),
+    }
+}
+
 /// The options a provider command line passes, as `(flag, value)`, the last
 /// of each counting as in each CLI. A positional argument, such as a prompt or
 /// a subcommand, is skipped, and everything after `--` is the prompt's. An
 /// option this does not know leaves unknown whether the next argument is its
 /// value or an option of its own, so the whole command line is unknown.
 #[cfg(feature = "host")]
-fn launched_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&str, Option<&str>)>> {
+pub(crate) fn launched_options(
+    provider: Provider,
+    arguments: &[String],
+) -> Option<Vec<(&str, Option<&str>)>> {
     use crate::chat::fresh::{ArgumentArity, claude_arity};
     let arity = |flag: &str| {
         let acp = provider.acp();
@@ -1401,8 +1454,14 @@ fn launched_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&st
             Some(ArgumentArity::Value)
         } else if provider == Provider::Claude {
             claude_arity(flag).or(match flag {
-                "-p" | "--print" | "--verbose" => Some(ArgumentArity::Switch),
-                "--output-format" | "--input-format" => Some(ArgumentArity::Value),
+                "-p"
+                | "--print"
+                | "--verbose"
+                | "--include-partial-messages"
+                | "--replay-user-messages" => Some(ArgumentArity::Switch),
+                "--output-format" | "--input-format" | "--permission-prompt-tool" => {
+                    Some(ArgumentArity::Value)
+                }
                 _ => None,
             })
         } else if provider == Provider::Codex && matches!(flag, "--full-auto" | "--yolo") {

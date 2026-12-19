@@ -708,6 +708,10 @@ fn restore_authenticated(
             return Err(SetupError::Unavailable(error));
         }
     };
+    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+        session.launch.provider,
+        &session.launch.recipe,
+    );
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
@@ -744,10 +748,11 @@ fn restore_authenticated(
     } else {
         BTreeMap::from([(client, observation)])
     };
-    let stream = super::presentation::ChatStream::shared(
+    let stream = super::presentation::ChatStream::shared_with_sandbox(
         handle.clone(),
         execution_instance,
         &session,
+        launched_sandbox,
         subscribers,
         observations,
     );

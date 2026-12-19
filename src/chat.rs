@@ -71,10 +71,12 @@ pub use file_change::{
 };
 mod session_launch;
 pub use session_launch::antigravity_bypasses;
-#[cfg(feature = "host")]
-pub(crate) use session_launch::claude_settings_default_mode;
 #[allow(unused_imports)]
 use session_launch::*;
+#[cfg(feature = "host")]
+pub(crate) use session_launch::{
+    ClaudeSandbox, claude_settings_default_mode, claude_settings_sandbox,
+};
 #[cfg(feature = "host")]
 pub use session_launch::{antigravity_account_settings, managed_claude_attribution};
 #[cfg(any(feature = "host", feature = "ui"))]

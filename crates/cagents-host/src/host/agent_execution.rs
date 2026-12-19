@@ -158,13 +158,20 @@ fn session_ceiling(
     use crate::agent_execution::permission::Ceiling;
     match source {
         HostedSession::Chat(source) => {
-            let handle = host.chat_presentation().chat_handle_for_source(&source);
+            let (handle, launched_sandbox) = match host
+                .chat_presentation()
+                .chat_ceiling_context_for_source(&source)
+            {
+                Some((handle, launched_sandbox)) => (Some(handle), launched_sandbox),
+                None => (None, None),
+            };
             let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
             let ceiling = Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
-            );
+            )
+            .with_sandbox(launched_sandbox);
             // What the provider's reported mode omits, such as Antigravity
             // settings' sandbox or rules, caps it rather than refusing every
             // child and the session's own terminals (#7859, #7872).
