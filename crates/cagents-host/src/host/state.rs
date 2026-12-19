@@ -41,7 +41,7 @@ pub(super) use upgrade::{prepare_upgrade_with, restore_upgrade};
 mod removal;
 mod retention;
 pub(super) mod services;
-pub(super) use retention::Retirement;
+pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
 mod subscriptions;
 mod transcript;
@@ -600,6 +600,36 @@ impl HostLock {
         Arc::clone(&self.proof)
     }
 
+    pub(in crate::host) fn ensure_retention_available(
+        &self,
+        ids: &[TerminalId],
+    ) -> Result<(), ProtocolError> {
+        self.presentation.ensure_retention_available(ids)
+    }
+
+    pub(in crate::host) fn ensure_view_retention_available(
+        &self,
+        edit: &ModelEdit,
+    ) -> Result<(), ProtocolError> {
+        self.presentation.ensure_view_retention_available(edit)
+    }
+
+    pub(in crate::host) fn recheck_dropped_window_history(
+        &self,
+        previous: &crate::notifications::Presence,
+    ) {
+        self.recheck_dropped_session_ids(&previous.sessions);
+    }
+
+    pub(in crate::host) fn recheck_dropped_session_ids(&self, dropped: &[TerminalId]) {
+        if dropped.iter().any(|id| {
+            self.chat_presentation.is_unsubscribed_history(*id)
+                && !self.watchers_state.window_claims_session(*id)
+        }) {
+            self.history_retirement.recheck();
+        }
+    }
+
     pub(in crate::host) fn session_working_directory(&self, id: TerminalId) -> Option<PathBuf> {
         self.presentation
             .working_directory(id)
@@ -1153,7 +1183,7 @@ pub(crate) struct HostState {
     pub(super) codex_listeners: super::chat::SharedCodexListenerRoots,
     pub(super) terminals: BTreeMap<TerminalId, TerminalRecord>,
     terminal_completions: retention::Completions,
-    pub(super) terminal_retirements: BTreeMap<TerminalId, Retirement>,
+    pub(super) terminal_retirements: TerminalRetirements,
     spawning: BTreeSet<TerminalId>,
     /// The transcript each spawning terminal's worker opens, kept with its
     /// reservation until the terminal's record carries it.
@@ -1508,7 +1538,7 @@ impl HostState {
             ),
             terminals: BTreeMap::new(),
             terminal_completions: retention::Completions::default(),
-            terminal_retirements: BTreeMap::new(),
+            terminal_retirements: TerminalRetirements::new(presentation.clone()),
             spawning: BTreeSet::new(),
             spawning_transcripts: BTreeMap::new(),
             spawning_terminals: BTreeMap::new(),
@@ -1797,15 +1827,6 @@ impl HostState {
         }
     }
 
-    /// Partition a window publication into new and existing live claims.
-    pub(super) fn partition_notification_sessions(
-        &self,
-        presence: &crate::notifications::Presence,
-    ) -> (Vec<TerminalId>, Vec<TerminalId>) {
-        self.watchers_state
-            .partition_notification_sessions(presence)
-    }
-
     pub(super) fn watch_mobile(
         &mut self,
         client: ClientId,
@@ -2000,7 +2021,7 @@ impl HostState {
         origin: ClientId,
         edit: ModelEdit,
     ) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
-        self.ensure_view_retention_available(&edit)?;
+        self.presentation.ensure_view_retention_available(&edit)?;
         let edit = edit
             .canonicalized()
             .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;

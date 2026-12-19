@@ -521,14 +521,9 @@ pub(super) fn process_admitted_request(
                 ));
             }
             if presence.application == crate::notifications::Application::Cagents {
-                let (registry, (mut claims, held)) = {
-                    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                    state.ensure_retention_available(&presence.sessions)?;
-                    (
-                        state.services.execution_registry(),
-                        state.partition_notification_sessions(&presence),
-                    )
-                };
+                host.ensure_retention_available(&presence.sessions)?;
+                let registry = host.services().execution_registry();
+                let (mut claims, held) = host.watchers().partition_notification_sessions(&presence);
                 // The shared control reader spans selection and publication;
                 // automatic cleanup takes its writer before reserving an ID.
                 // Disconnect is not card closure, so these pins outlive it.
@@ -559,9 +554,7 @@ pub(super) fn process_admitted_request(
                 if let Some(previous) = previous
                     && !previous.sessions.is_empty()
                 {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recheck_dropped_window_history(&previous);
+                    host.recheck_dropped_window_history(&previous);
                 }
                 Ok((
                     ServerResponse::Notifications {
@@ -578,9 +571,7 @@ pub(super) fn process_admitted_request(
                     .watchers()
                     .update_notification_presence(presence, notifications.as_ref());
                 if !dropped.is_empty() {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recheck_dropped_session_ids(&dropped);
+                    host.recheck_dropped_session_ids(&dropped);
                 }
                 Ok((ServerResponse::Accepted, Vec::new(), false))
             }

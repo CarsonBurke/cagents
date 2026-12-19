@@ -288,6 +288,16 @@ impl SharedChatPresentation {
             .collect()
     }
 
+    pub(in crate::host) fn is_unsubscribed_history(&self, id: TerminalId) -> bool {
+        let Some(stream) = self.stream(id) else {
+            return false;
+        };
+        stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unsubscribed_history()
+    }
+
     pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {
         let stream = self.stream(id)?;
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());

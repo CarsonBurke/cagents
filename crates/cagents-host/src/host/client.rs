@@ -1113,12 +1113,21 @@ impl Drop for ExplicitCloseGuard {
         };
         let changed = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = state.terminal_retirements.get_mut(&self.terminal)
-                && entry.ticket == self.ticket
-                && entry.explicit_close
-                && entry.failure.is_none()
-            {
-                entry.failure = Some("Explicit close was interrupted before cleanup could be confirmed; retry the retained result".into());
+            let interrupted = state
+                .terminal_retirements
+                .mutate(&self.terminal, |entry| {
+                    if entry.ticket == self.ticket
+                        && entry.explicit_close
+                        && entry.failure.is_none()
+                    {
+                        entry.failure = Some("Explicit close was interrupted before cleanup could be confirmed; retry the retained result".into());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if interrupted {
                 state.inventory_changed();
                 true
             } else {
@@ -1359,11 +1368,18 @@ fn finish_terminal_close(
     let error = |message| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
     if let Err(message) = result {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = state.terminal_retirements.get_mut(&close.terminal)
-            && entry.ticket == close.ticket
-            && entry.handle.same_worker(&close.handle)
-        {
-            entry.failure = Some(message.clone());
+        let failed = state
+            .terminal_retirements
+            .mutate(&close.terminal, |entry| {
+                if entry.ticket == close.ticket && entry.handle.same_worker(&close.handle) {
+                    entry.failure = Some(message.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if failed {
             state.inventory_changed();
         }
         return Err(error(message));
@@ -1410,11 +1426,18 @@ fn finish_terminal_close(
                 "Saved terminal pin could not be removed; retry the retained cleanup record: {cause}"
             );
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = state.terminal_retirements.get_mut(&close.terminal)
-                && entry.ticket == close.ticket
-                && entry.handle.same_worker(&close.handle)
-            {
-                entry.failure = Some(message.clone());
+            let failed = state
+                .terminal_retirements
+                .mutate(&close.terminal, |entry| {
+                    if entry.ticket == close.ticket && entry.handle.same_worker(&close.handle) {
+                        entry.failure = Some(message.clone());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if failed {
                 state.inventory_changed();
             }
             return Err(error(message));

@@ -1743,9 +1743,10 @@ fn notification_presence_reservation_fences_durable_pins_and_shutdown() {
     host.lock()
         .unwrap()
         .terminal_retirements
-        .get_mut(&id)
-        .unwrap()
-        .failure = Some("retained exact owner".into());
+        .mutate(&id, |entry| {
+            entry.failure = Some("retained exact owner".into());
+        })
+        .unwrap();
     let error = process_request(&host, 1, ClientRequest::Shutdown).unwrap_err();
     assert!(error.retryable && error.message.contains("unconfirmed"));
     assert!(!host.lock().unwrap().shutting_down());

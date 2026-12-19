@@ -294,11 +294,11 @@ impl Lifecycle {
         for (id, handle) in handles {
             if let Err(error) = handle.begin_completed_retirement() {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(entry) = state.terminal_retirements.get_mut(&id)
-                    && entry.handle.same_worker(&handle)
-                {
-                    entry.failure = Some(error.into());
-                }
+                state.terminal_retirements.mutate(&id, |entry| {
+                    if entry.handle.same_worker(&handle) {
+                        entry.failure = Some(error.into());
+                    }
+                });
             }
         }
         host.lock()
@@ -495,10 +495,19 @@ fn apply_ready_retirements_exclusive(
             None => continue,
         };
         if let Some(error) = error {
-            let entry = state.terminal_retirements.get_mut(&id).unwrap();
-            if entry.failure.as_deref() != Some(error.as_str()) {
-                tracing::warn!(terminal = %id, %error, "Completed terminal remains listed for explicit cleanup");
-                entry.failure = Some(error);
+            let changed = state
+                .terminal_retirements
+                .mutate(&id, |entry| {
+                    if entry.failure.as_deref() != Some(error.as_str()) {
+                        tracing::warn!(terminal = %id, %error, "Completed terminal remains listed for explicit cleanup");
+                        entry.failure = Some(error);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if changed {
                 state.inventory_changed();
             }
         } else {
@@ -1989,9 +1998,10 @@ mod tests {
             let mut state = host.lock().unwrap();
             state
                 .terminal_retirements
-                .get_mut(&explicit_source.id)
-                .unwrap()
-                .failure = Some("Explicit close timed out".into());
+                .mutate(&explicit_source.id, |entry| {
+                    entry.failure = Some("Explicit close timed out".into());
+                })
+                .unwrap();
         }
         let attached_refusal = crate::host::client::process_request(
             &host,

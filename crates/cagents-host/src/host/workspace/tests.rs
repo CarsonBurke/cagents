@@ -737,9 +737,10 @@ fn shared_view_publication_preserves_the_exact_worker_retirement_fence() {
     host.lock()
         .unwrap()
         .terminal_retirements
-        .get_mut(&session.id)
-        .unwrap()
-        .failure = Some("retained worker".into());
+        .mutate(&session.id, |entry| {
+            entry.failure = Some("retained worker".into());
+        })
+        .unwrap();
     process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit }).unwrap();
     assert_eq!(snapshot(&host, None).unwrap().views.len(), 1);
 }
