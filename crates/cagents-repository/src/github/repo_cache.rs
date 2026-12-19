@@ -1,12 +1,13 @@
-//! Cross-process disk cache for `gh repo view` repository resolutions.
+//! Cross-process disk caches for GitHub forge reads (`gh repo view`, sidebar
+//! listings, branch-head resolutions, PR checks, and numbered PR/issue lookups).
 //!
-//! Shared across `cagentsd` (Work board) and every `cagents-ui` window via
+//! Shared across `cagentsd`, `cagents-ui`, `ceditor`, and `cagents-cli` via
 //! `polling::shared_root()` so multiple processes polling the same checkouts
-//! do not repeat identical GraphQL repository-resolution queries.
+//! do not repeat identical GraphQL/REST queries.
 use super::{
     GitHubRepoKey, PullRequest, PullRequestCheck, PullRequestKey, SidebarListing, numbered::Issue,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -23,44 +24,60 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CACHE_FILE: &str = "repo-resolutions.json";
-const LOCK_FILE: &str = "repo-resolutions.lock";
-const LISTING_CACHE_FILE: &str = "sidebar-listings.json";
-const LISTING_LOCK_FILE: &str = "sidebar-listings.lock";
-const BRANCH_HEADS_CACHE_FILE: &str = "branch-heads.json";
-const BRANCH_HEADS_LOCK_FILE: &str = "branch-heads.lock";
-const CHECKS_CACHE_FILE: &str = "pr-checks.json";
-const CHECKS_LOCK_FILE: &str = "pr-checks.lock";
-const NUMBERED_CACHE_FILE: &str = "numbered-items.json";
-const NUMBERED_LOCK_FILE: &str = "numbered-items.lock";
 const FORMAT_VERSION: u32 = 1;
-const MAX_ENTRIES: usize = 256;
-const MAX_CACHE_BYTES: u64 = 128 * 1024;
-const MAX_LISTING_ENTRIES: usize = 64;
-const MAX_LISTING_CACHE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_BRANCH_HEAD_ENTRIES: usize = 512;
-const MAX_BRANCH_HEAD_CACHE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CHECKS_ENTRIES: usize = 256;
-const MAX_CHECKS_CACHE_BYTES: u64 = 1024 * 1024;
-const MAX_NUMBERED_ENTRIES: usize = 1024;
-const MAX_NUMBERED_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
-struct DiskCache {
-    version: u32,
-    entries: BTreeMap<String, CachedResolution>,
+struct CacheSpec {
+    cache_file: &'static str,
+    lock_file: &'static str,
+    temp_prefix: &'static str,
+    max_entries: usize,
+    max_bytes: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ListingDiskCache {
-    version: u32,
-    entries: BTreeMap<String, CachedSidebarListing>,
-}
+const REPO_RESOLUTIONS: CacheSpec = CacheSpec {
+    cache_file: "repo-resolutions.json",
+    lock_file: "repo-resolutions.lock",
+    temp_prefix: ".repo-resolutions.",
+    max_entries: 256,
+    max_bytes: 128 * 1024,
+};
+
+const SIDEBAR_LISTINGS: CacheSpec = CacheSpec {
+    cache_file: "sidebar-listings.json",
+    lock_file: "sidebar-listings.lock",
+    temp_prefix: ".sidebar-listings.",
+    max_entries: 64,
+    max_bytes: 2 * 1024 * 1024,
+};
+
+const BRANCH_HEADS: CacheSpec = CacheSpec {
+    cache_file: "branch-heads.json",
+    lock_file: "branch-heads.lock",
+    temp_prefix: ".branch-heads.",
+    max_entries: 512,
+    max_bytes: 2 * 1024 * 1024,
+};
+
+const PR_CHECKS: CacheSpec = CacheSpec {
+    cache_file: "pr-checks.json",
+    lock_file: "pr-checks.lock",
+    temp_prefix: ".pr-checks.",
+    max_entries: 256,
+    max_bytes: 1024 * 1024,
+};
+
+const NUMBERED_ITEMS: CacheSpec = CacheSpec {
+    cache_file: "numbered-items.json",
+    lock_file: "numbered-items.lock",
+    temp_prefix: ".numbered-items.",
+    max_entries: 1024,
+    max_bytes: 2 * 1024 * 1024,
+};
 
 #[derive(Serialize, Deserialize)]
-struct BranchHeadsDiskCache {
+struct VersionedDiskCache<T> {
     version: u32,
-    entries: BTreeMap<String, CachedBranchHead>,
+    entries: BTreeMap<String, T>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,12 +87,6 @@ pub(super) struct CachedBranchHead {
     pub(super) pull_request: Option<PullRequest>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ChecksDiskCache {
-    version: u32,
-    entries: BTreeMap<String, CachedPrChecks>,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CachedPrChecks {
     pub(super) recorded_at: u64,
@@ -83,12 +94,6 @@ pub(super) struct CachedPrChecks {
     #[serde(default)]
     pub(super) pull_request_key: Option<String>,
     pub(super) checks: Vec<PullRequestCheck>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NumberedDiskCache {
-    version: u32,
-    entries: BTreeMap<String, CachedNumbered>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -160,6 +165,176 @@ impl Drop for CacheLock {
     }
 }
 
+fn read_versioned_cache<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<VersionedDiskCache<T>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    let cache = serde_json::from_slice::<VersionedDiskCache<T>>(&bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache)
+}
+
+fn write_atomic_private(root: &Path, prefix: &str, path: &Path, payload: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::Builder::new().prefix(prefix).tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(payload)?;
+    temp.flush()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn lookup_entry<T: Clone + DeserializeOwned>(
+    root: &Path,
+    spec: &CacheSpec,
+    key: &str,
+    is_fresh: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let path = root.join(spec.cache_file);
+    if !path.exists() {
+        return None;
+    }
+    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_SH).ok()?;
+    let cache = read_versioned_cache::<T>(&path, spec.max_bytes)?;
+    cache
+        .entries
+        .get(key)
+        .filter(|entry| is_fresh(entry))
+        .cloned()
+}
+
+fn lookup_batch<T: Clone + DeserializeOwned>(
+    root: &Path,
+    spec: &CacheSpec,
+    keys: &[String],
+    is_fresh: impl Fn(&T) -> bool,
+) -> Vec<Option<T>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let path = root.join(spec.cache_file);
+    if !path.exists() {
+        return vec![None; keys.len()];
+    }
+    let Ok(_lock) = CacheLock::acquire(root, spec.lock_file, libc::LOCK_SH) else {
+        return vec![None; keys.len()];
+    };
+    let Some(cache) = read_versioned_cache::<T>(&path, spec.max_bytes) else {
+        return vec![None; keys.len()];
+    };
+    keys.iter()
+        .map(|key| {
+            cache
+                .entries
+                .get(key)
+                .filter(|entry| is_fresh(entry))
+                .cloned()
+        })
+        .collect()
+}
+
+fn update_bounded_cache<T, K>(
+    root: &Path,
+    spec: &CacheSpec,
+    updates: Vec<(String, T)>,
+    is_fresh: impl Fn(&T) -> bool,
+    keep_existing: impl Fn(&T, &T) -> bool,
+    eviction_key: impl Fn(&T) -> K,
+) -> io::Result<()>
+where
+    T: Clone + Serialize + DeserializeOwned,
+    K: Ord,
+{
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_EX)?;
+    let path = root.join(spec.cache_file);
+    let mut entries = read_versioned_cache::<T>(&path, spec.max_bytes)
+        .map(|cache| cache.entries)
+        .unwrap_or_default();
+    entries.retain(|_, existing| is_fresh(existing));
+    for (key, entry) in updates {
+        let keep = entries
+            .get(&key)
+            .is_some_and(|existing| keep_existing(existing, &entry));
+        if !keep {
+            entries.insert(key, entry);
+        }
+    }
+    let evict_oldest = |map: &mut BTreeMap<String, T>| -> bool {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| eviction_key(item))
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        map.remove(&oldest);
+        true
+    };
+    while entries.len() > spec.max_entries {
+        if !evict_oldest(&mut entries) {
+            break;
+        }
+    }
+    let payload = loop {
+        let bytes = serde_json::to_vec(&VersionedDiskCache {
+            version: FORMAT_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 <= spec.max_bytes || entries.len() <= 1 {
+            break bytes;
+        }
+        if !evict_oldest(&mut entries) {
+            break bytes;
+        }
+    };
+    if payload.len() as u64 > spec.max_bytes {
+        return Ok(());
+    }
+    write_atomic_private(root, spec.temp_prefix, &path, &payload)
+}
+
+fn prune_cache<T: Serialize + DeserializeOwned>(
+    root: &Path,
+    spec: &CacheSpec,
+    retain: impl Fn(&T) -> bool,
+) -> io::Result<()> {
+    let path = root.join(spec.cache_file);
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_EX)?;
+    let Some(mut cache) = read_versioned_cache::<T>(&path, spec.max_bytes) else {
+        return Ok(());
+    };
+    let before = cache.entries.len();
+    cache.entries.retain(|_, entry| retain(entry));
+    if cache.entries.len() == before {
+        return Ok(());
+    }
+    let payload = serde_json::to_vec(&cache).map_err(io::Error::other)?;
+    if payload.len() as u64 > spec.max_bytes {
+        return Ok(());
+    }
+    write_atomic_private(root, spec.temp_prefix, &path, &payload)
+}
+
 fn update_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
@@ -183,6 +358,23 @@ fn update_opt_os(hasher: &mut Sha256, value: Option<&OsStr>) {
         }
         None => hasher.update([0]),
     }
+}
+
+fn hash_repo(hasher: &mut Sha256, repository: &GitHubRepoKey) {
+    update_bytes(hasher, repository.host.as_bytes());
+    update_opt_str(hasher, repository.port.map(|p| p.to_string()).as_deref());
+    update_bytes(hasher, repository.owner.as_bytes());
+    update_bytes(hasher, repository.name.as_bytes());
+}
+
+fn finish_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Computes an opaque SHA-256 cache key over all inputs that determine what
@@ -219,50 +411,19 @@ pub(super) fn fingerprint(
     update_bytes(&mut hasher, credentials.as_bytes());
     update_opt_os(&mut hasher, host);
     update_opt_os(&mut hasher, repo_override);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn read_disk_cache(path: &Path) -> Option<DiskCache> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_CACHE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_CACHE_BYTES {
-        return None;
-    }
-    let cache = serde_json::from_slice::<DiskCache>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
+    finish_hex(hasher)
 }
 
 /// Looks up a fresh cached repository resolution in `root`.
 pub(super) fn lookup(root: &Path, key: &str, now_unix: u64) -> Option<(GitHubRepoKey, u64)> {
-    let path = root.join(CACHE_FILE);
-    if !path.exists() {
-        return None;
-    }
-    let _lock = CacheLock::acquire(root, LOCK_FILE, libc::LOCK_SH).ok()?;
-    let cache = read_disk_cache(&path)?;
-    let entry = cache.entries.get(key)?;
-    (entry.expires_at > now_unix).then(|| (entry.key.clone(), entry.expires_at))
+    lookup_entry::<CachedResolution>(root, &REPO_RESOLUTIONS, key, |entry| {
+        entry.expires_at > now_unix
+    })
+    .map(|entry| (entry.key, entry.expires_at))
 }
 
 /// Persists a fresh repository resolution into `root`, pruning expired entries
-/// and keeping the cache bounded to [`MAX_ENTRIES`].
+/// and keeping the cache bounded to [`REPO_RESOLUTIONS`].
 pub(super) fn record(
     root: &Path,
     key: String,
@@ -270,88 +431,30 @@ pub(super) fn record(
     now_unix: u64,
     expires_at: u64,
 ) -> io::Result<()> {
-    let _lock = CacheLock::acquire(root, LOCK_FILE, libc::LOCK_EX)?;
-    let path = root.join(CACHE_FILE);
-    let mut entries = read_disk_cache(&path)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, entry| entry.expires_at > now_unix);
-    entries.insert(
-        key,
-        CachedResolution {
-            key: repository.clone(),
-            expires_at,
-        },
-    );
-    while entries.len() > MAX_ENTRIES {
-        let Some(oldest) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.expires_at)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        entries.remove(&oldest);
-    }
-    let payload = serde_json::to_vec(&DiskCache {
-        version: FORMAT_VERSION,
-        entries,
-    })
-    .map_err(io::Error::other)?;
-    if payload.len() as u64 > MAX_CACHE_BYTES {
-        return Ok(());
-    }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".repo-resolutions.")
-        .tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&payload)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
+    update_bounded_cache(
+        root,
+        &REPO_RESOLUTIONS,
+        vec![(
+            key,
+            CachedResolution {
+                key: repository.clone(),
+                expires_at,
+            },
+        )],
+        |entry| entry.expires_at > now_unix,
+        |_, _| false,
+        |entry| entry.expires_at,
+    )
 }
+
 /// Computes an opaque SHA-256 key over credential fingerprint and repository
 /// identity for sharing sidebar ETag + PR listings across windows.
 pub(super) fn listing_fingerprint(credential: &str, repository: &GitHubRepoKey) -> String {
     let mut hasher = Sha256::new();
     update_bytes(&mut hasher, b"cagents-sidebar-listing-v1");
     update_bytes(&mut hasher, credential.as_bytes());
-    update_bytes(&mut hasher, repository.host.as_bytes());
-    update_opt_str(
-        &mut hasher,
-        repository.port.map(|p| p.to_string()).as_deref(),
-    );
-    update_bytes(&mut hasher, repository.owner.as_bytes());
-    update_bytes(&mut hasher, repository.name.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn read_listing_disk_cache(path: &Path) -> Option<ListingDiskCache> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_LISTING_CACHE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_LISTING_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_LISTING_CACHE_BYTES {
-        return None;
-    }
-    let cache = serde_json::from_slice::<ListingDiskCache>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
+    hash_repo(&mut hasher, repository);
+    finish_hex(hasher)
 }
 
 /// Looks up a shared sidebar ETag + listing written by another window or
@@ -362,19 +465,16 @@ pub(super) fn lookup_listing(
     now_unix: u64,
     max_age_secs: u64,
 ) -> Option<CachedSidebarListing> {
-    let path = root.join(LISTING_CACHE_FILE);
-    if !path.exists() {
-        return None;
-    }
-    let _lock = CacheLock::acquire(root, LISTING_LOCK_FILE, libc::LOCK_SH).ok()?;
-    let cache = read_listing_disk_cache(&path)?;
-    let entry = cache.entries.get(key)?;
-    (now_unix.saturating_sub(entry.listed_at) < max_age_secs).then(|| entry.clone())
+    lookup_entry(
+        root,
+        &SIDEBAR_LISTINGS,
+        key,
+        |entry: &CachedSidebarListing| now_unix.saturating_sub(entry.listed_at) < max_age_secs,
+    )
 }
 
 /// Persists a sidebar ETag + listing into `root`, pruning stale entries and
-/// keeping the shared cache bounded to [`MAX_LISTING_ENTRIES`] and
-/// [`MAX_LISTING_CACHE_BYTES`].
+/// keeping the shared cache bounded.
 pub(super) fn record_listing(
     root: &Path,
     key: String,
@@ -382,77 +482,14 @@ pub(super) fn record_listing(
     now_unix: u64,
     max_age_secs: u64,
 ) -> io::Result<()> {
-    let _lock = CacheLock::acquire(root, LISTING_LOCK_FILE, libc::LOCK_EX)?;
-    let path = root.join(LISTING_CACHE_FILE);
-    let mut entries = read_listing_disk_cache(&path)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, existing| now_unix.saturating_sub(existing.listed_at) < max_age_secs);
-    // Keep newer concurrent writes intact if another window finished later.
-    let keep_existing = entries
-        .get(&key)
-        .is_some_and(|existing| existing.listed_at > entry.listed_at);
-    if !keep_existing {
-        entries.insert(key, entry);
-    }
-    let evict_oldest = |map: &mut BTreeMap<String, CachedSidebarListing>| -> bool {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, item)| item.listed_at)
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        map.remove(&oldest);
-        true
-    };
-    while entries.len() > MAX_LISTING_ENTRIES {
-        if !evict_oldest(&mut entries) {
-            break;
-        }
-    }
-    let payload = loop {
-        let bytes = serde_json::to_vec(&ListingDiskCache {
-            version: FORMAT_VERSION,
-            entries: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 <= MAX_LISTING_CACHE_BYTES || entries.len() <= 1 {
-            break bytes;
-        }
-        if !evict_oldest(&mut entries) {
-            break bytes;
-        }
-    };
-    if payload.len() as u64 > MAX_LISTING_CACHE_BYTES {
-        return Ok(());
-    }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".sidebar-listings.")
-        .tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&payload)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-fn hash_repo(hasher: &mut Sha256, repository: &GitHubRepoKey) {
-    update_bytes(hasher, repository.host.as_bytes());
-    update_opt_str(hasher, repository.port.map(|p| p.to_string()).as_deref());
-    update_bytes(hasher, repository.owner.as_bytes());
-    update_bytes(hasher, repository.name.as_bytes());
-}
-
-fn finish_hex(hasher: Sha256) -> String {
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    update_bounded_cache(
+        root,
+        &SIDEBAR_LISTINGS,
+        vec![(key, entry)],
+        |existing| now_unix.saturating_sub(existing.listed_at) < max_age_secs,
+        |existing, incoming| existing.listed_at > incoming.listed_at,
+        |item| item.listed_at,
+    )
 }
 
 /// Computes an opaque SHA-256 key over credential fingerprint, target
@@ -475,27 +512,6 @@ pub(super) fn branch_head_fingerprint(
     finish_hex(hasher)
 }
 
-fn read_branch_heads_cache(path: &Path) -> Option<BranchHeadsDiskCache> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_BRANCH_HEAD_CACHE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BRANCH_HEAD_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_BRANCH_HEAD_CACHE_BYTES {
-        return None;
-    }
-    let cache = serde_json::from_slice::<BranchHeadsDiskCache>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
-}
-
 /// Looks up a batch of shared branch-head PR resolutions in one shared-locked
 /// read, returning `Some(CachedBranchHead)` for each fresh hit.
 pub(super) fn lookup_branch_heads(
@@ -503,25 +519,9 @@ pub(super) fn lookup_branch_heads(
     keys: &[String],
     now_unix: u64,
 ) -> Vec<Option<CachedBranchHead>> {
-    let path = root.join(BRANCH_HEADS_CACHE_FILE);
-    if keys.is_empty() || !path.exists() {
-        return vec![None; keys.len()];
-    }
-    let Ok(_lock) = CacheLock::acquire(root, BRANCH_HEADS_LOCK_FILE, libc::LOCK_SH) else {
-        return vec![None; keys.len()];
-    };
-    let Some(cache) = read_branch_heads_cache(&path) else {
-        return vec![None; keys.len()];
-    };
-    keys.iter()
-        .map(|key| {
-            cache
-                .entries
-                .get(key)
-                .filter(|entry| entry.expires_at > now_unix)
-                .cloned()
-        })
-        .collect()
+    lookup_batch(root, &BRANCH_HEADS, keys, |entry: &CachedBranchHead| {
+        entry.expires_at > now_unix
+    })
 }
 
 /// Persists a batch of resolved branch-head PR entries into `root`, keeping
@@ -531,74 +531,14 @@ pub(super) fn record_branch_heads(
     updates: Vec<(String, CachedBranchHead)>,
     now_unix: u64,
 ) -> io::Result<()> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let _lock = CacheLock::acquire(root, BRANCH_HEADS_LOCK_FILE, libc::LOCK_EX)?;
-    let path = root.join(BRANCH_HEADS_CACHE_FILE);
-    let mut entries = read_branch_heads_cache(&path)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, existing| existing.expires_at > now_unix);
-    for (key, entry) in updates {
-        let keep_existing = entries
-            .get(&key)
-            .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
-        if !keep_existing {
-            entries.insert(key, entry);
-        }
-    }
-    let evict_oldest = |map: &mut BTreeMap<String, CachedBranchHead>| -> bool {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        map.remove(&oldest);
-        true
-    };
-    while entries.len() > MAX_BRANCH_HEAD_ENTRIES {
-        if !evict_oldest(&mut entries) {
-            break;
-        }
-    }
-    let payload = loop {
-        let bytes = serde_json::to_vec(&BranchHeadsDiskCache {
-            version: FORMAT_VERSION,
-            entries: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 <= MAX_BRANCH_HEAD_CACHE_BYTES || entries.len() <= 1 {
-            break bytes;
-        }
-        if !evict_oldest(&mut entries) {
-            break bytes;
-        }
-    };
-    if payload.len() as u64 > MAX_BRANCH_HEAD_CACHE_BYTES {
-        return Ok(());
-    }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".branch-heads.")
-        .tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&payload)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-fn write_atomic_private(root: &Path, prefix: &str, path: &Path, payload: &[u8]) -> io::Result<()> {
-    let mut temp = tempfile::Builder::new().prefix(prefix).tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(payload)?;
-    temp.flush()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    update_bounded_cache(
+        root,
+        &BRANCH_HEADS,
+        updates,
+        |existing| existing.expires_at > now_unix,
+        |existing, incoming| existing.recorded_at > incoming.recorded_at,
+        |item| (item.recorded_at, item.expires_at),
+    )
 }
 
 /// Computes an opaque SHA-256 identity key for `(repository, number)` used to
@@ -631,41 +571,12 @@ pub(super) fn checks_fingerprint(
     finish_hex(hasher)
 }
 
-fn read_checks_cache(path: &Path) -> Option<ChecksDiskCache> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_CHECKS_CACHE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CHECKS_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_CHECKS_CACHE_BYTES {
-        return None;
-    }
-    let cache = serde_json::from_slice::<ChecksDiskCache>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
-}
-
 /// Looks up a shared PR check-run entry written by another process if still
 /// fresh at `now_unix`.
 pub(super) fn lookup_checks(root: &Path, key: &str, now_unix: u64) -> Option<CachedPrChecks> {
-    let path = root.join(CHECKS_CACHE_FILE);
-    if !path.exists() {
-        return None;
-    }
-    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_SH).ok()?;
-    let cache = read_checks_cache(&path)?;
-    cache
-        .entries
-        .get(key)
-        .filter(|entry| entry.expires_at > now_unix)
-        .cloned()
+    lookup_entry(root, &PR_CHECKS, key, |entry: &CachedPrChecks| {
+        entry.expires_at > now_unix
+    })
 }
 
 /// Persists a PR check-run entry into `root`, pruning expired entries and
@@ -676,51 +587,14 @@ pub(super) fn record_checks(
     entry: CachedPrChecks,
     now_unix: u64,
 ) -> io::Result<()> {
-    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_EX)?;
-    let path = root.join(CHECKS_CACHE_FILE);
-    let mut entries = read_checks_cache(&path)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, existing| existing.expires_at > now_unix);
-    let keep_existing = entries
-        .get(&key)
-        .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
-    if !keep_existing {
-        entries.insert(key, entry);
-    }
-    let evict_oldest = |map: &mut BTreeMap<String, CachedPrChecks>| -> bool {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        map.remove(&oldest);
-        true
-    };
-    while entries.len() > MAX_CHECKS_ENTRIES {
-        if !evict_oldest(&mut entries) {
-            break;
-        }
-    }
-    let payload = loop {
-        let bytes = serde_json::to_vec(&ChecksDiskCache {
-            version: FORMAT_VERSION,
-            entries: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 <= MAX_CHECKS_CACHE_BYTES || entries.len() <= 1 {
-            break bytes;
-        }
-        if !evict_oldest(&mut entries) {
-            break bytes;
-        }
-    };
-    if payload.len() as u64 > MAX_CHECKS_CACHE_BYTES {
-        return Ok(());
-    }
-    write_atomic_private(root, ".pr-checks.", &path, &payload)
+    update_bounded_cache(
+        root,
+        &PR_CHECKS,
+        vec![(key, entry)],
+        |existing| existing.expires_at > now_unix,
+        |existing, incoming| existing.recorded_at > incoming.recorded_at,
+        |item| (item.recorded_at, item.expires_at),
+    )
 }
 
 /// Evicts every shared check-run cache entry belonging to `(repository, number)`
@@ -732,31 +606,14 @@ pub(super) fn invalidate_checks(
     number: u64,
     now_unix: u64,
 ) -> io::Result<()> {
-    let path = root.join(CHECKS_CACHE_FILE);
-    if !path.exists() {
-        return Ok(());
-    }
-    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_EX)?;
-    let Some(mut cache) = read_checks_cache(&path) else {
-        return Ok(());
-    };
     let target = pull_request_identity_fingerprint(repository, number);
-    let before = cache.entries.len();
-    cache.entries.retain(|_, entry| {
+    prune_cache::<CachedPrChecks>(root, &PR_CHECKS, |entry| {
         entry.expires_at > now_unix
             && entry
                 .pull_request_key
                 .as_deref()
                 .is_some_and(|key| key != target)
-    });
-    if cache.entries.len() == before {
-        return Ok(());
-    }
-    let payload = serde_json::to_vec(&cache).map_err(io::Error::other)?;
-    if payload.len() as u64 > MAX_CHECKS_CACHE_BYTES {
-        return Ok(());
-    }
-    write_atomic_private(root, ".pr-checks.", &path, &payload)
+    })
 }
 
 /// Computes an opaque SHA-256 key over credential fingerprint, repository
@@ -775,55 +632,15 @@ pub(super) fn numbered_fingerprint(
     finish_hex(hasher)
 }
 
-fn read_numbered_cache(path: &Path) -> Option<NumberedDiskCache> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_NUMBERED_CACHE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_NUMBERED_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_NUMBERED_CACHE_BYTES {
-        return None;
-    }
-    let cache = serde_json::from_slice::<NumberedDiskCache>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
-}
-
 /// Looks up a batch of numbered PR/issue entries under a single shared lock.
 pub(super) fn lookup_numbered_batch(
     root: &Path,
     keys: &[String],
     now_unix: u64,
 ) -> Vec<Option<CachedNumbered>> {
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let path = root.join(NUMBERED_CACHE_FILE);
-    if !path.exists() {
-        return vec![None; keys.len()];
-    }
-    let Ok(_lock) = CacheLock::acquire(root, NUMBERED_LOCK_FILE, libc::LOCK_SH) else {
-        return vec![None; keys.len()];
-    };
-    let Some(cache) = read_numbered_cache(&path) else {
-        return vec![None; keys.len()];
-    };
-    keys.iter()
-        .map(|key| {
-            cache
-                .entries
-                .get(key)
-                .filter(|entry| entry.expires_at > now_unix)
-                .cloned()
-        })
-        .collect()
+    lookup_batch(root, &NUMBERED_ITEMS, keys, |entry: &CachedNumbered| {
+        entry.expires_at > now_unix
+    })
 }
 
 /// Persists a batch of numbered PR/issue entries into `root`, pruning expired
@@ -833,64 +650,14 @@ pub(super) fn record_numbered_batch(
     updates: Vec<(String, CachedNumbered)>,
     now_unix: u64,
 ) -> io::Result<()> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let _lock = CacheLock::acquire(root, NUMBERED_LOCK_FILE, libc::LOCK_EX)?;
-    let path = root.join(NUMBERED_CACHE_FILE);
-    let mut entries = read_numbered_cache(&path)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, existing| existing.expires_at > now_unix);
-    for (key, entry) in updates {
-        let keep_existing = entries
-            .get(&key)
-            .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
-        if !keep_existing {
-            entries.insert(key, entry);
-        }
-    }
-    let evict_oldest = |map: &mut BTreeMap<String, CachedNumbered>| -> bool {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        map.remove(&oldest);
-        true
-    };
-    while entries.len() > MAX_NUMBERED_ENTRIES {
-        if !evict_oldest(&mut entries) {
-            break;
-        }
-    }
-    let payload = loop {
-        let bytes = serde_json::to_vec(&NumberedDiskCache {
-            version: FORMAT_VERSION,
-            entries: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 <= MAX_NUMBERED_CACHE_BYTES || entries.len() <= 1 {
-            break bytes;
-        }
-        if !evict_oldest(&mut entries) {
-            break bytes;
-        }
-    };
-    if payload.len() as u64 > MAX_NUMBERED_CACHE_BYTES {
-        return Ok(());
-    }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".numbered-items.")
-        .tempfile_in(root)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&payload)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
+    update_bounded_cache(
+        root,
+        &NUMBERED_ITEMS,
+        updates,
+        |existing| existing.expires_at > now_unix,
+        |existing, incoming| existing.recorded_at > incoming.recorded_at,
+        |item| (item.recorded_at, item.expires_at),
+    )
 }
 
 /// Computes a lightweight stat stamp over standard SSH config locations so
@@ -935,7 +702,7 @@ mod tests {
         );
         record(&root, fp.clone(), &key, 100, 3_700).unwrap();
         assert_eq!(
-            std::fs::metadata(root.join(CACHE_FILE))
+            std::fs::metadata(root.join(REPO_RESOLUTIONS.cache_file))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -985,7 +752,7 @@ mod tests {
         record_listing(&root, fp.clone(), newer, 200, 3_600).unwrap();
         record_listing(&root, fp.clone(), stale, 210, 3_600).unwrap();
         assert_eq!(
-            std::fs::metadata(root.join(LISTING_CACHE_FILE))
+            std::fs::metadata(root.join(SIDEBAR_LISTINGS.cache_file))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1019,7 +786,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            std::fs::metadata(root.join(BRANCH_HEADS_CACHE_FILE))
+            std::fs::metadata(root.join(BRANCH_HEADS.cache_file))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1049,7 +816,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            std::fs::metadata(root.join(CHECKS_CACHE_FILE))
+            std::fs::metadata(root.join(PR_CHECKS.cache_file))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1092,5 +859,36 @@ mod tests {
         invalidate_checks(&root, &repo, 42, 210).unwrap();
         assert!(lookup_checks(&root, &ck_key, 210).is_none());
         assert!(lookup_checks(&root, &other_ck, 210).is_some());
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_entries_when_byte_budget_is_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let spec = CacheSpec {
+            cache_file: "tiny.json",
+            lock_file: "tiny.lock",
+            temp_prefix: ".tiny.",
+            max_entries: 16,
+            max_bytes: 160,
+        };
+        update_bounded_cache(
+            &root,
+            &spec,
+            vec![
+                ("oldest".into(), (10u64, "a".repeat(32))),
+                ("middle".into(), (20u64, "b".repeat(32))),
+                ("newest".into(), (30u64, "c".repeat(32))),
+            ],
+            |_| true,
+            |existing, incoming| existing.0 > incoming.0,
+            |entry| entry.0,
+        )
+        .unwrap();
+        assert!(lookup_entry::<(u64, String)>(&root, &spec, "oldest", |_| true).is_none());
+        assert_eq!(
+            lookup_entry::<(u64, String)>(&root, &spec, "newest", |_| true).map(|entry| entry.0),
+            Some(30)
+        );
     }
 }

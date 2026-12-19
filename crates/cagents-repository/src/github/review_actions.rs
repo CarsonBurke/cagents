@@ -43,6 +43,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
                 _ => Vec::new(),
             };
+            super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
             return Ok(PullRequestPage {
                 pull_requests,
                 next_cursor: None,
@@ -77,6 +78,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
