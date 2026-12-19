@@ -849,14 +849,11 @@ pub(super) fn retired_queue_attestation_page(
     client: ClientId,
     source: &Session,
 ) -> Result<Option<crate::terminal_ipc::ExitedQueuePage>, ProtocolError> {
+    validate_proof(source.proof.as_ref(), host.proof())?;
+    if host.chat_presentation().contains(source.id)
+        || !source.native_continuity.is_supported_retained_actor()
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(source.proof.as_ref(), state.proof())?;
-        if state.chats.contains_key(&source.id)
-            || !source.native_continuity.is_supported_retained_actor()
-        {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let Some(queue) = retained_resume::confirmed_retired_queue(host, source)
         .map_err(|error| retryable_unavailable(error.to_string()))?
@@ -1124,13 +1121,7 @@ pub(super) fn process_inner(
             // bound: its row, pane and channel move to the running successor.
             // The provider already runs, so a refusal leaves the agent with
             // the ended process (still closable) rather than failing the start.
-            let started = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .get(&id)
-                .map(|record| record.session.clone());
-            if let Some(started) = started {
+            if let Some(started) = host.chat_presentation().session(id) {
                 super::super::agent_execution::follow_restart(host, &started);
             }
             Ok(response)
@@ -1139,15 +1130,8 @@ pub(super) fn process_inner(
             if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
                 return Ok(response);
             }
-            let cleanup = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                validate_proof(session.proof.as_ref(), state.proof())?;
-                state
-                    .chats
-                    .get(&session.id)
-                    .is_some_and(|record| record.handle.is_close_only())
-            };
-            if cleanup {
+            validate_proof(session.proof.as_ref(), host.proof())?;
+            if host.chat_presentation().is_close_only(session.id) {
                 retained_actor::recover_cleanup_attachment_for_start(host, &session)
                     .map_err(setup_error)?;
             }

@@ -1517,11 +1517,7 @@ fn dispatch(
     inherit_sandbox: bool,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
-    let control = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .control_gate
-        .clone();
+    let control = Arc::clone(host.control_gate());
     let admission = control.shared();
     super::client::ensure_control_open(host).map_err(|error| before(error.message))?;
     let gate = agent_gate(host, accepted.agent.id);
@@ -1569,21 +1565,14 @@ fn dispatch(
                 "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent".into()
             }));
         }
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                record.provider_running()
-                    && crate::agent_execution::same_chat_process(&record.session, session)
-            })
+        host.chat_presentation()
+            .running_chat_for_process(session)
             .ok_or_else(|| {
                 before(
                     "The exact hosted conversation is unavailable; its prompt was not resent"
                         .into(),
                 )
-            })?;
-        (record.session.clone(), record.handle.clone())
+            })?
     } else {
         let account = selected_account(&accepted.agent.spec).map_err(before)?;
         let mut session = chat::fresh_session(
@@ -2190,17 +2179,9 @@ pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), 
 /// authority and unfinished runs end, but the agent keeps its pane, placement
 /// and channel so the conversation resumes in place after restart.
 pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
-    let completed_instance = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                record.handle.is_completed()
-                    && crate::agent_execution::same_chat_process(&record.session, session)
-            })
-            .map(|record| record.execution_instance)
-    };
+    let completed_instance = host
+        .chat_presentation()
+        .completed_execution_instance_for_process(session);
     if let Some(instance) = completed_instance {
         flush_observations(host, session.id, instance)?;
     }
@@ -3264,15 +3245,10 @@ fn suspend_for_update(
     if !mailbox::defers_for_update(host) {
         return Err("No confirmed update holds new turns; nothing was stopped".into());
     }
-    let (session, handle) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&chat)
-            .filter(|record| !record.handle.is_completed())
-            .map(|record| (record.session.clone(), record.handle.clone()))
-            .ok_or("The conversation's provider is no longer live")?
-    };
+    let (session, handle) = host
+        .chat_presentation()
+        .non_completed_chat(chat)
+        .ok_or("The conversation's provider is no longer live")?;
     let registry = registry(host)?;
     // The agent whose live provider this is, if any. A record naming another
     // process of the same conversation has no turn under way here.
@@ -3345,19 +3321,10 @@ fn owned_provider(
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return Err("The agent has no live provider to control".into());
     };
-    let handle = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&session.id)
-            .filter(|record| {
-                !record.handle.is_completed()
-                    && HostedSession::Chat(session.clone())
-                        .same_process(&HostedSession::Chat(record.session.clone()))
-            })
-            .map(|record| record.handle.clone())
-            .ok_or(NO_LIVE_PROVIDER)?
-    };
+    let handle = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        .ok_or(NO_LIVE_PROVIDER)?;
     Ok((agent, run, handle))
 }
 

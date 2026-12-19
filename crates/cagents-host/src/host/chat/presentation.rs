@@ -376,6 +376,106 @@ impl SharedChatPresentation {
         .then(|| guard.handle.clone())
     }
 
+    /// Returns the hosted session and actor handle for `source` when its
+    /// provider is running and matches `source`'s process identity, without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn running_chat_for_process(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Option<(crate::chat::Session, Handle)> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.handle.provider_running()
+            && crate::agent_execution::same_chat_process(&guard.session, source))
+        .then(|| (guard.session.clone(), guard.handle.clone()))
+    }
+
+    /// Returns the hosted execution instance when `source` matches a completed
+    /// chat's process identity, without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn completed_execution_instance_for_process(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Option<uuid::Uuid> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.handle.is_completed()
+            && crate::agent_execution::same_chat_process(&guard.session, source))
+        .then_some(guard.execution_instance)
+    }
+
+    /// Returns the hosted session and actor handle when `id` is not completed,
+    /// without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn non_completed_chat(
+        &self,
+        id: TerminalId,
+    ) -> Option<(crate::chat::Session, Handle)> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (!guard.handle.is_completed()).then(|| (guard.session.clone(), guard.handle.clone()))
+    }
+
+    /// Returns the actor handle when `source` matches a non-completed hosted
+    /// chat's process identity, without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn non_completed_handle_for_process(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Option<Handle> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (!guard.handle.is_completed()
+            && crate::agent_execution::same_chat_process(&guard.session, source))
+        .then(|| guard.handle.clone())
+    }
+
+    /// Returns the hosted session descriptor for `id` without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn session(&self, id: TerminalId) -> Option<crate::chat::Session> {
+        let stream = self.stream(id)?;
+        Some(
+            stream
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session
+                .clone(),
+        )
+    }
+
+    /// Whether `id` is hosted as a close-only cleanup attachment, checked
+    /// without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn is_close_only(&self, id: TerminalId) -> bool {
+        self.stream(id).is_some_and(|stream| {
+            stream
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .handle
+                .is_close_only()
+        })
+    }
+
+    /// Whether another native chat owned by this daemon (other than `terminal`
+    /// and not paired with a terminal) hosts the live provider process
+    /// `provider`, checked without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn hosts_other_live_native_provider(
+        &self,
+        terminal: TerminalId,
+        provider: &crate::daemon::holder_registry::Process,
+    ) -> bool {
+        let streams: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|&(&id, _)| id != terminal)
+            .map(|(_, stream)| stream.clone())
+            .collect();
+        streams.into_iter().any(|stream| {
+            let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+            guard.session.terminal.is_none()
+                && guard.session.proof.as_ref() == Some(self.proof.as_ref())
+                && guard.handle.hosts_live_native_provider(provider)
+        })
+    }
+
     /// Captures each hosted chat's current provider conversation ID (confirmed
     /// or initial launch) for transcript resolution without acquiring
     /// `HostMutex<HostState>`.
