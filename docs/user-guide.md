@@ -239,9 +239,10 @@ remembers the order and which sections are expanded.
   something to list.
 - **Source control** and **Files** share one section, titled for the view
   shown, behind a switch in its header. In a chat it sits beneath the Work
-  row it belongs to. In a terminal or editor, with no Work above it, it opens
-  by default, and folding it there folds it in that pane only. A folder that
-  is not a Git worktree has only **Files**.
+  row it belongs to. In a pane with no Work section, such as a terminal or an
+  editor, it opens by default, and folding it there folds it in that pane
+  until cagents restarts. A folder that is not a Git worktree has only
+  **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be

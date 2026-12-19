@@ -543,6 +543,10 @@ impl Cagents {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
             }
             Action::ToggleAlone(card) => {
+                // A pane that has since gained Work folds with the window.
+                if !self.workspace_alone(card) {
+                    return Task::none();
+                }
                 let folded = self.workspace_open(card);
                 self.pane_inspectors.set_workspace_folded(card, folded);
                 save_settings = false;
@@ -616,7 +620,10 @@ impl Cagents {
         card: CardId,
         section: Section,
     ) -> Task<Message> {
-        if !self.section_open(section) {
+        if section == Section::Workspace && self.workspace_alone(card) {
+            // The window's fold doesn't decide this pane's: unfold it here.
+            self.pane_inspectors.set_workspace_folded(card, false);
+        } else if !self.section_open(section) {
             self.context_sections.set_open(section, true);
             // The same save as the inspector's, if it opens too.
             self.owe_projection(OwedProjection::full().saving_view());
@@ -710,6 +717,12 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let panes = self.context_panes(card);
         let last = panes.len().saturating_sub(1);
+        // Environment stays first, so the rest move only among two or more.
+        let movable = panes
+            .iter()
+            .filter(|pane| pane.section != Section::Environment)
+            .nth(1)
+            .is_some();
         let mut toggle = Some(toggle);
         let mut blocks: Vec<(Section, Element<'_, Message>)> = Vec::with_capacity(panes.len());
         for (index, pane) in panes.into_iter().enumerate() {
@@ -741,6 +754,7 @@ impl Cagents {
                     controls,
                     revealed,
                     open,
+                    movable,
                     false,
                 )
             };
@@ -941,6 +955,7 @@ impl Cagents {
             controls,
             None,
             open,
+            false,
             true,
         );
         let mut column = widget::column::with_capacity(2)
@@ -989,6 +1004,7 @@ impl Cagents {
             controls,
             None,
             open,
+            true,
             false,
         )
     }
@@ -1010,6 +1026,7 @@ impl Cagents {
         controls: Vec<Element<'a, Message>>,
         revealed: Option<Element<'a, Message>>,
         open: bool,
+        movable: bool,
         inline: bool,
     ) -> Element<'a, Message> {
         // Every section keeps its disclosure, expanded or not. The
@@ -1088,10 +1105,11 @@ impl Cagents {
         let mut row = Vec::with_capacity(controls.len() + 3);
         row.push(toggle.into());
         // The grip names the section, not the branch a workspace's title
-        // adds, and leads the hover cluster.
-        if !inline {
+        // adds, and leads the hover cluster. A section alone beneath
+        // Environment has nowhere to move, so it has none.
+        if movable && !inline {
             let named = match section {
-                Section::Workspace => self.workspace_view().label(),
+                Section::Workspace => self.workspace_view_for(card).label(),
                 _ => &spoken,
             };
             row.push(crate::ui_controls::hover_reveal::reveal(
@@ -2264,6 +2282,51 @@ mod tests {
         }));
         assert_eq!(app.workspace_view_shown(), Some(WorkspaceView::Files));
         assert!(!app.context_sections.is_open(Section::Workspace));
+        // Folded, a command that shows its result there unfolds it.
+        let _ = app.update(Message::ContextSection(Action::ToggleAlone(card)));
+        assert!(!app.workspace_open(card));
+        drop(app.reveal_context_section(card, Section::Workspace));
+        assert!(app.workspace_open(card));
+        // Alone beneath Environment, it has nowhere to move, so no grip.
+        let names = card_names(&app, card);
+        assert!(
+            names.iter().any(|name| name.starts_with("Files section")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.starts_with("Move ")),
+            "{names:?}"
+        );
+    }
+
+    /// The accessible names `card`'s inspector card draws.
+    fn card_names(app: &Cagents, card: CardId) -> Vec<String> {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+        let renderer = headless_renderer();
+        let mut view = app.context_card_view(card, app.pane_inspector_toggle(card, true));
+        let mut tree = Tree::new(&view);
+        let root = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(
+                Size::ZERO,
+                Size::new(design::INSPECTOR_DEFAULT_WIDTH, 600.0),
+            ),
+        );
+        let accessible =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&root), &tree, mouse::Cursor::Unavailable);
+        accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+            .collect()
     }
 
     #[test]
