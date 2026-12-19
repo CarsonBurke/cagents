@@ -22,7 +22,7 @@ impl Cagents {
         self.sidebar_state.follow_card(self.workspace.focused());
         // Rows offer opening in a new slot while the workspace shows.
         self.sidebar_state
-            .show_workspace_slots(self.slots_installed);
+            .show_workspace_slots(self.slots_ui.installed);
         // Work that started under a resting pointer keeps the slot it
         // joined In progress at.
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;

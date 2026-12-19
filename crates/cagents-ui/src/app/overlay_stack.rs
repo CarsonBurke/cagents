@@ -129,7 +129,7 @@ impl Cagents {
             ModalLayer::UpdateConfirmation => self.update_ui.confirmation.is_some(),
             ModalLayer::ChatClose => self.chat_close_dialog_visible(),
             ModalLayer::TerminalClose => self.terminal_close_dialog_visible(),
-            ModalLayer::SettingsResetConfirm => self.settings_reset_confirm,
+            ModalLayer::SettingsResetConfirm => self.settings_ui.reset_confirm,
             // Mounted by `dialog` from the sidebar's own state, so nothing
             // beneath it can learn about it any other way. Leaving it out is
             // how the one dialog that is on screen *because* it is about to
@@ -682,7 +682,7 @@ impl Cagents {
         // Above the settings surface it is raised from, because it is about to
         // discard every shortcut, font, theme and language-server entry the
         // user configured, with no undo.
-        self.settings_reset_confirm.then(|| {
+        self.settings_ui.reset_confirm.then(|| {
             dialog_ui::overlay(
                 dialog_ui::confirmation_surface(
                     dialog_ui::Question::ResetSettings,
@@ -958,7 +958,7 @@ mod tests {
         assert!(app.modal_view().is_some());
 
         // Blocking modal opened over the form dialog takes precedence and clears form_dialog_on_top.
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
         assert_eq!(app.top_modal(), Some(ModalLayer::SettingsResetConfirm));
         assert!(app.modal_is_open());
         assert!(app.form_dialog_is_open());
@@ -974,7 +974,7 @@ mod tests {
         // Cancelling clears TransientWorkClose and falls back cleanly.
         drop(app.cancel_form_dialog());
         assert_eq!(app.top_modal(), Some(ModalLayer::SettingsResetConfirm));
-        app.settings_reset_confirm = false;
+        app.settings_ui.reset_confirm = false;
         assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
         assert!(app.form_dialog_on_top());
     }
@@ -999,10 +999,10 @@ mod tests {
         // SettingsResetConfirm sits above Resume and answers Escape even when
         // captured, leaving Resume intact until a second Escape.
         app.resume_ui.open = true;
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
         assert_eq!(app.top_modal(), Some(ModalLayer::SettingsResetConfirm));
         assert!(app.dismiss_top_modal_on_escape(true).is_some());
-        assert!(!app.settings_reset_confirm);
+        assert!(!app.settings_ui.reset_confirm);
         assert!(app.resume_ui.open);
         assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
         assert!(app.dismiss_top_modal_on_escape(true).is_some());
@@ -1051,7 +1051,7 @@ mod tests {
         );
 
         // SettingsResetConfirm sits above Worktree and receives focus when open.
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
         assert_eq!(
             app.nested_modal_focus_target().unwrap().to_string(),
             dialog_ui::Question::ResetSettings
@@ -1063,7 +1063,7 @@ mod tests {
         );
 
         // Closing SettingsResetConfirm returns focus to Worktree, then Resume.
-        app.settings_reset_confirm = false;
+        app.settings_ui.reset_confirm = false;
         assert_eq!(
             app.nested_modal_focus_target().unwrap().to_string(),
             worktree_dialog_focus_id().to_string()

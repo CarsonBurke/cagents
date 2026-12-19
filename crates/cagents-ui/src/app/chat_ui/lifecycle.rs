@@ -435,7 +435,7 @@ impl Cagents {
         // The workspace starts no default pane (see
         // `ensure_default_pane_after_loading`); the deferral waits for the
         // window to leave it and show that scope again.
-        if self.shared_views.reopening.is_some() || self.slots_installed {
+        if self.shared_views.reopening.is_some() || self.slots_ui.installed {
             return Task::none();
         }
         let Some(deferred) = self.shared_views.deferred_default.take() else {
@@ -484,7 +484,7 @@ impl Cagents {
         // existing channel or checkout opened there with none open says so
         // rather than starting one in the marked slot. A channel just
         // created there still starts its first pane.
-        if self.slots_installed && wait_for_shared {
+        if self.slots_ui.installed && wait_for_shared {
             return Task::none();
         }
         if self.workspace.order().any(|card| {

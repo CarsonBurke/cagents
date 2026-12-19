@@ -2506,19 +2506,19 @@ impl Cagents {
         // In the workspace, the scope is where the window returns, and the
         // strip shows the slots, with what the scope was opened for in the
         // focused one.
-        if self.slots_ready && self.slots_on() {
+        if self.slots_ui.ready && self.slots_on() {
             // Set first: the slot an arrival replaces is the marked one.
-            self.slots_installed = true;
+            self.slots_ui.installed = true;
             // A channel or checkout opened with no open pane leaves the
             // slots as they were, which its opener then says.
-            self.slots_arrived_empty = self.slots_arrival == Some(slots::Arrival::ScopeFocus)
+            self.slots_ui.arrived_empty = self.slots_ui.arrival == Some(slots::Arrival::ScopeFocus)
                 && !scoped
                     .focused
                     .is_some_and(|card| slots::card_is_open(&self.durable, card));
             let strip = self.slots_strip(scoped.focused);
             return self.install_slots_strip(strip, change);
         }
-        self.slots_installed = false;
+        self.slots_ui.installed = false;
         self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
     }
 
@@ -2813,10 +2813,10 @@ impl Cagents {
         });
         // Home is where the window returns; the workspace, if it shows,
         // stays.
-        let slots = if self.slots_ready && self.slots_on() {
+        let slots = if self.slots_ui.ready && self.slots_on() {
             self.install_slots()
         } else {
-            self.slots_installed = false;
+            self.slots_ui.installed = false;
             let width = self.workspace.viewport_width();
             self.workspace = Self::rebuild_workspace(&home);
             self.workspace.resize_viewport(width);

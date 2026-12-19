@@ -1559,7 +1559,7 @@ fn a_superseded_window_reopens_only_when_nothing_holds_it_open() {
     app.update_ui.watch_installation = true;
     let installed = PathBuf::from("/nonexistent/current/bin/cagents-ui");
     app.update_ui.superseded = Some(installed.clone());
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
 
     drop(app.update_update_ui(Action::Restart));
     assert!(
@@ -1568,7 +1568,7 @@ fn a_superseded_window_reopens_only_when_nothing_holds_it_open() {
     );
     assert!(app.has_update_control());
 
-    app.settings_reset_confirm = false;
+    app.settings_ui.reset_confirm = false;
     drop(app.update_update_ui(Action::Restart));
     assert!(app.update_ui.restarting);
 

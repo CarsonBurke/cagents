@@ -283,16 +283,16 @@ impl Cagents {
             }),
             worktree_offsets: self.worktree_offsets.clone(),
             channel_offsets: self.channel_offsets.clone(),
-            settings_category: Some(self.settings_category),
-            settings_search: self.settings_search.clone(),
+            settings_category: Some(self.settings_ui.category),
+            settings_search: self.settings_ui.search.clone(),
             acknowledged_merged_worktree_notices: self
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
-            slots: self.slots.clone(),
+            slots: self.slots_ui.slots.clone(),
         };
         // The workspace's camera is not the scope's under it.
-        if !self.slots_installed {
+        if !self.slots_ui.installed {
             if let Some(channel) = self.durable.active_channel {
                 view.channel_offsets
                     .insert(channel, self.workspace.camera().offset());
@@ -577,17 +577,8 @@ impl Cagents {
     }
 
     pub(super) fn refresh_settings_feedback(&mut self) {
-        self.settings_feedback = if let Some(error) = &self.settings_save_error {
-            Some(SettingsFeedback::Error(error.clone()))
-        } else if !self.settings_invalid.is_empty() {
-            Some(SettingsFeedback::Invalid)
-        } else if !self.settings_pending.is_empty()
-            || self.settings_persistence.has_in_flight_save()
-        {
-            Some(SettingsFeedback::Pending)
-        } else {
-            Some(SettingsFeedback::Saved)
-        };
+        self.settings_ui
+            .refresh_feedback(self.settings_persistence.has_in_flight_save());
     }
 
     pub(super) fn queue_setting_input(
@@ -595,10 +586,10 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
-        self.settings_draft.set(field, value.clone());
-        self.settings_generation = self.settings_generation.wrapping_add(1);
-        let generation = self.settings_generation;
-        self.settings_pending.insert(field, (generation, value));
+        self.settings_ui.draft.set(field, value.clone());
+        self.settings_ui.generation = self.settings_ui.generation.wrapping_add(1);
+        let generation = self.settings_ui.generation;
+        self.settings_ui.pending.insert(field, (generation, value));
         self.refresh_settings_feedback();
         cosmic::task::future(async move {
             tokio::time::sleep(Duration::from_millis(600)).await;
@@ -612,30 +603,32 @@ impl Cagents {
         generation: u64,
     ) -> Task<Message> {
         if !self
-            .settings_pending
+            .settings_ui
+            .pending
             .get(&field)
             .is_some_and(|pending| pending.0 == generation)
         {
             return Task::none();
         }
         let (_, value) = self
-            .settings_pending
+            .settings_ui
+            .pending
             .remove(&field)
             .expect("matched pending draft");
         self.apply_setting_input(field, value)
     }
 
     pub(super) fn settings_blur_pending(&self) -> bool {
-        self.settings_pane_focused
+        self.settings_ui.pane_focused
             && !self.settings_card_focused()
-            && !self.settings_pending.is_empty()
+            && !self.settings_ui.pending.is_empty()
     }
 
     /// Commits the pane's drafts when focus leaves it, so an edit is never
     /// left pending behind a pane the user has moved on from.
     pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
         let focused = self.settings_card_focused();
-        let blurred = std::mem::replace(&mut self.settings_pane_focused, focused) && !focused;
+        let blurred = std::mem::replace(&mut self.settings_ui.pane_focused, focused) && !focused;
         if blurred {
             self.flush_settings_drafts()
         } else {
@@ -644,7 +637,7 @@ impl Cagents {
     }
 
     pub(super) fn flush_settings_drafts(&mut self) -> Task<Message> {
-        let mut pending: Vec<_> = self.settings_pending.drain().collect();
+        let mut pending: Vec<_> = self.settings_ui.pending.drain().collect();
         pending.sort_by_key(|(_, (generation, _))| *generation);
         Task::batch(
             pending
@@ -659,7 +652,7 @@ impl Cagents {
     /// lifecycle sweeps, theme changes, editor auto-saves - that applying
     /// them normally triggers, since nothing is left to show them.
     pub(super) fn fold_settings_drafts(&mut self) {
-        let mut pending: Vec<_> = self.settings_pending.drain().collect();
+        let mut pending: Vec<_> = self.settings_ui.pending.drain().collect();
         pending.sort_by_key(|(_, (generation, _))| *generation);
         for (field, (_, value)) in pending {
             if let SettingsDecision::Persist(settings) =
@@ -677,27 +670,28 @@ impl Cagents {
             let mut progressed = false;
             let fields: Vec<_> = SettingsField::SHORTCUTS
                 .into_iter()
-                .filter(|field| self.settings_invalid.contains_key(field))
+                .filter(|field| self.settings_ui.invalid.contains_key(field))
                 .collect();
             for field in fields {
                 let action = field.shortcut_action().expect("shortcut field");
                 let value = self
-                    .settings_draft
+                    .settings_ui
+                    .draft
                     .shortcut_value(action)
                     .expect("registered shortcut")
                     .to_owned();
                 match settings_update(&self.settings, field, &value) {
                     SettingsDecision::Persist(settings) => {
                         self.settings = settings;
-                        self.settings_invalid.remove(&field);
+                        self.settings_ui.invalid.remove(&field);
                         progressed = true;
                     }
                     SettingsDecision::Unchanged => {
-                        self.settings_invalid.remove(&field);
+                        self.settings_ui.invalid.remove(&field);
                         progressed = true;
                     }
                     SettingsDecision::Invalid(reason) => {
-                        self.settings_invalid.insert(field, reason);
+                        self.settings_ui.invalid.insert(field, reason);
                     }
                 }
             }
@@ -724,10 +718,11 @@ impl Cagents {
         for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
             if before[index] != after[index]
                 && !typed(field)
-                && !self.settings_invalid.contains_key(&field)
-                && !self.settings_pending.contains_key(&field)
+                && !self.settings_ui.invalid.contains_key(&field)
+                && !self.settings_ui.pending.contains_key(&field)
             {
-                self.settings_draft
+                self.settings_ui
+                    .draft
                     .set(field, cagents::settings::format_chords(after[index]));
             }
         }
@@ -736,7 +731,7 @@ impl Cagents {
     /// Commits refused shortcut drafts the settings now allow, then shows
     /// what the edit to `edited` and those commits changed in other rows.
     pub(super) fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
-        let waiting: HashSet<SettingsField> = self.settings_invalid.keys().copied().collect();
+        let waiting: HashSet<SettingsField> = self.settings_ui.invalid.keys().copied().collect();
         self.retry_shortcut_drafts();
         self.adopt_changed_shortcuts(previous, |field| {
             field == edited || waiting.contains(&field)
@@ -748,20 +743,20 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
-        self.settings_pending.remove(&field);
-        self.settings_draft.set(field, value.clone());
+        self.settings_ui.pending.remove(&field);
+        self.settings_ui.draft.set(field, value.clone());
         match settings_update(&self.settings, field, &value) {
             SettingsDecision::Invalid(message) => {
-                self.settings_invalid.insert(field, message);
+                self.settings_ui.invalid.insert(field, message);
                 self.refresh_settings_feedback();
                 Task::none()
             }
             SettingsDecision::Unchanged => {
-                self.settings_invalid.remove(&field);
+                self.settings_ui.invalid.remove(&field);
                 let previous = self.settings.clone();
                 self.settle_shortcut_drafts(&previous, field);
                 let changed = previous != self.settings;
-                let save = if changed || self.settings_save_error.is_some() {
+                let save = if changed || self.settings_ui.save_error.is_some() {
                     self.save_settings_task(false)
                 } else {
                     Task::none()
@@ -776,7 +771,7 @@ impl Cagents {
             }
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
-                self.settings_invalid.remove(&field);
+                self.settings_ui.invalid.remove(&field);
                 self.settle_shortcut_drafts(&previous, field);
                 let save = self.save_settings_task(false);
                 self.refresh_settings_feedback();
@@ -987,10 +982,10 @@ impl Cagents {
     }
 
     pub(super) fn close_settings_reset(&mut self) -> Task<Message> {
-        if !std::mem::take(&mut self.settings_reset_confirm) {
+        if !std::mem::take(&mut self.settings_ui.reset_confirm) {
             return Task::none();
         }
-        if let Some(restore) = self.settings_reset_keyboard_nav.take() {
+        if let Some(restore) = self.settings_ui.reset_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
         let target = if self.settings_card_focused() {
@@ -1006,9 +1001,9 @@ impl Cagents {
 
     pub(super) fn reset_settings(&mut self) -> Task<Message> {
         let previous = std::mem::take(&mut self.settings);
-        self.settings_draft = SettingsDraft::from_settings(&self.settings);
-        self.settings_pending.clear();
-        self.settings_invalid.clear();
+        self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_ui.pending.clear();
+        self.settings_ui.invalid.clear();
         self.settings_write_blocked = false;
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();

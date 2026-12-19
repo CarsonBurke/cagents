@@ -85,7 +85,8 @@ fn settings_capture_yields_to_a_current_form_dialog_and_resumes_after_escape() {
         }));
         let settings = app.settings.clone();
         let draft = app
-            .settings_draft
+            .settings_ui
+            .draft
             .shortcut_value(Command::ToggleProjects)
             .unwrap()
             .to_owned();
@@ -109,12 +110,13 @@ fn settings_capture_yields_to_a_current_form_dialog_and_resumes_after_escape() {
         assert!(app.palette.recording_error.is_none());
         assert_eq!(app.settings, settings);
         assert_eq!(
-            app.settings_draft
+            app.settings_ui
+                .draft
                 .shortcut_value(Command::ToggleProjects)
                 .unwrap(),
             draft
         );
-        assert!(app.settings_search.is_empty());
+        assert!(app.settings_ui.search.is_empty());
         drop(app.update(Message::KeyEvent {
             event: keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -138,7 +140,7 @@ fn settings_capture_yields_to_a_current_form_dialog_and_resumes_after_escape() {
             "exposed capture accepts the fresh chord"
         );
         if filtering {
-            assert_eq!(app.settings_search, recorded);
+            assert_eq!(app.settings_ui.search, recorded);
             assert_eq!(app.settings, settings);
         } else {
             assert!(
@@ -147,7 +149,7 @@ fn settings_capture_yields_to_a_current_form_dialog_and_resumes_after_escape() {
                     .toggle_projects
                     .contains(&recorded)
             );
-            assert!(app.settings_invalid.is_empty());
+            assert!(app.settings_ui.invalid.is_empty());
         }
     }
 }
@@ -200,7 +202,7 @@ fn settings_recorder_and_key_filter_share_dispatch_character_normalization() {
                 .expect("pressed-key filter owns the key")
                 .0,
         );
-        assert_eq!(app.settings_search, chord);
+        assert_eq!(app.settings_ui.search, chord);
         assert!(!app.palette.filtering_key);
     }
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -238,7 +240,8 @@ fn recorder_refuses_shell_controls_and_fixed_chords_before_editing_the_draft() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     let field = SettingsField::ShortcutToggleProjects;
     let original = app
-        .settings_draft
+        .settings_ui
+        .draft
         .shortcut_value(Command::ToggleProjects)
         .unwrap()
         .to_owned();
@@ -259,7 +262,8 @@ fn recorder_refuses_shell_controls_and_fixed_chords_before_editing_the_draft() {
         );
         assert_eq!(app.palette.recording, Some(field));
         assert_eq!(
-            app.settings_draft
+            app.settings_ui
+                .draft
                 .shortcut_value(Command::ToggleProjects)
                 .unwrap(),
             original
@@ -312,8 +316,8 @@ fn reassign_preserves_chord_drafts_still_waiting_for_autosave() {
         app.settings.keyboard_shortcuts.command_palette,
         ["Ctrl+Alt+Shift+P"]
     );
-    assert!(app.settings_pending.is_empty());
-    assert!(app.settings_invalid.is_empty());
+    assert!(app.settings_ui.pending.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
 }
 
 #[test]
@@ -534,6 +538,6 @@ fn recorder_reassigns_a_conflicting_optional_chord_atomically() {
             .toggle_projects
             .contains(&chord)
     );
-    assert!(app.settings_invalid.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
     assert!(app.settings.clone().validate().is_ok());
 }

@@ -1128,7 +1128,7 @@ impl Cagents {
         self.terminal_adoption
             .restored_agent_attaches
             .retain(|target| *target != card);
-        self.recent_panes.retain(|target| *target != card);
+        self.slots_ui.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
     }
 

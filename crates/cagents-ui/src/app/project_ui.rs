@@ -1481,7 +1481,7 @@ impl Cagents {
                 self.set_workspace_surfaces_visible(false);
                 // The workspace, if it shows, is installed again from its
                 // slots, which keep their panes from other projects.
-                self.slots_installed = false;
+                self.slots_ui.installed = false;
                 self.workspace = Self::rebuild_workspace(&WorkspaceState::default());
                 Task::none()
             }

@@ -1348,7 +1348,7 @@ pub(super) mod tests {
     }
 
     fn open_dialog(app: &mut Cagents, open: bool) {
-        app.settings_reset_confirm = open;
+        app.settings_ui.reset_confirm = open;
         drop(app.reconcile_chrome_popup(Task::none()));
     }
 
@@ -1848,7 +1848,7 @@ pub(super) mod tests {
         drop(app.chrome_popup_surface_opened(surface));
         drop(app.chrome_popup_surface_closed(surface));
         assert!(app.chrome_popup.shown.is_none());
-        assert!(app.settings_reset_confirm, "the dialog stays open");
+        assert!(app.settings_ui.reset_confirm, "the dialog stays open");
         assert!(!app.modal_is_surface());
     }
 
@@ -1894,7 +1894,7 @@ pub(super) mod tests {
     #[test]
     fn an_open_dialog_has_a_view() {
         let opens: [(&str, fn(&mut Cagents)); 4] = [
-            ("settings reset", |app| app.settings_reset_confirm = true),
+            ("settings reset", |app| app.settings_ui.reset_confirm = true),
             ("device", |app| app.device_ui.open = true),
             ("daemon health", |app| {
                 app.daemon_health_ui.confirmation = true

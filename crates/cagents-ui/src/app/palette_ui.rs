@@ -779,7 +779,7 @@ impl Cagents {
                 }
                 let binding = settings::parse_shortcut(&chord).expect("recorded chord");
                 let mut next = self.settings.clone();
-                let drafts = self.settings_draft.shortcut_values();
+                let drafts = self.settings_ui.draft.shortcut_values();
                 let owner_action = SettingsField::SHORTCUTS[owner]
                     .shortcut_action()
                     .expect("shortcut action");
@@ -813,17 +813,20 @@ impl Cagents {
                 match next.validate() {
                     Ok(next) => {
                         let previous = std::mem::replace(&mut self.settings, next);
-                        self.settings_draft.set(
+                        self.settings_ui.draft.set(
                             SettingsField::SHORTCUTS[owner],
                             settings::format_chords(&remaining),
                         );
-                        self.settings_draft
+                        self.settings_ui
+                            .draft
                             .set(field, settings::format_chords(&mine));
-                        self.settings_pending.remove(&field);
-                        self.settings_pending
+                        self.settings_ui.pending.remove(&field);
+                        self.settings_ui
+                            .pending
                             .remove(&SettingsField::SHORTCUTS[owner]);
-                        self.settings_invalid.remove(&field);
-                        self.settings_invalid
+                        self.settings_ui.invalid.remove(&field);
+                        self.settings_ui
+                            .invalid
                             .remove(&SettingsField::SHORTCUTS[owner]);
                         self.retry_shortcut_drafts();
                         self.palette.recording = None;
@@ -1695,7 +1698,8 @@ impl Cagents {
         self.palette.reassign = None;
         let action = field.shortcut_action().expect("shortcut field");
         let value = self
-            .settings_draft
+            .settings_ui
+            .draft
             .shortcut_values()
             .into_iter()
             .find(|(candidate, _)| *candidate == action)
@@ -2288,7 +2292,7 @@ impl Cagents {
         self.palette_pane_rows(live_status)
             .into_iter()
             .filter_map(|(card, title, _place, detail)| {
-                if self.slots.contains(card) || self.closes_out_of_sight(card) {
+                if self.slots_ui.slots.contains(card) || self.closes_out_of_sight(card) {
                     return None;
                 }
                 let formatted = match self.slot_origin_summary(card, &title) {
@@ -2324,7 +2328,7 @@ impl Cagents {
                 cells.push(
                     design::caption(format!(
                         "{} of {} slots",
-                        self.slots.cards().len(),
+                        self.slots_ui.slots.cards().len(),
                         self.panes_side_by_side()
                     ))
                     .into(),

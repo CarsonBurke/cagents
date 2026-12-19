@@ -1675,10 +1675,10 @@ mod tests {
     fn escape_from_a_focused_field_closes_the_dialog() {
         let Fixture { mut app, .. } = fixture();
         // Under a dialog mounted above the form, the key is not the form's.
-        app.settings_reset_confirm = true;
+        app.settings_ui.reset_confirm = true;
         let _ = app.update(escape(true));
         assert!(app.worktree_dialog.is_some());
-        app.settings_reset_confirm = false;
+        app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::SubmitWorktree);

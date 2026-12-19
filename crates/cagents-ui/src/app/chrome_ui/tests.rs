@@ -131,7 +131,7 @@ fn the_strips_width_is_taken_while_a_dialog_is_open() {
     // The sensor reports a width once, so one reported under a dialog
     // must not be dropped for the strip to come back right after it.
     let mut app = tab_fixture(7, 1_400.0);
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     assert!(app.modal_is_open());
     let (task, projection) = app.update_chrome_ui(Action::TabsMeasured(900.0));
     drop(task);
@@ -1788,11 +1788,11 @@ fn a_late_switch_failure_does_not_take_over_another_pane_or_dialog() {
     assert_eq!(app.chrome_ui.popup, None);
     assert_eq!(app.workspace.focused(), Some(destination));
 
-    app.settings_reset_confirm = true;
+    app.settings_ui.reset_confirm = true;
     let _ = app.update_chrome(Action::ShowNoticesFor(destination));
     assert_eq!(app.chrome_ui.popup, None);
-    assert!(app.settings_reset_confirm);
-    app.settings_reset_confirm = false;
+    assert!(app.settings_ui.reset_confirm);
+    app.settings_ui.reset_confirm = false;
     let _ = app.update_chrome(Action::ToggleNewTab);
     let _ = app.update_chrome(Action::ShowNoticesFor(destination));
     assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
