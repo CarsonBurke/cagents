@@ -141,62 +141,54 @@ impl Cagents {
             }
             return Task::none();
         }
-        match result {
-            Ok(plan) => {
-                if let Some(reconciliation) = plan.reconciliation {
-                    let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
-                        return Task::none();
-                    };
-                    let focus =
-                        pane.review
-                            .offer_existing_checkout(target, reconciliation, plan.notice);
-                    // The offer arrives after preparing; it takes the keyboard
-                    // only from someone still in its pane, where it shows, with
-                    // nothing over it, such as the review popover.
-                    if self.workspace.focused() != Some(card)
-                        || self.pane_content_inputs_blocked(card)
-                        || !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
-                            if self.pull_request_side_shown(card, pane)
-                                && pane.review.review_escape().is_none())
-                    {
-                        return Task::none();
-                    }
-                    return focus
-                        .map(move |action| Message::PullRequestReview { card, action })
-                        .map(cosmic::Action::App);
-                }
-                if plan.existing_worktree.is_some() {
-                    if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
-                        pane.review.report_checkout_error(
-                            "Existing checkout has no verified reconciliation plan; prepare it again."
-                                .into(),
-                        );
-                    }
-                    return Task::none();
-                }
-                let Some(consent) = plan.creation_consent else {
-                    if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
-                        pane.review.report_checkout_error(
-                            "New PR checkout has no reviewed creation consent. Prepare it again."
-                                .into(),
-                        );
-                    }
+        match result.and_then(|plan| plan.into_plan(true)) {
+            Ok(pull_request_review::checkout::PreparedPlan::ReconcileExisting {
+                reconciliation,
+                notice,
+            }) => {
+                let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
                     return Task::none();
                 };
+                let focus = pane
+                    .review
+                    .offer_existing_checkout(target, *reconciliation, notice);
+                // The offer arrives after preparing; it takes the keyboard
+                // only from someone still in its pane, where it shows, with
+                // nothing over it, such as the review popover.
+                if self.workspace.focused() != Some(card)
+                    || self.pane_content_inputs_blocked(card)
+                    || !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
+                        if self.pull_request_side_shown(card, pane)
+                            && pane.review.review_escape().is_none())
+                {
+                    return Task::none();
+                }
+                focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App)
+            }
+            Ok(pull_request_review::checkout::PreparedPlan::CreateNew {
+                repository,
+                branch_input,
+                base,
+                creation_consent,
+                notice,
+            }) => {
+                let consent = *creation_consent.expect("into_plan(true) enforces PR consent");
                 let origin = PrCheckoutOrigin {
                     card,
                     project,
                     generation,
                     target,
                     consent,
-                    notice: plan.notice.clone(),
+                    notice: notice.clone(),
                 };
                 let task = self.open_worktree_dialog(
                     project,
-                    plan.repository,
+                    repository,
                     WorktreeDraft {
-                        branch: plan.branch_input,
-                        base: plan.base,
+                        branch: branch_input,
+                        base,
                         destination: String::new(),
                         pr_checkout: Some(origin),
                         recreates: None,
@@ -204,7 +196,7 @@ impl Cagents {
                     None,
                 );
                 if let Some(dialog) = &mut self.worktree_dialog {
-                    dialog.set_checkout_notice(plan.notice);
+                    dialog.set_checkout_notice(notice);
                 }
                 task
             }

@@ -342,15 +342,11 @@ impl Editor {
                     .and_then(|plan| plan.creation_consent.clone());
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let service = RepositoryService::system("git");
-                        match consent {
-                            Some(consent) => service.resolve_worktree_request_for_pr(
-                                &input,
-                                &consent,
-                                &cancellation,
-                            ),
-                            None => service.resolve_worktree_request(&input, &cancellation),
-                        }
+                        cagents_ui_kit::pull_request_review::checkout::resolve_request(
+                            &input,
+                            consent.as_ref(),
+                            &cancellation,
+                        )
                         .map_err(|e| e.to_string())
                     })
                     .await
@@ -386,8 +382,8 @@ impl Editor {
                             dialog.error = Some("Prepared checkout no longer matches the owning PR. Prepare it again.".into());
                             return Task::none();
                         }
-                        if plan.existing_worktree.is_some() && plan.reconciliation.is_none() {
-                            dialog.error=Some("Existing checkout has no verified reconciliation plan; prepare it again.".into());
+                        if let Err(error) = plan.validate(false) {
+                            dialog.error = Some(error);
                             return Task::none();
                         }
                         dialog.branch = plan.branch_input.clone();
