@@ -1543,10 +1543,7 @@ impl Application for Cagents {
                 max_hot_cards: settings.max_hot_cards,
                 offscreen_grace: Duration::from_millis(settings.hibernation_delay_ms),
             }),
-            lsp_ui: lsp_ui::State::new(
-                LspManager::new(settings.language_servers.clone())
-                    .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
-            ),
+            lsp_ui: lsp_ui::State::new(LspManager::from_settings(&settings)),
             terminal_adoption: terminal_adoption::State::new(
                 terminal_wake_tx,
                 terminal_wake_rx,

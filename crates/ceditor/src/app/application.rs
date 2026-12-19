@@ -70,8 +70,7 @@ impl Application for Editor {
             notice = Some(format!("Cannot safely open editor folders yet: {error}"));
             startup_paths.clear();
         }
-        let lsp = LspManager::new(settings.language_servers.clone())
-            .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions);
+        let lsp = LspManager::from_settings(&settings);
         let line_height_draft = settings.terminal_line_height.to_string();
         let sidebar_open = saved_session.sidebar_open;
         let mut app = Self {
