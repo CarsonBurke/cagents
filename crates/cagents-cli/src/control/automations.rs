@@ -76,8 +76,8 @@ pub(super) fn execute_with_context(
                     proposal.id
                 ),
                 cagents::automations::ProposalState::Approved {
-                    automation,
-                    execution_revision,
+                    target: automation,
+                    revision: execution_revision,
                 } => format!(
                     "{}\tApproved automation {automation}, execution revision {execution_revision}",
                     proposal.id
@@ -974,8 +974,8 @@ mod tests {
             (ProposalState::Declined, 4),
             (
                 ProposalState::Approved {
-                    automation: Uuid::new_v4(),
-                    execution_revision: 1,
+                    target: Uuid::new_v4(),
+                    revision: 1,
                 },
                 0,
             ),

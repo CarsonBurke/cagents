@@ -59,6 +59,62 @@ fn respond(peer: &mut UnixStream, request: &ClientEnvelope, response: Response) 
     );
 }
 
+fn respond_command(
+    peer: &mut UnixStream,
+    request: &ClientEnvelope,
+    response: crate::commands::Response,
+) {
+    reply(
+        peer,
+        request,
+        ServerMessage::Response {
+            response: ServerResponse::Command(response),
+        },
+    );
+}
+
+fn command_operation(request: &ClientEnvelope, authority: &Authority) -> crate::commands::Request {
+    assert_eq!(request.proof.as_ref(), Some(&proof()));
+    let ClientRequest::Command {
+        authority: actual,
+        operation,
+    } = &request.request
+    else {
+        panic!("the App must send a command request");
+    };
+    assert_eq!(
+        actual, authority,
+        "command approval transport must retain inherited scope instead of User"
+    );
+    operation.clone()
+}
+
+fn answer_command_listing(peer: &mut UnixStream, authority: &Authority) {
+    let commands: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+    assert_eq!(
+        command_operation(&commands, authority),
+        crate::commands::Request::Proposals {
+            after: None,
+            limit: crate::commands::MAX_PAGE as u32,
+        }
+    );
+    if authority.token().is_some() {
+        respond_command(
+            peer,
+            &commands,
+            crate::commands::Response::Refused(crate::commands::RunError::PermissionDenied(
+                REFUSAL.into(),
+            )),
+        );
+    } else {
+        respond_command(
+            peer,
+            &commands,
+            crate::commands::Response::Proposals(Vec::new()),
+        );
+    }
+}
+
 fn operation(request: &ClientEnvelope, authority: &Authority) -> Request {
     assert_eq!(request.proof.as_ref(), Some(&proof()));
     let ClientRequest::Automation {
@@ -131,7 +187,11 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(proposal: Proposal, approved: Option<bool>, authority: Authority) -> Self {
+    fn new(
+        proposal: crate::automations::Proposal,
+        approved: Option<bool>,
+        authority: Authority,
+    ) -> Self {
         let listener = private_listener();
         let worker = thread::spawn(move || {
             let (mut peer, request) = accept_request(&listener);
@@ -162,8 +222,8 @@ impl Peer {
                 let mut receipt = proposal;
                 receipt.state = if approved {
                     ProposalState::Approved {
-                        automation: uuid::Uuid::new_v4(),
-                        execution_revision: 1,
+                        target: uuid::Uuid::new_v4(),
+                        revision: 1,
                     }
                 } else {
                     ProposalState::Declined
@@ -197,6 +257,7 @@ impl Peer {
                 } else {
                     respond(&mut peer, &detail, Response::Proposal(Box::new(proposal)));
                 }
+                answer_command_listing(&mut peer, &authority);
             }
             assert!(
                 read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
@@ -212,7 +273,7 @@ impl Peer {
     /// Refusals retain the first connection; only an explicit peer closure
     /// causes the third read to establish a replacement under the same caller.
     fn cached_reads(
-        proposal: Proposal,
+        proposal: crate::automations::Proposal,
         authority: Authority,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
         let listener = private_listener();
@@ -254,6 +315,7 @@ impl Peer {
                         Response::Proposal(Box::new(proposal.clone())),
                     );
                 }
+                answer_command_listing(peer, &authority);
             };
             let (mut peer, first) = accept_request(&listener);
             read(&mut peer, first);
@@ -279,6 +341,57 @@ impl Peer {
             },
             closure,
         )
+    }
+
+    fn command_resolve(
+        proposal: crate::commands::Proposal,
+        approved: bool,
+        authority: Authority,
+    ) -> Self {
+        let listener = private_listener();
+        let worker = thread::spawn(move || {
+            let (mut peer, request) = accept_request(&listener);
+            assert_eq!(
+                command_operation(&request, &authority),
+                crate::commands::Request::ResolveProposal {
+                    id: proposal.id,
+                    revision: proposal.revision,
+                    approved,
+                }
+            );
+            if authority.token().is_some() {
+                respond_command(
+                    &mut peer,
+                    &request,
+                    crate::commands::Response::Refused(
+                        crate::commands::RunError::PermissionDenied(REFUSAL.into()),
+                    ),
+                );
+            } else {
+                let mut receipt = proposal;
+                receipt.state = if approved {
+                    ProposalState::Approved {
+                        target: uuid::Uuid::new_v4(),
+                        revision: 1,
+                    }
+                } else {
+                    ProposalState::Declined
+                };
+                respond_command(
+                    &mut peer,
+                    &request,
+                    crate::commands::Response::Proposal(Box::new(receipt)),
+                );
+            }
+            assert!(
+                read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
+                "no request or User retry after command decision completion"
+            );
+            listener
+        });
+        Self {
+            worker: Some(worker),
+        }
     }
 
     fn finished(mut self) {
@@ -346,7 +459,7 @@ fn exercise_app() {
                 } else {
                     assert_eq!(
                         result.as_ref().as_ref().unwrap().proposals,
-                        vec![proposal.clone()]
+                        vec![Proposal::from(proposal.clone())]
                     );
                 }
             }
@@ -359,7 +472,7 @@ fn exercise_app() {
                     );
                 } else {
                     assert_ne!(
-                        result.as_ref().as_ref().unwrap().state,
+                        result.as_ref().as_ref().unwrap().state(),
                         ProposalState::Pending
                     );
                 }
@@ -373,11 +486,21 @@ fn exercise_app() {
             assert!(!app.automation_approval_open());
             assert_eq!(
                 app.automation_approval.available,
-                if scoped { Vec::new() } else { vec![proposal] }
+                if scoped {
+                    Vec::new()
+                } else {
+                    vec![Proposal::from(proposal)]
+                }
             );
         } else if scoped {
-            assert_eq!(app.automation_approval.proposal, Some(proposal.clone()));
-            assert_eq!(app.automation_approval.available, vec![proposal]);
+            assert_eq!(
+                app.automation_approval.proposal,
+                Some(Proposal::from(proposal.clone()))
+            );
+            assert_eq!(
+                app.automation_approval.available,
+                vec![Proposal::from(proposal)]
+            );
             assert_eq!(
                 app.automation_approval.error.as_deref(),
                 Some(
@@ -389,6 +512,53 @@ fn exercise_app() {
             assert!(app.automation_approval.available.is_empty());
         }
         drop(app); // Release the retained approval reader before checking EOF.
+        peer.finished();
+    }
+    // Verify saved-command proposal resolution also preserves inherited authority.
+    for approved in [false, true] {
+        let mut app = super::super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let cmd = command_proposal(crate::agent_execution::Lineage(
+            crate::model::TerminalId::new(),
+        ));
+        app.automation_approval.available = vec![Proposal::from(cmd.clone())];
+        drop(app.update(Message::AutomationApproval(Action::Open {
+            id: cmd.id,
+            revision: cmd.revision,
+        })));
+        assert!(app.automation_approval_open());
+        let peer = Peer::command_resolve(cmd.clone(), approved, authority.clone());
+        let task = app.update_automation_approval(Action::Decide {
+            id: cmd.id,
+            revision: cmd.revision,
+            generation: app.automation_approval.generation,
+            approved,
+        });
+        let completion = complete(&runtime, task);
+        match &completion {
+            Action::Finished { result, .. } => {
+                if scoped {
+                    assert!(result.as_ref().is_err());
+                } else {
+                    assert_ne!(
+                        result.as_ref().as_ref().unwrap().state(),
+                        ProposalState::Pending
+                    );
+                }
+            }
+            _ => panic!("unexpected command resolve completion"),
+        }
+        drop(app.update_automation_approval(completion));
+        if scoped {
+            assert_eq!(
+                app.automation_approval.proposal,
+                Some(Proposal::from(cmd.clone()))
+            );
+        } else {
+            assert!(!app.automation_approval_open());
+            assert!(app.automation_approval.available.is_empty());
+        }
+        drop(app);
         peer.finished();
     }
     // Derive the oracle from the synthetic role, independently of the
@@ -407,7 +577,11 @@ fn exercise_app() {
 
 /// The App task that reads owed requests, or decides `proposal` when
 /// `approved` is given.
-fn effect(app: &mut Cagents, proposal: &Proposal, approved: Option<bool>) -> Task<Message> {
+fn effect(
+    app: &mut Cagents,
+    proposal: &crate::automations::Proposal,
+    approved: Option<bool>,
+) -> Task<Message> {
     if let Some(approved) = approved {
         app.update_automation_approval(Action::Decide {
             id: proposal.id,
@@ -524,7 +698,7 @@ fn exercise_cache(role: &str) {
         } else {
             assert_eq!(
                 result.as_ref().as_ref().unwrap().proposals,
-                vec![proposal.clone()]
+                vec![Proposal::from(proposal.clone())]
             );
         }
         drop(app.update_automation_approval(completion));
@@ -535,7 +709,7 @@ fn exercise_cache(role: &str) {
             if scoped {
                 Vec::new()
             } else {
-                vec![proposal.clone()]
+                vec![Proposal::from(proposal.clone())]
             }
         );
         assert!(

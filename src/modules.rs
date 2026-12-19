@@ -110,6 +110,7 @@ pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
+pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;

@@ -121,6 +121,17 @@ impl Context {
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 
+    pub(in crate::app) fn command(
+        self,
+        request: crate::commands::Request,
+    ) -> Result<crate::commands::Response, String> {
+        let activity = Activity::command(&request);
+        let scoped = self.is_scoped();
+        self.connect(activity)?
+            .command(request)
+            .map_err(|error| super::super::request_failure::message(error, activity, scoped))
+    }
+
     pub(in crate::app) fn is_scoped(&self) -> bool {
         self.authority.token().is_some()
     }

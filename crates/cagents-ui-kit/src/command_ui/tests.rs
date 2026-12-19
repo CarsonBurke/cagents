@@ -407,3 +407,48 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         );
     }
 }
+
+#[test]
+fn selecting_a_command_proposal_delegates_to_shared_review_and_preserves_drafts() {
+    let mut state = State::default();
+    let id = Uuid::from_u128(42);
+    let summary = crate::commands::ProposalSummary {
+        id,
+        revision: 3,
+        owner: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        change: crate::commands::Change::Create,
+        name: "Release check".into(),
+        state: crate::proposals::ProposalState::Pending,
+    };
+    state.set_proposals(std::slice::from_ref(&summary), 2);
+    let tabs = state.view_tabs();
+    assert_eq!(
+        tabs[0].count.as_ref().map(|(count, _)| count.as_ref()),
+        Some("2")
+    );
+    assert!(tabs[0].description.contains("2 waiting for approval"));
+    assert_eq!(
+        tabs[2].count.as_ref().map(|(count, _)| count.as_ref()),
+        Some("1")
+    );
+    assert!(tabs[2].description.contains("1 waiting for approval"));
+
+    // Reviewing a proposal via the shared modal does not clobber an active draft.
+    state.start_new();
+    type_name(&mut state, "Unsaved work");
+    assert!(state.has_draft());
+    assert!(matches!(
+        state.update(Action::SelectProposal(id)),
+        Some(Effect::ReviewProposal {
+            id: reviewed,
+            revision: 3,
+        }) if reviewed == id
+    ));
+    assert!(state.has_draft());
+    assert!(state.discarding.is_none());
+    assert!(
+        state
+            .update(Action::SelectProposal(Uuid::from_u128(99)))
+            .is_none()
+    );
+}

@@ -275,8 +275,7 @@ fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
         .resolve_automation_proposal(&proposal, next(2_000), 11)
         .unwrap();
     let crate::automations::ProposalState::Approved {
-        automation: requested,
-        ..
+        target: requested, ..
     } = approved.state
     else {
         panic!("{approved:?}")

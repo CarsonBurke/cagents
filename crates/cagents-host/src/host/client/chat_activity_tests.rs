@@ -234,7 +234,9 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                     11,
                 )
                 .unwrap();
-            let crate::automations::ProposalState::Approved { automation, .. } = approved.state
+            let crate::automations::ProposalState::Approved {
+                target: automation, ..
+            } = approved.state
             else {
                 panic!("{approved:?}")
             };

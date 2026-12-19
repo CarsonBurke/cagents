@@ -10,11 +10,10 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::{AccountChoice, Section},
+    automation_ui::{AccountChoice, PendingRequests, Section},
     commands::{
-        Accepts, Accounts, Change, Command, CreatedBy, Definition, Proposal, ProposalState,
-        ProposalSummary, Request, Response, RoutingDecision, RoutingReason, RunSummary, Session,
-        Summary, Variant,
+        Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
+        Response, RoutingDecision, RoutingReason, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS},
@@ -93,8 +92,6 @@ pub enum Action {
     Remove,
     ConfirmRemove,
     CancelRemove,
-    Approve,
-    Decline,
     Received {
         sequence: u64,
         result: std::sync::Arc<Result<Response, String>>,
@@ -120,6 +117,11 @@ pub enum Effect {
     Show(Section),
     /// Reads the command list again after a failed read.
     Reload,
+    /// Opens the shared proposal approval dialog for a pending command request.
+    ReviewProposal {
+        id: Uuid,
+        revision: u64,
+    },
     Focus(widget::Id),
 }
 
@@ -127,17 +129,15 @@ pub enum Effect {
 enum Pending {
     Show,
     History,
-    Proposal,
     Save,
     Remove,
-    Resolve(bool),
 }
 
 impl Pending {
     /// A change the reader asked for, which holds the controls until it
     /// settles.
     fn changes(self) -> bool {
-        matches!(self, Self::Save | Self::Remove | Self::Resolve(_))
+        matches!(self, Self::Save | Self::Remove)
     }
 }
 
@@ -147,8 +147,6 @@ enum Open {
     Nothing,
     Reading(Uuid),
     Command(Box<Command>),
-    ReadingProposal(Uuid),
-    Proposal(Box<Proposal>),
 }
 
 #[derive(Debug, Default)]
@@ -403,6 +401,7 @@ pub struct State {
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
+    automation_requests: usize,
     open: Open,
     history: History,
     draft: Option<Draft>,
@@ -467,16 +466,11 @@ impl State {
         }
     }
 
-    /// The commands agents asked to save, still waiting.
-    pub fn set_proposals(&mut self, proposals: &[ProposalSummary]) {
+    /// The commands agents asked to save, still waiting, and how many
+    /// automation proposals are waiting so the shared view tabs stay in sync.
+    pub fn set_proposals(&mut self, proposals: &[ProposalSummary], automation_requests: usize) {
         self.proposals = proposals.to_vec();
-        if let Open::Proposal(open) = &self.open
-            && !proposals.iter().any(|proposal| proposal.id == open.id)
-            && self.pending.is_none_or(|(_, pending)| !pending.changes())
-        {
-            self.open = Open::Nothing;
-            self.notice = Some("That request was answered elsewhere.".into());
-        }
+        self.automation_requests = automation_requests;
     }
 
     /// The command whose page is open or being read, if one is.
@@ -608,13 +602,11 @@ impl State {
                 self.request(Pending::Show, Request::Show { id })
             }
             Action::SelectProposal(id) => {
-                if let Some(ask) = self.ask_before_leaving(&action) {
-                    return ask;
-                }
-                self.draft = None;
-                self.removing = false;
-                self.open = Open::ReadingProposal(id);
-                self.request(Pending::Proposal, Request::Proposal { id })
+                let proposal = self.proposals.iter().find(|proposal| proposal.id == id)?;
+                Some(Effect::ReviewProposal {
+                    id: proposal.id,
+                    revision: proposal.revision,
+                })
             }
             Action::New => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -703,18 +695,6 @@ impl State {
                     revision: command.revision,
                 };
                 self.request(Pending::Remove, request)
-            }
-            Action::Approve | Action::Decline => {
-                let Open::Proposal(proposal) = &self.open else {
-                    return None;
-                };
-                let approved = matches!(action, Action::Approve);
-                let request = Request::ResolveProposal {
-                    id: proposal.id,
-                    revision: proposal.revision,
-                    approved,
-                };
-                self.request(Pending::Resolve(approved), request)
             }
             Action::ToggleInstructions => {
                 self.show_instructions = !self.show_instructions;
@@ -821,10 +801,6 @@ impl State {
                         self.open = Open::Nothing;
                         self.error = Some(message);
                     }
-                    Pending::Proposal => {
-                        self.open = Open::Nothing;
-                        self.error = Some(message);
-                    }
                     Pending::History => self.history = History::Failed(message),
                     _ => self.error = Some(message),
                 }
@@ -834,8 +810,8 @@ impl State {
             Err(error) => {
                 match pending {
                     Pending::History => self.history = History::Failed(error.clone()),
-                    Pending::Show | Pending::Proposal => {
-                        if matches!(self.open, Open::Reading(_) | Open::ReadingProposal(_)) {
+                    Pending::Show => {
+                        if matches!(self.open, Open::Reading(_)) {
                             self.open = Open::Nothing;
                         }
                         self.error = Some(error.clone());
@@ -864,10 +840,6 @@ impl State {
             }
             (Pending::History, Response::History(runs)) => {
                 self.history = History::Read(runs.clone());
-                None
-            }
-            (Pending::Proposal, Response::Proposal(proposal)) => {
-                self.open = Open::Proposal(proposal.clone());
                 None
             }
             (Pending::Save, Response::Command(command)) => {
@@ -907,23 +879,6 @@ impl State {
                 self.open = Open::Nothing;
                 self.notice = Some("Command removed. Its past runs keep their history.".into());
                 None
-            }
-            (Pending::Resolve(approved), Response::Proposal(proposal)) => {
-                self.proposals
-                    .retain(|candidate| candidate.id != proposal.id);
-                match &proposal.state {
-                    ProposalState::Approved { command, .. } if approved => {
-                        self.notice = Some("Approved and saved.".into());
-                        self.open = Open::Reading(*command);
-                        self.history = History::Unread;
-                        self.request(Pending::Show, Request::Show { id: *command })
-                    }
-                    _ => {
-                        self.open = Open::Nothing;
-                        self.notice = Some("Request declined.".into());
-                        None
-                    }
-                }
             }
             _ => {
                 self.error = Some("The daemon answered with something unexpected.".into());
@@ -1135,7 +1090,10 @@ impl State {
     fn view_tabs(&self) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
         crate::automation_ui::section_tabs(
             Section::Commands,
-            self.proposals.len(),
+            PendingRequests {
+                automations: self.automation_requests,
+                commands: self.proposals.len(),
+            },
             self.is_open().then_some(Action::Browse),
             false,
             Action::Show,
@@ -1228,8 +1186,6 @@ impl State {
                 ]),
             );
             for proposal in &self.proposals {
-                let selected = matches!(&self.open, Open::Proposal(open) if open.id == proposal.id)
-                    || matches!(&self.open, Open::ReadingProposal(id) if *id == proposal.id);
                 let detail = match proposal.change {
                     Change::Create => "An agent asked to save this command".to_owned(),
                     Change::Edit { command, .. } => {
@@ -1242,7 +1198,7 @@ impl State {
                 column = column.push(row_button(
                     proposal.name.clone(),
                     detail,
-                    selected,
+                    false,
                     Action::SelectProposal(proposal.id),
                     !busy,
                 ));
@@ -1328,11 +1284,8 @@ impl State {
                     "Choose a command to see how it runs."
                 })
                 .into(),
-                Open::Reading(_) | Open::ReadingProposal(_) => {
-                    crate::design::caption("Loading…").into()
-                }
+                Open::Reading(_) => crate::design::caption("Loading…").into(),
                 Open::Command(command) => self.command_view(command, width),
-                Open::Proposal(proposal) => self.proposal_view(proposal),
             }
         };
         let mut page = column.push(content);
@@ -1557,52 +1510,6 @@ impl State {
             .into(),
         };
         fact("Recent runs", rows)
-    }
-
-    fn proposal_view<'a>(&'a self, proposal: &'a Proposal) -> Element<'a, Action> {
-        let busy = self.busy();
-        let definition = &proposal.definition;
-        let asked = match proposal.change {
-            Change::Create => "An agent asked to save this command.".to_owned(),
-            Change::Edit { command, .. } => match self.rows.iter().find(|row| row.id == command) {
-                Some(row) => format!("An agent asked to change {} to this.", row.name),
-                None => "An agent asked to change a command that is gone.".to_owned(),
-            },
-        };
-        let mut column = widget::column::with_capacity(8).spacing(space::L);
-        let mut heading = vec![
-            crate::design::title(&definition.name).into(),
-            crate::design::body(asked).into(),
-        ];
-        if !definition.description.is_empty() {
-            heading.push(crate::design::caption(&definition.description).into());
-        }
-        if proposal.requested.variants != definition.variants {
-            heading.push(
-                crate::design::caption(
-                    "Its permissions are limited to what the agent that asked may do.",
-                )
-                .class(cosmic::theme::Text::Custom(crate::design::warning_text))
-                .into(),
-            );
-        }
-        column = column
-            .push(widget::column::with_children(heading).spacing(space::XS))
-            .push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::button::primary("Approve and save")
-                        .on_press_maybe((!busy).then_some(Action::Approve))
-                        .into(),
-                    crate::ui_controls::button::secondary("Decline")
-                        .on_press_maybe((!busy).then_some(Action::Decline))
-                        .into(),
-                ])
-                .spacing(space::S)
-                .wrap(),
-            )
-            .push(self.definition_facts(definition))
-            .push(fact("Instructions", instructions(&definition.prompt)));
-        column.into()
     }
 
     fn draft_view<'a>(&'a self, draft: &'a Draft, width: f32) -> Element<'a, Action> {

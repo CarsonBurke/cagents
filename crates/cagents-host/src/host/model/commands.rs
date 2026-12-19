@@ -701,11 +701,11 @@ impl Registry {
                 }
             };
             ProposalState::Approved {
-                command: command.id,
+                target: command.id,
                 revision: command.revision,
             }
         } else {
-            ProposalState::Rejected
+            ProposalState::Declined
         };
         tx.execute(
             "UPDATE command_proposals SET pending=0,record=?2,summary=?3 WHERE id=?1",
@@ -1006,7 +1006,10 @@ mod tests {
         let approved = registry
             .resolve_command_proposal(pending.id, pending.revision, true)
             .unwrap();
-        let ProposalState::Approved { command, .. } = approved.state else {
+        let ProposalState::Approved {
+            target: command, ..
+        } = approved.state
+        else {
             panic!("Expected approval after the name was freed");
         };
         assert_eq!(registry.command_named("Review").unwrap().id, command);
@@ -1214,7 +1217,11 @@ mod tests {
         );
         assert!(registry.resolve_command_proposal(id, 2, true).is_err());
         let approved = registry.resolve_command_proposal(id, 1, true).unwrap();
-        let ProposalState::Approved { command, revision } = approved.state else {
+        let ProposalState::Approved {
+            target: command,
+            revision,
+        } = approved.state
+        else {
             panic!("Expected an approval receipt");
         };
         let saved = registry.command(command).unwrap();
@@ -1324,7 +1331,7 @@ mod tests {
         let rejected = registry
             .resolve_command_proposal(id, pending.revision, false)
             .unwrap();
-        assert_eq!(rejected.state, ProposalState::Rejected);
+        assert_eq!(rejected.state, ProposalState::Declined);
         assert_eq!(
             registry.resolve_command_proposal(id, pending.revision, true),
             Ok(rejected)
@@ -1355,7 +1362,11 @@ mod tests {
         let approved = registry
             .resolve_command_proposal(proposed.id, 1, true)
             .unwrap();
-        let ProposalState::Approved { command, revision } = approved.state else {
+        let ProposalState::Approved {
+            target: command,
+            revision,
+        } = approved.state
+        else {
             panic!("Expected an approved command");
         };
         definition.name = "Revised by a read-only editor".into();

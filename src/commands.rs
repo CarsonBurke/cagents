@@ -207,6 +207,7 @@ pub struct Proposal {
     #[serde(with = "versioned")]
     pub definition: Definition,
     pub created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
@@ -217,14 +218,51 @@ pub struct ProposalSummary {
     pub owner: Lineage,
     pub change: Change,
     pub name: String,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProposalState {
-    Pending,
-    Approved { command: Uuid, revision: u64 },
-    Rejected,
+pub use crate::proposals::ProposalState;
+
+mod proposal_state_wire {
+    use super::ProposalState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uuid::Uuid;
+
+    #[derive(Serialize, Deserialize)]
+    enum Wire {
+        Pending,
+        Approved { command: Uuid, revision: u64 },
+        Rejected,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &ProposalState,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = match *value {
+            ProposalState::Pending => Wire::Pending,
+            ProposalState::Approved { target, revision } => Wire::Approved {
+                command: target,
+                revision,
+            },
+            ProposalState::Declined => Wire::Rejected,
+        };
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ProposalState, D::Error> {
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Pending => ProposalState::Pending,
+            Wire::Approved { command, revision } => ProposalState::Approved {
+                target: command,
+                revision,
+            },
+            Wire::Rejected => ProposalState::Declined,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

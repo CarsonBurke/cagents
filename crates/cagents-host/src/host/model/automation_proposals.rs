@@ -205,8 +205,8 @@ impl Registry {
                 requested_by,
             )?;
             ProposalState::Approved {
-                automation: automation.id,
-                execution_revision: automation.execution_revision,
+                target: automation.id,
+                revision: automation.execution_revision,
             }
         } else {
             ProposalState::Declined
@@ -504,8 +504,8 @@ mod tests {
             .resolve_automation_proposal(&proposal, approval(&proposal), 200)
             .unwrap();
         let ProposalState::Approved {
-            automation,
-            execution_revision,
+            target: automation,
+            revision: execution_revision,
         } = receipt.state
         else {
             panic!("approval receipt")
