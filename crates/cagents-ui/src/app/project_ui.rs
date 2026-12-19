@@ -1435,20 +1435,8 @@ impl Cagents {
             .as_deref()
             .is_some_and(|active| scope.contains(active));
         self.sidebar_model.projects.remove(index);
-        self.refresh_ui.git.forget(id);
-        if let Some(cancellation) = self.refresh_ui.projects.remove(&id) {
-            cancellation.cancel();
-        }
-        self.github_availability.remove(&id);
-        self.device_github.forget(id);
-        self.review_repositories.remove(&id);
-        self.review_watches.remove(&id);
+        self.teardown_project_runtime(id);
         self.sync_review_request_tracking();
-        self.project_ui.release_project_avatar(id);
-        self.repository_generations.remove(&id);
-        if let Some(cancellation) = self.repository_pr_cancellations.remove(&id) {
-            cancellation.cancel();
-        }
         self.device_ui.repositories_read.remove(&repository);
         Arc::make_mut(&mut self.durable)
             .project_order
@@ -1510,6 +1498,32 @@ impl Cagents {
             self.sync_chrome(),
             self.update_review_requests(review_request_ui::Action::Tick),
         ])
+    }
+
+    /// Clears per-project ephemeral runtime caches, refresh/PR cancellations,
+    /// review watches, device probe state, avatar bindings, and retired
+    /// worktree mappings for a project ID that is no longer represented in
+    /// `sidebar_model`.
+    pub(super) fn teardown_project_runtime(&mut self, id: ProjectId) {
+        self.refresh_ui.git.forget(id);
+        self.refresh_ui.forget_project(id);
+        if let Some(cancellation) = self.refresh_ui.projects.remove(&id) {
+            cancellation.cancel();
+        }
+        self.github_availability.remove(&id);
+        self.device_github.forget(id);
+        self.device_ui.forget_project(id);
+        self.project_devices.forget(id);
+        self.review_repositories.remove(&id);
+        self.review_watches.remove(&id);
+        self.project_ui.release_project_avatar(id);
+        self.repository_generations.remove(&id);
+        if let Some(cancellation) = self.repository_pr_cancellations.remove(&id) {
+            cancellation.cancel();
+        }
+        self.channel_ui
+            .retired_worktree_projects
+            .retain(|_, owner| *owner != id);
     }
 
     pub(super) fn editor_discovery_task() -> Task<Message> {

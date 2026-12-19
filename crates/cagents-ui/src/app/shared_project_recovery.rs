@@ -354,15 +354,8 @@ impl Cagents {
     }
 
     fn discard_shared_checkout_load(&mut self, id: ProjectId) {
-        self.repository_generations.remove(&id);
-        if let Some(cancel) = self.refresh_ui.projects.remove(&id) {
-            cancel.cancel();
-        }
-        if let Some(cancel) = self.repository_pr_cancellations.remove(&id) {
-            cancel.cancel();
-        }
-        self.github_availability.remove(&id);
-        self.refresh_ui.forget_project(id);
+        self.teardown_project_runtime(id);
+        self.sync_review_request_tracking();
     }
 
     fn project_unavailable_checkout(&mut self, repository: &Path) {

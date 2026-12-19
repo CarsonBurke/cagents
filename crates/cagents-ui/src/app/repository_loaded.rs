@@ -290,7 +290,8 @@ impl Cagents {
                     // Background reads still see the project as closed.
                     self.project_ui.closed.remove(repository);
                 } else if self.project_ui.closed.contains(repository) {
-                    self.repository_generations.remove(&project_id);
+                    self.teardown_project_runtime(project_id);
+                    self.sync_review_request_tracking();
                     return ControlFlow::Break(Task::none());
                 }
                 self.forget_shared_checkout(repository);
@@ -432,13 +433,7 @@ impl Cagents {
                         );
                         task = self.defer_repository_reconciliation(repository);
                     }
-                    self.repository_generations.remove(&project_id);
-                    if let Some(previous) = self.repository_pr_cancellations.remove(&project_id) {
-                        previous.cancel();
-                    }
-                    self.github_availability.remove(&project_id);
-                    self.review_repositories.remove(&project_id);
-                    self.review_watches.remove(&project_id);
+                    self.teardown_project_runtime(project_id);
                     self.sync_review_request_tracking();
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
