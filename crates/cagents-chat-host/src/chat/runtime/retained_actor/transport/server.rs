@@ -400,6 +400,8 @@ impl Server {
         let schedule_pending_until = state.schedule.pending_until();
         let schedule = state.schedule.outline();
         let stops_schedule = state.capabilities.stops_schedule;
+        let stop_subagent = state.capabilities.stop_subagent;
+        let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
@@ -493,6 +495,8 @@ impl Server {
             confirmed_session,
             background_subagents,
             interrupt_subagents,
+            stop_subagent,
+            interrupt_stops_background,
             background_tasks: Some(background_tasks),
             schedule_pending_until,
             schedule,

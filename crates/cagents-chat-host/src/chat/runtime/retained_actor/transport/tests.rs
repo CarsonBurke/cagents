@@ -4786,3 +4786,29 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
     let decoded_none: Startup = serde_json::from_value(encoded_none).unwrap();
     assert!(decoded_none.prepared_identity.is_none());
 }
+
+#[test]
+fn resident_background_stop_capabilities_default_true_for_legacy_helpers_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
+    let mut state = (*actor.state()).clone();
+    assert!(state.stop_subagent);
+    assert!(state.interrupt_stops_background);
+
+    // Legacy protocol-2 Claude helpers omitted these fields; absent must default to true.
+    let mut legacy = serde_json::to_value(&state).unwrap();
+    let map = legacy.as_object_mut().unwrap();
+    map.remove("stop_subagent");
+    map.remove("interrupt_stops_background");
+    let decoded_legacy: Resident = serde_json::from_value(legacy).unwrap();
+    assert!(decoded_legacy.stop_subagent);
+    assert!(decoded_legacy.interrupt_stops_background);
+
+    // Non-Claude providers can report false and round-trip accurately.
+    state.stop_subagent = false;
+    state.interrupt_stops_background = false;
+    let encoded = serde_json::to_value(&state).unwrap();
+    let decoded: Resident = serde_json::from_value(encoded).unwrap();
+    assert!(!decoded.stop_subagent);
+    assert!(!decoded.interrupt_stops_background);
+}

@@ -123,19 +123,13 @@ impl LocalHandle {
         notify: impl Fn(Update, Option<String>) + Send + Sync + 'static,
         observer: RetainedObserver,
     ) -> Result<Self, String> {
-        if source.launch.provider != crate::agent::Provider::Claude {
-            return Err("Retained stream actors require Claude".into());
+        let scope = resolve_retained_launch_scope(source.launch.provider, &spec)?;
+        if source.launch.provider == crate::agent::Provider::Claude {
+            super::super::protocol::claude::apply_spawn_attribution(
+                &mut spec,
+                store.retained_directory()?,
+            );
         }
-        let scope = crate::account::scope::LaunchAccountScope::resolve(
-            source.launch.provider,
-            &spec.working_directory,
-            &spec.arguments,
-            |name| spec.environment.get(name).map(std::ffi::OsString::from),
-        )?;
-        super::super::protocol::claude::apply_spawn_attribution(
-            &mut spec,
-            store.retained_directory()?,
-        );
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();
         Self::start_with_scope(
@@ -145,7 +139,7 @@ impl LocalHandle {
             store,
             source.launch.session_id,
             None,
-            Some(scope),
+            scope,
             Some(observer),
             confirmed_session,
             move |update| {
@@ -2349,5 +2343,111 @@ impl LocalHandle {
                 Err("Native chat teardown did not complete; provider state is unconfirmed".into())
             }
         }
+    }
+}
+
+pub(super) fn resolve_retained_launch_scope(
+    provider: crate::agent::Provider,
+    spec: &ProcessSpec,
+) -> Result<Option<crate::account::scope::LaunchAccountScope>, String> {
+    if !super::retained_actor::transport::supports_retained_json_lines(provider) {
+        return Err("Retained stream actors require a JSON-lines chat provider".into());
+    }
+    match crate::account::scope::LaunchAccountScope::resolve(
+        provider,
+        &spec.working_directory,
+        &spec.arguments,
+        |name| spec.environment.get(name).map(std::ffi::OsString::from),
+    ) {
+        Ok(scope) => Ok(Some(scope)),
+        // Omp manages its own account rotation and has no single attested
+        // credential-directory scope.
+        Err(_) if provider == crate::agent::Provider::Omp => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod retained_scope_tests {
+    use super::resolve_retained_launch_scope;
+    use crate::agent::Provider;
+    use crate::chat::protocol::{ProcessSpec, TransportSpec};
+    use std::collections::BTreeMap;
+
+    fn spec_with_env(
+        cwd: &std::path::Path,
+        env: &[(&str, &str)],
+        arguments: &[&str],
+    ) -> ProcessSpec {
+        ProcessSpec {
+            program: "/bin/true".into(),
+            arguments: arguments.iter().map(|arg| (*arg).into()).collect(),
+            working_directory: cwd.to_path_buf(),
+            environment: env
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect::<BTreeMap<_, _>>(),
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            execution: None,
+            messages: None,
+            followed: false,
+            stdout_noise: None,
+        }
+    }
+
+    #[test]
+    fn resolve_retained_launch_scope_supports_all_json_lines_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_home = dir.path().join("claude");
+        let agy_home = dir.path().join("agy");
+        let muse_home = dir.path().join("muse");
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&muse_home).unwrap();
+
+        let claude_spec = spec_with_env(
+            dir.path(),
+            &[("CLAUDE_CONFIG_DIR", claude_home.to_str().unwrap())],
+            &[],
+        );
+        let claude_scope = resolve_retained_launch_scope(Provider::Claude, &claude_spec)
+            .unwrap()
+            .expect("claude resolves physical scope");
+        assert_eq!(claude_scope.provider, Provider::Claude);
+
+        let omp_spec = spec_with_env(dir.path(), &[], &[]);
+        assert_eq!(
+            resolve_retained_launch_scope(Provider::Omp, &omp_spec).unwrap(),
+            None
+        );
+
+        let agy_spec = spec_with_env(
+            dir.path(),
+            &[],
+            &[
+                crate::agent::antigravity::HOME_OPTION,
+                agy_home.to_str().unwrap(),
+            ],
+        );
+        let agy_scope = resolve_retained_launch_scope(Provider::Antigravity, &agy_spec)
+            .unwrap()
+            .expect("antigravity resolves physical scope");
+        assert_eq!(agy_scope.provider, Provider::Antigravity);
+
+        let muse_spec = spec_with_env(
+            dir.path(),
+            &[("XDG_CONFIG_HOME", muse_home.to_str().unwrap())],
+            &[],
+        );
+        std::fs::create_dir_all(muse_home.join("muse")).unwrap();
+        let muse_scope = resolve_retained_launch_scope(Provider::Muse, &muse_spec)
+            .unwrap()
+            .expect("muse resolves physical scope");
+        assert_eq!(muse_scope.provider, Provider::Muse);
+
+        // Codex uses the Unix WebSocket native holder, not retained stream actors.
+        let codex_spec = spec_with_env(dir.path(), &[], &[]);
+        assert!(resolve_retained_launch_scope(Provider::Codex, &codex_spec).is_err());
     }
 }
