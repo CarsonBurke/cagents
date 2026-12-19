@@ -89,8 +89,7 @@ impl Page {
                 Some(error) => crate::live_read::failed(
                     "This candidate couldn’t be read",
                     error,
-                    self.gated(context, Action::RetryRead)
-                        .filter(|_| !self.read.reading()),
+                    crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
                 )
                 .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
@@ -189,8 +188,7 @@ impl Page {
                 self.read.read_ms(),
                 context.now_ms,
                 error,
-                self.gated(context, Action::RetryRead)
-                    .filter(|_| !self.read.reading()),
+                crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
             ));
         }
         lines.push(self.tabs(context));

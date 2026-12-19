@@ -666,8 +666,8 @@ impl State {
     }
 
     /// Try again, while no read is in flight and no dialog is open.
-    fn retry(&self, modal_open: bool) -> Option<Action> {
-        (!modal_open && !self.read.0.reading()).then_some(Action::Refresh)
+    fn retry(&self, modal_open: bool) -> crate::live_read::Retry<Action> {
+        crate::live_read::Retry::of(&self.read.0, (!modal_open).then_some(Action::Refresh))
     }
 
     fn error_banner<'a>(&self, error: &'a str, modal_open: bool) -> Element<'a, Action> {

@@ -334,6 +334,43 @@ fn sentence(reason: &str) -> String {
     }
 }
 
+/// What a pane's Try again does: start `Message`, wait for the read
+/// already in flight, or nothing while a dialog holds the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retry<Message> {
+    Ready(Message),
+    Trying,
+    Blocked,
+}
+
+impl<Message> Retry<Message> {
+    /// Try again for `read`, offering `action` (`None` while a dialog holds
+    /// the window) unless a read is already in flight.
+    pub fn of<R>(read: &LiveRead<R>, action: Option<Message>) -> Self {
+        if read.reading() {
+            Self::Trying
+        } else {
+            action.map_or(Self::Blocked, Self::Ready)
+        }
+    }
+
+    /// The button's label, which says when a read is already under way so
+    /// a disabled button does not look broken.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Trying => "Trying again…",
+            Self::Ready(_) | Self::Blocked => "Try again",
+        }
+    }
+
+    pub fn action(self) -> Option<Message> {
+        match self {
+            Self::Ready(action) => Some(action),
+            Self::Trying | Self::Blocked => None,
+        }
+    }
+}
+
 /// The words of [`stale_notice`]: how old the data shown is, then why it
 /// could not be updated.
 fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
@@ -355,7 +392,7 @@ pub fn stale_notice<'a, Message: Clone + 'a>(
     read_ms: Option<u64>,
     now_ms: u64,
     error: &str,
-    retry: Option<Message>,
+    retry: Retry<Message>,
 ) -> Element<'a, Message> {
     widget::row::with_children(vec![
         crate::ui_controls::passive_icon(
@@ -367,8 +404,8 @@ pub fn stale_notice<'a, Message: Clone + 'a>(
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into(),
-        crate::ui_controls::button::quiet("Try again")
-            .on_press_maybe(retry)
+        crate::ui_controls::button::quiet(retry.label())
+            .on_press_maybe(retry.action())
             .into(),
     ])
     .spacing(space::S)
@@ -381,7 +418,7 @@ pub fn stale_notice<'a, Message: Clone + 'a>(
 pub fn failed<'a, Message: Clone + 'a>(
     title: &'a str,
     error: &str,
-    retry: Option<Message>,
+    retry: Retry<Message>,
 ) -> crate::ui_controls::Placeholder<'a, Message> {
     crate::ui_controls::placeholder(title)
         .icon(crate::ui_controls::Icon::Warning.handle())
@@ -389,7 +426,7 @@ pub fn failed<'a, Message: Clone + 'a>(
             "{} Cagents tries again on its own.",
             sentence(error)
         ))
-        .action(crate::ui_controls::button::secondary("Try again").on_press_maybe(retry))
+        .action(crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()))
 }
 
 #[cfg(test)]
@@ -564,6 +601,16 @@ mod tests {
             stale_text("this candidate", None, now, "Gone"),
             "Couldn’t update this candidate: Gone."
         );
+    }
+
+    #[test]
+    fn try_again_says_when_a_read_is_already_under_way() {
+        let (mut live, _) = read();
+        assert_eq!(Retry::of(&live, Some(1)), Retry::Ready(1));
+        assert_eq!(Retry::of(&live, None::<u8>), Retry::Blocked);
+        live.start().unwrap();
+        let trying = Retry::of(&live, Some(1));
+        assert_eq!((trying.label(), trying.action()), ("Trying again…", None));
     }
 
     #[test]

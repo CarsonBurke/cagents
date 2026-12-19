@@ -1650,8 +1650,7 @@ impl<'a> View<'a> {
                 state.list.read_ms(),
                 state.now_ms,
                 error,
-                self.gated(Action::Refresh)
-                    .filter(|_| !state.list.reading()),
+                crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
             ));
         }
         widget::container(header)
@@ -1973,8 +1972,7 @@ impl<'a> View<'a> {
                 Some(error) => crate::live_read::failed(
                     "Candidates couldn’t be read",
                     error,
-                    self.gated(Action::Refresh)
-                        .filter(|_| !state.list.reading()),
+                    crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
                 )
                 .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
