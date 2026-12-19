@@ -701,7 +701,7 @@ impl Server {
                 return Err("Attach must authenticate a new epoch; an existing attachment cannot upgrade its capability".into());
             }
             let close_only = request.method == "attach_close";
-            if !close_only {
+            if !close_only && self.source.launch.provider != crate::agent::Provider::Omp {
                 self.actor
                     .launch_account_scope()
                     .map_err(str::to_owned)?

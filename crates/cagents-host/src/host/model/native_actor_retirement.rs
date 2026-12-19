@@ -249,6 +249,8 @@ impl NativeActorRetirement {
     }
 
     fn validate(&self) -> Result<(), String> {
+        let provider = self.source.launch.provider;
+        let requires_uuid = chat::runtime::requires_uuid_session_id(provider);
         if self.actor.is_nil()
             || self.owner.kind != crate::daemon::holder_registry::Kind::Native
             || !crate::daemon::holder_registry::record_application_matches(&self.owner)
@@ -258,23 +260,25 @@ impl NativeActorRetirement {
                 .proof
                 .as_ref()
                 .is_some_and(|proof| proof.is_complete() && proof.boot_id == self.owner.boot)
-            || self.source.launch.provider != crate::agent::Provider::Claude
+            || !chat::runtime::supports_retained_json_lines(provider)
             || self.scope.as_ref().is_ok_and(|scope| {
-                scope.provider != self.source.launch.provider || !scope.canonical_home.is_absolute()
+                scope.provider != provider || !scope.canonical_home.is_absolute()
             })
             || !valid_continuity(&self.source, self.phase)
             || self.source.owned_codex_listener.is_some()
             || !self.source.has_valid_native_continuity()
-            || self
-                .source
-                .launch
-                .session_id
-                .as_ref()
-                .is_some_and(|id| Uuid::parse_str(id).is_err())
-            || self
-                .confirmed_session
-                .as_ref()
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+            || (requires_uuid
+                && self
+                    .source
+                    .launch
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| Uuid::parse_str(id).is_err()))
+            || (requires_uuid
+                && self
+                    .confirmed_session
+                    .as_ref()
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_err()))
             || self
                 .source
                 .launch
@@ -392,22 +396,25 @@ fn validate_actor_source(
     source: &chat::Session,
     phase: NativeActorPhase,
 ) -> Result<(), String> {
+    let provider = source.launch.provider;
+    let requires_uuid = chat::runtime::requires_uuid_session_id(provider);
     if actor.is_nil()
         || owner.kind != crate::daemon::holder_registry::Kind::Native
         || !crate::daemon::holder_registry::record_application_matches(owner)
         || owner.terminal != source.id
-        || source.launch.provider != crate::agent::Provider::Claude
+        || !chat::runtime::supports_retained_json_lines(provider)
         || !source
             .proof
             .as_ref()
             .is_some_and(|proof| proof.is_complete() && proof.boot_id == owner.boot)
         || !valid_continuity(source, phase)
         || source.owned_codex_listener.is_some()
-        || source
-            .launch
-            .session_id
-            .as_ref()
-            .is_some_and(|id| Uuid::parse_str(id).is_err())
+        || (requires_uuid
+            && source
+                .launch
+                .session_id
+                .as_ref()
+                .is_some_and(|id| Uuid::parse_str(id).is_err()))
         || !source.has_valid_native_continuity()
     {
         return Err("Retained actor census has invalid authenticated ownership".into());
@@ -1879,5 +1886,88 @@ pub(super) mod tests {
         registry
             .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
             .unwrap();
+    }
+
+    #[test]
+    fn registers_and_retires_non_claude_retained_actors() {
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let home = directory.path().join("provider-home");
+        std::fs::create_dir(&home).unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+
+        // Antigravity: UUID session ID + physical LaunchAccountScope.
+        let (actor, owner, mut source, mut scope) = fixture(&home);
+        let agy_session = Uuid::new_v4().to_string();
+        source.launch.provider = Provider::Antigravity;
+        source.launch.recipe.program = "agy".into();
+        source.launch.session_id = Some(agy_session.clone());
+        source.native_continuity =
+            chat::NativeContinuity::retained_actor_for(Provider::Antigravity);
+        scope.provider = Provider::Antigravity;
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        registry
+            .commit_native_actor_retirement(
+                actor,
+                &owner,
+                &source,
+                Ok(&scope),
+                Some(agy_session.as_str()),
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .native_actor_retirement(actor)
+                .unwrap()
+                .unwrap()
+                .confirmed_session(),
+            Some(agy_session.as_str())
+        );
+
+        // Omp: unscoped (multi-account) + UUID session ID.
+        let (actor, owner, mut source, _) = fixture(&home);
+        source.launch.provider = Provider::Omp;
+        source.launch.recipe.program = "omp".into();
+        source.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Omp);
+        let omp_err = "Omp rotates accounts without a single directory scope";
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Err(omp_err))
+            .unwrap();
+        registry
+            .commit_native_actor_retirement(actor, &owner, &source, Err(omp_err), None)
+            .unwrap();
+
+        // Muse: non-UUID session ID + physical LaunchAccountScope.
+        let (actor, owner, mut source, mut scope) = fixture(&home);
+        source.launch.provider = Provider::Muse;
+        source.launch.recipe.program = "muse".into();
+        source.launch.session_id = Some("muse-thread-42".into());
+        source.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Muse);
+        scope.provider = Provider::Muse;
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        registry
+            .commit_native_actor_retirement(
+                actor,
+                &owner,
+                &source,
+                Ok(&scope),
+                Some("muse-thread-42"),
+            )
+            .unwrap();
+
+        // Codex uses the Unix WebSocket holder and is rejected here.
+        let (actor, owner, mut source, mut scope) = fixture(&home);
+        source.launch.provider = Provider::Codex;
+        scope.provider = Provider::Codex;
+        assert!(
+            registry
+                .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+                .is_err()
+        );
     }
 }

@@ -1749,7 +1749,7 @@ impl Registry {
             .as_ref()
             .is_some_and(|proof| proof.is_complete() && &proof.boot_id != boot)
             || source.id != current.id
-            || source.launch.provider != crate::agent::Provider::Claude
+            || !crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.launch.provider != current.launch.provider
             || source.launch.recipe != current.launch.recipe
             || source.launch.session_id.is_some()
