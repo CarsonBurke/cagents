@@ -110,6 +110,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
             open.iter().chain(all.iter()),
             cancellation,
         );
+        super::numbered::record_discovered_pull_requests(
+            repository,
+            open.iter().chain(all.iter()),
+            cancellation,
+        );
         Ok(AuthoredPullRequests {
             viewer,
             open,

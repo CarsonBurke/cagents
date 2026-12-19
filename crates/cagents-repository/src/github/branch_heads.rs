@@ -235,6 +235,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if let Some((root, _)) = shared_ctx
             && !updates.is_empty()
         {
+            let discovered_prs: Vec<&PullRequest> = updates
+                .iter()
+                .filter_map(|(_, entry)| entry.pull_request.as_ref())
+                .collect();
+            if !discovered_prs.is_empty() {
+                super::numbered::record_discovered_pull_requests(
+                    repository,
+                    discovered_prs,
+                    cancellation,
+                );
+            }
             let _ = repo_cache::record_branch_heads(&root, updates, polling::now());
         }
         answers

@@ -624,6 +624,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 pull_requests.iter(),
                 cancellation,
             );
+            super::numbered::record_discovered_pull_requests(
+                repository,
+                pull_requests.iter(),
+                cancellation,
+            );
         }
         Ok(SidebarListing {
             pull_requests,

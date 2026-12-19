@@ -3,7 +3,9 @@
 //! Shared across `cagentsd` (Work board) and every `cagents-ui` window via
 //! `polling::shared_root()` so multiple processes polling the same checkouts
 //! do not repeat identical GraphQL repository-resolution queries.
-use super::{GitHubRepoKey, PullRequest, PullRequestCheck, PullRequestKey, SidebarListing};
+use super::{
+    GitHubRepoKey, PullRequest, PullRequestCheck, PullRequestKey, SidebarListing, numbered::Issue,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,6 +31,8 @@ const BRANCH_HEADS_CACHE_FILE: &str = "branch-heads.json";
 const BRANCH_HEADS_LOCK_FILE: &str = "branch-heads.lock";
 const CHECKS_CACHE_FILE: &str = "pr-checks.json";
 const CHECKS_LOCK_FILE: &str = "pr-checks.lock";
+const NUMBERED_CACHE_FILE: &str = "numbered-items.json";
+const NUMBERED_LOCK_FILE: &str = "numbered-items.lock";
 const FORMAT_VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: u64 = 128 * 1024;
@@ -38,6 +42,8 @@ const MAX_BRANCH_HEAD_ENTRIES: usize = 512;
 const MAX_BRANCH_HEAD_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CHECKS_ENTRIES: usize = 256;
 const MAX_CHECKS_CACHE_BYTES: u64 = 1024 * 1024;
+const MAX_NUMBERED_ENTRIES: usize = 1024;
+const MAX_NUMBERED_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
@@ -75,6 +81,26 @@ pub(super) struct CachedPrChecks {
     pub(super) recorded_at: u64,
     pub(super) expires_at: u64,
     pub(super) checks: Vec<PullRequestCheck>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NumberedDiskCache {
+    version: u32,
+    entries: BTreeMap<String, CachedNumbered>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum CachedNumberedValue {
+    PullRequest(Box<PullRequest>),
+    Issue(Box<Issue>),
+    Missing,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedNumbered {
+    pub(super) recorded_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) value: CachedNumberedValue,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -673,6 +699,140 @@ pub(super) fn record_checks(
     }
     let mut temp = tempfile::Builder::new()
         .prefix(".pr-checks.")
+        .tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(&payload)?;
+    temp.flush()?;
+    temp.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Computes an opaque SHA-256 key over credential fingerprint, repository
+/// identity, and item number so `cagentsd`, `cagents-ui`, `ceditor`, and
+/// `cagents-cli` share `#N` PR/issue lookups across processes.
+pub(super) fn numbered_fingerprint(
+    credential: &str,
+    repository: &GitHubRepoKey,
+    number: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-numbered-item-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    hash_repo(&mut hasher, repository);
+    update_bytes(&mut hasher, &number.to_le_bytes());
+    finish_hex(hasher)
+}
+
+fn read_numbered_cache(path: &Path) -> Option<NumberedDiskCache> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_NUMBERED_CACHE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_NUMBERED_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_NUMBERED_CACHE_BYTES {
+        return None;
+    }
+    let cache = serde_json::from_slice::<NumberedDiskCache>(&bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache)
+}
+
+/// Looks up a batch of numbered PR/issue entries under a single shared lock.
+pub(super) fn lookup_numbered_batch(
+    root: &Path,
+    keys: &[String],
+    now_unix: u64,
+) -> Vec<Option<CachedNumbered>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let path = root.join(NUMBERED_CACHE_FILE);
+    if !path.exists() {
+        return vec![None; keys.len()];
+    }
+    let Ok(_lock) = CacheLock::acquire(root, NUMBERED_LOCK_FILE, libc::LOCK_SH) else {
+        return vec![None; keys.len()];
+    };
+    let Some(cache) = read_numbered_cache(&path) else {
+        return vec![None; keys.len()];
+    };
+    keys.iter()
+        .map(|key| {
+            cache
+                .entries
+                .get(key)
+                .filter(|entry| entry.expires_at > now_unix)
+                .cloned()
+        })
+        .collect()
+}
+
+/// Persists a batch of numbered PR/issue entries into `root`, pruning expired
+/// entries and keeping newer concurrent writes intact.
+pub(super) fn record_numbered_batch(
+    root: &Path,
+    updates: Vec<(String, CachedNumbered)>,
+    now_unix: u64,
+) -> io::Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _lock = CacheLock::acquire(root, NUMBERED_LOCK_FILE, libc::LOCK_EX)?;
+    let path = root.join(NUMBERED_CACHE_FILE);
+    let mut entries = read_numbered_cache(&path)
+        .map(|cache| cache.entries)
+        .unwrap_or_default();
+    entries.retain(|_, existing| existing.expires_at > now_unix);
+    for (key, entry) in updates {
+        let keep_existing = entries
+            .get(&key)
+            .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
+        if !keep_existing {
+            entries.insert(key, entry);
+        }
+    }
+    let evict_oldest = |map: &mut BTreeMap<String, CachedNumbered>| -> bool {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        map.remove(&oldest);
+        true
+    };
+    while entries.len() > MAX_NUMBERED_ENTRIES {
+        if !evict_oldest(&mut entries) {
+            break;
+        }
+    }
+    let payload = loop {
+        let bytes = serde_json::to_vec(&NumberedDiskCache {
+            version: FORMAT_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 <= MAX_NUMBERED_CACHE_BYTES || entries.len() <= 1 {
+            break bytes;
+        }
+        if !evict_oldest(&mut entries) {
+            break bytes;
+        }
+    };
+    if payload.len() as u64 > MAX_NUMBERED_CACHE_BYTES {
+        return Ok(());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".numbered-items.")
         .tempfile_in(root)?;
     temp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
