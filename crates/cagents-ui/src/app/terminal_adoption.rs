@@ -601,7 +601,7 @@ impl Cagents {
                 Task::batch([viewport, self.attach_next_restored_agent()])
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Restore, &error);
                 self.attach_next_restored_agent()
             }
         }

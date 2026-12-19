@@ -87,6 +87,14 @@ impl Activity {
         }
     }
 
+    /// What didn't happen, for a failure other than a refusal.
+    fn failure(self) -> String {
+        match self {
+            Self::PinWork => "Couldn't pin this card.".to_owned(),
+            _ => format!("Couldn't {}.", self.verb()),
+        }
+    }
+
     fn refusal(self, scoped: bool, remote: bool) -> String {
         let subject = if scoped {
             "this window's agent session"
@@ -135,27 +143,28 @@ impl Failure {
         })
     }
 
+    /// A failure of `activity`. A permission refusal says what this window
+    /// may not do; any other answer the daemon gave in its own words leads
+    /// as it is, since the daemon writes those for the person. Everything
+    /// else, from a lost connection to an internal error, says what didn't
+    /// happen and keeps the raw report beneath it.
     pub(super) fn control(error: ControlError, activity: Activity, scoped: bool) -> Self {
-        Self::permission_denied(&error, activity, scoped).unwrap_or_else(|| {
-            // Preserve the existing formatting for failures outside this case.
-            let message = match activity {
-                Activity::ViewAutomations
-                | Activity::ChangeAutomations
-                | Activity::ViewLifecycle
-                | Activity::ViewCandidates
-                | Activity::ChangeCandidates
-                | Activity::ControlBrowser
-                | Activity::RemoveAgentNames
-                | Activity::ViewCommands
-                | Activity::ChangeCommands
-                | Activity::RunCommands => error.reason(),
-                _ => error.to_string(),
-            };
-            Self {
-                message,
+        if let Some(refusal) = Self::permission_denied(&error, activity, scoped) {
+            return refusal;
+        }
+        match error {
+            ControlError::Remote { code, .. } if code != ProtocolErrorCode::Internal => Self {
+                message: error.reason(),
                 details: None,
+            },
+            error => {
+                let notice = TransientNotice::failure(activity.failure(), error);
+                Self {
+                    message: notice.message,
+                    details: notice.details,
+                }
             }
-        })
+        }
     }
 
     pub(super) fn remote(activity: Activity) -> String {
@@ -171,8 +180,18 @@ impl Failure {
     }
 }
 
+/// [`Failure::control`] for a surface that shows one block of text: the
+/// failure's own sentence first, its raw report on the line beneath. A
+/// permission refusal says all the person needs, so it stands alone.
 pub(super) fn message(error: ControlError, activity: Activity, scoped: bool) -> String {
-    Failure::control(error, activity, scoped).message
+    if let Some(refusal) = Failure::permission_denied(&error, activity, scoped) {
+        return refusal.message;
+    }
+    let failure = Failure::control(error, activity, scoped);
+    match failure.details {
+        Some(details) => format!("{}\n{details}", failure.message),
+        None => failure.message,
+    }
 }
 
 /// A User connection to the daemon, started if need be, on the connection
@@ -295,5 +314,63 @@ mod tests {
         );
         assert_eq!(history.message, "This automation is no longer available");
         assert!(history.details.is_none());
+    }
+
+    #[test]
+    fn other_failures_say_what_did_not_happen_and_keep_the_raw_report_beneath() {
+        for (activity, expected) in [
+            (Activity::ViewWork, "Couldn't view Work."),
+            (Activity::PinWork, "Couldn't pin this card."),
+            (
+                Activity::ViewApprovals,
+                "Couldn't view automation requests.",
+            ),
+            (
+                Activity::DecideApproval,
+                "Couldn't approve or decline automation requests.",
+            ),
+            (Activity::ViewAutomations, "Couldn't view automations."),
+        ] {
+            let internal = || ControlError::Remote {
+                code: ProtocolErrorCode::Internal,
+                message: "store read failed: EIO".into(),
+                retryable: false,
+            };
+            let raw = internal().to_string();
+            let failure = Failure::control(internal(), activity, false);
+            assert_eq!(failure.message, expected);
+            assert_eq!(failure.details.as_deref(), Some(raw.as_str()));
+            assert_eq!(
+                message(internal(), activity, false),
+                format!("{expected}\n{raw}")
+            );
+
+            let closed = Failure::control(ControlError::ConnectionClosed, activity, false);
+            assert_eq!(closed.message, expected);
+            let details = closed.details.unwrap();
+            assert!(details.starts_with("Try again once cagents reconnects.\n"));
+            assert!(details.ends_with(&ControlError::ConnectionClosed.to_string()));
+        }
+    }
+
+    #[test]
+    fn the_daemons_own_sentence_leads_for_every_activity() {
+        for activity in [
+            Activity::ViewWork,
+            Activity::PinWork,
+            Activity::ViewApprovals,
+        ] {
+            let failure = Failure::control(
+                ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    message: "No card on the board is named Parser".into(),
+                    retryable: false,
+                },
+                activity,
+                false,
+            );
+            assert_eq!(failure.message, "No card on the board is named Parser");
+            assert!(failure.details.is_none());
+        }
     }
 }

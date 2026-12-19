@@ -4,6 +4,36 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// What the pane strip was asked to do when it refused, for
+/// [`Cagents::report_strip_error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StripAttempt {
+    /// Adding a new pane.
+    Open,
+    /// Putting back a pane that was already running, such as an adopted
+    /// terminal.
+    Restore,
+    /// Moving the focus to a pane.
+    Focus,
+    /// Changing a pane's width.
+    Resize,
+    /// Taking a pane away.
+    Close,
+}
+
+impl StripAttempt {
+    pub(super) fn notice(self, error: &crate::workspace::WorkspaceError) -> TransientNotice {
+        let message = match self {
+            Self::Open => "Couldn't open the pane. Try opening it again.",
+            Self::Restore => "Couldn't show a pane that is already running.",
+            Self::Focus => "Couldn't move to that pane. Click it to focus it.",
+            Self::Resize => "Couldn't resize the pane. Try again.",
+            Self::Close => "Couldn't close the pane. Try closing it again.",
+        };
+        TransientNotice::failure(message, error)
+    }
+}
+
 /// Update handoff, window-close save, and application exit state for [`Cagents`].
 #[derive(Default)]
 pub(super) struct ExitState {
@@ -1070,6 +1100,16 @@ impl Cagents {
         }
     }
 
+    /// Reports that the pane strip refused `attempt`, in words about the
+    /// pane, with the strip's own reason beneath.
+    pub(super) fn report_strip_error(
+        &mut self,
+        attempt: StripAttempt,
+        error: &crate::workspace::WorkspaceError,
+    ) {
+        self.status = Some(attempt.notice(error));
+    }
+
     pub(super) fn report_notice(&mut self, notice: TransientNotice) {
         self.report_notice_under(notice, &crate::daemon_health::current());
     }
@@ -1338,5 +1378,36 @@ mod exit_state_tests {
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
         assert_eq!(geom.content_width(1.0), geom.width);
+    }
+}
+
+#[cfg(test)]
+mod strip_attempt_tests {
+    use super::*;
+
+    /// A refusal from the pane strip says what didn't happen to the pane;
+    /// the strip's own wording, with its card identifiers, stays beneath.
+    #[test]
+    fn strip_refusals_lead_with_the_pane_not_the_strip() {
+        let card = CardId::new();
+        let error = crate::workspace::WorkspaceError::UnknownCard(card);
+        for attempt in [
+            StripAttempt::Open,
+            StripAttempt::Restore,
+            StripAttempt::Focus,
+            StripAttempt::Resize,
+            StripAttempt::Close,
+        ] {
+            let notice = attempt.notice(&error);
+            assert_eq!(notice.severity, NoticeSeverity::Error);
+            assert!(
+                notice.message.starts_with("Couldn't "),
+                "{}",
+                notice.message
+            );
+            assert!(!notice.message.contains("workspace"), "{}", notice.message);
+            assert!(!notice.message.contains("card"), "{}", notice.message);
+            assert_eq!(notice.details, Some(error.to_string()));
+        }
     }
 }
