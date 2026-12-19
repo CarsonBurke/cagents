@@ -3568,6 +3568,7 @@ impl Cagents {
         for (position, project) in self.sidebar_model.projects.iter().enumerate() {
             // One primary-branch lookup and placeholder per project refresh,
             // regardless of how many unnamed channels it contains.
+            let primary_branch = primary_branch_name(project);
             let unnamed = default_channel_title(Some(project));
             // Only a channel with an explicit checkout needs the index.
             // Share it among the project's channels, so status refreshes
@@ -3748,6 +3749,11 @@ impl Cagents {
                 });
                 let checkout_listed = linked.is_some();
                 let checkout_birth = linked.and_then(SidebarWorktree::checkout_birth_time);
+                let branch = if channel.checkout.is_some() {
+                    linked.and_then(worktree_branch_name)
+                } else {
+                    primary_branch
+                };
                 let incarnation = crate::workspace_model::ChannelIncarnation {
                     registry,
                     channel: channel.id,
@@ -3772,6 +3778,7 @@ impl Cagents {
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
+                        && row.branch.as_deref() == branch
                 });
                 if !unchanged {
                     let mut row = SidebarChannel::new(
@@ -3797,7 +3804,8 @@ impl Cagents {
                     row.deletion = deletion;
                     row = row
                         .with_notification_preview(notification_preview.cloned())
-                        .with_scheduled(scheduled);
+                        .with_scheduled(scheduled)
+                        .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
                 index += 1;
@@ -3943,19 +3951,35 @@ pub(super) fn channel_display_title<'a>(
     default_channel_title(project)
 }
 
+pub(super) fn worktree_branch_name(worktree: &SidebarWorktree) -> Option<&str> {
+    if worktree.detached {
+        return None;
+    }
+    worktree
+        .branch
+        .as_deref()
+        .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch))
+        .filter(|branch| !branch.is_empty())
+}
+
+pub(super) fn primary_worktree(project: &SidebarProject) -> Option<&SidebarWorktree> {
+    if project.kind != ProjectKind::Git {
+        return None;
+    }
+    let folder = project.folder();
+    project
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == folder)
+}
+
+pub(super) fn primary_branch_name(project: &SidebarProject) -> Option<&str> {
+    primary_worktree(project).and_then(worktree_branch_name)
+}
+
 fn default_channel_title(project: Option<&SidebarProject>) -> Cow<'static, str> {
-    let branch = project.and_then(|project| {
-        project
-            .worktrees
-            .iter()
-            .find(|worktree| project.is_primary_worktree(&worktree.path))
-            .and_then(|worktree| worktree.branch.as_deref())
-    });
-    match branch {
-        Some(branch) => Cow::Owned(format!(
-            "New channel · {}",
-            branch.strip_prefix("refs/heads/").unwrap_or(branch)
-        )),
+    match project.and_then(primary_branch_name) {
+        Some(branch) => Cow::Owned(format!("New channel · {branch}")),
         None => Cow::Borrowed("New channel"),
     }
 }

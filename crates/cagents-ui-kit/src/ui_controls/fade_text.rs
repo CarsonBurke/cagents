@@ -100,6 +100,7 @@ pub struct FadeText<'a> {
     least: f32,
     lines: usize,
     marks: Vec<Mark>,
+    accessible_name: Option<String>,
 }
 
 /// A stretch of a line set apart from the rest: drawn in a colour of its
@@ -209,6 +210,7 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         least: 0.0,
         lines: 1,
         marks: Vec::new(),
+        accessible_name: None,
     }
 }
 
@@ -368,6 +370,13 @@ impl<'a> FadeText<'a> {
         self
     }
 
+    /// Overrides the accessible label read out by assistive technology while
+    /// keeping the drawn text unchanged.
+    pub fn accessible_name(mut self, name: impl Into<String>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
     /// A single-line caption inside a control that already has an accessible
     /// name. Take its drawing budget before preparing any widget text.
     pub(super) fn control_caption<Message: 'a>(
@@ -435,9 +444,10 @@ impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
             one_line(text.content)
         };
         // What a budget cuts from the drawing is still read out.
+        let explicit = text.accessible_name.clone();
         let name = text.limit.map(|_| content.clone().into_owned());
         let (content, cut) = within(content, text.limit);
-        let name = match name.filter(|_| cut) {
+        let name = match explicit.or_else(|| name.filter(|_| cut)) {
             Some(full) => AccessibleName::Full(full),
             None => AccessibleName::Text,
         };
