@@ -172,9 +172,9 @@ pub(super) fn process_admitted_request(
                         },
                     )?
                 }
-                // The first part copies and hashes up to 256 MiB, touching
-                // nothing of the host's, so it doesn't hold back shutdown or
-                // an upgrade.
+                // The first part hashes the file and each part streams a chunk,
+                // touching nothing of the host's, so it doesn't hold back
+                // shutdown or an upgrade.
                 crate::device_service::Operation::ReadFilePart(request) => {
                     drop(shared);
                     crate::device_service::file_download::serve(client_id, request).map_err(

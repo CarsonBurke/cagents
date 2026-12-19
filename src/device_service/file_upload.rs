@@ -34,6 +34,38 @@ pub const fn free_reserve(size: u64) -> u64 {
     if size / 20 < most { size / 20 } else { most }
 }
 
+/// A size as a person reads it, in GB to a tenth past 1 GiB.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(super) fn size_label(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < GIB {
+        return crate::artifact::size_label(bytes);
+    }
+    let tenths = (bytes / (GIB / 10)).max(10);
+    match tenths % 10 {
+        0 => format!("{} GB", tenths / 10),
+        tenth => format!("{}.{tenth} GB", tenths / 10),
+    }
+}
+
+/// The bytes the file system holding `path` can still take while keeping its
+/// [`free_reserve`] free.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(super) fn disk_room(path: &std::path::Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+    let (unit, blocks, free, available) = crate::device_stats::block_counts(&path)
+        .ok_or_else(|| "its disk's free space couldn't be read".to_owned())?;
+    let size = blocks
+        .saturating_sub(free)
+        .saturating_add(available)
+        .saturating_mul(unit);
+    Ok(available
+        .saturating_mul(unit)
+        .saturating_sub(free_reserve(size)))
+}
+
 /// How long the device keeps a file it was sent.
 pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -178,44 +210,20 @@ mod receive {
         format!(
             "The device doesn't have room for {name} ({} needed, {} free). Free some space on \
              the device. {}",
-            size_label(size),
-            size_label(room),
+            super::size_label(size),
+            super::size_label(room),
             rule.retry()
         )
-    }
-
-    /// A size as a person reads it, in GB to a tenth past 1 GiB.
-    fn size_label(bytes: u64) -> String {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        if bytes < GIB {
-            return crate::artifact::size_label(bytes);
-        }
-        let tenths = (bytes / (GIB / 10)).max(10);
-        match tenths % 10 {
-            0 => format!("{} GB", tenths / 10),
-            tenth => format!("{}.{tenth} GB", tenths / 10),
-        }
     }
 
     /// The bytes the store's file system can still take while keeping its
     /// [`super::free_reserve`] free.
     fn room(store: &Root) -> Result<u64, String> {
-        use std::os::unix::ffi::OsStrExt as _;
         #[cfg(test)]
         if let Some(room) = TEST_ROOM.with(std::cell::Cell::get) {
             return Ok(room);
         }
-        let path =
-            std::ffi::CString::new(store.path().as_os_str().as_bytes()).map_err(storage_error)?;
-        let (unit, blocks, free, available) = crate::device_stats::block_counts(&path)
-            .ok_or_else(|| storage_error("its disk's free space couldn't be read"))?;
-        let size = blocks
-            .saturating_sub(free)
-            .saturating_add(available)
-            .saturating_mul(unit);
-        Ok(available
-            .saturating_mul(unit)
-            .saturating_sub(super::free_reserve(size)))
+        super::disk_room(store.path()).map_err(storage_error)
     }
 
     /// The device's upload store, private to its account.
