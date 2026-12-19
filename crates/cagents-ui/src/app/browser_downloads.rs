@@ -16,6 +16,7 @@ use crate::browser::{
     DownloadDecision, DownloadId, DownloadUpdate, Placement, ReceivedFile, Reserved, display_name,
     save_into,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A row's height: the file's name over its caption.
 const ROW_HEIGHT: f32 = 48.0;
@@ -42,6 +43,25 @@ struct Download {
     stage: Stage,
 }
 
+/// RAII cancellation token for an in-flight download reservation (#8120).
+/// Dropping `Stage::Reserving` for any reason (`Action::Cancel`,
+/// `DownloadUpdate::Failed`, card close, or UI shutdown) signals the blocking
+/// worker to skip creation or clean up the cache directory synchronously.
+struct ReservationCancel(Arc<AtomicBool>);
+
+impl ReservationCancel {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self(Arc::clone(&flag)), flag)
+    }
+}
+
+impl Drop for ReservationCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 enum Stage {
     /// The page started it by itself after another, and it waits for the
     /// person to allow it.
@@ -52,6 +72,8 @@ enum Stage {
     /// where it goes.
     Reserving {
         total: Option<u64>,
+        /// Signals the reservation worker when this stage is dropped (#8120).
+        _cancel: ReservationCancel,
     },
     Receiving {
         /// Its directory, until the file in it is saved.
@@ -141,10 +163,12 @@ fn blocking<T: Send + 'static>(
     cosmic::task::future(async move { done(tokio::task::spawn_blocking(work).await.ok()) })
 }
 
-/// Lets `reserved` go off the UI thread, which may remove a written file.
+/// Lets `reserved` go synchronously on a blocking thread, removing the private
+/// cache directory before the task finishes rather than spawning a detached
+/// cleanup task (#8120).
 fn release(reserved: Reserved) -> Task<Message> {
     iced::Task::future(async move {
-        let _ = tokio::task::spawn_blocking(move || drop(reserved)).await;
+        let _ = tokio::task::spawn_blocking(move || reserved.cleanup_now()).await;
     })
     .discard()
 }
@@ -208,12 +232,25 @@ impl Cagents {
             self.decide_browser_download(card, id, DownloadDecision::Cancel);
             return Task::none();
         };
-        download.stage = Stage::Reserving { total };
+        let (_cancel, cancelled) = ReservationCancel::new();
+        download.stage = Stage::Reserving { total, _cancel };
         let suggested = download.name.clone();
         blocking(
             move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("The download was cancelled.".into());
+                }
                 crate::browser_cache::prune(&cache, std::time::SystemTime::now());
-                Reserved::create(&cache, &suggested).map_err(|error| error.to_string())
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("The download was cancelled.".into());
+                }
+                let reserved =
+                    Reserved::create(&cache, &suggested).map_err(|error| error.to_string())?;
+                if cancelled.load(Ordering::Acquire) {
+                    reserved.cleanup_now();
+                    return Err("The download was cancelled.".into());
+                }
+                Ok(reserved)
             },
             move |result| {
                 let result = result.unwrap_or_else(|| Err("The download was interrupted.".into()));
@@ -373,7 +410,7 @@ impl Cagents {
                     // Cancelled meanwhile.
                     return result.map_or_else(|_| Task::none(), release);
                 };
-                let Stage::Reserving { total } = download.stage else {
+                let Stage::Reserving { total, .. } = download.stage else {
                     return Task::none();
                 };
                 match result {
@@ -425,10 +462,12 @@ impl Cagents {
                 let Some(downloads) = self.browser_downloads_mut(card) else {
                     return Task::none();
                 };
-                if !downloads
-                    .get_mut(id)
-                    .is_some_and(|download| download.stage.under_way())
-                {
+                if !downloads.get_mut(id).is_some_and(|download| {
+                    matches!(
+                        download.stage,
+                        Stage::Asking { .. } | Stage::Reserving { .. } | Stage::Receiving { .. }
+                    )
+                }) {
                     return Task::none();
                 }
                 let Some(download) = downloads.remove(id) else {
@@ -440,6 +479,8 @@ impl Cagents {
                         reserved: Some(reserved),
                         ..
                     } => release(reserved),
+                    // `Stage::Reserving`'s `ReservationCancel` sets the cancel
+                    // flag automatically when `download` drops here.
                     _ => Task::none(),
                 }
             }
@@ -601,7 +642,7 @@ fn download_row<'a>(card: CardId, download: &'a Download) -> Element<'a, Message
             },
             glyph(Icon::Download),
         ),
-        Stage::Reserving { total }
+        Stage::Reserving { total, .. }
         | Stage::Receiving {
             total,
             received: 0,
@@ -718,6 +759,7 @@ fn download_row<'a>(card: CardId, download: &'a Download) -> Element<'a, Message
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::futures::StreamExt;
 
     fn app_with_browser() -> (Cagents, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(true);
@@ -778,7 +820,8 @@ mod tests {
         let reserved = Reserved::create(&root.join("cache"), "report.zip").unwrap();
         let path = reserved.path().to_owned();
         if let Stage::Asking { total } = *stage(app, card, id) {
-            downloads(app, card).get_mut(id).unwrap().stage = Stage::Reserving { total };
+            let (_cancel, _) = ReservationCancel::new();
+            downloads(app, card).get_mut(id).unwrap().stage = Stage::Reserving { total, _cancel };
         }
         drop(app.update_browser_download(card, Action::Reserved(id, Ok(reserved))));
         assert_eq!(
@@ -844,7 +887,7 @@ mod tests {
         drop(app.update_browser_download(card, Action::Allow(allowed)));
         assert!(matches!(
             stage(&mut app, card, allowed),
-            Stage::Reserving { total: Some(3) }
+            Stage::Reserving { total: Some(3), .. }
         ));
         accepted(&mut app, card, allowed, root.path());
     }
@@ -1054,9 +1097,36 @@ mod tests {
         ));
         assert!(matches!(stage(&mut app, card, second), Stage::Saving));
 
-        // Opening the first saved row while the second is still saving sees
-        // the already-saved file, and completing the second save picks a
-        // distinct filename without overwriting or disturbing the first.
+        // Opening the first saved row while the second is still saving hands
+        // the desktop the already-saved first file; Open/ShowSaved on the
+        // still-saving second row emit nothing and never expose a half-moved
+        // or colliding path (#8120).
+        let opened = Arc::default();
+        app.system_url_opener = file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        let open_first = app.update_browser_download(card, Action::Open(first));
+        let open_second_while_saving = app.update_browser_download(card, Action::Open(second));
+        let show_second_while_saving = app.update_browser_download(card, Action::ShowSaved(second));
+        assert!(
+            iced::runtime::task::into_stream(open_second_while_saving).is_none(),
+            "Open on a still-saving row must be a no-op"
+        );
+        assert!(
+            iced::runtime::task::into_stream(show_second_while_saving).is_none(),
+            "ShowSaved on a still-saving row must be a no-op"
+        );
+        let mut stream = iced::runtime::task::into_stream(open_first).expect("open task");
+        let action = stream.next().await.expect("open output");
+        assert!(matches!(
+            action,
+            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened(Ok(
+                ()
+            ))))
+        ));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![Url::from_file_path(&first_saved).unwrap()]
+        );
+
         let second_saved = save_into(&second_file, &folder, Placement::Move).unwrap();
         drop(second_file);
         assert_ne!(first_saved, second_saved);
@@ -1065,5 +1135,106 @@ mod tests {
         drop(app.update_browser_download(card, Action::Saved(second, Ok(second_saved.clone()))));
         assert!(matches!(stage(&mut app, card, first), Stage::Saved(at) if at == &first_saved));
         assert!(matches!(stage(&mut app, card, second), Stage::Saved(at) if at == &second_saved));
+
+        let open_second = app.update_browser_download(card, Action::Open(second));
+        let mut stream = iced::runtime::task::into_stream(open_second).expect("open second task");
+        let action = stream.next().await.expect("open second output");
+        assert!(matches!(
+            action,
+            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened(Ok(
+                ()
+            ))))
+        ));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![
+                Url::from_file_path(&first_saved).unwrap(),
+                Url::from_file_path(&second_saved).unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_reservation_marks_cancelled_and_cleans_up_late_reserved() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, card) = app_with_browser();
+        let id = DownloadId::fixture(220);
+
+        // Start a download into `Stage::Reserving`.
+        let reserve_task = started(&mut app, card, id, false);
+        let cancelled = match stage(&mut app, card, id) {
+            Stage::Reserving { _cancel, .. } => Arc::clone(&_cancel.0),
+            _ => panic!("expected Reserving"),
+        };
+        assert!(!cancelled.load(Ordering::Acquire));
+
+        // Cancelling during reservation flips the atomic flag (via RAII Drop)
+        // and removes the row.
+        drop(app.update_browser_download(card, Action::Cancel(id)));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(downloads(&mut app, card).get_mut(id).is_none());
+        drop(reserve_task);
+
+        // Failure during reservation also flips the atomic flag via RAII Drop.
+        let failed_id = DownloadId::fixture(222);
+        let failed_reserve = started(&mut app, card, failed_id, false);
+        let failed_cancelled = match stage(&mut app, card, failed_id) {
+            Stage::Reserving { _cancel, .. } => Arc::clone(&_cancel.0),
+            _ => panic!("expected Reserving"),
+        };
+        assert!(!failed_cancelled.load(Ordering::Acquire));
+        drop(app.browser_download_updated(
+            card,
+            failed_id,
+            DownloadUpdate::Failed {
+                reason: "The page closed.".into(),
+            },
+        ));
+        assert!(failed_cancelled.load(Ordering::Acquire));
+        drop(failed_reserve);
+
+        // Even if a late `Action::Reserved` still arrives, `release` removes
+        // its private cache directory synchronously inside the release task.
+        let late = Reserved::create(&root.path().join("cache"), "late.bin").unwrap();
+        let cache_dir = late.path().parent().unwrap().to_path_buf();
+        assert!(cache_dir.exists());
+        let cleanup_task = app.update_browser_download(card, Action::Reserved(id, Ok(late)));
+        let mut stream =
+            iced::runtime::task::into_stream(cleanup_task).expect("release task must be returned");
+        while stream.next().await.is_some() {}
+        assert!(
+            !cache_dir.exists(),
+            "late Reserved after Cancel must synchronously remove its cache dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_and_dismiss_during_saving_preserve_the_in_flight_save() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, card) = app_with_browser();
+        let id = DownloadId::fixture(221);
+
+        drop(started(&mut app, card, id, false));
+        let cached = accepted(&mut app, card, id, root.path());
+        std::fs::write(&cached, b"payload").unwrap();
+        drop(app.browser_download_updated(
+            card,
+            id,
+            DownloadUpdate::Finished {
+                path: cached,
+                bytes: 7,
+            },
+        ));
+        assert!(matches!(stage(&mut app, card, id), Stage::Saving));
+
+        // Neither Cancel nor Dismiss drops an in-flight save.
+        drop(app.update_browser_download(card, Action::Cancel(id)));
+        assert!(matches!(stage(&mut app, card, id), Stage::Saving));
+        drop(app.update_browser_download(card, Action::Dismiss(id)));
+        assert!(matches!(stage(&mut app, card, id), Stage::Saving));
+
+        let saved_path = root.path().join("Downloads/report.zip");
+        drop(app.update_browser_download(card, Action::Saved(id, Ok(saved_path.clone()))));
+        assert!(matches!(stage(&mut app, card, id), Stage::Saved(at) if at == &saved_path));
     }
 }

@@ -212,6 +212,17 @@ impl Reserved {
         &self.path
     }
 
+    /// Removes the private cache directory synchronously on the current
+    /// blocking thread when this is the last handle to it, avoiding a detached
+    /// blocking task that UI shutdown could abandon (#8120).
+    pub fn cleanup_now(self) {
+        if let Ok(mut cached) = Arc::try_unwrap(self.cache)
+            && let Some(directory) = cached.directory.take()
+        {
+            drop(directory);
+        }
+    }
+
     /// The download, once written: `written` must be the reserved path, a
     /// regular file of `bytes`. It reads the file, so it runs off the UI
     /// thread.
@@ -593,5 +604,68 @@ mod tests {
         prune(&cache, now + CACHE_LIFETIME * 2);
         assert!(!cache_dir.exists());
         drop(inherited_fd);
+    }
+
+    #[test]
+    fn cleanup_now_removes_cache_directory_synchronously() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let reserved = runtime.block_on(async { Reserved::create(&cache, "report.zip").unwrap() });
+        let cache_dir = reserved.path().parent().unwrap().to_path_buf();
+        assert!(cache_dir.exists());
+
+        // Shut down the runtime first so `cleanup_now` cannot rely on
+        // `CachedDownload::drop`'s detached `spawn_blocking`.
+        drop(runtime);
+        reserved.cleanup_now();
+        assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn concurrent_move_saves_of_same_name_stay_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let downloads = root.path().join("Downloads");
+        fs::create_dir(&downloads).unwrap();
+        let runtime = test_runtime();
+        let first = runtime.block_on(async { written(&cache, "report.zip", b"first") });
+        let second = runtime.block_on(async { written(&cache, "report.zip", b"second") });
+        let first_dir = first.path.parent().unwrap().to_path_buf();
+        let second_dir = second.path.parent().unwrap().to_path_buf();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (path_a, path_b) = std::thread::scope(|scope| {
+            let b1 = Arc::clone(&barrier);
+            let d1 = downloads.clone();
+            let t1 = scope.spawn(move || {
+                b1.wait();
+                let saved = save_into(&first, &d1, Placement::Move).unwrap();
+                drop(first);
+                saved
+            });
+            let b2 = Arc::clone(&barrier);
+            let d2 = downloads.clone();
+            let t2 = scope.spawn(move || {
+                b2.wait();
+                let saved = save_into(&second, &d2, Placement::Move).unwrap();
+                drop(second);
+                saved
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+
+        assert_ne!(path_a, path_b);
+        let mut names = [
+            path_a.file_name().unwrap().to_string_lossy().into_owned(),
+            path_b.file_name().unwrap().to_string_lossy().into_owned(),
+        ];
+        names.sort();
+        assert_eq!(names, ["report (1).zip", "report.zip"]);
+        assert_eq!(fs::read(&path_a).unwrap(), b"first");
+        assert_eq!(fs::read(&path_b).unwrap(), b"second");
+        drop(runtime);
+        assert!(!first_dir.exists());
+        assert!(!second_dir.exists());
     }
 }
