@@ -329,6 +329,81 @@ impl SharedChatPresentation {
         ))
     }
 
+    /// Captures all hosted chat IDs without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn chat_ids(&self) -> std::collections::HashSet<TerminalId> {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Whether `source` matches a non-completed chat hosted by this daemon,
+    /// checked without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn has_live_chat_source(&self, source: &crate::chat::Session) -> bool {
+        let Some(stream) = self.stream(source.id) else {
+            return false;
+        };
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.handle.is_completed()
+            && crate::agent_execution::same_chat_process(&guard.session, source)
+    }
+
+    /// Returns the actor handle for `source` when it matches the hosted chat's
+    /// process identity, without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn chat_handle_for_source(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Option<Handle> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        crate::agent_execution::same_chat_process(&guard.session, source)
+            .then(|| guard.handle.clone())
+    }
+
+    /// Returns the actor handle for `source` when its provider is running and
+    /// matches the hosted chat's process identity, without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn live_chat_handle(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Option<Handle> {
+        let stream = self.stream(source.id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.handle.provider_running()
+            && crate::agent_execution::same_chat_process(&guard.session, source))
+        .then(|| guard.handle.clone())
+    }
+
+    /// Captures each hosted chat's current provider conversation ID (confirmed
+    /// or initial launch) for transcript resolution without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn conversation_ids(
+        &self,
+        exclude: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<(TerminalId, String)> {
+        let streams: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(id, _)| !exclude.contains(id))
+            .map(|(&id, stream)| (id, stream.clone()))
+            .collect();
+        streams
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let conversation = guard
+                    .handle
+                    .confirmed_session_id()
+                    .or_else(|| guard.session.launch.session_id.clone())?;
+                Some((id, conversation))
+            })
+            .collect()
+    }
+
     /// Captures all hosted chat workers for directory projection without
     /// acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn hosted_entries(

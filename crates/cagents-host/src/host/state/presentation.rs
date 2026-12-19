@@ -61,6 +61,12 @@ pub(in crate::host) struct PresentationWorker {
     /// so peer presenter lookups never serialize on `HostMutex<HostState>`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) execution_launch: crate::model::LaunchRecipe,
+    /// Original session launch recipe mirrored from `TerminalRecord::session.launch`
+    /// so authority and ceiling checks never serialize on `HostMutex<HostState>`.
+    pub(super) session_launch: crate::model::LaunchRecipe,
+    /// Settings-derived permission ceiling captured at launch, mirrored from
+    /// `TerminalRecord::launched_ceiling`.
+    pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
     /// Latest provider resume hint mirrored from `TerminalRecord::session.resume_hint`
     /// so transcript source lookups never serialize on `HostMutex<HostState>`.
     pub(super) resume_hint: Option<String>,
@@ -141,6 +147,8 @@ impl SharedPresentation {
                 handle: record.handle.clone(),
                 working_directory: record.current_directory().to_path_buf(),
                 execution_launch: record.execution_launch().clone(),
+                session_launch: record.session.launch.clone(),
+                launched_ceiling: record.launched_ceiling.clone(),
                 resume_hint: record.session.resume_hint.clone(),
                 conversation_title: record.conversation_title().map(str::to_owned),
                 display_title: record.display_title.clone(),
@@ -193,6 +201,76 @@ impl SharedPresentation {
         let inner = self.lock();
         let worker = inner.workers.get(&id)?;
         Some((worker.handle.clone(), worker.resume_hint.clone()))
+    }
+
+    /// Whether `source` matches a live terminal hosted by this daemon,
+    /// checked without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn has_live_terminal_source(
+        &self,
+        source: &crate::model::TerminalSession,
+    ) -> bool {
+        if source.continuity.live_proof().as_ref() != Some(self.proof.as_ref()) {
+            return false;
+        }
+        self.lock().workers.get(&source.id).is_some_and(|worker| {
+            !worker.handle.is_completed() && worker.session_launch == source.launch
+        })
+    }
+
+    /// Returns the launch-captured permission ceiling for `source` when it
+    /// matches a terminal hosted by this daemon, without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn launched_ceiling_for(
+        &self,
+        source: &crate::model::TerminalSession,
+    ) -> Option<crate::agent_execution::permission::Ceiling> {
+        if source.continuity.live_proof().as_ref() != Some(self.proof.as_ref()) {
+            return None;
+        }
+        self.lock()
+            .workers
+            .get(&source.id)
+            .filter(|worker| worker.session_launch == source.launch)
+            .and_then(|worker| worker.launched_ceiling.clone())
+    }
+
+    /// Captures each hosted terminal's mirrored resume hint without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn resume_hints(&self) -> Vec<(TerminalId, String)> {
+        let inner = self.lock();
+        inner
+            .workers
+            .iter()
+            .filter_map(|(&id, worker)| Some((id, worker.resume_hint.clone()?)))
+            .collect()
+    }
+
+    /// Captures completed non-console terminals with a recorded resume hint
+    /// (excluding terminals paired with chats in `exclude_chats`) without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn completed_non_console_terminals(
+        &self,
+        exclude_chats: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<(TerminalId, String, Option<String>, PathBuf)> {
+        let inner = self.lock();
+        inner
+            .workers
+            .iter()
+            .filter(|(id, worker)| {
+                worker.handle.is_completed()
+                    && !exclude_chats.contains(id)
+                    && !worker.is_console_agent
+            })
+            .filter_map(|(&id, worker)| {
+                let hint = worker.resume_hint.clone()?;
+                Some((
+                    id,
+                    hint,
+                    worker.conversation_title.clone(),
+                    worker.working_directory.clone(),
+                ))
+            })
+            .collect()
     }
 
     pub(in crate::host) fn set_display_title(
