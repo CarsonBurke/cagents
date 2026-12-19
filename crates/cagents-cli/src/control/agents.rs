@@ -821,8 +821,6 @@ impl Session {
             .map_err(protocol_error)
     }
 
-    /// Waits for the targets. An agent's wait also ends when a message arrives
-    /// for it. The user's shell has `cagents inbox` and is never busy.
     /// Changes `agent`'s settings, refused by a daemon too old to take them
     /// as one to restart.
     fn settings(
@@ -845,6 +843,8 @@ impl Session {
             })
     }
 
+    /// Waits for the targets. An agent's wait also ends when a message arrives
+    /// for it. The user's shell has `cagents inbox` and is never busy.
     fn wait(
         &mut self,
         targets: &[WaitTarget],
@@ -1573,7 +1573,7 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
         )
     };
     line.push_str(match (applied.busy, applied.reopened) {
-        (true, _) => ". The turn under way finishes as it began; the next uses these",
+        (true, _) => ". A turn is under way; its next turn uses these",
         (false, true) => ". Its stopped conversation was reopened to take them",
         (false, false) => "",
     });

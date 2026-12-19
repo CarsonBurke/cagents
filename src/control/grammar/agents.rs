@@ -82,8 +82,8 @@ pub enum AgentCommand {
         after_help = "An idle agent starts a run with it now, reopening its conversation \
         if its process stopped. A busy one holds it, unsent, and runs it as soon as its \
         current work ends. --model, --effort and --fast change the agent's settings first, \
-        as `agent set` does, so this run and the ones after it use them; a refused setting \
-        sends nothing."
+        as `agent set` does, so this run and the ones after it use them. A refused setting \
+        sends nothing; settings that took stay changed even if the prompt is then refused."
     )]
     Send {
         /// Agent handle, ID, or unique ID prefix.
@@ -171,8 +171,8 @@ pub enum AgentCommand {
     },
     /// Change an owned agent's model, reasoning effort or fast mode.
     #[command(
-        after_help = "The change applies from the agent's next turn: a turn under way \
-        finishes as it began. It goes through the agent's chat as the model picker does, so \
+        after_help = "The change applies from the agent's next turn; how a turn already \
+        under way treats it is up to its provider. It goes through the agent's chat as the model picker does, so \
         its pane shows it, and an agent whose conversation stopped is reopened to take it. \
         A model or effort its provider doesn't offer is refused with the choices it does.",
         group(clap::ArgGroup::new("change").required(true).multiple(true)

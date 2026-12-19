@@ -1789,7 +1789,7 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
                 ..applied.clone()
             }
         ),
-        "Agent reviewer now uses model opus, effort high, fast mode off. The turn under way finishes as it began; the next uses these"
+        "Agent reviewer now uses model opus, effort high, fast mode off. A turn is under way; its next turn uses these"
     );
     assert_eq!(
         settings_line(

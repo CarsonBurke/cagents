@@ -412,7 +412,12 @@ impl Adapter for Codex {
             Command::SetModel { model, reasoning } => {
                 if !self.direct_input { return Err("This Codex thread does not accept direct input".into()); }
                 let selected = self.models.iter().find(|m| m.id == model).ok_or("Choose a model from the Codex model catalog")?;
-                if (self.service_tier.as_deref() == Some("fast") || self.pending.values().any(|pending| matches!(pending, Pending::FastMode { enabled:true, .. }))) && !self.fast_models.contains(&model) { return Err("Turn off fast mode before selecting a Codex model that does not support it".into()); }
+                // Fast mode as it will be once a change already asked for
+                // lands: only one is pending at a time, and a model chosen
+                // right after asking to turn it off is the one meant for
+                // the slower tier.
+                let fast = self.pending.values().find_map(|pending| match pending { Pending::FastMode { enabled, .. } => Some(*enabled), _ => None }).unwrap_or(self.service_tier.as_deref() == Some("fast"));
+                if fast && !self.fast_models.contains(&model) { return Err("Turn off fast mode before selecting a Codex model that does not support it".into()); }
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);

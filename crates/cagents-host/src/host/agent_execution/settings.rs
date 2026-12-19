@@ -3,8 +3,8 @@
 //! the agent's chat pane shows the change as it would the person's.
 
 use super::{
-    HostedSession, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, live_chat, provider,
-    registry, resume, start_gate, status,
+    HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, live_chat,
+    mailbox, provider, registry, resume, start_gate, status,
 };
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},
@@ -25,8 +25,8 @@ pub(super) const TERMINAL: &str = "This agent's provider runs inside a terminal,
 pub(super) const TAKEN_OVER: &str = "A person took this agent over; its controls are theirs";
 
 /// Applies `settings` to the conversation of `id`, which `authority` must
-/// own, reopening it first when its provider has stopped. A turn under way
-/// carries on as it began; the next turn uses the new settings.
+/// own, reopening it first when its provider has stopped. Each provider
+/// applies them from its next turn; a turn under way is the provider's.
 pub(in crate::host) fn change(
     host: &SharedHost,
     authority: &Authority,
@@ -37,19 +37,7 @@ pub(in crate::host) fn change(
     // Ownership first, as `control` checks it, so a caller learns nothing
     // about an agent it does not own.
     let (agent, _) = status(host, authority, id)?;
-    if agent.closed {
-        return Err("The agent is closed".into());
-    }
-    match &agent.session {
-        Some(HostedSession::Chat(_)) => {}
-        Some(HostedSession::Terminal(_)) => return Err(TERMINAL.into()),
-        None => {
-            return Err(
-                "The agent's conversation has not started yet; change its settings once it has"
-                    .into(),
-            );
-        }
-    }
+    changeable(&agent)?;
     let registry = registry(host)?;
     if registry
         .lock()
@@ -62,23 +50,27 @@ pub(in crate::host) fn change(
     // change, so a prompt sent after this reply runs under them.
     let gate = start_gate(host, id);
     let starting = gate.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(HostedSession::Chat(session)) = &agent.session
-        && host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chat_availability(session.id)
-            == crate::host::chat::Availability::Retiring
+    // A prompt that finished while this waited for the gate may have closed
+    // the agent or reopened its conversation under another session.
+    let (agent, _) = status(host, authority, id)?;
+    let session = changeable(&agent)?;
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_availability(session.id)
+        == crate::host::chat::Availability::Retiring
     {
         return Err(
             "The agent's provider is stopping while idle; change its settings once it has".into(),
         );
     }
     let (session, reopened) = match provider(host, &registry, &agent, false)? {
+        // Reopening starts a provider, which an update holds back.
+        Some(Provider::Gone(_)) if mailbox::defers_for_update(host) => {
+            return Err(NEW_WORK_HELD.into());
+        }
         Some(Provider::Gone(source)) => (resume(host, &registry, &agent, &source)?, true),
-        _ => match &agent.session {
-            Some(HostedSession::Chat(session)) => (session.clone(), false),
-            _ => unreachable!("checked above"),
-        },
+        _ => (session.clone(), false),
     };
     let handle = live_chat(host, &session).ok_or(NO_LIVE_PROVIDER)?;
     let snapshot = ready_snapshot(&handle)?;
@@ -100,6 +92,20 @@ pub(in crate::host) fn change(
     }
     drop(starting);
     Ok(applied(&handle, &commands, reopened))
+}
+
+/// The chat session of an agent whose settings can change, or why they can't.
+fn changeable(agent: &crate::agent_execution::Agent) -> Result<&chat::Session, String> {
+    if agent.closed {
+        return Err("The agent is closed".into());
+    }
+    match &agent.session {
+        Some(HostedSession::Chat(session)) => Ok(session),
+        Some(HostedSession::Terminal(_)) => Err(TERMINAL.into()),
+        None => Err(
+            "The agent's conversation has not started yet; change its settings once it has".into(),
+        ),
+    }
 }
 
 /// The conversation's snapshot once its provider is ready to take a
@@ -246,7 +252,10 @@ fn applied(
     let shows = |snapshot: &chat::Snapshot| {
         commands.iter().all(|command| match command {
             Command::SetModel { model, reasoning } => {
-                snapshot.selected_model.as_ref() == Some(model) && &snapshot.reasoning == reasoning
+                // The provider keeps or resets the effort itself when none
+                // was named for the new model.
+                snapshot.selected_model.as_ref() == Some(model)
+                    && (reasoning.is_none() || &snapshot.reasoning == reasoning)
             }
             Command::SetFastMode { enabled } => snapshot
                 .fast_mode
