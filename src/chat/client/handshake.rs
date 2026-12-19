@@ -904,10 +904,8 @@ pub(super) fn restore(
             "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.",
         )));
     }
-    if matches!(
-        session.native_continuity,
-        crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-    ) && session.launch.provider == crate::agent::Provider::Claude
+    if session.native_continuity.is_retained_actor()
+        && session.launch.provider == crate::agent::Provider::Claude
     {
         return resume_retained_claude(
             stream,

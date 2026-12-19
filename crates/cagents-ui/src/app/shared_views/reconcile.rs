@@ -159,10 +159,7 @@ impl Cagents {
     ) -> Option<&Scope> {
         let proof = self.shared_views.reopening.as_ref()?.proof()?;
         if self.durable.workspace_model_identity != Some(self.workspace_model.identity)
-            || !matches!(
-                source.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-            )
+            || !source.native_continuity.is_retained_actor()
             || !source.has_valid_native_continuity()
             || source
                 .launch

@@ -3027,10 +3027,7 @@ pub(super) fn close_owned(
                             }
                         }
                     } else if session.closes_without_hosted_actor()
-                        || matches!(
-                            session.native_continuity,
-                            chat::NativeContinuity::RetainedClaudeActor { .. }
-                        )
+                        || session.native_continuity.is_retained_actor()
                     {
                         // Missing history can prevent actor restoration while
                         // its authenticated provider holder is still alive.

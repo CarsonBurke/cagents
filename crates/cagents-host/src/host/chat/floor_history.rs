@@ -369,10 +369,7 @@ pub(super) fn prepare_resume(
         .is_some_and(|old| old.boot_id == proof.boot_id)
     {
         verify_resume_processes(host, source, &proof).map_err(unavailable)?;
-        if matches!(
-            source.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) {
+        if source.native_continuity.is_retained_actor() {
             let retirement =
                 retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
             if !retained_resume::prepare_resume_verified(host, source, retirement.verified())

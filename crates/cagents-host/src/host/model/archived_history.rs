@@ -67,16 +67,13 @@ impl Registry {
             || source.owned_codex_listener.is_some()
             || ownership.source().terminal.is_some()
             || ownership.source().owned_codex_listener.is_some()
-            || !matches!(
-                source.native_continuity,
-                NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !source.native_continuity.is_supported_retained_actor()
             || !source.has_valid_native_continuity()
-            || !matches!(
-                ownership.source().native_continuity,
-                NativeContinuity::ReconnectOnly
-                    | NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !(ownership.source().native_continuity == NativeContinuity::ReconnectOnly
+                || ownership
+                    .source()
+                    .native_continuity
+                    .is_supported_retained_actor())
             || ![source, ownership.source()].iter().all(|session| {
                 session
                     .proof

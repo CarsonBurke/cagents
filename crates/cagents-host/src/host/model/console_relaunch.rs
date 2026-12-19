@@ -44,10 +44,7 @@ impl ConsoleRelaunch {
             || self.console.id != self.source.id
             || self.target.id != self.source.id
             || self.source.launch.provider != crate::agent::Provider::Claude
-            || !matches!(
-                self.source.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !self.source.native_continuity.is_supported_retained_actor()
             || crate::agent_execution::console_agent(&self.console.launch) != Some(self.agent)
             || recipe != self.target.launch
             || !std::path::Path::new(&self.target.launch.program).is_absolute()

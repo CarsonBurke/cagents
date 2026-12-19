@@ -293,14 +293,12 @@ impl NativeActorRetirement {
 }
 
 fn valid_continuity(source: &chat::Session, phase: NativeActorPhase) -> bool {
-    matches!(
-        source.native_continuity,
-        chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) || (phase == NativeActorPhase::Pending
-        && matches!(
-            source.native_continuity,
-            chat::NativeContinuity::ReconnectOnly
-        ))
+    source.native_continuity.is_supported_retained_actor()
+        || (phase == NativeActorPhase::Pending
+            && matches!(
+                source.native_continuity,
+                chat::NativeContinuity::ReconnectOnly
+            ))
 }
 
 // The issued actor core remains immutable. The authenticated helper and caller

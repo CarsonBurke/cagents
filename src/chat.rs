@@ -652,11 +652,32 @@ pub enum NativeContinuity {
 }
 
 impl NativeContinuity {
+    /// Current retained-actor helper protocol version.
+    pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
+
+    /// Returns the retained-actor protocol version if this continuity is
+    /// backed by an out-of-process retained actor helper.
+    pub fn retained_actor_protocol(&self) -> Option<u32> {
+        match self {
+            Self::RetainedClaudeActor { protocol } => Some(*protocol),
+            Self::ReconnectOnly | Self::Durable { .. } => None,
+        }
+    }
+
+    /// Whether this continuity is backed by an out-of-process retained actor
+    /// helper (regardless of protocol version).
+    pub fn is_retained_actor(&self) -> bool {
+        self.retained_actor_protocol().is_some()
+    }
+
+    /// Whether this continuity uses the currently supported retained-actor
+    /// helper protocol version.
+    pub fn is_supported_retained_actor(&self) -> bool {
+        self.retained_actor_protocol() == Some(Self::RETAINED_ACTOR_PROTOCOL)
+    }
+
     pub fn retains_provider(&self) -> bool {
-        matches!(
-            self,
-            Self::Durable { .. } | Self::RetainedClaudeActor { .. }
-        )
+        matches!(self, Self::Durable { .. }) || self.is_retained_actor()
     }
 }
 
@@ -727,10 +748,7 @@ impl Session {
     /// Adoption and persistence callers must also resolve its exact actor owner.
     pub fn has_unnamed_retained_claude_actor(&self) -> bool {
         self.launch.session_id.is_none()
-            && matches!(
-                self.native_continuity,
-                NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            && self.native_continuity.is_supported_retained_actor()
             && self.has_valid_native_continuity()
             && std::path::Path::new(&self.launch.recipe.program)
                 .file_name()

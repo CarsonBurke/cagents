@@ -519,10 +519,7 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
-                        || matches!(
-                            self.session.native_continuity,
-                            chat::NativeContinuity::RetainedClaudeActor { .. }
-                        ))))
+                        || self.session.native_continuity.is_retained_actor())))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {

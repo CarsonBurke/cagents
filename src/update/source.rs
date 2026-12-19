@@ -622,10 +622,7 @@ impl Client {
             return Ok(None);
         }
         let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
-            && matches!(
-                session.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            );
+            && session.native_continuity.is_supported_retained_actor();
         // The update saves only bounded plain text. Avoid fetching the
         // rest of a large receipt with long messages or attachments.
         let consumable = self

@@ -1169,16 +1169,12 @@ fn retained_claude_replaces_terminal(
 ) -> bool {
     use crate::{
         agent::Provider,
-        chat::NativeContinuity,
         model::{TerminalContinuity, agent_recovery::resume_recipe},
     };
 
     let provider = Provider::Claude;
     if session.launch.provider != provider
-        || !matches!(
-            session.native_continuity,
-            NativeContinuity::RetainedClaudeActor { .. }
-        )
+        || !session.native_continuity.is_retained_actor()
         || !session.has_valid_native_continuity()
         || Provider::from_program(&recipe.program) != Some(provider)
     {

@@ -1612,12 +1612,11 @@ pub mod handoff {
 
         /// The oldest version that can hold this checkpoint.
         fn format(&self) -> u16 {
-            if self.chats.iter().any(|chat| {
-                matches!(
-                    chat.source.native_continuity,
-                    chat::NativeContinuity::RetainedClaudeActor { .. }
-                )
-            }) {
+            if self
+                .chats
+                .iter()
+                .any(|chat| chat.source.native_continuity.is_retained_actor())
+            {
                 // Older readers cannot authenticate the retained reducer and
                 // must not relaunch its issued recipe, including before ID.
                 5
@@ -2074,14 +2073,12 @@ pub mod handoff {
         {
             return Err("Upgrade native continuity evidence is inconsistent".into());
         }
-        if matches!(
-            source.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) && source
-            .launch
-            .session_id
-            .as_ref()
-            .is_some_and(|id| Some(id) != launch.session_id.as_ref())
+        if source.native_continuity.is_retained_actor()
+            && source
+                .launch
+                .session_id
+                .as_ref()
+                .is_some_and(|id| Some(id) != launch.session_id.as_ref())
         {
             return Err("Upgrade native confirmed identity is inconsistent".into());
         }
@@ -2120,16 +2117,14 @@ pub mod handoff {
     pub fn issued_chat_matches(saved: &chat::Session, source: &chat::Session) -> bool {
         // Actor aliases are an explicit helper journal. A known issued source
         // cannot synthesize an earlier unnamed capability.
-        (!matches!(
-            saved.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) || (saved.has_valid_native_continuity()
-            && source.has_valid_native_continuity()
-            && saved.native_continuity == source.native_continuity
-            && source
-                .proof
-                .as_ref()
-                .is_some_and(crate::model::HostSessionProof::is_complete)))
+        (!saved.native_continuity.is_retained_actor()
+            || (saved.has_valid_native_continuity()
+                && source.has_valid_native_continuity()
+                && saved.native_continuity == source.native_continuity
+                && source
+                    .proof
+                    .as_ref()
+                    .is_some_and(crate::model::HostSessionProof::is_complete)))
             && source.proof.is_some()
             && saved.proof == source.proof
             && saved.id == source.id

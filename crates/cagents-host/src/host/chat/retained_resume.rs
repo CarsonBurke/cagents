@@ -442,10 +442,7 @@ pub(super) fn confirmed_retired_queue(
 }
 
 fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetirement, SetupError> {
-    if !matches!(
-        source.native_continuity,
-        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) {
+    if !source.native_continuity.is_supported_retained_actor() {
         return Ok(ResumeRetirement::Unclassified);
     }
     let proof = host
@@ -785,10 +782,8 @@ pub(super) fn prepare_resume_verified_for_start(
     if source.launch.provider != Provider::Claude {
         return Ok(false);
     }
-    if !matches!(
-        source.native_continuity,
-        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) || !source.has_valid_native_continuity()
+    if !source.native_continuity.is_supported_retained_actor()
+        || !source.has_valid_native_continuity()
         || source.launch.session_id.is_none()
     {
         return Err("Saved Claude resume requires supported exact retained-actor evidence".into());

@@ -216,13 +216,11 @@ pub(super) fn has_ui_subscribers(record: &Record) -> bool {
 /// Whether `record` is hosted by an outdated retained actor helper whose
 /// build differs from the running daemon.
 pub(super) fn is_outdated_actor(record: &Record) -> bool {
-    matches!(
-        record.handle.native_continuity(),
-        chat::NativeContinuity::RetainedClaudeActor { .. }
-    ) && record
-        .handle
-        .actor_identity()
-        .is_some_and(|identity| is_outdated_identity(record.session.id, &identity))
+    record.handle.native_continuity().is_retained_actor()
+        && record
+            .handle
+            .actor_identity()
+            .is_some_and(|identity| is_outdated_identity(record.session.id, &identity))
 }
 
 fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bool {
@@ -258,10 +256,8 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
     let outdated = is_outdated_actor(record);
     let visible = record.any_visible();
-    if !matches!(
-        handle.native_continuity(),
-        chat::NativeContinuity::RetainedClaudeActor { .. }
-    ) || handle.actor_identity().is_none()
+    if !handle.native_continuity().is_retained_actor()
+        || handle.actor_identity().is_none()
         || !can_stop(state, id, record)
         || (!outdated && visible)
         || (outdated && (handle.confirmed_session_id().is_none() || handle.failure().is_some()))

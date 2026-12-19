@@ -95,10 +95,7 @@ pub fn is_upgrade_recovery(source: &Session, replacement: &Session) -> bool {
         || source.id != replacement.id
         || source.launch.provider != replacement.launch.provider
         || source.launch.session_id != replacement.launch.session_id
-        || (matches!(
-            source.native_continuity,
-            NativeContinuity::RetainedClaudeActor { .. }
-        ) && old.boot_id != new.boot_id)
+        || (source.native_continuity.is_retained_actor() && old.boot_id != new.boot_id)
         || !upgrade_recipe_matches(source, replacement)
         || source.owned_codex_listener != replacement.owned_codex_listener
         || (source.native_continuity != replacement.native_continuity
@@ -162,10 +159,8 @@ pub fn is_retained_resume_successor(source: &Session, successor: &Session) -> bo
     } else {
         successor.launch.clone()
     };
-    matches!(
-        source.native_continuity,
-        NativeContinuity::RetainedClaudeActor { protocol: 2 }
-    ) && source.has_valid_native_continuity()
+    source.native_continuity.is_supported_retained_actor()
+        && source.has_valid_native_continuity()
         && source.launch.provider == Provider::Claude
         && (source.launch.session_id.as_ref().is_some_and(valid)
             || source.has_unnamed_retained_claude_actor())
@@ -246,10 +241,7 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
     let learns = match source.launch.provider {
         Provider::Claude => {
             uuid::Uuid::parse_str(id).is_ok()
-                && matches!(
-                    source.native_continuity,
-                    NativeContinuity::RetainedClaudeActor { protocol: 2 }
-                )
+                && source.native_continuity.is_supported_retained_actor()
         }
         // Only a thread on its own listener belongs to this hosted chat.
         Provider::Codex => {
@@ -306,10 +298,8 @@ pub fn is_first_stable_identity_update(source: &Session, replacement: &Session) 
 /// It does not authorize an ordinary snapshot to change saved ownership.
 pub fn is_upgrade_identity_learning(source: &Session, replacement: &Session) -> bool {
     if source.launch.session_id.is_some()
-        || (matches!(
-            replacement.native_continuity,
-            NativeContinuity::RetainedClaudeActor { .. }
-        ) && !source.has_unnamed_retained_claude_actor())
+        || (replacement.native_continuity.is_retained_actor()
+            && !source.has_unnamed_retained_claude_actor())
         || source.launch.recipe != replacement.launch.recipe
         || !source.has_valid_native_continuity()
         || source.owned_codex_listener.is_some() && !source.owns_codex_listener()
@@ -445,4 +435,43 @@ pub fn recorded_codex_socket(recipe: &LaunchRecipe) -> Option<std::path::PathBuf
     } else {
         recipe.working_directory.join(path)
     })
+}
+
+#[cfg(test)]
+mod continuity_api_tests {
+    use super::*;
+
+    #[test]
+    fn native_continuity_retained_actor_helpers_classify_variants_and_protocol() {
+        assert!(!NativeContinuity::ReconnectOnly.is_retained_actor());
+        assert!(!NativeContinuity::ReconnectOnly.is_supported_retained_actor());
+        assert_eq!(
+            NativeContinuity::ReconnectOnly.retained_actor_protocol(),
+            None
+        );
+
+        let durable = NativeContinuity::Durable {
+            provider_version: "1.0".into(),
+        };
+        assert!(!durable.is_retained_actor());
+        assert!(!durable.is_supported_retained_actor());
+        assert!(durable.retains_provider());
+
+        let supported = NativeContinuity::RetainedClaudeActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        assert!(supported.is_retained_actor());
+        assert!(supported.is_supported_retained_actor());
+        assert!(supported.retains_provider());
+        assert_eq!(
+            supported.retained_actor_protocol(),
+            Some(NativeContinuity::RETAINED_ACTOR_PROTOCOL)
+        );
+
+        let older = NativeContinuity::RetainedClaudeActor { protocol: 1 };
+        assert!(older.is_retained_actor());
+        assert!(!older.is_supported_retained_actor());
+        assert!(older.retains_provider());
+        assert_eq!(older.retained_actor_protocol(), Some(1));
+    }
 }

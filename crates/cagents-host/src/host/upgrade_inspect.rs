@@ -898,10 +898,8 @@ impl ExecutionEvidence {
         use crate::daemon::holder_registry::{self, Kind};
 
         // A paired console runs outside the actor; this roster cannot see it.
-        if !matches!(
-            source.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        ) || !source.has_valid_native_continuity()
+        if !source.native_continuity.is_supported_retained_actor()
+            || !source.has_valid_native_continuity()
             || source.terminal.is_some()
         {
             return SavedExecution::Unproved;

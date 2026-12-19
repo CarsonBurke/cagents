@@ -1752,10 +1752,8 @@ pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> 
     if super::agent_execution::close_lost_agent_from_pane(host, session)? {
         return Ok(());
     }
-    let plain = matches!(
-        session.native_continuity,
-        chat::NativeContinuity::RetainedClaudeActor { .. }
-    ) && session.launch.provider == Provider::Claude
+    let plain = session.native_continuity.is_retained_actor()
+        && session.launch.provider == Provider::Claude
         && from_earlier_boot(host, session)
         // An owner or resident has something to close, through its receipt.
         && !has_native_owner(session).map_err(|error| error.message)?
