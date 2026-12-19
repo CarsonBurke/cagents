@@ -650,29 +650,15 @@ impl Cagents {
         }
         // The focused Find field also captures F3. Consult the binding so
         // the workspace keeps both the initial press and repeats of its chord.
-        if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::F3),
-            modifiers,
-            ..
-        } = &event
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.logo()
-            && let Some(card) = self.focused_repository_card_with_find()
+        if let Some(card) = self.focused_repository_card_with_find()
+            && let Some(action) = editor_assistance::find_next_key_action(card, &event)
             && !workspace_widget::is_global_shortcut_press(
                 &event,
                 &self.settings.keyboard_shortcuts,
                 self.focused_pane(),
             )
         {
-            return (
-                self.dispatch(Message::Repository(if modifiers.shift() {
-                    RepositoryAction::FindPrevious { card }
-                } else {
-                    RepositoryAction::FindNext { card }
-                })),
-                Projection::Full,
-            );
+            return (self.dispatch(Message::Repository(action)), Projection::Full);
         }
         #[cfg(target_os = "linux")]
         if !captured

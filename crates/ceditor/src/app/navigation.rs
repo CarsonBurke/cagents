@@ -47,13 +47,7 @@ impl Tab {
         self.sidebar
             .source_control
             .as_ref()
-            .and_then(|source| source.group(area))
-            .is_some_and(|group| {
-                group
-                    .rows()
-                    .iter()
-                    .any(|row| row.entry.path.as_path() == path)
-            })
+            .is_some_and(|source| source.has_change_path(path, area))
     }
 
     fn working_change(&self) -> Option<ChangeArea> {

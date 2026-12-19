@@ -696,4 +696,241 @@ impl SourceControlModel {
             TrackingState::Unknown { upstream } => upstream.is_some(),
         }
     }
+
+    /// Whether `path` currently appears in the given working-change `area`.
+    pub fn has_change_path(&self, path: &Path, area: ChangeArea) -> bool {
+        self.group(area).is_some_and(|group| {
+            group
+                .rows()
+                .iter()
+                .any(|row| row.entry.path.as_path() == path)
+        })
+    }
+
+    /// Builds the working-diff descriptor and diff basis for opening `path`
+    /// from `area`, returning `None` when `path` is not present in `area`.
+    pub fn working_diff_target(
+        &self,
+        path: &RepoPath,
+        area: ChangeArea,
+    ) -> Option<(crate::repository_widget::RepositoryFile, DiffBasis)> {
+        let find = |target_area| {
+            self.group(target_area)
+                .and_then(|group| group.rows().iter().find(|row| row.entry.path == *path))
+        };
+        find(area)?;
+        let staged = find(ChangeArea::Staged);
+        let unstaged = find(ChangeArea::Unstaged)
+            .or_else(|| find(ChangeArea::Untracked))
+            .or_else(|| find(ChangeArea::Conflict));
+        let file = crate::repository_widget::RepositoryFile {
+            path: path.as_path().to_owned(),
+            staged: staged.is_some(),
+            unstaged: unstaged.is_some(),
+            staged_old_path: staged
+                .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
+            unstaged_old_path: unstaged
+                .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
+            ..Default::default()
+        };
+        let basis = if area == ChangeArea::Staged {
+            DiffBasis::HeadToIndex
+        } else {
+            DiffBasis::IndexToWorktree
+        };
+        Some((file, basis))
+    }
+}
+
+/// Formats a list of Git mutation failures as a single semicolon-separated string.
+pub fn join_mutation_failures(failures: &[crate::repository::MutationFailure]) -> String {
+    failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Formats one worktree mutation outcome for user display, returning `None`
+/// when the operation succeeded cleanly.
+pub fn mutation_report(
+    label: &str,
+    outcome: Result<crate::repository::MutationOutcome, String>,
+) -> Option<String> {
+    use crate::repository::MutationOutcome;
+    match outcome {
+        Ok(MutationOutcome::Applied { .. }) => None,
+        Ok(MutationOutcome::PartiallyApplied { paths, failures }) => Some(format!(
+            "{label} applied to {} path(s); {}",
+            paths.len(),
+            join_mutation_failures(&failures)
+        )),
+        Ok(MutationOutcome::NotApplied { failure }) => Some(format!("{label} failed: {failure}")),
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(format!(
+            "{label} may or may not have run: {failure}. Checking what Git holds now."
+        )),
+        Err(error) => Some(format!("{label} could not run: {error}")),
+    }
+}
+
+/// Formats a commit outcome and reports whether a commit was actually created
+/// (so callers only clear the commit message draft on real creation).
+pub fn commit_report(
+    outcome: Result<crate::repository::CommitOutcome, String>,
+) -> (Option<String>, bool) {
+    use crate::repository::CommitOutcome;
+    match outcome {
+        Ok(CommitOutcome::Created { warnings, .. }) if warnings.is_empty() => (None, true),
+        Ok(CommitOutcome::Created { warnings, .. }) => (
+            Some(format!(
+                "Commit created, but {}",
+                join_mutation_failures(&warnings)
+            )),
+            true,
+        ),
+        Ok(CommitOutcome::NotCreated { failure }) => {
+            (Some(format!("Commit failed: {failure}")), false)
+        }
+        Ok(CommitOutcome::OutcomeUnknown { failure }) => (
+            Some(format!(
+                "Commit may or may not have been created: {failure}. Checking what Git holds now."
+            )),
+            false,
+        ),
+        Err(error) => (Some(format!("Commit could not run: {error}")), false),
+    }
+}
+
+/// Formats a push outcome for user display, returning `None` on success.
+pub fn push_report(outcome: Result<crate::repository::PushOutcome, String>) -> Option<String> {
+    use crate::repository::{MutationFailure, PushOutcome};
+    match outcome {
+        Ok(PushOutcome::Pushed { .. }) => None,
+        Ok(PushOutcome::NotPushed { failure }) => Some(format!("Push failed: {failure}")),
+        Ok(PushOutcome::OutcomeUnknown {
+            failure: MutationFailure::Reconciliation { reason },
+        }) => Some(format!(
+            "Push completed, but its published commit is uncertain: {reason}. Checking what Git holds now."
+        )),
+        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
+            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
+        )),
+        Err(error) => Some(format!("Push could not run: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use crate::repository::{CommitOutcome, MutationFailure, MutationOutcome, PushOutcome};
+
+    #[test]
+    fn commit_and_push_reports_distinguish_reconciliation_and_warnings() {
+        assert_eq!(
+            commit_report(Ok(CommitOutcome::Created {
+                oid: crate::repository::Oid::parse_object(
+                    "0123456789abcdef0123456789abcdef01234567"
+                )
+                .unwrap(),
+                warnings: vec![MutationFailure::Reconciliation {
+                    reason: "index busy".into(),
+                }],
+            })),
+            (Some("Commit created, but index busy".into()), true)
+        );
+        assert_eq!(
+            push_report(Ok(PushOutcome::OutcomeUnknown {
+                failure: MutationFailure::Reconciliation {
+                    reason: "ref unread".into(),
+                },
+            })),
+            Some(
+                "Push completed, but its published commit is uncertain: ref unread. Checking what Git holds now."
+                    .into()
+            )
+        );
+        assert_eq!(
+            mutation_report("Stage", Ok(MutationOutcome::Applied { paths: Vec::new() })),
+            None
+        );
+    }
+
+    #[test]
+    fn working_diff_target_preserves_staged_unstaged_flags_and_rename_paths() {
+        let worktree_id = WorktreeId::new();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id,
+            canonical_path: PathBuf::from("/tmp/repo"),
+        };
+        let path = RepoPath::parse("src/new.rs").unwrap();
+        let old = RepoPath::parse("src/old.rs").unwrap();
+        let mut model = SourceControlModel::loading(key);
+        model.groups = vec![
+            ChangeGroup::new(
+                worktree_id,
+                ChangeArea::Staged,
+                vec![ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: path.clone(),
+                        old_path: Some(old.clone()),
+                        area: ChangeArea::Staged,
+                        kind: ChangeKind::Renamed,
+                        conflict: None,
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                )],
+            ),
+            ChangeGroup::new(
+                worktree_id,
+                ChangeArea::Unstaged,
+                vec![ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: path.clone(),
+                        old_path: None,
+                        area: ChangeArea::Unstaged,
+                        kind: ChangeKind::Modified,
+                        conflict: None,
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                )],
+            ),
+        ];
+
+        let (file, basis) = model
+            .working_diff_target(&path, ChangeArea::Staged)
+            .expect("staged entry present");
+        assert_eq!(basis, DiffBasis::HeadToIndex);
+        assert!(file.staged);
+        assert!(file.unstaged);
+        assert_eq!(
+            file.staged_old_path
+                .as_ref()
+                .map(crate::repository_widget::OldPath::path),
+            Some(old.as_path())
+        );
+        assert!(file.unstaged_old_path.is_none());
+
+        let (_, unstaged_basis) = model
+            .working_diff_target(&path, ChangeArea::Unstaged)
+            .expect("unstaged entry present");
+        assert_eq!(unstaged_basis, DiffBasis::IndexToWorktree);
+        assert!(
+            model
+                .working_diff_target(&path, ChangeArea::Untracked)
+                .is_none()
+        );
+        assert!(model.has_change_path(path.as_path(), ChangeArea::Staged));
+        assert!(!model.has_change_path(path.as_path(), ChangeArea::Conflict));
+    }
 }
