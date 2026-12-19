@@ -717,6 +717,7 @@ pub(crate) struct HostLock {
     chat_presentation: super::chat::presentation::SharedChatPresentation,
     terminal_hooks: SharedTerminalHooks,
     history_retirement: SharedHistoryRetirement,
+    claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
 }
@@ -753,6 +754,7 @@ impl HostLock {
         let chat_presentation = state.chat_presentation.clone();
         let terminal_hooks = state.terminal_hooks.clone();
         let history_retirement = state.history_retirement.clone();
+        let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
         Self {
@@ -787,6 +789,7 @@ impl HostLock {
             chat_presentation,
             terminal_hooks,
             history_retirement,
+            claude_settings,
             lifecycle,
             device_id,
         }
@@ -1030,6 +1033,10 @@ impl HostLock {
 
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
         &self.history_retirement
+    }
+
+    pub(in crate::host) fn claude_settings(&self) -> &super::chat::settings_watch::Watcher {
+        &self.claude_settings
     }
 
     pub(in crate::host) fn recheck_history_readers(&self) {

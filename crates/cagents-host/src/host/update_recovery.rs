@@ -408,6 +408,9 @@ pub(super) fn publish_archived_proof(host: &SharedHost) {
         let Some(settled) = recovery::archived_discovery(&store.path, &daemon)? else {
             return Ok(());
         };
+        if host.startup_state() != crate::terminal_ipc::StartupState::Ready {
+            return Ok(());
+        }
         let (serving, terminals, chats, aliases) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.startup_state() != crate::terminal_ipc::StartupState::Ready {

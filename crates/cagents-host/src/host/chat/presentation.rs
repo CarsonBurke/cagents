@@ -186,6 +186,11 @@ pub(in crate::host) struct SharedChatPresentation {
     has_deferred_native: Arc<AtomicBool>,
 }
 
+pub(super) struct DetachOutcome {
+    pub(super) recheck_history_readers: bool,
+    pub(super) has_subscribers: bool,
+}
+
 impl SharedChatPresentation {
     pub(in crate::host) fn new(proof: Arc<HostSessionProof>, watchers: SharedWatchers) -> Self {
         Self {
@@ -559,6 +564,26 @@ impl SharedChatPresentation {
 
     /// Returns `None` only when `chat_id` is not a live chat so the caller can
     /// fall back to `HostState::chat_handoffs`.
+    pub(super) fn detach_attached(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+    ) -> Option<Result<DetachOutcome, ProtocolError>> {
+        let stream = self.stream(chat_id)?;
+        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = guard.require_attached(client) {
+            return Some(Err(err));
+        }
+        let recheck_history_readers = guard.detach(client);
+        let has_subscribers = !guard.subscribers.is_empty();
+        Some(Ok(DetachOutcome {
+            recheck_history_readers,
+            has_subscribers,
+        }))
+    }
+
+    /// Returns `None` only when `chat_id` is not a live chat so the caller can
+    /// fall back to `HostState::chat_handoffs`.
     pub(super) fn acknowledge(
         &self,
         client: ClientId,
@@ -751,5 +776,78 @@ impl Record {
         let mut stream = self.stream();
         stream.handle = self.handle.clone();
         stream.execution_instance = self.execution_instance;
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+
+    #[test]
+    fn chat_detach_does_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let client: ClientId = 1;
+        let chat_id = TerminalId::new();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = Handle::fixture_waiting_remote();
+        let execution_instance = uuid::Uuid::new_v4();
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(client, true);
+        let stream = ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            subscribers,
+            Default::default(),
+        );
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(client);
+            state.chats.insert(
+                chat_id,
+                Record {
+                    execution_instance,
+                    console_recipe: None,
+                    paired_terminal: None,
+                    session,
+                    handle,
+                    source_process: None,
+                    completion_observed: false,
+                    returning_terminal: false,
+                    stream,
+                },
+            );
+        }
+        host.held_followups().set_held(chat_id, client, true);
+
+        // Hold HostMutex<HostState> while detaching via process_request.
+        let _host_guard = host.lock().unwrap();
+        let (response, _, _) = crate::host::client::process_request(
+            &host,
+            client,
+            ClientRequest::ChatDetach { chat_id },
+        )
+        .expect("ChatDetach for a live chat must not acquire HostMutex");
+        assert_eq!(response, ServerResponse::Detached);
+        assert!(!host.held_followups().is_held(chat_id));
+        assert!(
+            host.chat_presentation()
+                .detach_attached(client, chat_id)
+                .unwrap()
+                .is_err()
+        );
     }
 }

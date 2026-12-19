@@ -1226,6 +1226,20 @@ pub(super) fn process_inner(
             Ok(response)
         }
         ClientRequest::ChatDetach { chat_id } => {
+            if let Some(result) = host.chat_presentation().detach_attached(client, chat_id) {
+                let outcome = result?;
+                if outcome.recheck_history_readers {
+                    host.recheck_history_readers();
+                }
+                if !outcome.has_subscribers {
+                    host.claude_settings().unwatch(chat_id);
+                }
+                // A message waiting behind what this window held may go now.
+                if host.held_followups().set_held(chat_id, client, false) {
+                    super::super::agent_execution::mailbox::wake(host);
+                }
+                return Ok(ServerResponse::Detached);
+            }
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(receipt) = state.chat_handoffs.get_mut(&chat_id) {
                 receipt.require_attached(client)?;
@@ -1668,11 +1682,7 @@ pub(super) fn process_inner(
                 Err(error) => {
                     // Retire only the worker returned by this spawn. A reused
                     // terminal ID cannot authorize removing its replacement.
-                    let proof = host
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .proof()
-                        .clone();
+                    let proof = host.proof().clone();
                     if replacement_worker.holder_identity().is_some() {
                         replacement_worker
                             .close_with_receipt(&descriptor.session, &proof)
