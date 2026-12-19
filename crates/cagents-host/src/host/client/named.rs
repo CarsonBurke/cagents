@@ -148,6 +148,20 @@ fn dispatch(
     use crate::{device_service, workspace_model::metadata};
 
     match capability {
+        Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
+            payload::<crate::device_trust::RelayStatuses>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::DeviceTrust {
+                    request: crate::device_trust::Request::Links,
+                },
+            )?;
+            let statuses = super::super::agent_execution::mailbox::relay_statuses(host);
+            reply::<crate::device_trust::RelayStatuses>(frame, proof, statuses, Vec::new())
+        }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             let request = payload::<UpdateInterruptionImpact>(frame)?;
             let gate = control_gate(host);

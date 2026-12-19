@@ -32,7 +32,7 @@ mod account_watch;
 mod compact;
 mod devices;
 pub(super) use compact::{compact, status as compaction_status};
-pub(in crate::host) use devices::{links_changed, reached as device_reached};
+pub(in crate::host) use devices::{links_changed, reached as device_reached, relay_statuses};
 mod hook;
 pub(in crate::host) use hook::{Proof as TerminalHookProof, take as take_for_hook};
 pub(in crate::host) mod relay;

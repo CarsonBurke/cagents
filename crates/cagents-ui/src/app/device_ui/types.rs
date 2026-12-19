@@ -226,6 +226,11 @@ pub(in crate::app) const POPOVER_WIDTH: f32 = 304.0;
 pub enum Action {
     /// Opens or closes the device chooser, a chrome popup.
     Menu(bool),
+    /// Updates cached mail-relay link states read from this computer's daemon.
+    RelayStatusesLoaded {
+        generation: u64,
+        statuses: std::collections::BTreeMap<String, crate::device_trust::RelayState>,
+    },
     Open,
     OpenAt(PathBuf),
     OpenIn {
