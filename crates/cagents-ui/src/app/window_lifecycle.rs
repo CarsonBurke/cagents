@@ -56,6 +56,112 @@ impl ExitState {
     }
 }
 
+/// Main window size, display scale, tiling/fill state, and macOS traffic-light
+/// metrics for [`Cagents`].
+pub(super) struct WindowGeometry {
+    /// Display (OS/compositor) scale factor, before the user's interface scale
+    /// multiplier. Starts at `1.0` until `query_window_scale_factor` or a
+    /// native `Rescaled` event reports the window's actual display density.
+    pub(super) scale_factor: f32,
+    /// Whether the main window's display scale factor has been reported by the
+    /// windowing backend. Platforms such as macOS and X11 do not emit
+    /// `Rescaled` when a window opens on a HiDPI display, so startup and
+    /// initial open query `iced::window::scale_factor` until observed (#7945).
+    pub(super) scale_factor_observed: bool,
+    /// Starts at an estimate, because the pane density and the strip's viewport
+    /// are both derived from it and the surface does not report a width until
+    /// it has been mapped. The native Opened and Resized events replace it.
+    pub(super) width: f32,
+    pub(super) height: f32,
+    /// Whether the main window is maximized or fullscreen, so the shell offers
+    /// no resize border. Tracked here rather than read from `core`, which only
+    /// learns it from Wayland window states.
+    pub(super) filled: bool,
+    /// Whether a Wayland window state has arrived for the main window. Those
+    /// events then report maximized and fullscreen, so only a backend without
+    /// them, such as X11, needs `query_window_filled` on every resize.
+    pub(super) state_observed: bool,
+    /// Whether the compositor reports the main window's right edge as tiled,
+    /// so the shell offers no resize border there.
+    pub(super) right_edge_tiled: bool,
+    /// Where macOS draws the traffic lights over the window's top-left
+    /// corner, in points, once measured. Other systems draw no controls
+    /// there.
+    pub(super) controls_points: Option<sidebar::WindowControls>,
+}
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self {
+            scale_factor: 1.0,
+            scale_factor_observed: false,
+            width: 1_600.0,
+            height: 900.0,
+            filled: false,
+            state_observed: false,
+            right_edge_tiled: false,
+            controls_points: None,
+        }
+    }
+}
+
+impl WindowGeometry {
+    pub(super) fn size(&self) -> iced::Size {
+        iced::Size::new(self.width, self.height)
+    }
+
+    pub(super) fn observe_scale_factor(&mut self, scale_factor: f32) -> bool {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return false;
+        }
+        self.scale_factor = scale_factor;
+        self.scale_factor_observed = true;
+        true
+    }
+
+    pub(super) fn observe_edge_state(&mut self, filled: bool, right_edge_tiled: bool) {
+        self.state_observed = true;
+        self.filled = filled;
+        self.right_edge_tiled = right_edge_tiled;
+    }
+
+    pub(super) fn observe_resize(&mut self, size: iced::Size) {
+        if size.height.is_finite() && size.height > 0.0 {
+            self.height = size.height;
+        }
+        if size.width.is_finite() && size.width > 0.0 {
+            self.width = size.width;
+        }
+    }
+
+    pub(super) fn apply_ui_scale_change(&mut self, previous_scale: f32, new_scale: f32) {
+        let ratio = previous_scale / new_scale;
+        self.width *= ratio;
+        self.height *= ratio;
+    }
+
+    pub(super) fn edge_inset(&self, ui_scale: f32) -> f32 {
+        if cfg!(target_os = "macos") || self.filled || self.right_edge_tiled {
+            0.0
+        } else {
+            design::WINDOW_RESIZE_BORDER / ui_scale
+        }
+    }
+
+    pub(super) fn window_controls(&self, ui_scale: f32) -> Option<sidebar::WindowControls> {
+        self.controls_points
+            .map(|controls| sidebar::WindowControls {
+                width: controls.width / ui_scale,
+                height: controls.height / ui_scale,
+                ..controls
+            })
+    }
+
+    pub(super) fn content_width(&self, ui_scale: f32) -> f32 {
+        (self.width - self.edge_inset(ui_scale)).max(0.0)
+    }
+}
+
 impl Cagents {
     /// How a notice names a pane: quoted, by the title its tab shows, so a
     /// terminal reads as its numbered tab rather than a name several tabs
@@ -1172,5 +1278,38 @@ mod exit_state_tests {
         assert!(gen2 > gen1);
         assert_eq!(state.next_window_close_attempt(), 1);
         assert_eq!(state.next_window_close_attempt(), 2);
+    }
+
+    #[test]
+    fn window_geometry_validates_resize_scale_and_edge_invariants() {
+        let mut geom = super::WindowGeometry::default();
+        assert_eq!(geom.size(), cosmic::iced::Size::new(1_600.0, 900.0));
+        assert!(!geom.scale_factor_observed);
+        assert!(!geom.state_observed);
+
+        assert!(!geom.observe_scale_factor(0.0));
+        assert!(!geom.observe_scale_factor(f32::NAN));
+        assert!(!geom.scale_factor_observed);
+        assert!(geom.observe_scale_factor(2.0));
+        assert_eq!(geom.scale_factor, 2.0);
+        assert!(geom.scale_factor_observed);
+
+        geom.observe_resize(cosmic::iced::Size::new(-10.0, 1200.0));
+        assert_eq!(geom.width, 1_600.0);
+        assert_eq!(geom.height, 1200.0);
+        geom.observe_resize(cosmic::iced::Size::new(2000.0, f32::INFINITY));
+        assert_eq!(geom.width, 2000.0);
+        assert_eq!(geom.height, 1200.0);
+
+        geom.apply_ui_scale_change(1.0, 1.25);
+        assert!((geom.width - 1600.0).abs() < 0.01);
+        assert!((geom.height - 960.0).abs() < 0.01);
+
+        geom.observe_edge_state(false, true);
+        assert!(geom.state_observed);
+        assert!(!geom.filled);
+        assert!(geom.right_edge_tiled);
+        assert_eq!(geom.edge_inset(1.0), 0.0);
+        assert_eq!(geom.content_width(1.0), geom.width);
     }
 }

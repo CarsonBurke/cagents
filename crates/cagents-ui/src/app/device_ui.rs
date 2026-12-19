@@ -3519,8 +3519,8 @@ impl Cagents {
         // Use the tracked window geometry: Responsive hides its descendants from AccessKit.
         let padding = space::XXL;
         self.device_dialog_layout(iced::Size::new(
-            (self.window_width - padding).max(1.0),
-            (self.window_height - padding).max(1.0),
+            (self.window_geometry.width - padding).max(1.0),
+            (self.window_geometry.height - padding).max(1.0),
         ))
     }
 

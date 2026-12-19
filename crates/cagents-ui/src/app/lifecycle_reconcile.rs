@@ -598,7 +598,7 @@ impl Cagents {
                             self.browser_driven(card),
                             visible.contains(&card),
                             effective_surface_scale(
-                                self.window_scale_factor,
+                                self.window_geometry.scale_factor,
                                 self.settings.ui_scale,
                             ),
                             Some(factory),

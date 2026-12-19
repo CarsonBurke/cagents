@@ -376,7 +376,7 @@ impl Cagents {
         } else {
             0.0
         };
-        self.window_height - design::HEADER_HEIGHT - design::BORDER_WIDTH - status
+        self.window_geometry.height - design::HEADER_HEIGHT - design::BORDER_WIDTH - status
     }
 
     pub(super) fn workspace_open(&self, card: CardId) -> bool {

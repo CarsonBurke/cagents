@@ -1167,8 +1167,8 @@ impl Cagents {
             #[cfg(target_os = "macos")]
             Message::WindowControlsMeasured(controls) => {
                 // A live resize measures on every step; most change nothing.
-                if self.window_controls_points != controls {
-                    self.window_controls_points = controls;
+                if self.window_geometry.controls_points != controls {
+                    self.window_geometry.controls_points = controls;
                 }
                 Task::none()
             }
@@ -1900,11 +1900,8 @@ impl Cagents {
             }
             Message::WindowScaleFactorChanged(window, scale_factor) => {
                 if self.core.main_window_id() == Some(window)
-                    && scale_factor.is_finite()
-                    && scale_factor > 0.0
+                    && self.window_geometry.observe_scale_factor(scale_factor)
                 {
-                    self.window_scale_factor = scale_factor;
-                    self.window_scale_factor_observed = true;
                     #[cfg(target_os = "linux")]
                     {
                         let surface = effective_surface_scale(scale_factor, self.settings.ui_scale);
@@ -1930,16 +1927,15 @@ impl Cagents {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_state_observed = true;
-                self.window_filled = filled;
-                self.right_edge_tiled = right_edge_tiled;
+                self.window_geometry
+                    .observe_edge_state(filled, right_edge_tiled);
                 Task::none()
             }
             Message::WindowFilled(window, filled) => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_filled = filled;
+                self.window_geometry.filled = filled;
                 Task::none()
             }
             Message::WindowResized { window, size } => {
@@ -1954,12 +1950,7 @@ impl Cagents {
                     #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
-                if size.height.is_finite() && size.height > 0.0 {
-                    self.window_height = size.height;
-                }
-                if size.width.is_finite() && size.width > 0.0 {
-                    self.window_width = size.width;
-                }
+                self.window_geometry.observe_resize(size);
                 // Full screen hides the traffic lights, and AppKit may move
                 // them as the titlebar changes.
                 let filled = self.query_window_filled();

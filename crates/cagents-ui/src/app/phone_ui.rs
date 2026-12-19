@@ -584,7 +584,7 @@ impl Cagents {
     /// tall as the window leaves room for above the status bar.
     pub(super) fn phone_popover_body(&self) -> Element<'_, Message> {
         let max_height =
-            (self.window_height - super::account_ui::STATUS_BAR_HEIGHT - 2.0 * space::XL)
+            (self.window_geometry.height - super::account_ui::STATUS_BAR_HEIGHT - 2.0 * space::XL)
                 .max(160.0);
         widget::container(crate::ui_controls::popover_scroll(
             self.phone_popover(),

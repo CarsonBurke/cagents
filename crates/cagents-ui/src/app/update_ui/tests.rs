@@ -786,7 +786,7 @@ fn the_update_icon_sits_immediately_right_of_the_alerts() {
     );
     app.notices
         .record(TransientNotice::warning("A saved notice"));
-    app.window_width = 1600.0;
+    app.window_geometry.width = 1600.0;
     let card = app.workspace.focused().expect("a focused pane");
 
     // The header keeps the update control beside the alerts whether the

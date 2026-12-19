@@ -1448,7 +1448,10 @@ impl Cagents {
                     profile,
                     self.browser_driven(card),
                     exposure == Exposure::Visible,
-                    effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
+                    effective_surface_scale(
+                        self.window_geometry.scale_factor,
+                        self.settings.ui_scale,
+                    ),
                     Some(factory),
                 ) {
                     Ok(runtime) => {

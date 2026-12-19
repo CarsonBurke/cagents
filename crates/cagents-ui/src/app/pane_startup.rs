@@ -593,22 +593,13 @@ impl Cagents {
     ///
     /// macOS has no such border: AppKit resizes the window from its frame.
     pub(super) fn window_edge_inset(&self) -> f32 {
-        if cfg!(target_os = "macos") || self.window_filled || self.right_edge_tiled {
-            0.0
-        } else {
-            design::WINDOW_RESIZE_BORDER / self.settings.ui_scale
-        }
+        self.window_geometry.edge_inset(self.settings.ui_scale)
     }
 
     /// The traffic lights' extent in layout units, which interface scaling
     /// makes larger than AppKit's points.
     pub(super) fn window_controls(&self) -> Option<sidebar::WindowControls> {
-        self.window_controls_points
-            .map(|controls| sidebar::WindowControls {
-                width: controls.width / self.settings.ui_scale,
-                height: controls.height / self.settings.ui_scale,
-                ..controls
-            })
+        self.window_geometry.window_controls(self.settings.ui_scale)
     }
 
     /// How far the traffic lights reach into the header holding the window
@@ -647,14 +638,14 @@ impl Cagents {
 
     /// The window width left to the interface beside the resize border.
     pub(super) fn content_width(&self) -> f32 {
-        (self.window_width - self.window_edge_inset()).max(0.0)
+        self.window_geometry.content_width(self.settings.ui_scale)
     }
 
     /// Reads the main window's OS display scale factor from the windowing
     /// backend once before any `Rescaled` event arrives. macOS and X11 do not
     /// emit `Rescaled` when a window first opens on a HiDPI display (#7945).
     pub(super) fn query_window_scale_factor(&self) -> Task<Message> {
-        if self.window_scale_factor_observed {
+        if self.window_geometry.scale_factor_observed {
             return Task::none();
         }
         let Some(window) = self.core.main_window_id() else {
@@ -670,7 +661,7 @@ impl Cagents {
     /// Wayland reports this through window states, which make the query
     /// redundant; X11 has no such event, so there every resize asks again.
     pub(super) fn query_window_filled(&self) -> Task<Message> {
-        if self.window_state_observed {
+        if self.window_geometry.state_observed {
             return Task::none();
         }
         let Some(window) = self.core.main_window_id() else {
@@ -1432,7 +1423,7 @@ impl Cagents {
                 None,
                 false,
                 true,
-                effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
+                effective_surface_scale(self.window_geometry.scale_factor, self.settings.ui_scale),
                 Some(factory),
             ) {
                 Ok(runtime) => {

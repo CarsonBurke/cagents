@@ -8,7 +8,7 @@ impl Cagents {
             return None;
         }
         let now = self.account_ui.now_ms;
-        let compact = self.window_width < COMPACT_WIDTH;
+        let compact = self.window_geometry.width < COMPACT_WIDTH;
         let chips: Vec<Element<'_, Message>> = Account::REPORTED
             .into_iter()
             .filter_map(|provider| self.provider_chip(provider, now, compact))
@@ -206,7 +206,7 @@ impl Cagents {
         // Reserve the status bar and a small separation from the window edge.
         // The complete surface scrolls, so warnings and every account remain
         // reachable even when their labels span several lines.
-        let height = (self.window_height - CHIP_HEIGHT - 2.0 * space::XS).max(0.0);
+        let height = (self.window_geometry.height - CHIP_HEIGHT - 2.0 * space::XS).max(0.0);
         widget::container(crate::ui_controls::popover_scroll(
             widget::column::with_children(sections).spacing(space::S),
             widget::Id::new(format!("account-popover-{}", provider.executable())),

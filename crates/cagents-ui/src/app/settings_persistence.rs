@@ -496,13 +496,13 @@ impl Cagents {
         self.synchronize_terminal_theme();
         // COSMIC applies its scale action asynchronously. Use the previous
         // persisted preference, not Core's possibly not-yet-updated value.
-        self.window_width *= previous_scale / self.settings.ui_scale;
-        self.window_height *= previous_scale / self.settings.ui_scale;
+        self.window_geometry
+            .apply_ui_scale_change(previous_scale, self.settings.ui_scale);
         #[cfg(target_os = "linux")]
         for runtime in self.cards.values() {
             if let CardRuntime::Browser(browser) = runtime {
                 let _ = browser.handle.set_scale_factor(effective_surface_scale(
-                    self.window_scale_factor,
+                    self.window_geometry.scale_factor,
                     self.settings.ui_scale,
                 ));
             }
