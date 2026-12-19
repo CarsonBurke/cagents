@@ -217,6 +217,11 @@ pub struct Presenter {
     /// The launch of each agent CLI between the presenting process and that
     /// first process, both included, innermost first.
     pub agents: Vec<crate::model::LaunchRecipe>,
+    /// Whether the final entry in [`Self::agents`] is the terminal's own first
+    /// process (whose settings-derived ceiling was snapshotted when cagents
+    /// launched it as a provider CLI), rather than a process observed inside a
+    /// shell or beneath another process.
+    pub root_is_agent: bool,
     /// The terminal is a plain shell the person opened and no agent CLI runs
     /// between it and the presenting process, so the person is the one
     /// acting.

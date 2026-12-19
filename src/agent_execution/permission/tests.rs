@@ -1597,6 +1597,7 @@ fn a_terminal_launch_names_its_mode() {
     };
     for (arguments, tier) in [
         (&[][..], Tier::Full),
+        (&["--bare"][..], Tier::Ask),
         (&["--setting-sources", ""][..], Tier::Ask),
         (&["--settings", "strict.json"][..], Tier::Ask),
         (
@@ -1610,6 +1611,62 @@ fn a_terminal_launch_names_its_mode() {
             "{arguments:?}"
         );
     }
+
+    // Observed agent CLIs (started inside a shell without a launch snapshot)
+    // cap settings-derived Claude modes above Ask at Ask (#7870), while
+    // preserving stricter settings modes and explicit CLI/env modes.
+    for (default_mode, expected_tier) in [
+        ("bypassPermissions", Tier::Ask),
+        ("auto", Tier::Ask),
+        ("acceptEdits", Tier::Ask),
+        ("dontAsk", Tier::Ask),
+        ("plan", Tier::ReadOnly),
+    ] {
+        std::fs::write(
+            config.path().join("settings.json"),
+            format!(r#"{{"permissions":{{"defaultMode":"{default_mode}"}}}}"#),
+        )
+        .unwrap();
+        let observed = Ceiling::observed_terminal(&account(&[]), "observed-session");
+        assert_eq!(observed.tier(), expected_tier, "{default_mode}");
+        if default_mode == "dontAsk" {
+            assert!(
+                observed.child(Provider::Claude, Some("default")).is_err(),
+                "observed dontAsk must keep its stricter refusal of default"
+            );
+        }
+    }
+    std::fs::write(
+        config.path().join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Ceiling::observed_terminal(
+            &account(&["--dangerously-skip-permissions"]),
+            "observed-session"
+        )
+        .tier(),
+        Tier::Full
+    );
+    assert_eq!(
+        Ceiling::observed_terminal(
+            &account(&["--permission-mode", "acceptEdits"]),
+            "observed-session"
+        )
+        .tier(),
+        Tier::AutoEdit
+    );
+    let mut env_bypass = account(&[]);
+    env_bypass.unset_environment.clear();
+    env_bypass.environment.insert(
+        "CLAUDE_CODE_PERMISSION_MODE".into(),
+        "bypassPermissions".into(),
+    );
+    assert_eq!(
+        Ceiling::observed_terminal(&env_bypass, "observed-session").tier(),
+        Tier::Full
+    );
 }
 
 /// A native conversation names only the modes its provider confirms, so

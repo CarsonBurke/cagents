@@ -194,19 +194,32 @@ fn session_ceiling(
             };
             // What started the terminal: the agent CLI it runs as, the agent
             // that started it, or the person.
-            let standing = if crate::agent::Provider::launched(&source.launch).is_some() {
+            let launched_provider =
+                crate::agent::Provider::launched(&source.launch).map(|(provider, _)| provider);
+            let standing = if launched_provider.is_some() {
                 Some(launched)
             } else {
                 terminal_starter_ceiling(host, source.id, depth)?
             };
+            let last_agent = presenter.agents.len().checked_sub(1);
             Ok(standing
                 .into_iter()
-                .chain(
-                    presenter
-                        .agents
-                        .iter()
-                        .map(|launch| Ceiling::terminal(launch, &session)),
-                )
+                .chain(presenter.agents.iter().enumerate().map(|(index, launch)| {
+                    // Only the terminal's own launched root process (still
+                    // running the same provider) is already bounded by
+                    // `launched_ceiling` above; any observed shell/child agent
+                    // CLI caps settings-derived Claude modes at asking (#7870).
+                    let is_snapshotted_root = presenter.root_is_agent
+                        && Some(index) == last_agent
+                        && launched_provider.is_some()
+                        && crate::agent::Provider::launched(launch).map(|(provider, _)| provider)
+                            == launched_provider;
+                    if is_snapshotted_root {
+                        Ceiling::terminal(launch, &session)
+                    } else {
+                        Ceiling::observed_terminal(launch, &session)
+                    }
+                }))
                 .reduce(Ceiling::within)
                 .unwrap_or_else(Ceiling::unknown))
         }
@@ -241,10 +254,13 @@ fn terminal_starter_ceiling(
                 let source = registry.retained_agent_authority_source(session).ok()??;
                 // Which agent CLI in a terminal started it isn't recorded:
                 // the one in its foreground now stands for it.
-                let foreground = state
-                    .terminals
-                    .get(&session)
-                    .and_then(|record| record.handle.cached_agent_process());
+                let foreground = state.terminals.get(&session).and_then(|record| {
+                    let process = record.handle.cached_agent_process()?;
+                    let is_root = record.handle.holder_identity().is_some_and(|identity| {
+                        identity.root.pid == process.pid && identity.root.start == process.start
+                    });
+                    Some((process, is_root))
+                });
                 Some((source, foreground))
             })
             .collect::<Vec<_>>()
@@ -256,19 +272,21 @@ fn terminal_starter_ceiling(
         sources
             .into_iter()
             .map(|(source, foreground)| {
+                let (agents, root_is_agent) = match foreground {
+                    Some((process, is_root)) => {
+                        use crate::model::agent_recovery::{ObservedProgram, observed_program};
+                        match observed_program(process.pid, process.start) {
+                            Some(ObservedProgram::Agent(launch)) => (vec![launch], is_root),
+                            Some(ObservedProgram::Other) => (Vec::new(), false),
+                            None => return Ceiling::unknown(),
+                        }
+                    }
+                    None => (Vec::new(), false),
+                };
                 let presenter = crate::agent_execution::Presenter {
                     terminal: source.id(),
-                    agents: match foreground {
-                        Some(process) => {
-                            use crate::model::agent_recovery::{ObservedProgram, observed_program};
-                            match observed_program(process.pid, process.start) {
-                                Some(ObservedProgram::Agent(launch)) => vec![launch],
-                                Some(ObservedProgram::Other) => Vec::new(),
-                                None => return Ceiling::unknown(),
-                            }
-                        }
-                        None => Vec::new(),
-                    },
+                    agents,
+                    root_is_agent,
                     person: false,
                 };
                 session_ceiling(host, source, Some(&presenter), depth)

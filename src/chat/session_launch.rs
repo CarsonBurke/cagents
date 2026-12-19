@@ -196,10 +196,14 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
 /// receive. A project's own choice, or a remote device's, is unknown.
 #[cfg(feature = "host")]
 pub(crate) fn claude_settings_default_mode(recipe: &LaunchRecipe) -> Option<String> {
-    if crate::device::is_remote() {
+    if crate::device::is_remote()
+        || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
+    {
         return None;
     }
-    claude_configured_default_mode_in(recipe, None, None)
+    super::managed_permission::claude_configured_mode(recipe, || {
+        claude_default_mode_in(recipe, None, None, true)
+    })
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -208,10 +212,27 @@ pub(super) fn claude_configured_default_mode_in(
     homes: Option<&crate::account::home::Homes>,
     system_home: Option<&std::path::Path>,
 ) -> Option<String> {
+    claude_default_mode_in(recipe, homes, system_home, false)
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn claude_default_mode_in(
+    recipe: &LaunchRecipe,
+    homes: Option<&crate::account::home::Homes>,
+    system_home: Option<&std::path::Path>,
+    fail_closed_on_project_error: bool,
+) -> Option<String> {
     fn setting(path: &std::path::Path) -> Result<Option<String>, ()> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(_) => return Err(()),
         };
         let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
@@ -247,7 +268,11 @@ pub(super) fn claude_configured_default_mode_in(
         user_home.as_deref(),
         &root,
         &["settings.local.json", "settings.json"],
-        |path| setting(path).ok().flatten().is_some(),
+        |path| match setting(path) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(()) => fail_closed_on_project_error,
+        },
     ) {
         return None;
     }

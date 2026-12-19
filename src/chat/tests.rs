@@ -756,6 +756,91 @@ fn a_managed_claude_terminal_reads_its_own_settings() {
 }
 
 #[test]
+#[cfg(feature = "host")]
+fn malformed_project_claude_settings_does_not_fall_through_to_user_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("claude-config");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    let recipe = LaunchRecipe {
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project.clone(),
+        environment: [("CLAUDE_CONFIG_DIR".into(), config.display().to_string())].into(),
+    };
+    assert_eq!(
+        claude_settings_default_mode(&recipe).as_deref(),
+        Some("bypassPermissions")
+    );
+    // A malformed project settings file fails closed for ceiling reads
+    // instead of falling back to the user's bypassPermissions default, while
+    // managed-account native launch pinning still keeps "manual" so a stale
+    // managed-home bypassPermissions is never resurrected.
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let managed = homes.path(Provider::Claude, uuid::Uuid::new_v4());
+    let system = directory.path().join("system");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(
+        managed.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    std::fs::write(system.join("settings.json"), "{}").unwrap();
+    let managed_recipe = LaunchRecipe {
+        environment: [("CLAUDE_CONFIG_DIR".into(), managed.display().to_string())].into(),
+        ..recipe.clone()
+    };
+    std::fs::write(project.join(".claude/settings.local.json"), "{not-json").unwrap();
+    assert_eq!(claude_settings_default_mode(&recipe), None);
+    assert_eq!(
+        claude_configured_default_mode_in(&managed_recipe, Some(&homes), Some(&system)).as_deref(),
+        Some("manual")
+    );
+    std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+    // An explicit CLAUDE_CODE_PERMISSION_MODE env var outranks settings.
+    let mut env_recipe = recipe.clone();
+    env_recipe
+        .unset_environment
+        .remove("CLAUDE_CODE_PERMISSION_MODE");
+    env_recipe
+        .environment
+        .insert("CLAUDE_CODE_PERMISSION_MODE".into(), "plan".into());
+    assert_eq!(claude_settings_default_mode(&env_recipe), None);
+    // An ancestor containing a regular file named `.claude` (ENOTDIR) is
+    // treated as absent rather than breaking ceiling reads.
+    let nested = directory.path().join("with-file/sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(directory.path().join("with-file/.claude"), "not a dir").unwrap();
+    let nested_recipe = LaunchRecipe {
+        working_directory: nested,
+        ..recipe.clone()
+    };
+    assert_eq!(
+        claude_settings_default_mode(&nested_recipe).as_deref(),
+        Some("bypassPermissions")
+    );
+    // A project lock forbidding bypassPermissions downgrades user defaultMode
+    // to manual instead of leaving bypassPermissions active.
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        claude_settings_default_mode(&recipe).as_deref(),
+        Some("manual")
+    );
+}
+
+#[test]
 #[cfg(any(feature = "host", feature = "ui"))]
 fn managed_claude_accounts_follow_the_current_global_permission_default() {
     let directory = tempfile::tempdir().unwrap();
