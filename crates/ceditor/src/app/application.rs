@@ -2160,7 +2160,11 @@ impl Application for Editor {
                 let listed = !locations.is_empty();
                 let mut results = locations;
                 if listed && !tab.attachment.results.diagnostics.is_empty() {
-                    results.push(design::caption("Problems").into());
+                    results.push(
+                        widget::container(design::caption("Problems"))
+                            .padding(language::ROW_TEXT_INSET)
+                            .into(),
+                    );
                 }
                 let presented = cagents_ui_kit::inspector::diagnostic_rows(
                     &tab.attachment.results.diagnostics,

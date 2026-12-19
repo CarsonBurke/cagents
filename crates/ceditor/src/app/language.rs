@@ -91,8 +91,11 @@ impl Editor {
                     Some(mut targets) if targets.len() == 1 && may_jump => {
                         self.open_location(id, targets.pop().unwrap())
                     }
+                    // Said only to the reader still looking at the tab.
                     Some(targets) if targets.is_empty() => {
-                        self.notice = Some("No definition found".into());
+                        if may_jump {
+                            self.notice = Some("No definition found".into());
+                        }
                         Task::none()
                     }
                     _ => {
@@ -445,6 +448,15 @@ fn scalar_position_on_disk(path: &Path, at: LspPosition) -> Result<LspPosition, 
     Ok(LspPosition::new(at.line, scalar.character))
 }
 
+/// Where a text button's label sits, so a heading lines up with the rows
+/// below it.
+pub(super) const ROW_TEXT_INSET: iced::Padding = iced::Padding {
+    top: 0.0,
+    right: 0.0,
+    bottom: 0.0,
+    left: 5.0,
+};
+
 /// The rows of a definition or references list: each location's file and
 /// line, opening it when chosen.
 pub(super) fn location_rows(tab: &Tab) -> Vec<Element<'_, Message>> {
@@ -462,7 +474,10 @@ pub(super) fn location_rows(tab: &Tab) -> Vec<Element<'_, Message>> {
     };
     let mut rows: Vec<Element<'_, Message>> = vec![
         widget::row::with_children(vec![
-            design::caption(title).width(Length::Fill).into(),
+            widget::container(design::caption(title))
+                .padding(ROW_TEXT_INSET)
+                .width(Length::Fill)
+                .into(),
             icon_button(Icon::Close, "Close the list")
                 .compact()
                 .on_press(Message::CloseLocations(tab.id))
