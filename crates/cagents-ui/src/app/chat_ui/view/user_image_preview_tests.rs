@@ -798,7 +798,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.handle_chat_ui(open));
-    assert!(app.stored_image_opens.contains_key(&digest));
+    assert!(app.external_opens.stored_image_opens.contains_key(&digest));
 
     // The copy turned out to be gone: the preview stops offering it and
     // says why.

@@ -3,6 +3,61 @@
 use super::*;
 use cosmic::app::Task;
 
+/// Single in-flight lifecycle-sweep timer and passing-camera destination state
+/// for [`Cagents`].
+#[derive(Default)]
+pub(super) struct SweepState {
+    pub(super) deadline: Option<Instant>,
+    pub(super) generation: u64,
+    /// Where the camera was heading when the last sweep found cards on screen
+    /// that it was only passing, which that sweep left cold. The camera
+    /// coming to rest or heading elsewhere is then a reason to sweep again.
+    pub(super) destination: Option<f32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SweepElapsed {
+    Ignored,
+    Rearm { deadline: Instant, generation: u64 },
+    Due,
+}
+
+impl SweepState {
+    pub(super) fn arm(&mut self, deadline: Instant) -> u64 {
+        self.deadline = Some(deadline);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub(super) fn check_elapsed(&mut self, generation: u64, now: Instant) -> SweepElapsed {
+        if generation != self.generation {
+            return SweepElapsed::Ignored;
+        }
+        let Some(deadline) = self.deadline else {
+            return SweepElapsed::Ignored;
+        };
+        if !deadline.saturating_duration_since(now).is_zero() {
+            let next_generation = self.arm(deadline);
+            return SweepElapsed::Rearm {
+                deadline,
+                generation: next_generation,
+            };
+        }
+        self.deadline = None;
+        SweepElapsed::Due
+    }
+
+    pub(super) fn take_passing(&mut self, animating: bool, target: f32) -> bool {
+        let due = self
+            .destination
+            .is_some_and(|destination| !animating || target != destination);
+        if due {
+            self.destination = None;
+        }
+        due
+    }
+}
+
 impl Cagents {
     #[cfg(target_os = "linux")]
     pub(super) fn begin_browser_teardown(&mut self, mut handle: BrowserHandle) {
@@ -358,11 +413,10 @@ impl Cagents {
 
     /// Arms a timer for `deadline`, superseding any timer already pending.
     pub(super) fn arm_lifecycle_sweep(&mut self, deadline: Instant) -> Task<Message> {
-        self.lifecycle_sweep_deadline = Some(deadline);
-        self.lifecycle_sweep_generation = self.lifecycle_sweep_generation.wrapping_add(1);
+        let generation = self.lifecycle_sweep.arm(deadline);
         lifecycle_sweep_timer(
             deadline.saturating_duration_since(Instant::now()),
-            self.lifecycle_sweep_generation,
+            generation,
         )
     }
 
@@ -379,7 +433,7 @@ impl Cagents {
             // A configured delay this large can never elapse anyway.
             return Task::none();
         };
-        if sweep_needs_rearming(self.lifecycle_sweep_deadline, requested) {
+        if sweep_needs_rearming(self.lifecycle_sweep.deadline, requested) {
             self.arm_lifecycle_sweep(requested)
         } else {
             Task::none()
@@ -390,32 +444,27 @@ impl Cagents {
         &mut self,
         generation: u64,
     ) -> (Task<Message>, Projection) {
-        if generation != self.lifecycle_sweep_generation {
-            // Superseded by a later arming, whose own delivery is still to come.
-            return (Task::none(), Projection::Unchanged);
+        let now = Instant::now();
+        match self.lifecycle_sweep.check_elapsed(generation, now) {
+            SweepElapsed::Ignored => (Task::none(), Projection::Unchanged),
+            SweepElapsed::Rearm {
+                deadline,
+                generation,
+            } => (
+                lifecycle_sweep_timer(deadline.saturating_duration_since(now), generation),
+                Projection::Unchanged,
+            ),
+            SweepElapsed::Due => {
+                let (sweep, projection) = self.lifecycle_sweep_update();
+                // That reconcile made the manager's exposure current, so the next
+                // wakeup can be placed exactly when the earliest card still holding
+                // its grace exhausts it.
+                (
+                    Task::batch([sweep, self.reschedule_offscreen_lifecycle_sweep()]),
+                    projection,
+                )
+            }
         }
-        // A matching generation carries the deadline it was armed with, because
-        // `arm_lifecycle_sweep` writes both together, so neither branch below
-        // is reachable through the normal path. They are guards, not flow: a
-        // sweep that ran without a deadline has nothing to do, and a timer that
-        // woke marginally early must wait out the grace rather than cut it.
-        // Neither changes anything a projection reads.
-        let Some(deadline) = self.lifecycle_sweep_deadline else {
-            return (Task::none(), Projection::Unchanged);
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() {
-            return (self.arm_lifecycle_sweep(deadline), Projection::Unchanged);
-        }
-        self.lifecycle_sweep_deadline = None;
-        let (sweep, projection) = self.lifecycle_sweep_update();
-        // That reconcile made the manager's exposure current, so the next
-        // wakeup can be placed exactly when the earliest card still holding
-        // its grace exhausts it.
-        (
-            Task::batch([sweep, self.reschedule_offscreen_lifecycle_sweep()]),
-            projection,
-        )
     }
 
     pub(super) fn lifecycle_sweep(&mut self) -> Task<Message> {
@@ -480,7 +529,7 @@ impl Cagents {
         // An ended card holds no lifecycle slot, so the reconcile below never
         // brings it up; its final screen is asked for once it is on screen.
         let retained = self.attach_retained_outputs(visible.iter().copied().collect::<Vec<_>>());
-        self.lifecycle_sweep_destination =
+        self.lifecycle_sweep.destination =
             (!passing.is_empty()).then(|| self.workspace.camera().target());
         let (reconciled, projection) = self.reconcile_lifecycle(&visible, &passing, &prefetch);
         (Task::batch([reconciled, retained]), projection)
@@ -491,13 +540,8 @@ impl Cagents {
     /// there to stay, or it has a new destination, which may be one of them.
     pub(super) fn take_passing_sweep(&mut self) -> bool {
         let camera = self.workspace.camera();
-        let due = self
-            .lifecycle_sweep_destination
-            .is_some_and(|destination| !camera.is_animating() || camera.target() != destination);
-        if due {
-            self.lifecycle_sweep_destination = None;
-        }
-        due
+        self.lifecycle_sweep
+            .take_passing(camera.is_animating(), camera.target())
     }
 
     /// Applies what the lifecycle decides for the cards on screen, beside it
@@ -1441,5 +1485,37 @@ impl Cagents {
             | CardKind::Automations
             | CardKind::Work => SidebarFocus::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod sweep_state_tests {
+    use super::{SweepElapsed, SweepState};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sweep_state_enforces_generations_early_wake_and_passing_camera() {
+        let mut sweep = SweepState::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(30);
+
+        let gen1 = sweep.arm(later);
+        assert_eq!(gen1, 1);
+        assert_eq!(sweep.check_elapsed(0, later), SweepElapsed::Ignored);
+        assert_eq!(
+            sweep.check_elapsed(gen1, now),
+            SweepElapsed::Rearm {
+                deadline: later,
+                generation: 2,
+            }
+        );
+        assert_eq!(sweep.check_elapsed(2, later), SweepElapsed::Due);
+        assert_eq!(sweep.deadline, None);
+        assert_eq!(sweep.check_elapsed(2, later), SweepElapsed::Ignored);
+
+        sweep.destination = Some(120.0);
+        assert!(!sweep.take_passing(true, 120.0));
+        assert!(sweep.take_passing(true, 240.0));
+        assert_eq!(sweep.destination, None);
     }
 }

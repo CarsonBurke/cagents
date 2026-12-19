@@ -3989,7 +3989,8 @@ fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
 #[test]
 fn files_opens_the_saved_file_in_this_computers_app() {
     let opening = |app: &Cagents| {
-        app.device_file_opens
+        app.external_opens
+            .device_file_opens
             .values()
             .map(|open| open.source.path().to_owned())
             .collect::<Vec<_>>()
@@ -4002,7 +4003,7 @@ fn files_opens_the_saved_file_in_this_computers_app() {
             .any(|notice| notice.message == message)
     };
     let only = |app: &Cagents| {
-        let mut ids = app.device_file_opens.keys().copied();
+        let mut ids = app.external_opens.device_file_opens.keys().copied();
         let id = ids.next().unwrap();
         assert!(ids.next().is_none());
         id
@@ -4042,7 +4043,7 @@ fn files_opens_the_saved_file_in_this_computers_app() {
         )
     );
     assert!(
-        app.device_copies.is_empty(),
+        app.external_opens.device_copies.is_empty(),
         "a read-only copy isn't watched"
     );
     drop(app.update(Message::SystemFileOpened {
@@ -4073,6 +4074,7 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     assert_eq!(opening(&app).len(), 2);
     let saved = blake3::hash(b"unsaved draft");
     let (&id, _) = app
+        .external_opens
         .device_file_opens
         .iter()
         .find(|(_, open)| open.dialog.as_ref().unwrap().saved == Some(saved))
@@ -4091,7 +4093,8 @@ fn files_opens_the_saved_file_in_this_computers_app() {
         Some("Opened first in this computer's app. Saves there go back to the device.")
     );
     assert!(
-        app.device_copies
+        app.external_opens
+            .device_copies
             .values()
             .any(|watched| watched.copy == copy),
         "a writable copy is watched"
@@ -4157,7 +4160,8 @@ fn listed_files() -> Cagents {
 /// What the dialog is copying here, by device path, and whether each
 /// copy started from loaded text.
 fn dialog_opens(app: &Cagents) -> Vec<(PathBuf, Option<blake3::Hash>)> {
-    app.device_file_opens
+    app.external_opens
+        .device_file_opens
         .values()
         .map(|open| {
             (
@@ -4217,7 +4221,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
             app.device_ui.notice.as_deref(),
             Some("Opening report.pdf from the device…")
         );
-        let id = *app.device_file_opens.keys().next().unwrap();
+        let id = *app.external_opens.device_file_opens.keys().next().unwrap();
         drop(app.update(Message::DeviceFileFetched(
             id,
             Ok(super::file_ui::Fetched {
@@ -4269,7 +4273,7 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     for name in ["docs", "linked.pdf", "elsewhere.pdf"] {
         drop(app.update_device(Action::OpenListedInSystemApp(name.into())));
     }
-    assert!(app.device_file_opens.is_empty());
+    assert!(app.external_opens.device_file_opens.is_empty());
     drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
     assert_eq!(
         dialog_opens(&app),
@@ -4280,7 +4284,7 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     // A text file opened from its menu saves back as one Files read.
     let mut app = listed_files();
     drop(app.update_device(Action::OpenListedInSystemApp("notes.txt".into())));
-    let id = *app.device_file_opens.keys().next().unwrap();
+    let id = *app.external_opens.device_file_opens.keys().next().unwrap();
     let test = super::device_copy::tests::writable("/remote/project", "notes.txt", "notes");
     drop(app.update(Message::DeviceFileFetched(
         id,
@@ -4294,7 +4298,8 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
         Some("Opened notes.txt in this computer's app. Saves there go back to the device.")
     );
     assert!(
-        app.device_copies
+        app.external_opens
+            .device_copies
             .values()
             .any(|watched| watched.copy == test.copy),
         "a writable copy is watched"
@@ -4313,12 +4318,15 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     let mut app = listed_files();
     app.device_ui.busy = true;
     drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
-    assert!(app.device_file_opens.is_empty(), "nothing opens while busy");
+    assert!(
+        app.external_opens.device_file_opens.is_empty(),
+        "nothing opens while busy"
+    );
     let mut app = listed_files();
     app.device_ui.open = false;
     drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
     assert!(
-        app.device_file_opens.is_empty(),
+        app.external_opens.device_file_opens.is_empty(),
         "only the open dialog asks"
     );
 }
@@ -4330,7 +4338,7 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
 fn a_failed_copy_withdraws_its_progress_from_the_window() {
     let mut app = listed_files();
     drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
-    let id = *app.device_file_opens.keys().next().unwrap();
+    let id = *app.external_opens.device_file_opens.keys().next().unwrap();
     drop(app.update_device(Action::Close));
     let part = crate::device_service::file_download::PART_BYTES as u64;
     drop(app.update(Message::DeviceFileProgress(id, 2 * part, 4 * part)));

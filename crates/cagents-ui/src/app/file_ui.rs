@@ -1,6 +1,18 @@
 use super::*;
 use crate::document_link::{self, DocumentLink};
 
+/// In-flight external file/image opens and live edited device copies for [`Cagents`].
+#[derive(Default)]
+pub(super) struct ExternalOpensState {
+    /// Device files being copied here to open in this computer's apps.
+    pub(super) device_file_opens: HashMap<uuid::Uuid, DeviceFileOpen>,
+    /// Device files open in this computer's app whose saves go back to the device.
+    pub(super) device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Images the app stores itself being copied for another app, by
+    /// digest, with the progress notice of one read from the device.
+    pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,
+}
+
 /// Where a clicked file link opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileOpener {
@@ -420,9 +432,14 @@ impl Cagents {
         dialog: Option<DialogOpen>,
     ) -> Task<Message> {
         let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) = self.device_file_opens.iter().find(|(_, open)| {
-            open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-        }) {
+        if let Some((id, open)) = self
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| {
+                open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+            })
+        {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
@@ -440,7 +457,7 @@ impl Cagents {
         };
         let device = open.device.clone();
         self.report_file_open(open.dialog.is_some(), open.notice(id, None));
-        self.device_file_opens.insert(id, open);
+        self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
             4,
@@ -484,7 +501,7 @@ impl Cagents {
     /// Says how far a device file's copy has come, in tenths, for one large
     /// enough to take a while.
     pub(super) fn device_file_progress(&mut self, id: uuid::Uuid, received: u64, total: u64) {
-        let Some(open) = self.device_file_opens.get_mut(&id) else {
+        let Some(open) = self.external_opens.device_file_opens.get_mut(&id) else {
             return;
         };
         let tenths = received.saturating_mul(10) / total.max(1);
@@ -504,7 +521,7 @@ impl Cagents {
         id: uuid::Uuid,
         fetched: Result<Fetched, String>,
     ) -> Task<Message> {
-        let Some(open) = self.device_file_opens.remove(&id) else {
+        let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
