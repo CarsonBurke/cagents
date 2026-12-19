@@ -1045,7 +1045,7 @@ fn real_helper_epoch_rotation_between_resolve_and_attach_rejects_old_proxy() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .handle = replacement;
+        .replace_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1256,7 +1256,7 @@ fn real_helper_epoch_rotation_after_snapshot_rejects_cached_hydration() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .handle = replacement;
+        .replace_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1380,9 +1380,10 @@ fn real_helper_snapshot_publication_rechecks_exact_host_binding() {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
             if let Some(handle) = replacement {
-                record.handle = handle;
+                record.replace_handle_for_test(handle);
             } else {
                 record.execution_instance = uuid::Uuid::new_v4();
+                record.sync_stream_actor_for_test();
             }
             record.sync_stream_actor_for_test();
         });

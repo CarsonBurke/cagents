@@ -942,7 +942,7 @@ fn live_history_writer(host: &SharedHost) -> (tempfile::TempDir, Session, Handle
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .handle = handle.clone();
+        .replace_handle_for_test(handle.clone());
     (directory, source, handle)
 }
 

@@ -5775,11 +5775,53 @@ fn chat_metadata_and_working_directory_queries_do_not_block_on_host_mutex() {
                 .iter()
                 .any(|(id, provider, _)| *id == chat_id && *provider == expected_provider)
         );
+        let (provider_h, _) = worker_host
+            .chat_presentation()
+            .provider_and_handle(chat_id)
+            .expect("provider_and_handle present");
+        assert_eq!(provider_h, expected_provider);
+        assert_eq!(
+            worker_host.chat_presentation().availability(chat_id),
+            Availability::Running
+        );
+        assert!(
+            worker_host
+                .chat_presentation()
+                .live_availabilities()
+                .iter()
+                .any(|(id, _, availability)| *id == chat_id
+                    && *availability == Availability::Running)
+        );
+        assert!(!worker_host.chat_presentation().is_retiring(chat_id));
         let _ = worker_host.chat_presentation().running_provider_handles();
         let _ = worker_host.chat_presentation().title(chat_id);
         let _ = worker_host.proof_arc();
     });
     worker.join().unwrap();
     drop(_hold_host);
+
+    // Mirroring through HostState::retiring_providers flips availability to Retiring
+    // off HostMutex and restores Running when removed.
+    {
+        let mut state = host.lock().unwrap();
+        state.retiring_providers.insert(
+            chat_id,
+            Arc::new(capacity::provider_retirement::Completion::default()),
+        );
+    }
+    let _hold_host = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    thread::spawn(move || {
+        assert!(worker_host.chat_presentation().is_retiring(chat_id));
+        assert_eq!(
+            worker_host.chat_presentation().availability(chat_id),
+            Availability::Retiring
+        );
+    })
+    .join()
+    .unwrap();
+    drop(_hold_host);
+    host.lock().unwrap().retiring_providers.remove(&chat_id);
+    assert!(!host.chat_presentation().is_retiring(chat_id));
     let _ = handle.close();
 }

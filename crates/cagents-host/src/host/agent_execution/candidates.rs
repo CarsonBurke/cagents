@@ -70,17 +70,14 @@ pub(in crate::host) fn author_directory(
     host: &SharedHost,
     session: TerminalId,
 ) -> Result<PathBuf, String> {
+    if let Some(directory) = host.chat_presentation().working_directory(session) {
+        return Ok(directory);
+    }
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     state
-        .chats
+        .terminals
         .get(&session)
-        .map(|record| record.session.launch.recipe.working_directory.clone())
-        .or_else(|| {
-            state
-                .terminals
-                .get(&session)
-                .map(|record| record.current_directory().to_path_buf())
-        })
+        .map(|record| record.current_directory().to_path_buf())
         .ok_or_else(|| "The authoring session has ended".into())
 }
 
@@ -88,9 +85,8 @@ pub(in crate::host) fn statuses(
     host: &SharedHost,
     ids: impl Iterator<Item = TerminalId>,
 ) -> HashMap<TerminalId, SessionStatus> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     ids.map(|id| {
-        let status = if session_surface(&state, id).is_some() {
+        let status = if session_surface(host, id).is_some() {
             SessionStatus::Running
         } else {
             SessionStatus::Ended
@@ -233,20 +229,19 @@ fn author_target(
     author: &Author,
     succession: Vec<TerminalId>,
 ) -> Option<(TerminalId, Surface)> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     std::iter::once(author.session)
         .chain(succession)
-        .find_map(|id| session_surface(&state, id).map(|surface| (id, surface)))
+        .find_map(|id| session_surface(host, id).map(|surface| (id, surface)))
 }
 
-fn session_surface(state: &super::HostState, id: TerminalId) -> Option<Surface> {
-    if state.chats.contains_key(&id) {
-        return (state.chat_availability(id) != Availability::Exited).then_some(Surface::Chat);
+fn session_surface(host: &SharedHost, id: TerminalId) -> Option<Surface> {
+    if host.chat_presentation().contains(id) {
+        return (host.chat_presentation().availability(id) != Availability::Exited)
+            .then_some(Surface::Chat);
     }
-    state
-        .terminals
-        .get(&id)
-        .is_some_and(|record| !record.handle.is_completed())
+    host.presentation()
+        .worker_handle(id)
+        .is_some_and(|handle| !handle.is_completed())
         .then_some(Surface::Terminal)
 }
 
@@ -488,15 +483,11 @@ fn choose_provider(
         return Ok(provider);
     }
     let author_provider = candidate.author.as_ref().and_then(|author| {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&author.session)
-            .map(|record| record.session.launch.provider)
+        host.chat_presentation()
+            .provider(author.session)
             .or_else(|| {
-                let record = state.terminals.get(&author.session)?;
-                record
-                    .handle
+                host.presentation()
+                    .worker_handle(author.session)?
                     .agent_activity()
                     .map(|activity| activity.provider)
             })

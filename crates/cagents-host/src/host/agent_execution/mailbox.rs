@@ -2086,14 +2086,8 @@ impl Handle {
         else {
             return None;
         };
-        let (handle, held) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let record = state.chats.get(&session.id)?;
-            (
-                record.handle.clone(),
-                state.held_followups.is_held(session.id),
-            )
-        };
+        let handle = host.chat_presentation().handle(session.id)?;
+        let held = host.held_followups().is_held(session.id);
         // A conversation at work, or one that has ended, is the run's own
         // to wait for or reopen.
         if !handle.is_idle() {
@@ -2134,19 +2128,14 @@ impl Handle {
                 .clear();
             return;
         }
-        let held: Vec<(TerminalId, Availability, chat::runtime::Handle)> = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            held_ids
-                .into_iter()
-                .filter_map(|id| {
-                    Some((
-                        id,
-                        state.chat_availability(id),
-                        state.chats.get(&id)?.handle.clone(),
-                    ))
-                })
-                .collect()
-        };
+        let held: Vec<(TerminalId, Availability, chat::runtime::Handle)> = held_ids
+            .into_iter()
+            .filter_map(|id| {
+                let (availability, handle) =
+                    host.chat_presentation().availability_and_handle(id)?;
+                Some((id, availability, handle))
+            })
+            .collect();
         let waiting: BTreeSet<TerminalId> = held
             .into_iter()
             .filter(|(_, availability, handle)| match availability {
@@ -2280,22 +2269,17 @@ impl Handle {
         ),
         String,
     > {
-        let chats: Vec<Conversation> = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .chats
-                .iter()
-                .filter_map(|(&id, record)| {
-                    let availability = state.chat_availability(id);
-                    (availability != Availability::Exited).then(|| Conversation {
-                        id,
-                        handle: record.handle.clone(),
-                        held: state.held_followups.is_held(id),
-                        availability,
-                    })
-                })
-                .collect()
-        };
+        let chats: Vec<Conversation> = host
+            .chat_presentation()
+            .live_availabilities()
+            .into_iter()
+            .map(|(id, handle, availability)| Conversation {
+                id,
+                handle,
+                held: host.held_followups().is_held(id),
+                availability,
+            })
+            .collect();
         let lineages = self
             .0
             .registry

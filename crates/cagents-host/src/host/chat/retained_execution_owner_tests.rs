@@ -451,7 +451,13 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                     1
                 );
             }
-            "attachment" => host.lock().unwrap().chats.get_mut(&id).unwrap().handle = replacement,
+            "attachment" => host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&id)
+                .unwrap()
+                .replace_handle_for_test(replacement),
             "actor" => {
                 host.lock()
                     .unwrap()

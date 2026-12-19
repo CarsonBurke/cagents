@@ -140,7 +140,7 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Availability {
     Running,
     Retiring,

@@ -1119,7 +1119,7 @@ fn compaction_queue_never_transfers_to_a_replacement_actor() {
         .chats
         .get_mut(&fixture.session)
         .unwrap()
-        .handle = replacement.handle.clone();
+        .replace_handle_for_test(replacement.handle.clone());
     fixture
         .courier
         .deliver_compactions(&fixture.host, &BTreeMap::new());
@@ -2126,7 +2126,7 @@ impl Delivering {
             .chats
             .get_mut(&self.session)
             .unwrap()
-            .handle = self.actor.handle.clone();
+            .replace_handle_for_test(self.actor.handle.clone());
     }
 }
 
