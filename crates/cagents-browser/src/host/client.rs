@@ -119,6 +119,8 @@ struct HostTask {
     frames: Option<PaneId>,
     /// Ends the check of GPU frames, if it is still waiting.
     check: bool,
+    /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
+    reopen_blitter: bool,
 }
 
 wrap_task! {
@@ -138,6 +140,8 @@ wrap_task! {
                 host::check_frames(pane);
             } else if self.task.check {
                 host::check_overdue();
+            } else if self.task.reopen_blitter {
+                host::try_reopen_blitter();
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -154,6 +158,7 @@ pub fn task(request: Option<Request>) -> Task {
         forget: None,
         frames: None,
         check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -166,6 +171,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         forget: None,
         frames: None,
         check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -179,6 +185,7 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         forget: Some((profile, generation)),
         frames: None,
         check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -191,6 +198,7 @@ pub fn frames_task(pane: PaneId) -> Task {
         forget: None,
         frames: Some(pane),
         check: false,
+        reopen_blitter: false,
     })
 }
 
@@ -204,6 +212,21 @@ pub fn check_task() -> Task {
         forget: None,
         frames: None,
         check: true,
+        reopen_blitter: false,
+    })
+}
+
+/// Retries opening a fresh Vulkan blitter after GPU loss: see
+/// [`host::try_reopen_blitter`].
+pub fn reopen_blitter_task() -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: true,
     })
 }
 
@@ -216,6 +239,7 @@ pub fn quit_task() -> Task {
         forget: None,
         frames: None,
         check: false,
+        reopen_blitter: false,
     })
 }
 

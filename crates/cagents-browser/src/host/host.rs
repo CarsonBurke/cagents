@@ -17,6 +17,7 @@ use std::{
 
 use cagents_browser::{
     agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
+    blitter_state::{BlitterRecovery, ReopenAction},
     clipboard::{self, PRESS_FOCUSES},
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
@@ -88,6 +89,9 @@ struct Pane {
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
+    /// Waiting for a replacement Vulkan blitter to open after GPU loss; repainted
+    /// once recovery succeeds.
+    waiting_for_gpu: bool,
     input: Input,
     popup: Popup,
     /// The pointer shape last reported; none before the first, which is
@@ -310,8 +314,13 @@ struct Popup {
 struct Host {
     display: Option<wire::Display>,
     /// Opened with the first request, unless every frame is drawn in
-    /// software.
+    /// software. Dropped after `VK_ERROR_DEVICE_LOST` once all of its targets
+    /// are freed, and reopened lazily on the next paint or retry tick.
     blitter: Option<vk::Blitter>,
+    /// Backoff and flap guard for reopening `blitter` after GPU loss.
+    blitter_recovery: BlitterRecovery,
+    /// Whether a delayed `reopen_blitter_task` is already queued on the UI thread.
+    reopen_posted: bool,
     /// Why every pane's frames are drawn in software, if they are: the
     /// GPU path is unavailable, or [`wire::FRAMES_ENV`] asks for this.
     software: Option<String>,
@@ -1717,6 +1726,7 @@ fn open(
                 loaded: false,
                 stopped: false,
                 copy_failures: 0,
+                waiting_for_gpu: false,
                 input: Input::default(),
                 popup: Popup::default(),
                 cursor: None,
@@ -1933,6 +1943,14 @@ fn quit() {
     post_delayed_task(ThreadId::UI, Some(&mut task), 3000);
 }
 
+/// Drops a lost blitter once every target, retired image, and cached import
+/// belonging to its Vulkan device has been destroyed.
+fn maybe_reclaim_lost_blitter(host: &mut Host) {
+    if host.blitter.as_ref().is_some_and(vk::Blitter::can_reclaim) {
+        host.blitter = None;
+    }
+}
+
 /// Destroys a pane's buffers and returns the pool they formed.
 fn release_targets(host: &mut Host, pane: &mut Pane) -> Option<u32> {
     let retired = pane.frames.retire();
@@ -1941,9 +1959,306 @@ fn release_targets(host: &mut Host, pane: &mut Pane) -> Option<u32> {
             blitter.destroy_target(target);
         }
     }
+    maybe_reclaim_lost_blitter(host);
     pane.buffers.clear();
     pane.popup.pixels = None;
     retired
+}
+
+/// Retires GPU targets across the active pane (temporarily removed from
+/// `host.panes`), every remaining pane in `host.panes`, and any in-flight
+/// startup check, then drops the lost blitter once all of its targets are gone.
+fn retire_all_gpu_targets(
+    host: &mut Host,
+    active: Option<(PaneId, &mut Pane)>,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    let mut blitter = host.blitter.take();
+    let mut release_one = |pane: PaneId, state: &mut Pane| {
+        if state.software {
+            return;
+        }
+        let retired = state.frames.retire();
+        if let Some(blitter) = blitter.as_mut() {
+            for target in state.targets.drain(..).chain(state.popup.image.take()) {
+                blitter.destroy_target(target);
+            }
+        }
+        if let Some(pool) = retired {
+            outgoing.push((Event::PoolRetired { pane, pool }, Vec::new()));
+        }
+        if !state.stopped && !state.closing && !state.retiring {
+            state.waiting_for_gpu = true;
+        }
+    };
+    if let Some((pane, state)) = active {
+        release_one(pane, state);
+    }
+    for (&pane, state) in &mut host.panes {
+        release_one(pane, state);
+    }
+    if let Some(check) = host.check.as_mut()
+        && let Some(target) = check.target.take()
+        && let Some(blitter) = blitter.as_mut()
+    {
+        blitter.destroy_target(target);
+    }
+    host.blitter = blitter;
+    maybe_reclaim_lost_blitter(host);
+}
+
+fn schedule_blitter_reopen(host: &mut Host, delay: Duration) -> Option<i64> {
+    if host.reopen_posted || host.quitting || host.software.is_some() || host.display.is_none() {
+        return None;
+    }
+    host.reopen_posted = true;
+    Some((delay.as_millis() as i64).max(1))
+}
+
+struct Repaint {
+    pane: PaneId,
+    view: bool,
+    popup: bool,
+}
+
+fn collect_waiting_repaints(host: &mut Host) -> Vec<Repaint> {
+    let mut repaints = Vec::new();
+    for (&pane, state) in &mut host.panes {
+        if state.waiting_for_gpu {
+            state.waiting_for_gpu = false;
+            if !state.software
+                && !state.hidden
+                && !state.closing
+                && !state.stopped
+                && !state.retiring
+            {
+                repaints.push(Repaint {
+                    pane,
+                    view: true,
+                    popup: state.popup.shown,
+                });
+            }
+        }
+    }
+    repaints
+}
+
+fn give_up_all_gpu_panes(
+    host: &mut Host,
+    mut active: Option<(PaneId, &mut Pane)>,
+    reason: &str,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    retire_all_gpu_targets(
+        host,
+        active.as_mut().map(|(pane, state)| (*pane, &mut **state)),
+        outgoing,
+    );
+    if host.software.is_none() {
+        host.software = Some(reason.to_owned());
+        outgoing.push((
+            Event::FrameMode {
+                mode: wire::FrameMode::Software {
+                    reason: reason.to_owned(),
+                },
+            },
+            Vec::new(),
+        ));
+    }
+    host.blitter = None;
+    if let Some((pane, state)) = active {
+        state.waiting_for_gpu = false;
+        if !state.software && !state.closing && !state.retiring {
+            give_up(pane, state, reason.to_owned(), outgoing);
+        }
+    }
+    for (&pane, state) in &mut host.panes {
+        state.waiting_for_gpu = false;
+        if !state.software && !state.closing && !state.retiring {
+            give_up(pane, state, reason.to_owned(), outgoing);
+        }
+    }
+}
+
+fn handle_device_lost(
+    host: &mut Host,
+    mut active: Option<(PaneId, &mut Pane)>,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) -> Option<i64> {
+    eprintln!("cagents-browser: the GPU was lost; retiring buffers and reopening the blitter");
+    retire_all_gpu_targets(
+        host,
+        active.as_mut().map(|(pane, state)| (*pane, &mut **state)),
+        outgoing,
+    );
+    let now = Instant::now();
+    match host.blitter_recovery.on_device_lost(now) {
+        ReopenAction::TryNow => schedule_blitter_reopen(host, BlitterRecovery::INITIAL_RETRY_DELAY),
+        ReopenAction::WaitUntil(at) => {
+            schedule_blitter_reopen(host, at.saturating_duration_since(now))
+        }
+        ReopenAction::Exhausted(reason) => {
+            give_up_all_gpu_panes(
+                host,
+                active,
+                &format!("The browser stopped copying its frames: {reason}"),
+                outgoing,
+            );
+            None
+        }
+    }
+}
+
+enum EnsureBlitter {
+    /// A live `host.blitter` is ready (bool is true when it was just reopened).
+    Ready(bool),
+    /// Waiting on backoff before attempting to reopen; optional delay to post.
+    RetryAfter(Option<i64>),
+    /// GPU recovery was already exhausted and `give_up_all_gpu_panes` has run.
+    Exhausted,
+}
+
+fn ensure_blitter(
+    host: &mut Host,
+    mut active: Option<(PaneId, &mut Pane)>,
+    now: Instant,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) -> EnsureBlitter {
+    if host.blitter.as_ref().is_some_and(|b| !b.is_lost()) {
+        return EnsureBlitter::Ready(false);
+    }
+    if host.blitter.as_ref().is_some_and(vk::Blitter::is_lost) {
+        // The blitter transitioned to lost outside `handle_device_lost` (for
+        // example, during `release_targets` or `popup_shown(false)` while
+        // another pane still held targets). Retire every GPU target now so the
+        // lost device is reclaimed instead of spinning forever.
+        let delay = handle_device_lost(
+            host,
+            active.as_mut().map(|(pane, state)| (*pane, &mut **state)),
+            outgoing,
+        );
+        if host.blitter_recovery.is_exhausted() {
+            return EnsureBlitter::Exhausted;
+        }
+        if host.software.is_some() || host.display.is_none() {
+            let reason = host.software.clone().unwrap_or_else(|| {
+                "The browser can't copy its frames on this computer's GPU.".into()
+            });
+            give_up_all_gpu_panes(host, active, &reason, outgoing);
+            return EnsureBlitter::Exhausted;
+        }
+        return EnsureBlitter::RetryAfter(delay);
+    }
+    if host.software.is_some() || host.display.is_none() {
+        let reason = host
+            .software
+            .clone()
+            .unwrap_or_else(|| "The browser can't copy its frames on this computer's GPU.".into());
+        give_up_all_gpu_panes(host, active, &reason, outgoing);
+        return EnsureBlitter::Exhausted;
+    }
+    match host.blitter_recovery.check(now) {
+        ReopenAction::WaitUntil(at) => EnsureBlitter::RetryAfter(schedule_blitter_reopen(
+            host,
+            at.saturating_duration_since(now),
+        )),
+        ReopenAction::Exhausted(reason) => {
+            give_up_all_gpu_panes(
+                host,
+                active,
+                &format!("The browser stopped copying its frames: {reason}"),
+                outgoing,
+            );
+            EnsureBlitter::Exhausted
+        }
+        ReopenAction::TryNow => {
+            let display = host.display.as_ref().expect("checked above");
+            let opened = vk::Blitter::new(display.main_device).and_then(|blitter| {
+                if shared_modifiers(display, &blitter).is_empty() {
+                    Err(format!(
+                        "the desktop imports no frame layout {} writes",
+                        blitter.name
+                    ))
+                } else {
+                    Ok(blitter)
+                }
+            });
+            match opened {
+                Ok(blitter) => {
+                    eprintln!(
+                        "cagents-browser: reopened frame blitter on {}",
+                        blitter.name
+                    );
+                    host.blitter = Some(blitter);
+                    host.blitter_recovery.on_reopen_succeeded();
+                    EnsureBlitter::Ready(true)
+                }
+                Err(reason) => {
+                    eprintln!("cagents-browser: couldn't reopen frame blitter: {reason}");
+                    match host.blitter_recovery.on_reopen_failed(now, reason) {
+                        ReopenAction::WaitUntil(at) => EnsureBlitter::RetryAfter(
+                            schedule_blitter_reopen(host, at.saturating_duration_since(now)),
+                        ),
+                        ReopenAction::TryNow => EnsureBlitter::RetryAfter(schedule_blitter_reopen(
+                            host,
+                            BlitterRecovery::INITIAL_RETRY_DELAY,
+                        )),
+                        ReopenAction::Exhausted(reason) => {
+                            give_up_all_gpu_panes(
+                                host,
+                                active,
+                                &format!("The browser stopped copying its frames: {reason}"),
+                                outgoing,
+                            );
+                            EnsureBlitter::Exhausted
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_gpu_followups(
+    outgoing: Vec<(Event, Vec<OwnedFd>)>,
+    retry_delay: Option<i64>,
+    repaints: Vec<Repaint>,
+) {
+    for (event, fds) in outgoing {
+        send(event, fds);
+    }
+    if let Some(delay) = retry_delay {
+        let mut task = client::reopen_blitter_task();
+        post_delayed_task(ThreadId::UI, Some(&mut task), delay);
+    }
+    for repaint in repaints {
+        if let Some(browser) = browser_host(repaint.pane) {
+            if repaint.view {
+                browser.invalidate(PaintElementType::VIEW);
+            }
+            if repaint.popup {
+                browser.invalidate(PaintElementType::POPUP);
+            }
+        }
+    }
+}
+
+/// Delayed retry callback that attempts to reopen a fresh Vulkan blitter after
+/// `VK_ERROR_DEVICE_LOST` and invalidates any waiting visible GPU panes.
+pub fn try_reopen_blitter() {
+    let mut outgoing = Vec::new();
+    let (retry_delay, repaints) = with_host(|host| {
+        host.reopen_posted = false;
+        if host.quitting || host.software.is_some() || host.display.is_none() {
+            return (None, Vec::new());
+        }
+        match ensure_blitter(host, None, Instant::now(), &mut outgoing) {
+            EnsureBlitter::Ready(_) => (None, collect_waiting_repaints(host)),
+            EnsureBlitter::RetryAfter(delay) => (delay, Vec::new()),
+            EnsureBlitter::Exhausted => (None, Vec::new()),
+        }
+    });
+    dispatch_gpu_followups(outgoing, retry_delay, repaints);
 }
 
 /// Physical pixels per DIP.
@@ -2532,10 +2847,11 @@ pub fn popup_shown(pane: PaneId, shown: bool) {
         state.popup.rect = None;
         state.popup.shift = (0, 0);
         let image = state.popup.image.take();
+        state.popup.pixels = None;
         if let (Some(image), Some(blitter)) = (image, host.blitter.as_mut()) {
             blitter.destroy_target(image);
         }
-        state.popup.pixels = None;
+        maybe_reclaim_lost_blitter(host);
         Some(())
     });
     // The view repaints without it.
@@ -2768,27 +3084,29 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
     };
 
     if popup {
-        let kept = with_host(|host| {
+        let mut outgoing = Vec::new();
+        let outcome = with_host(|host| {
             let mut state = host.panes.remove(&pane)?;
-            let kept = keep_popup(host, &mut state, coded, &source);
+            let outcome = keep_popup(host, pane, &mut state, coded, &source, &mut outgoing);
             host.panes.insert(pane, state);
-            Some(kept)
+            Some(outcome)
         });
-        // The view repaints with it.
-        if kept == Some(true)
-            && let Some(browser) = browser_host(pane)
-        {
-            browser.invalidate(PaintElementType::VIEW);
+        if let Some((kept, retry_delay, repaints)) = outcome {
+            dispatch_gpu_followups(outgoing, retry_delay, repaints);
+            // The view repaints with it.
+            if kept && let Some(browser) = browser_host(pane) {
+                browser.invalidate(PaintElementType::VIEW);
+            }
         }
         return;
     }
 
     let mut outgoing = Vec::new();
-    with_host(|host| {
+    let (retry_delay, repaints) = with_host(|host| {
         let Some(mut state) = host.panes.remove(&pane) else {
-            return;
+            return (None, Vec::new());
         };
-        if !state.hidden && !state.closing && !state.stopped {
+        let followups = if !state.hidden && !state.closing && !state.stopped {
             paint(
                 host,
                 pane,
@@ -2797,28 +3115,51 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
                 &dirty,
                 &source,
                 &mut outgoing,
-            );
-        }
+            )
+        } else {
+            (None, Vec::new())
+        };
         host.panes.insert(pane, state);
+        followups
     });
-    for (event, fds) in outgoing {
-        send(event, fds);
-    }
+    dispatch_gpu_followups(outgoing, retry_delay, repaints);
 }
 
 /// Copies a popup's frame into an image of the host's own, which every
-/// view frame then has copied over it. Whether it was kept.
+/// view frame then has copied over it. Whether it was kept, plus any GPU
+/// recovery follow-ups.
 fn keep_popup(
     host: &mut Host,
+    pane: PaneId,
     state: &mut Pane,
     coded: wire::Size,
     source: &vk::Source<'_>,
-) -> bool {
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) -> (bool, Option<i64>, Vec<Repaint>) {
     if !state.popup.shown || state.hidden || state.closing || state.stopped {
-        return false;
+        return (false, None, Vec::new());
     }
+    let (reopened, mut repaints) =
+        match ensure_blitter(host, Some((pane, state)), Instant::now(), outgoing) {
+            EnsureBlitter::Ready(reopened) => {
+                state.waiting_for_gpu = false;
+                (
+                    reopened,
+                    if reopened {
+                        collect_waiting_repaints(host)
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+            EnsureBlitter::RetryAfter(delay) => {
+                state.waiting_for_gpu = true;
+                return (false, delay, Vec::new());
+            }
+            EnsureBlitter::Exhausted => return (false, None, Vec::new()),
+        };
     let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
-        return false;
+        return (false, None, repaints);
     };
     let fits = state
         .popup
@@ -2829,23 +3170,28 @@ fn keep_popup(
         if let Some(image) = state.popup.image.take() {
             blitter.destroy_target(image);
         }
-        let compositor: Vec<u64> = display
-            .formats
-            .iter()
-            .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
-            .map(|format| format.modifier)
-            .collect();
-        let modifiers = blitter.shared_modifiers(&compositor);
+        let modifiers = shared_modifiers(display, blitter);
         match blitter.create_target(coded.width, coded.height, &modifiers) {
             Ok(image) => state.popup.image = Some(image),
-            Err(message) => {
-                eprintln!("cagents-browser: can't keep a popup's frame: {message}");
-                return false;
+            Err(error) => {
+                if error.is_lost() || blitter.is_lost() {
+                    let delay = handle_device_lost(host, Some((pane, state)), outgoing);
+                    return (false, delay, Vec::new());
+                }
+                if reopened && state.frames.generation().is_none() {
+                    repaints.push(Repaint {
+                        pane,
+                        view: true,
+                        popup: false,
+                    });
+                }
+                eprintln!("cagents-browser: can't keep a popup's frame: {error}");
+                return (false, None, repaints);
             }
         }
     }
     let Some(image) = state.popup.image.as_mut() else {
-        return false;
+        return (false, None, repaints);
     };
     let whole = [wire::Rect {
         x: 0,
@@ -2854,14 +3200,25 @@ fn keep_popup(
         height: coded.height,
     }];
     match blitter.copy(source, image, &whole, None) {
-        Ok(()) => true,
-        Err(message) => {
-            eprintln!("cagents-browser: can't copy a popup's frame: {message}");
+        Ok(()) => (true, None, repaints),
+        Err(error) => {
             // An image never copied into holds nothing to show.
             if let Some(image) = state.popup.image.take() {
                 blitter.destroy_target(image);
             }
-            false
+            if error.is_lost() || blitter.is_lost() {
+                let delay = handle_device_lost(host, Some((pane, state)), outgoing);
+                return (false, delay, Vec::new());
+            }
+            if reopened && state.frames.generation().is_none() {
+                repaints.push(Repaint {
+                    pane,
+                    view: true,
+                    popup: false,
+                });
+            }
+            eprintln!("cagents-browser: can't copy a popup's frame: {error}");
+            (false, None, repaints)
         }
     }
 }
@@ -2893,7 +3250,31 @@ fn paint(
     dirty: &[wire::Rect],
     source: &vk::Source<'_>,
     outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
-) {
+) -> (Option<i64>, Vec<Repaint>) {
+    let now = Instant::now();
+    let repaints = match ensure_blitter(host, Some((pane, state)), now, outgoing) {
+        EnsureBlitter::Ready(reopened) => {
+            state.waiting_for_gpu = false;
+            let mut repaints = if reopened {
+                collect_waiting_repaints(host)
+            } else {
+                Vec::new()
+            };
+            if reopened && state.popup.shown && state.popup.image.is_none() {
+                repaints.push(Repaint {
+                    pane,
+                    view: false,
+                    popup: true,
+                });
+            }
+            repaints
+        }
+        EnsureBlitter::RetryAfter(delay) => {
+            state.waiting_for_gpu = true;
+            return (delay, Vec::new());
+        }
+        EnsureBlitter::Exhausted => return (None, Vec::new()),
+    };
     let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
         // A pane opened before the host chose software frames for all.
         give_up(
@@ -2902,7 +3283,7 @@ fn paint(
             "The browser can't copy its frames on this computer's GPU.".into(),
             outgoing,
         );
-        return;
+        return (None, repaints);
     };
 
     if let Some(size) = state.frames.needs_pool(coded) {
@@ -2911,17 +3292,21 @@ fn paint(
         for _ in 0..POOL_BUFFERS {
             match blitter.create_target(size.width, size.height, &modifiers) {
                 Ok(target) => targets.push(target),
-                Err(message) => {
+                Err(error) => {
                     for target in targets {
                         blitter.destroy_target(target);
+                    }
+                    if error.is_lost() || blitter.is_lost() {
+                        let delay = handle_device_lost(host, Some((pane, state)), outgoing);
+                        return (delay, Vec::new());
                     }
                     give_up(
                         pane,
                         state,
-                        format!("The browser couldn't allocate frame buffers: {message}"),
+                        format!("The browser couldn't allocate frame buffers: {error}"),
                         outgoing,
                     );
-                    return;
+                    return (None, repaints);
                 }
             }
         }
@@ -2956,7 +3341,7 @@ fn paint(
                     "The browser couldn't share its frame buffers with cagents.".into(),
                     outgoing,
                 );
-                return;
+                return (None, repaints);
             };
             buffers.push((
                 Event::Buffer {
@@ -2984,10 +3369,10 @@ fn paint(
     dirty.extend(popup);
     let dirty = cagents_browser::frames::clip(&dirty, coded);
     let Some(copy) = state.frames.paint(coded, &dirty) else {
-        return;
+        return (None, repaints);
     };
     let Some(pool) = state.frames.generation() else {
-        return;
+        return (None, repaints);
     };
     let overlay = popup.and_then(|at| {
         Some(vk::Overlay {
@@ -3005,6 +3390,7 @@ fn paint(
     count_frame("gpu", started, &copy.regions);
     match copied {
         Ok(()) => {
+            host.blitter_recovery.on_healthy_frame(Instant::now());
             state.copy_failures = 0;
             outgoing.push((
                 Event::Frame {
@@ -3016,30 +3402,52 @@ fn paint(
                 },
                 Vec::new(),
             ));
+            (None, repaints)
         }
-        Err(message) => {
+        Err(error) => {
             state.frames.abandon(copy.index, copy.damage);
+            if error.is_lost() {
+                let delay = handle_device_lost(host, Some((pane, state)), outgoing);
+                return (delay, Vec::new());
+            }
             state.copy_failures = state.copy_failures.saturating_add(1);
             // One failed copy may be a passing hiccup, as is one that timed
             // out but has finished since. A copy the GPU is still running,
             // or copies that keep failing, mean its frames can't be relied
             // on: the pane goes on in software.
-            let settled = blitter.settle();
-            if !settled || state.copy_failures >= MAX_COPY_FAILURES {
-                give_up(
-                    pane,
-                    state,
-                    format!("The browser stopped copying its frames: {message}"),
-                    outgoing,
-                );
-            } else {
-                outgoing.push((
-                    Event::Failed {
-                        pane: Some(pane),
-                        message,
-                    },
-                    Vec::new(),
-                ));
+            match blitter.ready() {
+                Err(vk::CopyError::Lost) => {
+                    let delay = handle_device_lost(host, Some((pane, state)), outgoing);
+                    (delay, Vec::new())
+                }
+                Err(_) => {
+                    give_up(
+                        pane,
+                        state,
+                        format!("The browser stopped copying its frames: {error}"),
+                        outgoing,
+                    );
+                    (None, repaints)
+                }
+                Ok(()) if state.copy_failures >= MAX_COPY_FAILURES => {
+                    give_up(
+                        pane,
+                        state,
+                        format!("The browser stopped copying its frames: {error}"),
+                        outgoing,
+                    );
+                    (None, repaints)
+                }
+                Ok(()) => {
+                    outgoing.push((
+                        Event::Failed {
+                            pane: Some(pane),
+                            message: error.to_string(),
+                        },
+                        Vec::new(),
+                    ));
+                    (None, repaints)
+                }
             }
         }
     }
@@ -3377,6 +3785,7 @@ fn end_check(software: Option<String>) {
         if let (Some(target), Some(blitter)) = (check.target, host.blitter.as_mut()) {
             blitter.destroy_target(target);
         }
+        maybe_reclaim_lost_blitter(host);
         let device = host
             .blitter
             .as_ref()

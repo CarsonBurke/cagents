@@ -12,6 +12,8 @@
 
 pub mod agent;
 #[cfg(feature = "engine")]
+pub mod blitter_state;
+#[cfg(feature = "engine")]
 pub mod clipboard;
 pub mod cookies;
 #[cfg(feature = "engine")]
