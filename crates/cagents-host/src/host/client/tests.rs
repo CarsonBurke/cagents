@@ -1897,6 +1897,55 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     assert!(!host.lock().unwrap().terminals.contains_key(&id));
 }
 
+/// #7756: a shared pane's record can miss what its terminal reported about
+/// itself while it ran. Its Close still names this terminal, on every step
+/// that checks the source, and is never refused as changed; a source that
+/// names another terminal still is.
+#[test]
+fn terminal_close_source_missing_the_terminals_own_reports_still_closes() {
+    let (host, _directory, session, _handle) = retention_client_host("close-missed-reports");
+    let id = session.id;
+    let published = host.lock().unwrap().descriptor(0, id).unwrap().session;
+    {
+        let mut state = host.lock().unwrap();
+        let record = state.terminals.get_mut(&id).unwrap();
+        assert!(record.set_resume_hint(Some("codex resume reported-later")));
+        record.session.transcript_path = Some("/fixture/reported-transcript".into());
+    }
+    let mut window = published.clone();
+    window.resume_hint = None;
+    window.transcript_path = None;
+
+    let state = host.lock().unwrap();
+    let basis = state
+        .terminal_removal_basis_for(&window, source_cleanup_conflict)
+        .expect("the window's record still names this terminal");
+    assert!(matches!(
+        basis,
+        crate::workspace_model::views::TerminalRemovalBasis::Worker { .. }
+    ));
+    validate_cleanup_source(&state, Some(&(window.clone(), basis.clone()))).unwrap();
+
+    let other = TerminalId::new();
+    let changes: [fn(&mut crate::model::TerminalSession, TerminalId); 4] = [
+        |source, _| source.launch.program = "/different-program".into(),
+        |source, other| source.predecessor = Some(other),
+        |source, other| source.recovery_origin = Some(other),
+        |source, _| source.launch.arguments.push("--other".into()),
+    ];
+    for change in changes {
+        let mut different = window.clone();
+        change(&mut different, other);
+        let refused = state
+            .terminal_removal_basis_for(&different, source_cleanup_conflict)
+            .unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalCloseSourceConflict);
+        let refused =
+            validate_cleanup_source(&state, Some(&(different, basis.clone()))).unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::TerminalCloseSourceConflict);
+    }
+}
+
 #[test]
 fn terminal_close_ignores_observed_resume_hint_updates_but_rejects_owner_changes() {
     let (host, _directory, session, handle) = retention_client_host("close-resume-hint");

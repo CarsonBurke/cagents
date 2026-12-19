@@ -2558,12 +2558,7 @@ fn adopted_proof(
         .iter()
         .map(|descriptor| &descriptor.session)
         .find(|listed| listed.id == source.id)
-        .filter(|listed| {
-            listed.launch == source.launch
-                && listed.owned_codex_listener == source.owned_codex_listener
-                && listed.recovery_origin == source.recovery_origin
-                && listed.predecessor == source.predecessor
-        })
+        .filter(|listed| listed.same_terminal(source))
         .and_then(|listed| listed.continuity.live_proof())
         .filter(|proof| proof == current)
 }

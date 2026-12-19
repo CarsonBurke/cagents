@@ -1251,6 +1251,29 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
+    /// Whether `other` names this same terminal: its ID, launch, lineage and
+    /// Codex listener. What the terminal reports about itself while it runs
+    /// (the conversation it would resume, its transcript) and how it
+    /// continues are observations a window can miss, not identity.
+    pub fn same_terminal(&self, other: &Self) -> bool {
+        // Exhaustive, so a new field has to choose a side.
+        let Self {
+            id,
+            owned_codex_listener,
+            recovery_origin,
+            predecessor,
+            launch,
+            transcript_path: _,
+            resume_hint: _,
+            continuity: _,
+        } = self;
+        *id == other.id
+            && *owned_codex_listener == other.owned_codex_listener
+            && *recovery_origin == other.recovery_origin
+            && *predecessor == other.predecessor
+            && *launch == other.launch
+    }
+
     pub fn owns_codex_listener(&self) -> bool {
         crate::agent::Provider::from_program(&self.launch.program)
             == Some(crate::agent::Provider::Codex)

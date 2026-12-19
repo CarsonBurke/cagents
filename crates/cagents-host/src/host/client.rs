@@ -1495,30 +1495,15 @@ fn finish_terminal_close(
     Ok(())
 }
 
+/// Whether a close's `expected` source still names `actual`, as it
+/// continues. What the terminal reports about itself, such as the
+/// conversation it would resume or its transcript, is not compared: a window
+/// can miss those reports, and they never make it another terminal.
 fn same_terminal_close_source(
     actual: &crate::model::TerminalSession,
     expected: &crate::model::TerminalSession,
 ) -> bool {
-    // `resume_hint` is a live foreground-process observation updated
-    // asynchronously via `WireTerminalEvent::ResumeHintChanged`, not an
-    // immutable terminal owner field (#8598).
-    let crate::model::TerminalSession {
-        id,
-        owned_codex_listener,
-        recovery_origin,
-        predecessor,
-        launch,
-        transcript_path,
-        resume_hint: _,
-        continuity,
-    } = actual;
-    *id == expected.id
-        && *owned_codex_listener == expected.owned_codex_listener
-        && *recovery_origin == expected.recovery_origin
-        && *predecessor == expected.predecessor
-        && *launch == expected.launch
-        && *transcript_path == expected.transcript_path
-        && *continuity == expected.continuity
+    actual.same_terminal(expected) && actual.continuity == expected.continuity
 }
 
 fn close_retirement_is_current(
@@ -2274,11 +2259,9 @@ fn validate_cleanup_source(
                         if record.handle.execution_instance() != *instance {
                             return false;
                         }
-                        state.descriptor(0, source.id).is_ok_and(|descriptor| {
-                            let mut current = descriptor.session;
-                            current.continuity = source.continuity.clone();
-                            same_terminal_close_source(&current, source)
-                        })
+                        state
+                            .descriptor(0, source.id)
+                            .is_ok_and(|descriptor| descriptor.session.same_terminal(source))
                     })
             }
             _ => false,

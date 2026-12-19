@@ -150,19 +150,6 @@ fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
     }
 }
 
-/// Only presentation metadata may accompany the end or change afterward.
-/// Clone-and-compare conservatively keeps any future identity fields fixed too.
-fn same_terminal_identity(
-    before: &crate::model::TerminalSession,
-    after: &crate::model::TerminalSession,
-) -> bool {
-    let mut expected = before.clone();
-    expected.continuity = after.continuity.clone();
-    expected.resume_hint = after.resume_hint.clone();
-    expected.transcript_path = after.transcript_path.clone();
-    expected == *after
-}
-
 fn terminal_source(
     db: &Connection,
     id: crate::model::CardId,
@@ -215,7 +202,7 @@ pub(super) fn update_terminal_source(
     }
     if before == Some(claimed_before)
         && let (Some(CardKind::Terminal(before)), Some(CardKind::Terminal(after))) = (before, after)
-        && same_terminal_identity(before, after)
+        && before.same_terminal(after)
         && ended_terminal(after)
     {
         if before
