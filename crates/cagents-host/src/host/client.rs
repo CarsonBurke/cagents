@@ -394,6 +394,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
+    let mut person_shell = false;
     let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
@@ -454,7 +455,8 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             let presenter = peer
                 .filter(|_| requires_session_authority)
                 .and_then(|peer| super::agent_execution::presenter::observe(&host, &reader, peer));
-            if presenter.as_ref().is_some_and(|presenter| presenter.person) {
+            person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
+            if person_shell {
                 requires_session_authority = false;
             }
             let pid = peer.map(|peer| peer.pid);
@@ -568,6 +570,11 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     capabilities
                 } else {
                     capabilities.without(Capability::DeviceIdentity)
+                };
+                let capabilities = if person_shell {
+                    capabilities
+                } else {
+                    capabilities.without(Capability::PersonStanding)
                 };
                 (capabilities, device_id)
             });

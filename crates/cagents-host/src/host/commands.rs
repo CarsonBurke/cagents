@@ -194,10 +194,15 @@ fn caller(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<(Origin, Option<crate::model::TerminalId>), RunError> {
-    agent_execution::checked_caller(host, authority).map_err(|error| match error {
-        AuthorityError::Denied(message) => RunError::PermissionDenied(message),
-        AuthorityError::Failed(message) => RunError::Unavailable(message),
-    })
+    let (origin, session) =
+        agent_execution::checked_caller(host, authority).map_err(|error| match error {
+            AuthorityError::Denied(message) => RunError::PermissionDenied(message),
+            AuthorityError::Failed(message) => RunError::Unavailable(message),
+        })?;
+    if session.is_some_and(|id| agent_execution::presenter::person_in(authority, id)) {
+        return Ok((Origin::User, None));
+    }
+    Ok((origin, session))
 }
 
 pub(super) enum Preparation {

@@ -140,7 +140,7 @@ fn request(
     error_kind: &'static str,
 ) -> Result<serde_json::Value, AppError> {
     client
-        .authenticate(Authority::from_environment())
+        .authenticate(effective_authority())
         .map_err(protocol_error)?;
     match client
         .device_operation(Operation::AccountLifecycle { operation })

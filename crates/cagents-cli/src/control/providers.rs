@@ -11,7 +11,7 @@ pub(super) fn execute(command: ProviderCommand) -> Result<CommandOutput, AppErro
     let client = || -> Result<ControlClient, AppError> {
         let mut client = control_daemon_client()?;
         client
-            .authenticate(Authority::from_environment())
+            .authenticate(effective_authority())
             .map_err(protocol_error)?;
         Ok(client)
     };

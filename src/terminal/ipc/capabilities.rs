@@ -46,6 +46,7 @@ pub enum Capability {
     DeviceRelay,
     AutomationJson,
     SessionListing,
+    PersonStanding,
 }
 
 impl Capability {
@@ -83,6 +84,7 @@ impl Capability {
         Self::DeviceRelay,
         Self::AutomationJson,
         Self::SessionListing,
+        Self::PersonStanding,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -120,6 +122,7 @@ impl Capability {
             Self::DeviceRelay => "device.relay.v1",
             Self::AutomationJson => "automation.json.v1",
             Self::SessionListing => "agent.session_listing.v1",
+            Self::PersonStanding => "connection.person_standing.v1",
         }
     }
 

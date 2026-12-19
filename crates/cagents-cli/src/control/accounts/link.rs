@@ -31,7 +31,7 @@ fn execute_with(
     // Retain the caller's authority: hosted agent tokens must remain subject
     // to the existing user-only lifecycle gate.
     client
-        .authenticate(Authority::from_environment())
+        .authenticate(effective_authority())
         .map_err(protocol_error)?;
     let reply = client
         .device_operation(Operation::AccountLifecycle {

@@ -24,7 +24,7 @@ fn execute_with(
         .parse()
         .map_err(|error| AppError::new("account_restore", error))?;
     client
-        .authenticate(Authority::from_environment())
+        .authenticate(effective_authority())
         .map_err(protocol_error)?;
     let reply = client
         .device_operation(Operation::AccountLifecycle {

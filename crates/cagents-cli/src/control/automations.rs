@@ -27,7 +27,7 @@ pub(super) fn execute_with_context(
     };
     let (again, page) = again(&command, &super::format::program());
     let (name, request) = request(command)?;
-    if authority.token().is_some() && !request.allowed_from_hosted_conversation() {
+    if context.hosted_agent() && !request.allowed_from_hosted_conversation() {
         return Err(AppError::new(
             "automation_authority",
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
