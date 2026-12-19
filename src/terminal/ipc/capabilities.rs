@@ -47,6 +47,7 @@ pub enum Capability {
     AutomationJson,
     SessionListing,
     PersonStanding,
+    ChatAccountRoute,
 }
 
 impl Capability {
@@ -85,6 +86,7 @@ impl Capability {
         Self::AutomationJson,
         Self::SessionListing,
         Self::PersonStanding,
+        Self::ChatAccountRoute,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -123,6 +125,7 @@ impl Capability {
             Self::AutomationJson => "automation.json.v1",
             Self::SessionListing => "agent.session_listing.v1",
             Self::PersonStanding => "connection.person_standing.v1",
+            Self::ChatAccountRoute => "chat.account_route.v1",
         }
     }
 

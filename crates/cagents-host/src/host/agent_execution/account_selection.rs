@@ -15,13 +15,20 @@ use crate::{
         routing::{self, AdmissionBlock, Proposal},
     },
     agent_execution::Spec,
+    commands::RoutingReason,
     host::state::SharedHost,
-    model::RunId,
+    model::{RunId, TerminalId},
+    terminal_ipc::named::{ChatAccountRoute, ChatAccountRouteReply},
 };
 
 /// How long a reservation outlives a launch that never reported back, in
 /// milliseconds: longer than any provider takes to start.
 const RESERVATION_TTL_MS: u64 = 10 * 60_000;
+
+/// How long a native chat's reservation outlives a start that never
+/// produced its conversation, in milliseconds. A window starts the chat
+/// within seconds of routing it, unless it refuses the send instead.
+const CHAT_RESERVATION_TTL_MS: u64 = 2 * 60_000;
 
 /// Accounts chosen for launches whose conversations have yet to start, so
 /// that launches made together don't all choose the account that looked
@@ -34,19 +41,42 @@ pub(in crate::host) struct Reservations {
     entries: Vec<Reservation>,
 }
 
+#[cfg(test)]
+impl Reservations {
+    /// How many launches hold a reservation now.
+    pub(in crate::host) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Debug)]
 struct Reservation {
     token: u64,
     account: AccountId,
     autonomous: bool,
     at: u64,
-    run: Option<RunId>,
+    claim: Option<Claim>,
+}
+
+/// The launch a reservation was handed to, which ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// An agent or command run, whose dispatch releases it.
+    Run(RunId),
+    /// A native chat a window is starting, which counts for itself once the
+    /// daemon hosts it.
+    Chat(TerminalId),
 }
 
 impl Reservations {
     fn retain_current(&mut self, now: u64) {
-        self.entries
-            .retain(|entry| now.saturating_sub(entry.at) < RESERVATION_TTL_MS);
+        self.entries.retain(|entry| {
+            let ttl = match entry.claim {
+                Some(Claim::Chat(_)) => CHAT_RESERVATION_TTL_MS,
+                _ => RESERVATION_TTL_MS,
+            };
+            now.saturating_sub(entry.at) < ttl
+        });
     }
 }
 
@@ -64,6 +94,14 @@ impl<'a> Routing<'a> {
         }
     }
 
+    /// Ends an earlier reservation for `chat`, which a send that is routed
+    /// again replaces rather than adds to.
+    fn forget_chat(&mut self, chat: TerminalId) {
+        self.held
+            .entries
+            .retain(|entry| entry.claim != Some(Claim::Chat(chat)));
+    }
+
     /// Reserves `account` for a launch until it starts or is abandoned.
     pub(in crate::host) fn reserve(
         mut self,
@@ -78,7 +116,7 @@ impl<'a> Routing<'a> {
             account: account.id(),
             autonomous,
             at: now,
-            run: None,
+            claim: None,
         });
         ReservationGuard {
             shared: Arc::clone(self.shared),
@@ -96,13 +134,23 @@ pub(in crate::host) struct ReservationGuard {
 
 impl ReservationGuard {
     /// Hands the reservation to `run`; [`release_run`] ends it.
-    pub(in crate::host) fn bind(mut self, run: RunId) {
+    pub(in crate::host) fn bind(self, run: RunId) {
+        self.claim(Claim::Run(run));
+    }
+
+    /// Hands the reservation to the native chat `chat`, which ends it once
+    /// the daemon hosts that conversation, or once its start has failed.
+    pub(in crate::host) fn bind_chat(self, chat: TerminalId) {
+        self.claim(Claim::Chat(chat));
+    }
+
+    fn claim(mut self, claim: Claim) {
         let Some(token) = self.token.take() else {
             return;
         };
         let mut held = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = held.entries.iter_mut().find(|entry| entry.token == token) {
-            entry.run = Some(run);
+            entry.claim = Some(claim);
         }
     }
 }
@@ -126,7 +174,32 @@ pub(in crate::host) fn release_run(host: &SharedHost, run: RunId) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .entries
-        .retain(|entry| entry.run != Some(run));
+        .retain(|entry| entry.claim != Some(Claim::Run(run)));
+}
+
+/// Chooses the account a native chat a window is about to start runs on and
+/// reserves it for that chat; see [`ChatAccountRoute`].
+pub(in crate::host) fn route_chat(
+    host: &SharedHost,
+    request: &ChatAccountRoute,
+) -> Result<ChatAccountRouteReply, String> {
+    let reservations = Arc::clone(host.account_reservations());
+    let accounts = AccountSelection::installation()?;
+    let mut routing = Routing::lock(&reservations);
+    routing.forget_chat(request.chat);
+    let mut accounts = accounts.with_load(host, &mut routing);
+    // Someone is in this conversation, replying between its turns.
+    accounts.proposal = Proposal { autonomous: false };
+    let routing::Selected { account, score } = accounts.select_chat(request)?;
+    routing
+        .reserve(&account, accounts.proposal.autonomous, accounts.now)
+        .bind_chat(request.chat);
+    Ok(ChatAccountRouteReply {
+        account: account.id(),
+        reason: score
+            .as_ref()
+            .map_or(RoutingReason::SelectedAccount, RoutingReason::capacity),
+    })
 }
 
 /// What each account's hosted conversations are doing, for the capacity
@@ -157,6 +230,7 @@ impl Load {
             .iter()
             .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
             .collect();
+        let running: BTreeSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
         let candidates = super::account_info::Candidates::new(accounts);
         let mut load = Self::default();
         for (id, provider, handle) in chats {
@@ -176,6 +250,20 @@ impl Load {
                 });
         }
         reservations.retain_current(now);
+        // A routed chat the daemon now hosts counts above for itself; one
+        // whose start failed will not start under that identity again.
+        let presentation = host.chat_presentation();
+        reservations.entries.retain(|entry| match entry.claim {
+            Some(Claim::Chat(chat)) => {
+                !running.contains(&chat)
+                    && presentation
+                        .availability_and_handle(chat)
+                        .is_none_or(|(availability, _)| {
+                            availability != crate::host::chat::Availability::Exited
+                        })
+            }
+            _ => true,
+        });
         for entry in &reservations.entries {
             load.0
                 .entry(entry.account.clone())
@@ -342,6 +430,44 @@ impl AccountSelection {
         }
     }
 
+    /// The account a native chat starts on: `request.preferred`, unless
+    /// automatic switching may route it and another account has more
+    /// capacity for it.
+    fn select_chat(&self, request: &ChatAccountRoute) -> Result<routing::Selected, String> {
+        let homes = self.homes.as_ref();
+        let provider = request.provider;
+        let preferred = if request.preferred == Account::system(provider).id() {
+            Account::system(provider)
+        } else {
+            self.registry
+                .accounts(homes)
+                .into_iter()
+                .find(|account| account.provider == provider && account.id() == request.preferred)
+                .ok_or("The draft's account is no longer in the account list")?
+        };
+        let routed = self.registry.automatic(provider)
+            && request.repository.as_deref().is_none_or(|repository| {
+                self.registry.project_choice(repository, provider).is_none()
+            });
+        if !routed {
+            return Ok(routing::Selected {
+                account: preferred,
+                score: None,
+            });
+        }
+        Ok(routing::select_cached(
+            &self.registry,
+            homes,
+            preferred,
+            self.readings(),
+            &|account| self.load.sessions(account),
+            self.proposal,
+            self.now,
+            request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
+        ))
+    }
+
     /// Plan provider reads under control admission. Run them after releasing it.
     pub(in crate::host) fn prepare_routing_refresh(
         &self,
@@ -468,6 +594,145 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    /// Chats sent together spread across equally measured accounts: each
+    /// route sees the accounts reserved for the ones before it, and routing
+    /// the same chat again replaces its reservation rather than adding one.
+    #[test]
+    fn routed_chats_reserve_their_accounts_and_spread_out() {
+        const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let directory = fixture_test::root("chat-route-", &std::env::temp_dir());
+            let root = directory.path();
+            let name = format!(
+                "{}::routed_chats_reserve_their_accounts_and_spread_out",
+                module_path!()
+            );
+            let command = fixture_test::exact(
+                CommandSpec::new(std::env::current_exe().unwrap()),
+                fixture_test::libtest_name(&name),
+            );
+            let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+            let command = fixture_test::private_paths(command, root, &root.join("run"))
+                .env(ROOT, root)
+                .env("CODEX_HOME", root.join("default-codex"))
+                .timeout(Duration::from_secs(35));
+            fixture_test::run(&command);
+            return;
+        };
+        std::fs::create_dir(root.join("project")).unwrap();
+        let (host, _, _) = fixture();
+        let provider = Provider::Codex;
+        let store = Store::installation().unwrap();
+        let cache = Cache::installation().unwrap();
+        let homes = Homes::installation().unwrap();
+        let now = super::super::now();
+        // Half of the weekly allowance left on each, resetting tomorrow.
+        let snapshot = UsageSnapshot {
+            windows: vec![crate::account::UsageWindow {
+                key: "Weekly".into(),
+                kind: crate::account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.5,
+                resets_at: Some((now / 1_000 + 24 * 3_600) as i64),
+                span_secs: Some(7 * 24 * 3_600),
+                binding: false,
+            }],
+            ..UsageSnapshot::state(UsageStatus::Ok, "", now)
+        };
+        let register = |key| {
+            let account = Account::managed(provider, key, homes.path(provider, key));
+            std::fs::create_dir_all(account.resolved_home().unwrap()).unwrap();
+            let email = format!("{key}@example.invalid");
+            store
+                .update(|registry| {
+                    registry
+                        .register(
+                            Registered {
+                                key,
+                                provider,
+                                linked_home: None,
+                                label: None,
+                                email: Some(email.clone()),
+                                organization: None,
+                                added_at: now,
+                            },
+                            &[],
+                        )
+                        .unwrap();
+                })
+                .unwrap();
+            cache
+                .store_account(
+                    &account,
+                    Entry {
+                        identity: Some(crate::account::Identity {
+                            email: Some(email),
+                            ..Default::default()
+                        }),
+                        snapshot: snapshot.clone(),
+                        inventory_observed_at: Some(now),
+                    },
+                )
+                .unwrap();
+            account
+        };
+        let first = register(uuid::Uuid::new_v4());
+        let second = register(uuid::Uuid::new_v4());
+        let route = |chat, preferred: &Account| {
+            route_chat(
+                &host,
+                &ChatAccountRoute {
+                    chat,
+                    provider,
+                    repository: Some(root.join("project")),
+                    preferred: preferred.id(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+            )
+            .unwrap()
+        };
+        let reserved = || {
+            let held = host.account_reservations().lock().unwrap();
+            held.entries
+                .iter()
+                .map(|entry| (entry.claim, entry.account.clone(), entry.autonomous))
+                .collect::<Vec<_>>()
+        };
+
+        let one = TerminalId::new();
+        let routed = route(one, &first);
+        assert!(
+            matches!(routed.reason, RoutingReason::Capacity { safe: true, .. }),
+            "{routed:?}"
+        );
+        assert_eq!(
+            reserved(),
+            [(Some(Claim::Chat(one)), routed.account.clone(), false)]
+        );
+        // Sending the same draft again moves its reservation, not adds one.
+        let again = route(one, &first);
+        assert_eq!(again.account, routed.account);
+        assert_eq!(reserved().len(), 1);
+
+        // Whichever account the first chat took, the next one sent before it
+        // starts takes the other, even from a draft that prefers the first.
+        let two = TerminalId::new();
+        let other = if routed.account == first.id() {
+            &second
+        } else {
+            &first
+        };
+        let loaded = if routed.account == first.id() {
+            &first
+        } else {
+            &second
+        };
+        let spread = route(two, loaded);
+        assert_eq!(spread.account, other.id(), "{spread:?}");
+        assert_eq!(reserved().len(), 2);
+    }
 
     #[test]
     fn spawn_refreshes_stale_alternates_without_holding_control_admission() {

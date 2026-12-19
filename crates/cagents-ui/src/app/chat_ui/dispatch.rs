@@ -99,6 +99,7 @@ impl Cagents {
             Action::Submit(target, _)
             | Action::RoutingUsageReady(target, _)
             | Action::RoutingUsageTimedOut(target, _)
+            | Action::CapacityRouted(target, ..)
             | Action::SubmitDraftWithPermission(target, ..) => Some(*target),
             _ => action.mutation_target(),
         };
@@ -1458,6 +1459,9 @@ impl Cagents {
             }
             Action::RoutingUsageTimedOut(target, receipt) => {
                 return self.finish_routing_usage(target, receipt, true);
+            }
+            Action::CapacityRouted(target, receipt, routed) => {
+                return self.finish_capacity_route(target, receipt, routed);
             }
             Action::Submit(target, mode) => return self.handle_chat_submit(target, mode),
             Action::TakeBackQueued(target, entry) => {

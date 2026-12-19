@@ -45,6 +45,39 @@ impl Operation for RoutingUsage {
     type Reply = String;
 }
 
+/// Chooses the account a native chat about to start runs on, by the capacity
+/// of each of the provider's accounts given everything the daemon hosts, and
+/// reserves it for `chat` until that conversation is hosted. Launches made
+/// together then see each other's choices instead of all picking the account
+/// that looked emptiest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAccountRoute {
+    /// The identity the conversation starts under.
+    pub chat: TerminalId,
+    pub provider: crate::agent::Provider,
+    /// The project's repository, whose account choice the route follows.
+    pub repository: Option<std::path::PathBuf>,
+    /// The account the draft would start on without routing. It remains the
+    /// choice wherever evidence for another is lacking.
+    pub preferred: crate::account::AccountId,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAccountRouteReply {
+    pub account: crate::account::AccountId,
+    /// Why it was chosen: [`crate::commands::RoutingReason::Capacity`] when
+    /// it was compared with others, `SelectedAccount` when it was the only
+    /// candidate or a project or global choice fixes it.
+    pub reason: crate::commands::RoutingReason,
+}
+
+impl Operation for ChatAccountRoute {
+    const CAPABILITY: Capability = Capability::ChatAccountRoute;
+    type Reply = ChatAccountRouteReply;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -901,6 +934,69 @@ mod tests {
                 assert_eq!(decoded.decode_payload::<String>().unwrap(), outcome);
             }
         }
+    }
+
+    #[test]
+    fn chat_account_route_frames_match_the_recording() {
+        use crate::commands::{RoutingReason, ScoredWindow};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.account_route.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatAccountRoute::CAPABILITY;
+        let route = ChatAccountRoute {
+            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            provider: crate::agent::Provider::Codex,
+            repository: Some("/repo".into()),
+            preferred: "codex/system".parse().unwrap(),
+            model: Some("gpt-5.5".into()),
+            reasoning_effort: Some("high".into()),
+        };
+        let request = NamedEnvelope::new(308, 41, proof.clone(), feature, &route).unwrap();
+        assert_eq!(request.decode_payload::<ChatAccountRoute>().unwrap(), route);
+        let reply = ChatAccountRouteReply {
+            account: "codex/00000000-0000-0000-0000-000000000002"
+                .parse()
+                .unwrap(),
+            reason: RoutingReason::Capacity {
+                remaining_basis_points: 6_200,
+                committed_basis_points: 1_200,
+                risk_basis_points: 300,
+                risk_window: ScoredWindow::Weekly,
+                safe: true,
+                reset_ms: Some(1_000_000),
+            },
+        };
+        let response = NamedEnvelope::new(308, 41, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatAccountRouteReply>().unwrap(),
+            reply
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]
