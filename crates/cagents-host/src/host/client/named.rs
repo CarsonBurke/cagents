@@ -896,9 +896,14 @@ fn automation_response(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
-    authority: crate::agent_execution::Authority,
+    mut authority: crate::agent_execution::Authority,
     operation: crate::automations::Request,
 ) -> Result<(crate::automations::Response, Vec<ServerMessage>), ProtocolError> {
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
     let outcome = process_wire_request(
         host,
         client_id,

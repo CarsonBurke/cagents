@@ -85,11 +85,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
         AccountCommand::LoginHistory { account } => return login_history(account.as_ref()),
         AccountCommand::List { provider, ids } => {
             let mut client = control_daemon_client()?;
-            let report = read_report(
-                &mut client,
-                Authority::from_environment(),
-                list::query(provider),
-            )?;
+            let report = read_report(&mut client, effective_authority(), list::query(provider))?;
             return Ok(list::output(&report, provider, ids));
         }
         AccountCommand::Info {
@@ -115,7 +111,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
     };
     let limited = query.provider;
     let mut client = control_daemon_client()?;
-    let report = read_report(&mut client, Authority::from_environment(), query)?;
+    let report = read_report(&mut client, effective_authority(), query)?;
     // A filter can leave out the caller's own account; ask what it is called.
     let caller = report
         .caller

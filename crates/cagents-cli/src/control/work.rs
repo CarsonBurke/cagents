@@ -313,7 +313,7 @@ fn setup(
             project,
             fingerprint,
         } => {
-            if context.scoped() {
+            if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
                     "Trusting .cagents/worktree.toml requires the user's local CLI, outside a hosted agent session",
@@ -360,7 +360,7 @@ fn setup(
             })
         }
         WorkSetupCommand::Untrust { project } => {
-            if context.scoped() {
+            if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
                     "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside a hosted agent session",

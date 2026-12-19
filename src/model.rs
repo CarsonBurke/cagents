@@ -193,45 +193,76 @@ impl LaunchRecipe {
         else {
             return false;
         };
-        if !matches!(
-            name,
-            "sh" | "bash"
-                | "zsh"
-                | "fish"
-                | "dash"
-                | "ash"
-                | "ksh"
-                | "ksh93"
-                | "mksh"
-                | "pdksh"
-                | "yash"
-                | "csh"
-                | "tcsh"
-        ) {
-            return false;
-        }
-        let mut arguments = self.arguments.iter();
-        while let Some(argument) = arguments.next() {
-            match argument.as_str() {
-                "--" => return arguments.next().is_none(),
-                "--login" | "--interactive" | "--noprofile" | "--norc" | "--no-config"
-                | "--posix" => {}
-                "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
-                    if arguments.next().is_none() {
-                        return false;
+        match name {
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "ksh93" | "mksh"
+            | "pdksh" | "yash" | "csh" | "tcsh" => {
+                let mut arguments = self.arguments.iter();
+                while let Some(argument) = arguments.next() {
+                    match argument.as_str() {
+                        "--" => return arguments.next().is_none(),
+                        "--login" | "--interactive" | "--noprofile" | "--norc" | "--no-config"
+                        | "--posix" => {}
+                        "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
+                            if arguments.next().is_none() {
+                                return false;
+                            }
+                        }
+                        option
+                            if option.starts_with('-')
+                                && !option.starts_with("--")
+                                && option.len() > 1
+                                && option[1..]
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphabetic() && byte != b'c') => {}
+                        _ => return false,
                     }
                 }
-                option
-                    if option.starts_with('-')
-                        && !option.starts_with("--")
-                        && option.len() > 1
-                        && option[1..]
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphabetic() && byte != b'c') => {}
-                _ => return false,
+                true
             }
+            "nu" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.as_str(),
+                    "-l" | "--login"
+                        | "-i"
+                        | "--interactive"
+                        | "-n"
+                        | "--no-config-file"
+                        | "--no-std-lib"
+                        | "--no-history"
+                )
+            }),
+            "xonsh" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.as_str(),
+                    "-l" | "--login"
+                        | "-i"
+                        | "--interactive"
+                        | "--no-rc"
+                        | "--no-env"
+                        | "--no-script-cache"
+                        | "--timings"
+                )
+            }),
+            "elvish" => self
+                .arguments
+                .iter()
+                .all(|argument| argument.as_str() == "-norc"),
+            "pwsh" => self.arguments.iter().all(|argument| {
+                matches!(
+                    argument.to_ascii_lowercase().as_str(),
+                    "-l" | "-login"
+                        | "-i"
+                        | "-interactive"
+                        | "-nologo"
+                        | "-nol"
+                        | "-noprofile"
+                        | "-nop"
+                        | "-noexit"
+                        | "-noe"
+                )
+            }),
+            _ => false,
         }
-        true
     }
 
     pub fn shell(working_directory: PathBuf) -> Result<Self, LoginShellError> {
@@ -3088,5 +3119,52 @@ mod tests {
         trim_browser_history(&mut short, &mut short_index);
         assert_eq!(short.len(), 1);
         assert_eq!(short_index, 0);
+    }
+
+    #[test]
+    fn interactive_shell_covers_posix_and_modern_shells_conservatively() {
+        let recipe = |program: &str, arguments: &[&str]| LaunchRecipe {
+            program: program.into(),
+            arguments: arguments.iter().map(|arg| (*arg).into()).collect(),
+            working_directory: PathBuf::from("/tmp"),
+            environment: BTreeMap::new(),
+            unset_environment: BTreeSet::new(),
+        };
+        for (program, arguments, expected) in [
+            ("/bin/bash", &["-l"][..], true),
+            ("/bin/sh", &["-c", "echo hi"][..], false),
+            ("/usr/bin/nu", &[][..], true),
+            ("/usr/bin/nu", &["--login", "--no-config-file"][..], true),
+            ("/usr/bin/nu", &["-c", "ls"][..], false),
+            ("/usr/bin/nu", &["-e", "ls"][..], false),
+            ("/usr/bin/nu", &["--execute", "ls"][..], false),
+            ("/usr/bin/nu", &["script.nu"][..], false),
+            ("/usr/bin/xonsh", &[][..], true),
+            ("/usr/bin/xonsh", &["-l", "--no-rc"][..], true),
+            ("/usr/bin/xonsh", &["-c", "print(1)"][..], false),
+            ("/usr/bin/xonsh", &["script.xsh"][..], false),
+            ("/usr/bin/elvish", &[][..], true),
+            ("/usr/bin/elvish", &["-norc"][..], true),
+            ("/usr/bin/elvish", &["-c", "echo hi"][..], false),
+            ("/usr/bin/elvish", &["-compileonly"][..], false),
+            ("/usr/bin/elvish", &["script.elv"][..], false),
+            ("/usr/bin/pwsh", &[][..], true),
+            (
+                "/usr/bin/pwsh",
+                &["-Login", "-NoLogo", "-NoProfile"][..],
+                true,
+            ),
+            ("/usr/bin/pwsh", &["-c", "Get-Date"][..], false),
+            ("/usr/bin/pwsh", &["-Command", "Get-Date"][..], false),
+            ("/usr/bin/pwsh", &["-File", "script.ps1"][..], false),
+            ("/usr/bin/pwsh", &["-EncodedCommand", "AAAA"][..], false),
+            ("/usr/bin/pwsh", &["script.ps1"][..], false),
+        ] {
+            assert_eq!(
+                recipe(program, arguments).is_interactive_shell(),
+                expected,
+                "{program} {arguments:?}"
+            );
+        }
     }
 }

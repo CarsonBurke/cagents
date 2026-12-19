@@ -66,10 +66,17 @@ pub(in crate::host) fn process_under_control(
     authority: crate::agent_execution::Authority,
     request: crate::automations::Request,
 ) -> Result<crate::automations::Response, Error> {
-    if authority.token().is_some() && !request.allowed_from_hosted_conversation() {
-        return Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into()));
-    }
     if authority.token().is_some() {
+        let person_in_shell = matches!(
+            agent_execution::caller(host, &authority),
+            Ok((_, Some(session))) if agent_execution::presenter::person_in(&authority, session)
+        );
+        if person_in_shell {
+            return process_user(host, request);
+        }
+        if !request.allowed_from_hosted_conversation() {
+            return Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into()));
+        }
         return process_hosted(host, &authority, request);
     }
     process_user(host, request)

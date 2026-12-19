@@ -31,7 +31,7 @@ pub(super) fn execute(command: ChatCommand) -> Result<CommandOutput, AppError> {
     validate_command(&command)?;
     let mut client = control_daemon_client()?;
     client
-        .authenticate(Authority::from_environment())
+        .authenticate(effective_authority())
         .map_err(protocol_error)?;
     execute_requests(command, |request| client.request_strict(request))
 }

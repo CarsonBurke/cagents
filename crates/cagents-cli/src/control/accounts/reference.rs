@@ -54,7 +54,7 @@ pub(in crate::control) fn resolve(
     let mut client = control_daemon_client()?;
     let report = read_report(
         &mut client,
-        Authority::from_environment(),
+        effective_authority(),
         Query {
             provider: limited,
             account: None,
@@ -76,7 +76,7 @@ fn lookup(id: &AccountId) -> Option<(Provider, String)> {
     let mut client = control_daemon_client().ok()?;
     let report = read_report(
         &mut client,
-        Authority::from_environment(),
+        effective_authority(),
         Query {
             provider: None,
             account: Some(id.clone()),

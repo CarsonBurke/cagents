@@ -524,7 +524,10 @@ fn a_hosted_command_wait_returns_the_childs_message_and_acknowledges_it() {
             answer(&mut peer, request, response);
         }
     });
-    let context = ServiceRequestContext { authority };
+    let context = ServiceRequestContext {
+        authority,
+        person_in_shell: false,
+    };
     let mut client = Connection {
         client: Some(ControlClient::from_stream(stream).unwrap()),
         context: &context,

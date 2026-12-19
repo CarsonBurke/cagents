@@ -109,7 +109,7 @@ pub(super) fn opened_by_person(
 
 /// The presenter of `authority` when it is the person, typing in the shell
 /// `terminal` they opened.
-pub(super) fn person_in(
+pub(in crate::host) fn person_in(
     authority: &crate::agent_execution::Authority,
     terminal: TerminalId,
 ) -> bool {

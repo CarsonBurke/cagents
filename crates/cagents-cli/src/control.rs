@@ -434,6 +434,11 @@ where
     // actors. Refuse before staged-owner routing, SSH preparation, autostart or
     // local installer effects. Presence is enough: malformed/non-Unicode
     // authority must never silently become a User connection.
+    //
+    // When the local daemon confirms from kernel ancestry that this process
+    // runs directly in an interactive shell the person opened (#7871), lift
+    // user-only CLI refusals — while keeping daemon-lifecycle commands refused
+    // so a hosted shell cannot stop or upgrade the daemon hosting it.
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let local = cli
         .global
@@ -444,11 +449,12 @@ where
     if hosted
         && let TopCommand::Account { command } = &cli.command
         && let Some(error) = accounts::hosted_refusal(command)
+        && !caller_is_person_in_shell()
     {
         emit_error(cli.global.json, &error);
         return ExitCode::FAILURE;
     }
-    let user_only_message: Option<std::borrow::Cow<'static, str>> = match &cli.command {
+    let daemon_lifecycle_refusal: Option<std::borrow::Cow<'static, str>> = match &cli.command {
         // A development daemon with a runtime of its own, such as a runner
         // instance, is the caller's to stop unless it hosts the caller or a
         // session above it. Production builds keep refusing.
@@ -475,27 +481,28 @@ where
                 | DaemonCommand::StopForRebuild { .. }
                 | DaemonCommand::DowngradeStore { .. },
         } => Some(cagents::daemon::hosting::LIFECYCLE_REFUSAL.into()),
+        _ => None,
+    };
+    let liftable_user_only_message: Option<&'static str> = match &cli.command {
         TopCommand::CoordinateInstall { .. }
         | TopCommand::SelectInstall { .. }
         | TopCommand::SettleEditorInstall { .. }
         | TopCommand::RestartWindows { .. } => {
-            Some("Installation and window restart commands require your own terminal".into())
+            Some("Installation and window restart commands require your own terminal")
         }
         TopCommand::Provider {
             command: ProviderCommand::Storage { clean: true, .. },
-        } => Some("Provider storage cleanup requires your own terminal".into()),
+        } => Some("Provider storage cleanup requires your own terminal"),
         TopCommand::Artifact {
             command: ArtifactCommand::Remove { .. },
-        } => Some("Removing saved pages requires your own terminal".into()),
-        TopCommand::Mobile { .. } => {
-            Some("Mobile notification settings require your own terminal".into())
-        }
+        } => Some("Removing saved pages requires your own terminal"),
+        TopCommand::Mobile { .. } => Some("Mobile notification settings require your own terminal"),
         TopCommand::Device {
             command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
-        } => Some("Device-window retirement requires your own terminal".into()),
+        } => Some("Device-window retirement requires your own terminal"),
         // An agent must never link a device or grant itself access to one.
         TopCommand::Device { command } if command.changes_access() => {
-            Some("Device links, grants and updates require your own terminal".into())
+            Some("Device links, grants and updates require your own terminal")
         }
         _ => None,
     };
@@ -514,9 +521,16 @@ where
     ) && ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
-    if (hosted || legacy_caller)
-        && let Some(message) = user_only_message
+    let refusal_message = if hosted && let Some(message) = daemon_lifecycle_refusal {
+        Some(message)
+    } else if let Some(message) = liftable_user_only_message
+        && (legacy_caller || (hosted && !caller_is_person_in_shell()))
     {
+        Some(std::borrow::Cow::Borrowed(message))
+    } else {
+        None
+    };
+    if let Some(message) = refusal_message {
         emit_error(
             cli.global.json,
             &AppError::new(
@@ -618,13 +632,12 @@ where
         command: ChatCommand::ImageAssets { command },
     } = &cli.command
     {
-        let hosted = [
-            cagents::agent_execution::AUTHORITY_ENV,
-            "CAGENTS_AGENT_TOKEN",
-            "CAGENTS_SESSION_TOKEN",
-        ]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some());
+        let legacy = ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
+        let hosted = legacy
+            || (std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some()
+                && !caller_is_person_in_shell());
         return match chat::image_assets::execute(
             command,
             cli.global.device.as_deref(),
@@ -2647,22 +2660,67 @@ fn limit_reached(
     }
 }
 
+/// Asks the local daemon (without autostarting it) whether this CLI process
+/// runs directly inside an interactive shell the person opened (#7871). Any
+/// connection or handshake failure fails closed (`false`).
+fn caller_is_person_in_shell() -> bool {
+    static STANDING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STANDING.get_or_init(|| {
+        if std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_none() {
+            return false;
+        }
+        let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
+            return false;
+        };
+        client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    })
+}
+
+/// The authority to present to the active daemon: when a command runs from the
+/// person's local cagents shell against a remote `--device`, omit the local
+/// shell's session token so the remote daemon treats it as the person.
+fn effective_authority() -> Authority {
+    if cagents::device::is_remote() && caller_is_person_in_shell() {
+        Authority::default()
+    } else {
+        Authority::from_environment()
+    }
+}
+
 /// Agents, Automations, Commands, Work and Candidates share endpoint selection, while
 /// retaining their business-envelope and connection-authentication contracts.
 #[derive(Clone)]
 struct ServiceRequestContext {
     authority: Authority,
+    person_in_shell: bool,
 }
 
 impl ServiceRequestContext {
     fn capture() -> Self {
+        let person_in_shell = caller_is_person_in_shell();
+        let authority = if cagents::device::is_remote() && person_in_shell {
+            Authority::default()
+        } else {
+            Authority::from_environment()
+        };
         Self {
-            authority: Authority::from_environment(),
+            authority,
+            person_in_shell,
         }
     }
 
     fn scoped(&self) -> bool {
         self.authority.token().is_some()
+    }
+
+    /// True when the caller carries a hosted session token and is NOT confirmed
+    /// by the local daemon as the person typing in their own interactive shell.
+    fn hosted_agent(&self) -> bool {
+        self.scoped() && !self.person_in_shell
     }
 
     fn connect(&self) -> Result<ControlClient, AppError> {
