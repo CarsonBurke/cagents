@@ -4,7 +4,7 @@
 //! sustains the work already on it plus the proposed conversation until its
 //! allowance resets, and how much allowance the conversation would save from
 //! expiring unused there.
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,9 @@ use super::{
     schedule,
 };
 use crate::agent::Provider;
+
+/// Total time account routing can wait for provider evidence.
+pub const ROUTING_TIMEOUT: Duration = Duration::from_secs(12);
 
 const FULL_ALLOWANCE: u16 = 10_000;
 const FIVE_HOURS: u64 = 5 * 3_600;
@@ -903,9 +906,12 @@ pub fn admission_block(
     if snapshot.status != UsageStatus::Limited && needs_alternate_for(account, snapshot, now) {
         return Some(AdmissionBlock::LoginNeeded);
     }
-    if account.provider == crate::agent::Provider::Antigravity {
-        // Its Limited status can describe a pool that this model doesn't use.
-        let model = model?;
+    if account.provider == crate::agent::Provider::Antigravity
+        && let Some(model) = model
+    {
+        // When a model is named, inspect its pool specifically: an account's
+        // overall Limited status only triggers when every pool is exhausted,
+        // while one pool can be empty while another still has quota.
         let quota = reading
             .antigravity_quota(account)
             .filter(|_| report_is_current(snapshot, now))?;
@@ -1044,6 +1050,23 @@ pub fn select_cached(
         .collect();
     if candidates.len() < 2 {
         return unrouted(preferred);
+    }
+    if provider == crate::agent::Provider::Antigravity && model.is_none() {
+        // Without an explicit model we don't know which Antigravity quota pool
+        // applies, so keep a healthy preferred login. When the preferred login
+        // is itself blocked (for example NeedsLogin or account-limited), fall
+        // over to the least-loaded confirmed alternate.
+        let blocked = entry(&preferred)
+            .is_some_and(|reading| needs_alternate_for(&preferred, &reading.entry.snapshot, now));
+        if !blocked {
+            return unrouted(preferred);
+        }
+        let chosen = candidates[1..]
+            .iter()
+            .min_by_key(|candidate| load(&candidate.id()).len())
+            .cloned()
+            .unwrap_or(preferred);
+        return unrouted(chosen);
     }
     let ids: Vec<AccountId> = candidates.iter().map(super::Account::id).collect();
     let loads: Vec<Vec<capacity::Session>> = ids.iter().map(load).collect();

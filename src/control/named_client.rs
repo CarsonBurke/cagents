@@ -40,7 +40,13 @@ impl ControlClient {
         &mut self,
         request: crate::terminal_ipc::named::ChatAccountRoute,
     ) -> Result<Option<crate::terminal_ipc::named::ChatAccountRouteReply>, ControlError> {
-        self.request_named(request)
+        // Routing may refresh stale alternate accounts on the daemon before
+        // answering, up to `ROUTING_TIMEOUT`; give the reply room beyond that
+        // probe budget so the client doesn't time out mid-refresh.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::account::routing::ROUTING_TIMEOUT + super::IO_TIMEOUT,
+        )
     }
 
     /// The agents the conversation of session or lineage `chat` started

@@ -6595,7 +6595,7 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
     let target = chat_runtime(&app, card).target;
     assert!(chat_runtime(&app, card).automatic_account_enabled());
     let routed = |account: &AccountId| {
-        Some(ChatAccountRouteReply {
+        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
             account: account.clone(),
             reason: crate::commands::RoutingReason::SelectedAccount,
         })
@@ -6715,28 +6715,19 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
     runtime.replace_draft(text_editor::Content::with_text(
         "Retain this unsent message",
     ));
-    assert_eq!(
+    // Exhausted local drafts route through the daemon's reservations rather
+    // than taking window-side `automatic_chat_account`.
+    assert!(app.draft_routes_through_daemon(target));
+    assert!(
         app.automatic_chat_account(target, PromptMode::Send)
-            .unwrap()
-            .0
-            .id(),
-        alternate
+            .is_none()
     );
     assert!(
         app.automatic_chat_account(target, PromptMode::Steer)
             .is_none()
     );
-    let chooser = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_choice()
-        .unwrap();
-    assert!(
-        app.automatic_chat_account(target, PromptMode::Send)
-            .is_none()
-    );
-    drop(app.handle_chat_ui(Action::Attached(chooser, Ok(None))));
     drop(app.choose_chat_account(target, Account::system(Provider::Codex).id()));
+    assert!(!app.draft_routes_through_daemon(target));
     assert!(
         app.automatic_chat_account(target, PromptMode::Send)
             .is_none()
@@ -6853,6 +6844,108 @@ fn automatic_send_refreshes_stale_alternates_with_the_window_unfocused() {
             assert!(chat_runtime(&app, card).commands.is_idle());
         }
     }
+}
+
+fn live_automatic_codex_chat(app: &mut Cagents, draft: &str) -> CardId {
+    let card = live_chat(app, Some(KNOWN_THREAD));
+    let runtime = chat_runtime_mut(app, card);
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    runtime.replace_draft(text_editor::Content::with_text(draft));
+    card
+}
+
+fn route_draft_reply(account: &AccountId) -> CapacityRouteOutcome {
+    CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
+        account: account.clone(),
+        reason: crate::commands::RoutingReason::SelectedAccount,
+    })
+}
+
+/// Refused / unavailable daemon routes never launch on an exhausted account,
+/// disabling Automatic during routing refuses instead of silently falling back,
+/// and relinking an account's home during permission verification is rejected.
+#[test]
+fn daemon_draft_routing_refuses_blocked_fallbacks_and_mid_flight_account_changes() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let source_id = Account::system(Provider::Codex).id();
+    report_codex_quota(&mut app, &source_id, false);
+    write(&mut app, card, "Keep this draft when routing refuses");
+
+    // 1. All-accounts-exhausted refusal from daemon keeps the draft unstarted.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Refused {
+            refusal: SendRefusal::AccountUnavailable,
+            note: "No other account has confirmed usage available. Your message is kept.".into(),
+        },
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("No other account has confirmed usage available. Your message is kept.")
+    );
+
+    // 2. Daemon Fallback (offline/busy) on a blocked draft also declines
+    // instead of spawning a broken session on the exhausted account.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Fallback,
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("No other account has confirmed usage available. Your message is kept.")
+    );
+
+    // 3. CancelAutomaticSend signals the in-flight RouteCancel handle.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let cancel = app.chat_ui.capacity_routes[&target].cancel.clone();
+    assert!(!cancel.is_cancelled());
+    drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
+    assert!(cancel.is_cancelled());
+
+    // 4. Turning Automatic off while the daemon chooses refuses switching to
+    // the alternate instead of silently falling back to the blocked account.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    app.set_provider_automatic_for_test(Provider::Codex, false);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains("Automatic account routing changed"))
+    );
+    app.set_provider_automatic_for_test(Provider::Codex, true);
+
+    // 5. `can_start_routed_draft_on` checks full Account equality (including
+    // home path), rejecting a stale Account if the home was relinked.
+    let listed = app.known_account(&alternate).unwrap();
+    assert!(app.can_start_routed_draft_on(target, &listed));
+    let mut relinked = listed.clone();
+    relinked.home = account::AccountHome::Managed {
+        key: uuid::Uuid::from_u128(105),
+        path: std::path::PathBuf::from("/relinked/other-home"),
+    };
+    assert!(!app.can_start_routed_draft_on(target, &relinked));
 }
 
 fn start_stale_codex_routing(
@@ -6972,7 +7065,11 @@ fn automatic_usage_check_refuses_a_draft_permission_refresh_after_send() {
             false,
         ))),
     );
-    let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+    assert!(
+        !app.chat_ui.routing_sends.contains_key(&target),
+        "exhausted local drafts wait on daemon routing rather than window routing_sends"
+    );
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
 
     drop(app.update(Message::ChatUi(Action::DraftPermissionResolved(
         target,
@@ -6985,13 +7082,11 @@ fn automatic_usage_check_refuses_a_draft_permission_refresh_after_send() {
         Some(chat::ANTIGRAVITY_BYPASS)
     );
     assert_eq!(runtime.revision, revision);
-    let ticket = app.account_ui.pending_probe_for_test(&backup).unwrap();
-    drop(
-        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
-            ticket.answered(outcome(account::UsageStatus::Ok, now), false),
-        ))),
-    );
-    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    drop(app.update(Message::ChatUi(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&backup),
+    ))));
 
     assert!(!app.chat_start_pending(card));
     let runtime = chat_runtime(&app, card);
@@ -7015,8 +7110,7 @@ fn automatic_usage_check_starts_on_the_first_healthy_backup_while_a_later_probe_
     open_session(&mut app, directory.path());
     let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
     let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-    let card = draft_chat(&mut app);
-    write(&mut app, card, "Send on the first available account");
+    let card = live_automatic_codex_chat(&mut app, "Send on the first available account");
     let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
     assert!(app.account_ui.pending_probe_for_test(&later).is_some());
     finish_codex_backup_probe(&mut app, &first);
@@ -7025,15 +7119,15 @@ fn automatic_usage_check_starts_on_the_first_healthy_backup_while_a_later_probe_
         receipt.clone(),
     ))));
 
-    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    let attempt = app.chat_ui.attempt(card).unwrap();
     assert_eq!(
-        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+        app.chat_account(Provider::Codex, &attempt.session.launch.recipe),
         Some(first)
     );
-    let attempt = checkpoint.attempt;
+    let attempt_target = attempt.target;
     finish_codex_backup_probe(&mut app, &later);
     drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
-    assert_eq!(app.chat_ui.draft_checkpoints[&card].attempt, attempt);
+    assert_eq!(app.chat_ui.attempt(card).unwrap().target, attempt_target);
 }
 
 #[test]
@@ -7044,8 +7138,11 @@ fn automatic_usage_check_refuses_model_or_effort_changes_after_send() {
         open_session(&mut app, directory.path());
         let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
         let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
         write(&mut app, card, "Keep this draft with its launch choices");
-        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
         let runtime = chat_runtime_mut(&mut app, card);
         let refreshed = Arc::make_mut(&mut runtime.snapshot);
         if changed_model {
@@ -7053,8 +7150,11 @@ fn automatic_usage_check_refuses_model_or_effort_changes_after_send() {
         } else {
             refreshed.reasoning = Some("refreshed-effort".into());
         }
-        finish_codex_backup_probe(&mut app, &backup);
-        drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+        drop(app.update(Message::ChatUi(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&backup),
+        ))));
 
         assert!(!app.chat_start_pending(card));
         let runtime = chat_runtime(&app, card);
@@ -7078,8 +7178,7 @@ fn automatic_usage_check_gives_earlier_backups_one_brief_chance() {
         open_session(&mut app, directory.path());
         let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
         let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-        let card = draft_chat(&mut app);
-        write(&mut app, card, "Send on a healthy backup");
+        let card = live_automatic_codex_chat(&mut app, "Send on a healthy backup");
         let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
 
         finish_codex_backup_probe(&mut app, &later);
@@ -7098,9 +7197,9 @@ fn automatic_usage_check_gives_earlier_backups_one_brief_chance() {
             first
         };
         drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
-        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        let attempt = app.chat_ui.attempt(card).unwrap();
         assert_eq!(
-            app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+            app.chat_account(Provider::Codex, &attempt.session.launch.recipe),
             Some(expected)
         );
     }
@@ -7110,8 +7209,7 @@ fn automatic_usage_check_gives_earlier_backups_one_brief_chance() {
 fn automatic_usage_check_explains_how_to_send_after_the_primary_refills() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-    let card = draft_chat(&mut app);
-    write(&mut app, card, "Keep this draft on the original account");
+    let card = live_automatic_codex_chat(&mut app, "Keep this draft on the original account");
     let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
     report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
     finish_codex_backup_probe(&mut app, &backup);
@@ -7138,6 +7236,7 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     open_session(&mut app, directory.path());
     let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
     write(&mut app, card, "Use the permission mode I saw");
     let runtime = chat_runtime_mut(&mut app, card);
     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
@@ -7145,9 +7244,14 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
         recipe_permission_mode(&runtime.session.launch.recipe, Provider::Codex),
         PermissionPreview::ReadConfig
     ));
-    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
-    finish_codex_backup_probe(&mut app, &backup);
-    let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    let save = app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&backup),
+    ));
     let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
     assert!(result.is_ok());
     drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
@@ -7187,12 +7291,18 @@ fn automatic_first_send_can_be_cancelled_on_either_side_of_the_checkpoint_reply(
         open_session(&mut app, directory.path());
         let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
         let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
         write(&mut app, card, "Keep this first message");
         let source = chat_runtime(&app, card).session.clone();
-        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
-        finish_codex_backup_probe(&mut app, &backup);
+        report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
 
-        let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+        let save = app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&backup),
+        ));
         let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
         assert!(result.is_ok());
         assert!(app.chat_composer_read_only(card));
@@ -7352,8 +7462,7 @@ fn automatic_usage_timeout_counts_only_backups_confirmed_before_the_deadline() {
         open_session(&mut app, directory.path());
         let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
         let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-        let card = draft_chat(&mut app);
-        write(&mut app, card, "Send exactly once");
+        let card = live_automatic_codex_chat(&mut app, "Send exactly once");
         let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
         if on_time {
             finish_codex_backup_probe(&mut app, &later);
@@ -7366,14 +7475,14 @@ fn automatic_usage_timeout_counts_only_backups_confirmed_before_the_deadline() {
         ))));
         assert!(!app.chat_ui.routing_sends.contains_key(&target));
         if on_time {
-            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            let attempt = app.chat_ui.attempt(card).unwrap();
             assert_eq!(
-                app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+                app.chat_account(Provider::Codex, &attempt.session.launch.recipe),
                 Some(later)
             );
-            let attempt = checkpoint.attempt;
+            let attempt_target = attempt.target;
             drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
-            assert_eq!(app.chat_ui.draft_checkpoints[&card].attempt, attempt);
+            assert_eq!(app.chat_ui.attempt(card).unwrap().target, attempt_target);
         } else {
             assert!(!app.chat_start_pending(card));
             let runtime = chat_runtime(&app, card);
@@ -7391,8 +7500,7 @@ fn automatic_usage_check_always_settles_behind_the_device_picker() {
     for timeout in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-        let card = draft_chat(&mut app);
-        write(&mut app, card, "Keep the draft behind the picker");
+        let card = live_automatic_codex_chat(&mut app, "Keep the draft behind the picker");
         let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
         app.device_ui.open = true;
         assert!(app.modal_is_open());
@@ -7597,12 +7705,18 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let source = runtime.session.clone();
         app.replace_chat_conversation(card, source.clone());
 
-        assert_eq!(
+        assert!(app.draft_routes_through_daemon(target));
+        assert!(
             app.automatic_chat_account(target, PromptMode::Send)
-                .map(|route| route.0.id()),
-            Some(alternate.clone()),
+                .is_none()
         );
-        let submit_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+        let submit_task = app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&alternate),
+        ));
         if inherited_claude && bindable {
             use iced::futures::StreamExt;
             let executor = tokio::runtime::Builder::new_current_thread()
@@ -7735,10 +7849,11 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).permission_mode =
         Some(ANTIGRAVITY_ASK.into());
     let source = chat_runtime(&app, card).session.clone();
-    assert_eq!(
+    assert!(app.draft_routes_through_daemon(draft_target));
+    assert!(
         app.automatic_chat_account(draft_target, PromptMode::Send)
-            .map(|(account, generation, _)| (account.id(), generation)),
-        Some((alternate.clone(), None)),
+            .is_none(),
+        "Antigravity drafts route through the daemon"
     );
 
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
@@ -13307,7 +13422,9 @@ fn start_with(app: &mut Cagents, target: Target, action: Action) {
         .map(|route| route.receipt.clone())
     {
         task = app.update(Message::ChatUi(Action::CapacityRouted(
-            target, receipt, None,
+            target,
+            receipt,
+            CapacityRouteOutcome::Fallback,
         )));
     }
     settle_first_start_checkpoint(app, target.card, task);

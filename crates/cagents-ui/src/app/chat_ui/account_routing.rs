@@ -978,6 +978,26 @@ impl Cagents {
         target: Target,
         mode: PromptMode,
     ) -> Option<(Account, &Runtime)> {
+        let (current, runtime) = self.automatic_chat_source_inner(target, mode, false)?;
+        Some((current, runtime))
+    }
+
+    /// Window-side automatic-source eligibility for a remote/device draft
+    /// whose permission check is already in flight on a device.
+    pub(super) fn automatic_device_draft_source(
+        &self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Option<(Account, &Runtime)> {
+        self.automatic_chat_source_inner(target, mode, true)
+    }
+
+    fn automatic_chat_source_inner(
+        &self,
+        target: Target,
+        mode: PromptMode,
+        device_draft: bool,
+    ) -> Option<(Account, &Runtime)> {
         if mode != PromptMode::Send || self.chat_start_pending(target.card) {
             return None;
         }
@@ -992,6 +1012,12 @@ impl Cagents {
             || !runtime.automatic_account_enabled()
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
+            || runtime.is_draft()
+                && ((!device_draft && self.draft_routes_through_daemon(target))
+                    || crate::chat::compose::names_skill(
+                        &runtime.composer.text(),
+                        &runtime.snapshot.skills,
+                    ))
         {
             return None;
         }
@@ -1318,41 +1344,94 @@ impl Cagents {
             return Task::none();
         };
         let receipt = Arc::new(());
+        let cancel = RouteCancel::default();
         let route = CapacityRoute {
             receipt: receipt.clone(),
             chat,
             revision: runtime.revision,
             launch: runtime.session.launch.clone(),
             settings: SendSettings::shown(runtime),
+            cancel: cancel.clone(),
         };
         self.chat_ui.capacity_routes.insert(target, route);
         cosmic::task::future(async move {
-            let routed = tokio::task::spawn_blocking(move || {
+            let outcome = tokio::task::spawn_blocking(move || {
+                use crate::control::ControlError;
+                use crate::terminal_ipc::ProtocolErrorCode;
+
+                if cancel.is_cancelled() {
+                    return CapacityRouteOutcome::Fallback;
+                }
                 // Never start a daemon merely to route; starting the draft
                 // starts one, on the account it would have used anyway.
-                let socket = crate::terminal::ipc::daemon_socket_path()
-                    .map_err(crate::control::ControlError::Connect)?;
-                crate::control::ControlClient::connect(&socket)?.chat_account_route(request)
+                let socket = match crate::terminal::ipc::daemon_socket_path() {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
+                        return CapacityRouteOutcome::Fallback;
+                    }
+                };
+                let stream = match std::os::unix::net::UnixStream::connect(&socket) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
+                        return CapacityRouteOutcome::Fallback;
+                    }
+                };
+                let Ok(clone) = stream.try_clone() else {
+                    return CapacityRouteOutcome::Fallback;
+                };
+                if !cancel.attach(clone) {
+                    return CapacityRouteOutcome::Fallback;
+                }
+                let result = crate::control::ControlClient::from_stream(stream)
+                    .and_then(|mut client| client.chat_account_route(request));
+                match result {
+                    Ok(Some(reply)) => CapacityRouteOutcome::Routed(reply),
+                    Ok(None) => CapacityRouteOutcome::Fallback,
+                    Err(ControlError::Remote {
+                        code: ProtocolErrorCode::NotAdmitted,
+                        message,
+                        ..
+                    }) => CapacityRouteOutcome::Refused {
+                        refusal: SendRefusal::AccountUnavailable,
+                        note: message,
+                    },
+                    Err(ControlError::Remote {
+                        code: ProtocolErrorCode::DaemonShutdownCommitted,
+                        message,
+                        ..
+                    }) => CapacityRouteOutcome::Refused {
+                        refusal: SendRefusal::ConversationUnavailable,
+                        note: message,
+                    },
+                    Err(error) => {
+                        if !cancel.is_cancelled() {
+                            tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
+                        }
+                        CapacityRouteOutcome::Fallback
+                    }
+                }
             })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|routed| routed.map_err(|error| error.to_string()))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
-                None
+                CapacityRouteOutcome::Fallback
             });
-            Message::ChatUi(Action::CapacityRouted(target, receipt, routed))
+            Message::ChatUi(Action::CapacityRouted(target, receipt, outcome))
         })
     }
 
-    /// What to ask the daemon to route `target`'s draft by, or `None` when
-    /// the draft starts on the account it shows.
-    fn capacity_route_request(
-        &self,
-        target: Target,
-        chat: TerminalId,
-    ) -> Option<crate::terminal_ipc::named::ChatAccountRoute> {
-        let runtime = self.chat_runtime(target)?;
+    /// Whether `target` is a local draft whose account choice and reservation
+    /// belong to the daemon (`chat.account_route.v1`) rather than window-side
+    /// routing.
+    pub(super) fn draft_routes_through_daemon(&self, target: Target) -> bool {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return false;
+        };
+        if !runtime.is_draft() {
+            return false;
+        }
         let launch = &runtime.session.launch;
         let provider = launch.provider;
         let text = runtime.composer.text();
@@ -1362,17 +1441,56 @@ impl Cagents {
             || !runtime.automatic_account_enabled()
             || !self.routes_new_chats(provider)
             || draft_start_backend().is_some()
+            || self.card_device(target.card) != crate::device::DeviceKey::Primary
             || self
                 .card_endpoint(target.card)
                 .is_ok_and(|endpoint| endpoint.is_remote())
             || slash_invocation(&text, &runtime.snapshot).is_some()
+            || resume_invocation(&text).is_some()
         {
+            return false;
+        }
+        self.automatic_accounts_for_directory(provider, &launch.recipe.working_directory)
+    }
+
+    /// Whether `target`'s draft may still start on `account` after off-thread
+    /// permission checks settle. Daemon-routed drafts trust the daemon's
+    /// routing choice (which may have refreshed a stale alternate the window
+    /// hasn't re-read yet) while automatic routing remains enabled and
+    /// `account` is still the same listed alternate (including home path) for
+    /// the same provider.
+    pub(super) fn can_start_routed_draft_on(&self, target: Target, account: &Account) -> bool {
+        if self.draft_routes_through_daemon(target) {
+            let Some(runtime) = self.chat_runtime(target) else {
+                return false;
+            };
+            let launch = &runtime.session.launch;
+            let current = self.chat_account(launch.provider, &launch.recipe);
+            return runtime.choosing()
+                && !runtime.choosing_attachments()
+                && current.as_ref() != Some(&account.id())
+                && account.provider == launch.provider
+                && self.routing_account_listed(account);
+        }
+        self.automatic_chat_source(target, PromptMode::Send)
+            .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
+            && self.routing_account_available(account)
+    }
+
+    /// What to ask the daemon to route `target`'s draft by, or `None` when
+    /// the draft starts on the account it shows.
+    fn capacity_route_request(
+        &self,
+        target: Target,
+        chat: TerminalId,
+    ) -> Option<crate::terminal_ipc::named::ChatAccountRoute> {
+        if !self.draft_routes_through_daemon(target) {
             return None;
         }
+        let runtime = self.chat_runtime(target)?;
+        let launch = &runtime.session.launch;
+        let provider = launch.provider;
         let directory = &launch.recipe.working_directory;
-        if !self.automatic_accounts_for_directory(provider, directory) {
-            return None;
-        }
         let preferred = self.chat_account(provider, &launch.recipe)?;
         let model = runtime.chosen_model();
         Some(crate::terminal_ipc::named::ChatAccountRoute {
@@ -1393,7 +1511,7 @@ impl Cagents {
         &mut self,
         target: Target,
         receipt: Arc<()>,
-        routed: Option<crate::terminal_ipc::named::ChatAccountRouteReply>,
+        outcome: CapacityRouteOutcome,
     ) -> Task<Message> {
         if !self
             .chat_ui
@@ -1414,29 +1532,31 @@ impl Cagents {
         if !runtime.is_draft() {
             return Task::none();
         }
+        if runtime.chosen_permission_mode() != route.settings.permission_mode.as_deref() {
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The permission mode changed while choosing its account. Review it and send again.",
+            );
+        }
         let model = runtime.chosen_model();
-        if runtime.revision != route.revision
-            || runtime.session.launch != route.launch
-            || runtime.chosen_permission_mode() != route.settings.permission_mode.as_deref()
+        if runtime.session.launch != route.launch
             || model.id != route.settings.model.as_deref()
             || model.reasoning != route.settings.reasoning.as_deref()
         {
             return self.decline_send(
                 target,
                 SendRefusal::StaleComposer,
+                "The launch settings changed while choosing its account. Review them and send again.",
+            );
+        }
+        if runtime.revision != route.revision {
+            return self.decline_send(
+                target,
+                SendRefusal::StaleComposer,
                 "The draft changed while choosing its account. Review it and send again.",
             );
         }
-        let current = self.chat_account(route.launch.provider, &route.launch.recipe);
-        let account = routed
-            .filter(|routed| current.as_ref() != Some(&routed.account))
-            .and_then(|routed| {
-                let account = self.known_account(&routed.account);
-                if account.is_none() {
-                    tracing::warn!(account = %routed.account, "the routed account isn't known here; starting on the draft's own");
-                }
-                account
-            });
         // What a Send checks before it starts, which may have changed
         // while the daemon chose.
         if self.window_exit.update_prepared {
@@ -1458,6 +1578,49 @@ impl Cagents {
         {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
+        let current = self.chat_account(route.launch.provider, &route.launch.recipe);
+        let account = match outcome {
+            CapacityRouteOutcome::Refused { refusal, note } => {
+                return self.decline_send(target, refusal, note);
+            }
+            CapacityRouteOutcome::Fallback => {
+                if current
+                    .as_ref()
+                    .and_then(|id| self.known_account(id))
+                    .is_some_and(|account| self.routing_account_blocked(&account))
+                {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "No other account has confirmed usage available. Your message is kept.",
+                    );
+                }
+                None
+            }
+            CapacityRouteOutcome::Routed(routed) => {
+                if current.as_ref() == Some(&routed.account) {
+                    None
+                } else {
+                    if !self.draft_routes_through_daemon(target) {
+                        return self.decline_send(
+                            target,
+                            SendRefusal::AccountUnavailable,
+                            "Automatic account routing changed while choosing its account. Review it and send again.",
+                        );
+                    }
+                    let Some(account) =
+                        self.listed_provider_account(route.launch.provider, &routed.account)
+                    else {
+                        return self.decline_send(
+                            target,
+                            SendRefusal::AccountUnavailable,
+                            "The chosen account is no longer available. Review it and send again.",
+                        );
+                    };
+                    Some(account)
+                }
+            }
+        };
         let held_for_update = self.chat_held_for_update(target);
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
             runtime.update_holds = held_for_update;
@@ -1477,7 +1640,7 @@ impl Cagents {
         let began = self.chat_ui.phases.contains_key(&target.card)
             || self.chat_ui.draft_checkpoints.contains_key(&target.card);
         if let Some(runtime) = self.chat_card_runtime_mut(target)
-            && (began || runtime.draft_permission.checking_start.is_some())
+            && began
         {
             runtime.routed_chat = None;
         }
@@ -1846,9 +2009,14 @@ impl Cagents {
         self.chat_ui
             .routing_sends
             .retain(|target, _| target.card != card);
-        self.chat_ui
-            .capacity_routes
-            .retain(|target, _| target.card != card);
+        self.chat_ui.capacity_routes.retain(|target, route| {
+            if target.card == card {
+                route.cancel.cancel();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Why Enter or Send can't send what this composer holds now, or `None`

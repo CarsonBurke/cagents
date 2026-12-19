@@ -758,32 +758,62 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
     );
     assert_eq!(chat_runtime(&app, card).chosen_permission_mode(), None);
 
-    // Account A becomes exhausted so Send will automatically route to Account B.
+    // Account A becomes exhausted while Account B's UI reading is stale; Send
+    // routes through the daemon (`capacity_routes`) rather than unreserved
+    // window-side `automatic_chat_account`.
     observe_usage(
         &mut app,
         &source_account.id(),
         account::UsageStatus::NeedsLogin,
     );
-    observe_usage(&mut app, &backup_account.id(), account::UsageStatus::Ok);
+    let stale_at = crate::chat::now_ms().unwrap() - account::schedule::DISPLAY_STALE_AFTER - 1;
+    let ticket = app.account_ui.begin_probe_for_test(
+        &backup_account.id(),
+        account::schedule::Trigger::Focus,
+        stale_at,
+    );
+    let mut stale_snapshot = account::UsageSnapshot::state(account::UsageStatus::Ok, "", stale_at);
+    stale_snapshot.ordinary_usage_allowed = Some(true);
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+            account::probe::Outcome::Answered {
+                identity: None,
+                catalog: None,
+                snapshot: Box::new(stale_snapshot),
+            },
+            false,
+        )),
+    )));
     let prompt = "Keep source mode on backup account";
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text(prompt));
-    assert_eq!(
+    assert!(app.draft_routes_through_daemon(target));
+    assert!(
         app.automatic_chat_account(target, PromptMode::Send)
-            .map(|route| route.0.id()),
-        Some(backup_account.id())
+            .is_none(),
+        "local drafts must route through the daemon instead of unreserved window switching"
     );
 
     // Sending before read_draft_permission settles must refuse rather than
     // spawning Account B in its own bypassPermissions default.
     assert_send_refusal(target, SendRefusal::PermissionModeChanged, prompt, || {
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
+                account: backup_account.id(),
+                reason: crate::commands::RoutingReason::SelectedAccount,
+            }),
+        )));
     });
     assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
 
-    // Once Account A's preview settles to acceptEdits, Send verifies and pins
-    // acceptEdits onto Account B off-thread instead of using Account B's default.
+    // Once Account A's preview settles to acceptEdits, Send routes through the
+    // daemon and verifies/pins acceptEdits onto Account B off-thread even when
+    // the window's own cached reading for Account B is still stale.
     for message in collect_messages(opened).await {
         if matches!(
             message,
@@ -796,7 +826,16 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
         chat_runtime(&app, card).chosen_permission_mode(),
         Some("acceptEdits")
     );
-    let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    let send_task = app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
+            account: backup_account.id(),
+            reason: crate::commands::RoutingReason::SelectedAccount,
+        }),
+    ));
     assert!(
         chat_runtime(&app, card)
             .draft_permission

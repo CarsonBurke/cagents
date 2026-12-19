@@ -518,7 +518,7 @@ mod dispatch;
 mod draft_start;
 mod lifecycle;
 mod runtime;
-pub use action::Action;
+pub use action::{Action, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
 /// [`Cagents::chat_unhosted`].
@@ -672,6 +672,44 @@ struct RoutingSend {
     settings: SendSettings,
 }
 
+/// Cancels an in-flight `chat.account_route.v1` request by shutting down its
+/// socket so the blocking thread unblocks and the daemon sees abandonment
+/// before committing a reservation.
+#[derive(Clone, Default)]
+struct RouteCancel(Arc<std::sync::Mutex<RouteCancelState>>);
+
+#[derive(Default)]
+struct RouteCancelState {
+    cancelled: bool,
+    stream: Option<std::os::unix::net::UnixStream>,
+}
+
+impl RouteCancel {
+    fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).cancelled
+    }
+
+    /// Attaches a cloned socket for cancellation. Returns `false` if already
+    /// cancelled (after shutting down the stream).
+    fn attach(&self, stream: std::os::unix::net::UnixStream) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.cancelled {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return false;
+        }
+        state.stream = Some(stream);
+        true
+    }
+
+    fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.cancelled = true;
+        if let Some(stream) = state.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// A draft's Send while the daemon chooses the account it starts on; see
 /// [`crate::terminal_ipc::named::ChatAccountRoute`].
 struct CapacityRoute {
@@ -682,6 +720,7 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    cancel: RouteCancel,
 }
 
 struct SendSettings {

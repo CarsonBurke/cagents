@@ -245,23 +245,34 @@ fn dispatch(
         Some(ChatAccountRoute::CAPABILITY) => {
             let request = payload::<ChatAccountRoute>(frame)?;
             let gate = control_gate(host);
+            let accounts_read = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::AccountsRead,
+            };
             // A Send waits on this answer; while the gate is held for a
             // change, the chat starts on its draft's account instead.
-            let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            let mut shared = Some(gate.try_shared().ok_or_else(control_gate::busy)?);
             // Admitted as reading the accounts is: routing reads their usage
             // and reserves one for a chat this connection is about to start.
-            admit_shared_request(
+            admit_shared_request(host, client_id, &accounts_read)?;
+            let routed = super::super::agent_execution::account_selection::route_chat(
                 host,
-                client_id,
-                &ClientRequest::DeviceOperation {
-                    operation: device_service::Operation::AccountsRead,
+                &request,
+                || request_abandoned(stream, true),
+                |refresh| {
+                    // Account probes hold their own account-home lock and
+                    // launch admission. Release control admission while a
+                    // provider answers so shutdown and updates don't wait,
+                    // then wait for shared admission again before reserving.
+                    drop(shared.take());
+                    refresh.run(host)?;
+                    shared = Some(gate.shared());
+                    if request_abandoned(stream, true) {
+                        return Err(WireFailure::Abandoned.reply());
+                    }
+                    admit_shared_request(host, client_id, &accounts_read)?;
+                    Ok(())
                 },
             )?;
-            let routed =
-                super::super::agent_execution::account_selection::route_chat(host, &request)
-                    .map_err(|message| {
-                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                    })?;
             reply::<ChatAccountRoute>(frame, proof, routed, Vec::new())
         }
         Some(ChatChildren::CAPABILITY) => {
