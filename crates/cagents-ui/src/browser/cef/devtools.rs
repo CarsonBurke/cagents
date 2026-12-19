@@ -607,6 +607,10 @@ mod tests {
         let mut buffer = vec![0; 4096];
         thread.read_daemon(&mut buffer);
         assert_eq!(*said.lock().unwrap(), [vec![browser]]);
+        // Shut the socket down rather than only closing this descriptor: a
+        // child another test forks meanwhile holds a copy of it until exec,
+        // and the relay would read nothing rather than its end.
+        daemon.shutdown(std::net::Shutdown::Both).unwrap();
         drop(daemon);
         thread.read_daemon(&mut buffer);
         assert!(thread.link.is_none());
