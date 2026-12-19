@@ -1141,6 +1141,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                 .as_mut()
                 .expect("the installed update owns this terminal reservation");
             update.promotions.insert(terminal_id, promotion);
+            state.sync_parked_update_lifecycle();
             let descriptor =
                 DescriptorProjection::new(state.descriptor(0, terminal_id)?, &redraw_handle);
             drop(state);

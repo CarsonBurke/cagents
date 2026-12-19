@@ -316,7 +316,7 @@ fn exhausted_cleanup_recovers(name: &str, recovery: Recovery) {
     );
 
     let failed = ShutdownState::CleanupFailed { failed_attempts: 3 };
-    wait_for(|| host.lock().unwrap().shutdown_state() == failed);
+    wait_for(|| host.shutdown_state() == failed);
     assert_lease_held(&paths);
     if !matches!(recovery, Recovery::Retirement) {
         assert!(root_pin.process.is_current() && holder_pin.process.is_current());

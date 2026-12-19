@@ -2323,12 +2323,7 @@ fn prepare_resume(
         }
     }
     #[cfg(target_os = "macos")]
-    if !cursors.is_empty()
-        && host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .has_parked_update()
-    {
+    if !cursors.is_empty() && host.lifecycle().has_parked_update() {
         // An empty handshake can inspect StartupState. A resume attaches to
         // the terminal and can change presentation, so it waits for promotion.
         return Err(super::recovery_admission::restoring_terminals());

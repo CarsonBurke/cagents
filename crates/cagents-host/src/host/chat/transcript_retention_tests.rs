@@ -28,12 +28,12 @@ fn a_busy_or_unready_host_has_no_transcript_roster() {
     let host = super::super::service::test_host();
     let mut state = host.lock().unwrap();
     assert!(hosted_transcript_sessions(&host).is_none());
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     drop(state);
     assert!(hosted_transcript_sessions(&host).is_none());
 
     let mut state = host.lock().unwrap();
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     state.set_shutting_down(true);
     drop(state);
     assert!(hosted_transcript_sessions(&host).is_none());
