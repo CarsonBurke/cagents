@@ -16125,7 +16125,7 @@ fn the_editor_says_how_the_keyboard_leaves_it() {
     let hinted = |runtime: &RepositoryRuntime, tab| {
         element_labels(view_with_review(card, runtime, None, tab))
             .iter()
-            .any(|label| label.starts_with("Tab indents. To leave"))
+            .any(|label| label == "leaves the editor")
     };
     let chip = |runtime: &RepositoryRuntime, tab| {
         element_labels(

@@ -1785,23 +1785,37 @@ fn disk_comparison_view<'a>(
 }
 
 /// The line under a buffer the keyboard reached, saying how the keyboard
-/// leaves it: Escape, then Tab, as Tab itself indents.
+/// leaves it, as a list's footer of key hints does: Tab indents here, so
+/// Escape comes first.
 fn tab_exit_hint<'a>(tab: TabFocus<'_>) -> Element<'a, RepositoryAction> {
     use crate::interaction::{KeyChord, key_caps};
-    let mut hint: Vec<Element<'a, RepositoryAction>> = vec![
-        crate::design::caption("Tab indents. To leave, press").into(),
-        key_caps(&KeyChord::new("Escape")),
-        crate::design::caption("then").into(),
-        key_caps(&KeyChord::new("Tab")),
+    let hint = |parts: Vec<Element<'a, RepositoryAction>>| -> Element<'a, RepositoryAction> {
+        widget::row::with_children(parts)
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let mut hints = vec![
+        hint(vec![
+            key_caps(&KeyChord::new("Tab")),
+            crate::design::caption("indents").into(),
+        ]),
+        hint(vec![
+            key_caps(&KeyChord::new("Escape")),
+            crate::design::caption("then").into(),
+            key_caps(&KeyChord::new("Tab")),
+            crate::design::caption("leaves the editor").into(),
+        ]),
     ];
     if let Some(chord) = tab.toggle {
-        hint.push(crate::design::caption(", or").into());
-        hint.push(key_caps(&KeyChord::new(chord).into_owned()));
-        hint.push(crate::design::caption("to make Tab move focus").into());
+        hints.push(hint(vec![
+            key_caps(&KeyChord::new(chord).into_owned()),
+            crate::design::caption("makes Tab move focus").into(),
+        ]));
     }
     widget::container(
-        iced::widget::Row::with_children(hint)
-            .spacing(space::XS)
+        iced::widget::Row::with_children(hints)
+            .spacing(space::M)
             .align_y(Alignment::Center)
             .wrap()
             .vertical_spacing(space::XS),
