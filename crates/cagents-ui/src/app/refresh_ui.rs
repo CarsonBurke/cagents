@@ -761,7 +761,7 @@ impl Cagents {
     /// Their cadence is visible-work-only; chats and terminals do not enter
     /// this set once their handoff has settled.
     fn reconciliation_refresh_needed(&self) -> bool {
-        self.document_tone_stale
+        self.document_tone.is_stale()
             || !self.pending_terminal_handoffs.is_empty()
             || self.shared_views.blocked.iter().any(|scope| {
                 !self
@@ -1366,7 +1366,8 @@ mod tests {
     fn stale_document_tone_arms_a_one_shot_refresh_deadline() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         app.refresh_ui.focused = true;
-        app.document_tone_stale = true;
+        app.document_tone
+            .mark_stale_for(crate::settings::AppTheme::System);
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);

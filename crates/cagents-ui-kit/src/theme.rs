@@ -417,6 +417,94 @@ fn component_states_toward_ink_with_ink(
     }
 }
 
+/// Tracks whether a desktop shell theme change has landed that open document
+/// pages have not been re-rendered for yet.
+///
+/// The staleness flag is recorded on libcosmic's `system_theme_update` hook
+/// (whose returned task libcosmic discards on theme changes) and cleared only
+/// when the application flushes the active theme onto its open documents.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentToneSync {
+    stale: bool,
+}
+
+impl DocumentToneSync {
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Marks open documents stale iff the application follows the desktop
+    /// system theme, returning whether they are now stale.
+    pub fn mark_stale_for(&mut self, app_theme: AppTheme) -> bool {
+        self.stale = app_theme == AppTheme::System;
+        self.stale
+    }
+
+    /// Clears the stale flag and returns the active theme to re-render open
+    /// documents with, or `None` when documents are already current.
+    pub fn take_stale_theme(&mut self) -> Option<cosmic::Theme> {
+        if !std::mem::take(&mut self.stale) {
+            return None;
+        }
+        Some(cosmic::theme::active())
+    }
+}
+
+/// Watches the desktop shell's light/dark mode configuration so both
+/// `cagents-ui` and `ceditor` receive a normal application message (whose
+/// returned task libcosmic honours) when the system theme flips.
+pub fn watch_system_theme_mode<M: 'static>(
+    core: &cosmic::Core,
+    message: fn() -> M,
+) -> cosmic::iced::Subscription<M> {
+    core.watch_config::<cosmic::cosmic_theme::ThemeMode>(cosmic::cosmic_theme::THEME_MODE_ID)
+        .map(move |_| message())
+}
+
+/// Resolves the window's COSMIC theme, re-renders open documents for that
+/// exact outgoing theme, and batches the theme and UI-scale commands.
+pub fn apply_window_appearance<M: Send + 'static>(
+    app_theme: AppTheme,
+    system_theme: &cosmic::Theme,
+    ui_scale: f32,
+    retone: impl FnOnce(&cosmic::Theme) -> cosmic::app::Task<M>,
+) -> cosmic::app::Task<M> {
+    let theme = resolve_theme(app_theme, system_theme);
+    let documents = retone(&theme);
+    cosmic::app::Task::batch([
+        cosmic::command::set_theme(theme),
+        documents,
+        cosmic::app::Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ScaleFactor(
+            ui_scale,
+        ))),
+    ])
+}
+
+#[cfg(test)]
+mod document_tone_tests {
+    use super::*;
+
+    #[test]
+    fn document_tone_sync_tracks_system_theme_staleness_and_clears_on_take() {
+        let mut sync = DocumentToneSync::default();
+        assert!(!sync.is_stale());
+        assert!(sync.take_stale_theme().is_none());
+
+        assert!(!sync.mark_stale_for(AppTheme::Dark));
+        assert!(!sync.is_stale());
+
+        assert!(sync.mark_stale_for(AppTheme::System));
+        assert!(sync.is_stale());
+        assert!(sync.take_stale_theme().is_some());
+        assert!(!sync.is_stale());
+        assert!(sync.take_stale_theme().is_none());
+
+        assert!(sync.mark_stale_for(AppTheme::System));
+        assert!(!sync.mark_stale_for(AppTheme::Light));
+        assert!(!sync.is_stale());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -546,12 +546,7 @@ impl Cagents {
             }
             Message::FileRevealed(result) => {
                 self.status = Some(match result {
-                    Ok(file_manager::RevealOutcome::Selected) => {
-                        TransientNotice::success("Revealed in file manager")
-                    }
-                    Ok(file_manager::RevealOutcome::OpenedContainingFolder) => {
-                        TransientNotice::success("Opened containing folder in file manager")
-                    }
+                    Ok(outcome) => TransientNotice::success(outcome.notice()),
                     Err(error) => TransientNotice::error(error),
                 });
                 Task::none()
@@ -2790,8 +2785,7 @@ impl Cagents {
             Message::DocumentToneStale => {
                 // Only the system theme moves under the app; the flush gives
                 // documents and terminals that follow it its new tone.
-                let follows_system = self.settings.app_theme == AppTheme::System;
-                self.document_tone_stale = follows_system;
+                self.document_tone.mark_stale_for(self.settings.app_theme);
                 self.flush_document_tone()
             }
             Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),

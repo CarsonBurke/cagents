@@ -122,7 +122,7 @@ impl Application for Editor {
             pending_save_as: HashMap::new(),
             opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
-            document_tone_stale: false,
+            document_tone: cagents_ui_kit::theme::DocumentToneSync::default(),
             sidebar_panel: WorktreePanel::Files,
             preference_lane: Arc::new(std::sync::Mutex::new(PreferenceLanes {
                 applied: [0; PreferenceFile::COUNT],
@@ -186,7 +186,7 @@ impl Application for Editor {
         _keys: &[&'static str],
         _theme: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
-        self.document_tone_stale = self.settings.app_theme == AppTheme::System;
+        self.document_tone.mark_stale_for(self.settings.app_theme);
         Task::none()
     }
 
@@ -371,7 +371,7 @@ impl Application for Editor {
                     Task::batch([self.refresh_visible(), self.flush_document_tone()])
                 }
                 Message::DocumentToneStale => {
-                    self.document_tone_stale = self.settings.app_theme == AppTheme::System;
+                    self.document_tone.mark_stale_for(self.settings.app_theme);
                     self.flush_document_tone()
                 }
                 Message::FileNameChanged(name) => {
@@ -1737,15 +1737,10 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
-                    self.notice = match result {
-                        Ok(cagents_ui_kit::file_manager::RevealOutcome::Selected) => {
-                            Some("Revealed in file manager".into())
-                        }
-                        Ok(cagents_ui_kit::file_manager::RevealOutcome::OpenedContainingFolder) => {
-                            Some("Opened containing folder in file manager".into())
-                        }
-                        Err(error) => Some(error),
-                    };
+                    self.notice = Some(match result {
+                        Ok(outcome) => outcome.notice().to_owned(),
+                        Err(error) => error,
+                    });
                     Task::none()
                 }
                 Message::SettingsSaved(result) => {

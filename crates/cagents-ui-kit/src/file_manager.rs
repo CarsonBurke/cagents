@@ -16,6 +16,15 @@ pub enum RevealOutcome {
     OpenedContainingFolder,
 }
 
+impl RevealOutcome {
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::Selected => "Revealed in file manager",
+            Self::OpenedContainingFolder => "Opened containing folder in file manager",
+        }
+    }
+}
+
 pub async fn reveal(path: &Path) -> Result<RevealOutcome, String> {
     reveal_with(path, show_item, open_folder).await
 }

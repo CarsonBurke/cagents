@@ -856,10 +856,9 @@ pub struct Editor {
     /// whether the close prompt has since asked to close them instead.
     opening_saved_notes: HashMap<CardId, bool>,
     sidebar_transition: Option<SidebarTransition>,
-    /// A shell theme change has landed that the open document pages were not
-    /// rendered for. It is recorded rather than acted on, because the notice
-    /// arrives on a path whose returned task libcosmic discards.
-    document_tone_stale: bool,
+    /// Tracks whether a desktop shell theme change has landed that open
+    /// document pages were not rendered for yet.
+    document_tone: cagents_ui_kit::theme::DocumentToneSync,
     sidebar_panel: WorktreePanel,
     /// Newest generation written per preference file. Storage work runs on the
     /// blocking pool, so two captures of the same file can finish out of

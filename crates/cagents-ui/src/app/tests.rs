@@ -13987,7 +13987,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_draft: SettingsDraft::from_settings(&settings),
         settings_persistence: settings_persistence::State::new(&settings),
         window_exit: window_lifecycle::ExitState::default(),
-        document_tone_stale: false,
+        document_tone: crate::theme::DocumentToneSync::default(),
         settings,
         #[cfg(target_os = "linux")]
         browser_teardowns: Vec::new(),
