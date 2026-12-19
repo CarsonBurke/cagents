@@ -1295,6 +1295,114 @@ fn a_name_the_card_also_took_is_forgotten_as_its_title_at_start() {
 }
 
 #[test]
+fn pane_rename_placeholder_uses_terminal_process_title_ordinal_and_editor_file_name() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let first = app.workspace.focused().unwrap();
+    // An empty terminal title shows its process/directory title, not "Pane name".
+    app.card_state_mut(first).unwrap().title.clear();
+    let expected_process = match &app.card_state(first).unwrap().kind {
+        CardKind::Terminal(session) => {
+            Cagents::terminal_title_or_process(session, "", &session.launch.working_directory)
+                .into_owned()
+        }
+        _ => panic!("expected terminal card"),
+    };
+    assert_eq!(app.pane_rename_copy(first, true).0, expected_process);
+
+    // When a second terminal in the same worktree scope shares the same
+    // automatic title, naming the second terminal still shows its
+    // disambiguated ordinal in the rename placeholder — including when the
+    // worktree's place suffix is stripped for unchanneled terminals.
+    let worktree = match &app.card_state(first).unwrap().kind {
+        CardKind::Terminal(session) => session.launch.working_directory.clone(),
+        _ => panic!("expected terminal card"),
+    };
+    app.known_worktree_roots.insert(worktree);
+    let second = CardId::new();
+    let mut second_card = app.card_state(first).unwrap().clone();
+    second_card.id = second;
+    second_card.title.clear();
+    Arc::make_mut(&mut app.durable).cards.push(second_card);
+    app.chrome_ui.terminal_ordinals.insert(first, 1);
+    app.chrome_ui.terminal_ordinals.insert(second, 2);
+    app.chrome_ui.user_titles.insert(second, "Deploy".into());
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.pane_rename_copy(second, true).0,
+        format!("{expected_process} (2)")
+    );
+
+    // An editor pane with an open file uses that file's basename in the
+    // rename placeholder, even when renamed.
+    let directory = tempfile::tempdir().unwrap();
+    let file_path = directory.path().join("src/main.rs");
+    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+    std::fs::write(&file_path, "fn main() {}\n").unwrap();
+    let repo_id = CardId::new();
+    let repo_view = crate::model::RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: directory.path().to_path_buf(),
+        worktree: directory.path().to_path_buf(),
+        selected_file: Some(PathBuf::from("src/main.rs")),
+    };
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .push(crate::model::CardState {
+            id: repo_id,
+            kind: CardKind::Repository(repo_view.clone()),
+            title: "Repository".into(),
+            width_fraction: 0.5,
+            existence: crate::model::Existence::Open,
+            generation: 0,
+        });
+    let mut runtime = crate::repository_widget::RepositoryRuntime::new_directory(repo_view.clone());
+    runtime.set_auto_save(false);
+    let open = runtime.update(crate::repository_widget::RepositoryAction::OpenFile {
+        card: repo_id,
+        path: PathBuf::from("src/main.rs"),
+    });
+    assert!(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(runtime.settle_document_read(open))
+    );
+    app.cards
+        .insert(repo_id, CardRuntime::Repository(Box::new(runtime)));
+    app.chrome_ui.user_titles.insert(repo_id, "Entry".into());
+    assert_eq!(app.pane_rename_copy(repo_id, true).0, "main.rs");
+}
+
+#[test]
+fn pane_display_name_is_used_in_notices_unsaved_editors_and_legacy_window_view_migration() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let id = app.workspace.focused().unwrap();
+    app.card_state_mut(id).unwrap().title = "Own terminal title".into();
+    app.chrome_ui
+        .user_titles
+        .insert(id, "Release terminal".into());
+    assert_eq!(app.unsaved_editor_name(id), "Release terminal");
+
+    // A WindowView saved before `titles_separated` existed deserializes as
+    // `false` (triggering one-time legacy cleanup), whereas a saved modern view
+    // keeps `true` once `forgotten_titles` has drained.
+    let saved = app.capture_window_view();
+    assert!(saved.titles_separated);
+    let mut value = serde_json::to_value(&saved).unwrap();
+    value.as_object_mut().unwrap().remove("titles_separated");
+    let legacy: WindowView = serde_json::from_value(value).unwrap();
+    assert!(!legacy.titles_separated);
+
+    app.chrome_ui.forgotten_titles.insert(id);
+    assert!(!app.capture_window_view().titles_separated);
+    app.chrome_ui.forgotten_titles.clear();
+
+    let modern: WindowView = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    assert!(modern.titles_separated);
+}
+
+#[test]
 fn sidebar_toggle_keeps_the_users_choice_across_window_resizes() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     for width in [900.0, 1199.0, 1200.0, 1600.0] {

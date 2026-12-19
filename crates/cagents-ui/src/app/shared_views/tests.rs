@@ -10043,6 +10043,140 @@ fn edit_during_seed_is_published_before_projection() {
 }
 
 #[test]
+fn legacy_forgotten_title_rebases_seed_baseline_past_stale_registry_name() {
+    let (mut app, a, _, mut pane) = fixture();
+    let scope = Scope::Channel(a);
+    // Simulate a legacy pre-#7811 pane whose registry `pane.title` still
+    // matches `pane.user_title`, while this window's one-time startup migration
+    // cleared local `card.title` and recorded `pane.id` in `forgotten_titles`.
+    pane.title = "Legacy name".into();
+    pane.user_title = Some("Legacy name".into());
+    let closed_id = CardId::new();
+    let utility_id = CardId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: pane.id,
+        generation: 0,
+        title: "Legacy name".into(),
+        width_fraction: pane.width_fraction,
+        existence: Existence::Open,
+        kind: pane.kind.clone(),
+    });
+    durable.cards.push(CardState {
+        id: closed_id,
+        generation: 0,
+        title: "Closed legacy".into(),
+        width_fraction: 0.5,
+        existence: super::super::project_ui::removed_existence("closed legacy"),
+        kind: pane.kind.clone(),
+    });
+    durable.cards.push(CardState {
+        id: utility_id,
+        generation: 0,
+        title: "Settings legacy".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Settings,
+    });
+    durable
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == a)
+        .unwrap()
+        .cards
+        .push(pane.id);
+    app.chrome_ui
+        .user_titles
+        .insert(pane.id, "Legacy name".into());
+    app.chrome_ui
+        .user_titles
+        .insert(closed_id, "Closed legacy".into());
+    app.chrome_ui
+        .user_titles
+        .insert(utility_id, "Settings legacy".into());
+    assert!(app.forget_names_taken_as_titles());
+    assert!(app.chrome_ui.forgotten_titles.contains(&pane.id));
+    assert!(
+        !app.chrome_ui.forgotten_titles.contains(&closed_id),
+        "closed legacy cards must not trap forgotten_titles non-empty"
+    );
+    assert!(
+        !app.chrome_ui.forgotten_titles.contains(&utility_id),
+        "utility legacy cards must not trap forgotten_titles non-empty"
+    );
+    assert_ne!(app.card_state(closed_id).unwrap().title, "Closed legacy");
+    assert_ne!(app.card_state(utility_id).unwrap().title, "Settings legacy");
+    let cleared = app.card_state(pane.id).unwrap().title.clone();
+    assert_ne!(cleared, "Legacy name");
+
+    app.workspace_model.views.retain(|view| view.scope != scope);
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: vec![pane.clone()],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    assert_eq!(app.alias_name(pane.id), "\u{201c}Legacy name\u{201d}");
+    let mut seeded = pane.clone();
+    seeded.title = cleared.clone();
+    let local = vec![seeded.clone()];
+    app.shared_views
+        .baseline
+        .insert(scope.clone(), vec![seeded]);
+    app.rebase_seeded_panes(&scope, &local);
+    let baseline_pane = &app.shared_views.baseline[&scope][0];
+    assert_eq!(baseline_pane.title, "Legacy name");
+    assert!(!app.chrome_ui.forgotten_titles.contains(&pane.id));
+
+    // Also covers a legacy registry pane whose `shared.user_title` is still
+    // `None` (name never published to the registry before #7811).
+    let mut unpublished = pane.clone();
+    unpublished.user_title = None;
+    app.workspace_model.views.retain(|view| view.scope != scope);
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 2,
+        panes: vec![unpublished],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.chrome_ui.forgotten_titles.insert(pane.id);
+    let mut seeded = pane.clone();
+    seeded.title = cleared;
+    let local = vec![seeded.clone()];
+    app.shared_views
+        .baseline
+        .insert(scope.clone(), vec![seeded]);
+    app.rebase_seeded_panes(&scope, &local);
+    let baseline_pane = &app.shared_views.baseline[&scope][0];
+    assert_eq!(baseline_pane.title, "Legacy name");
+    assert_eq!(baseline_pane.user_title, None);
+    assert!(!app.chrome_ui.forgotten_titles.contains(&pane.id));
+
+    // Normal view admission also drains `forgotten_titles` when the registry
+    // already holds the separated title, so `titles_separated` flips true once
+    // shared views settle.
+    let mut clean_registry = pane.clone();
+    clean_registry.title = app.card_state(pane.id).unwrap().title.clone();
+    clean_registry.user_title = Some("Legacy name".into());
+    app.workspace_model.views.retain(|view| view.scope != scope);
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 3,
+        panes: vec![clean_registry],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.chrome_ui.forgotten_titles.insert(pane.id);
+    app.shared_views.initialized.remove(&scope);
+    app.shared_views.baseline.remove(&scope);
+    app.admit_existing_views_with_topology(None, None);
+    assert!(app.shared_views.initialized.contains(&scope));
+    assert!(!app.chrome_ui.forgotten_titles.contains(&pane.id));
+}
+
+#[test]
 fn channel_move_waits_for_actual_terminal_start_completion() {
     let (mut app, source, destination, mut pane) = channel_move_fixture();
     pane.kind = moving_terminal_kind();

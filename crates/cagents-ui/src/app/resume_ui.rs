@@ -1692,15 +1692,43 @@ impl Cagents {
         self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
+    /// The given name (person over agent) of `card` across this window and any
+    /// shared view held by the workspace model, so History rows reflect names
+    /// set in another window too (#7854).
+    fn resume_pane_given_name(&self, card: CardId) -> Option<&str> {
+        let shared = self
+            .workspace_model
+            .views
+            .iter()
+            .flat_map(|view| view.panes.iter())
+            .find(|pane| pane.id == card);
+        self.chrome_ui
+            .user_titles
+            .get(&card)
+            .map(String::as_str)
+            .or_else(|| shared.and_then(|pane| pane.user_title.as_deref()))
+            .or_else(|| self.chrome_ui.agent_names.get(&card).map(String::as_str))
+            .or_else(|| shared.and_then(|pane| pane.agent_title.as_deref()))
+    }
+
+    fn resume_pane_user_title(&self, card: CardId) -> Option<String> {
+        self.chrome_ui.user_titles.get(&card).cloned().or_else(|| {
+            self.workspace_model
+                .views
+                .iter()
+                .flat_map(|view| view.panes.iter())
+                .find(|pane| pane.id == card)
+                .and_then(|pane| pane.user_title.clone())
+        })
+    }
+
     fn resume_row_entry(&self, row: &Row) -> Option<SavedConversation> {
         let session = match &row.source {
-            // Resumed under the title it is listed by.
-            Source::Saved(entry) => {
-                return Some(SavedConversation {
-                    title: row.title.clone(),
-                    ..SavedConversation::clone(entry)
-                });
-            }
+            // Keep the conversation's own/learned title from `entry` rather
+            // than the display-only `row.title`, so resuming never writes a
+            // user, agent, channel, or managed-agent name into `card.title`
+            // (#7854).
+            Source::Saved(entry) => return Some(SavedConversation::clone(entry)),
             Source::Found(found) => {
                 let seed = self.resume_ui.seeds.get(found.seed)?;
                 catalog::session(seed, found)?
@@ -1858,9 +1886,17 @@ impl Cagents {
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let mut row = Row::saved(entry, account, place);
-                    // The store keeps the conversation's own title; the
-                    // name given its pane shows instead.
-                    if let Some(name) = self.given_pane_name(row.card) {
+                    // The store keeps the conversation's own title; show the
+                    // pane's display name (including cross-window names and
+                    // channel/agent titles) instead (#7854).
+                    let display = self.resume_pane_given_name(row.card).or_else(|| {
+                        self.card_state(row.card)
+                            .map(|card| self.card_display_title(card))
+                            .filter(|title| !title.is_empty())
+                    });
+                    if let Some(name) = display
+                        && name != row.title
+                    {
                         row.title = name.to_owned();
                         row.index();
                     }
@@ -1904,10 +1940,12 @@ impl Cagents {
                 matched,
                 read,
             } => {
-                let titles = titles
-                    .into_iter()
-                    .filter(|(card, _)| self.given_pane_name(*card).is_none())
-                    .collect::<HashMap<_, _>>();
+                let learned_titles = titles.into_iter().collect::<HashMap<_, _>>();
+                let renamed: HashSet<_> = learned_titles
+                    .keys()
+                    .copied()
+                    .filter(|card| self.resume_pane_given_name(*card).is_some())
+                    .collect();
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
                     .into_iter()
@@ -1921,8 +1959,13 @@ impl Cagents {
                     let Some((found, place)) = matched.get(&row.card) else {
                         continue;
                     };
-                    if let Some(title) = titles.get(&row.card) {
-                        row.title.clone_from(title);
+                    if let Some(title) = learned_titles.get(&row.card) {
+                        if let Source::Saved(entry) = &mut row.source {
+                            entry.title.clone_from(title);
+                        }
+                        if !renamed.contains(&row.card) {
+                            row.title.clone_from(title);
+                        }
                     }
                     row.summary = Some(found.summary.clone());
                     row.bytes = Some(found.bytes);
@@ -2173,11 +2216,16 @@ impl Cagents {
             let held = listing.held.contains(&listed.id);
             if let Some(&index) = saved.get(&key) {
                 let renamed = self
-                    .given_pane_name(self.resume_ui.rows[index].card)
+                    .resume_pane_given_name(self.resume_ui.rows[index].card)
                     .is_some();
                 let row = &mut self.resume_ui.rows[index];
-                if let Some(title) = listed.title.as_ref().filter(|_| !renamed) {
-                    row.title.clone_from(title);
+                if let Some(title) = listed.title.as_ref() {
+                    if let Source::Saved(entry) = &mut row.source {
+                        entry.title.clone_from(title);
+                    }
+                    if !renamed {
+                        row.title.clone_from(title);
+                    }
                 }
                 row.updated_at_unix_ms = row
                     .updated_at_unix_ms
@@ -3513,7 +3561,7 @@ impl Cagents {
         attempt: Option<u64>,
         read_history: bool,
     ) -> (CardId, Task<Message>) {
-        let user_title = self.chrome_ui.user_titles.get(&entry.card).cloned();
+        let user_title = self.resume_pane_user_title(entry.card);
         let replace = self.resume_ui.replace;
         self.close_resume();
         if !read_history {

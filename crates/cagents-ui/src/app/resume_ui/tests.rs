@@ -864,6 +864,76 @@ fn prepared_resume_transfers_a_manual_title_before_publication() {
 }
 
 #[test]
+fn history_shows_cross_window_name_and_resuming_preserves_own_title_beneath_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = retained(directory.path());
+    entry.title = "Own conversation title".into();
+    // Another window named this pane in the shared workspace model, without
+    // this window holding the name in its local `chrome_ui.user_titles`.
+    let scope = crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new());
+    app.workspace_model
+        .views
+        .push(crate::workspace_model::views::View {
+            scope: scope.clone(),
+            revision: 1,
+            panes: vec![crate::workspace_model::views::Pane {
+                id: entry.card,
+                kind: CardKind::Chat(entry.session.clone()),
+                title: entry.title.clone(),
+                user_title: Some("Named elsewhere".into()),
+                agent_title: None,
+                scope: None,
+                width_fraction: 0.5,
+                pending_terminal_start: false,
+            }],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
+    assert!(!app.chrome_ui.user_titles.contains_key(&entry.card));
+
+    let generation = app.resume_ui.generation;
+    app.resume_ui.open = true;
+    list(&mut app, generation, vec![entry.clone()]);
+    // Transcript indexing must not overwrite the cross-window given name.
+    drop(app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: Vec::new(),
+            titles: vec![(entry.card, "Later transcript title".into())],
+            matched: Vec::new(),
+            read: 1,
+        },
+    )));
+    let row = app
+        .resume_ui
+        .rows
+        .iter()
+        .find(|row| row.card == entry.card)
+        .unwrap();
+    assert_eq!(row.title, "Named elsewhere");
+
+    // Resuming from History keeps the conversation's own title in `entry.title`
+    // (not the user's name) while installing the user's name in `user_titles`.
+    let resumed_entry = app.resume_row_entry(row).unwrap();
+    assert_eq!(resumed_entry.title, "Own conversation title");
+    drop(app.resume_saved_conversation(resumed_entry));
+    let (new_card, _) = reopening(&app);
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&new_card).map(String::as_str),
+        Some("Named elsewhere")
+    );
+    assert_eq!(
+        app.card_state(new_card).unwrap().title,
+        "Own conversation title"
+    );
+    assert_eq!(
+        app.card_display_title(app.card_state(new_card).unwrap()),
+        "Named elsewhere"
+    );
+}
+
+#[test]
 fn unstarted_successor_resumes_through_the_daemon_which_may_refuse_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = crate::app::tests::context_inspector_test_app(false);

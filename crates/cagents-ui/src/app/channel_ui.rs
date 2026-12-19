@@ -2430,7 +2430,10 @@ impl Cagents {
                 .map(|path| path.display().to_string()),
             _ => None,
         }
-        .or_else(|| self.card_state(card).map(|state| state.title.clone()))
+        .or_else(|| {
+            self.card_state(card)
+                .map(|state| self.card_display_title(state).to_owned())
+        })
         .unwrap_or_else(|| "An editor".into())
     }
 

@@ -378,9 +378,19 @@ impl Cagents {
             ),
         ];
         if let Some(review) = &state.review {
+            let source_title = self
+                .card_state(review.recovery.alias)
+                .map(|card| self.card_display_title(card))
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&review.source_title);
+            let target_title = self
+                .card_state(review.recovery.canonical)
+                .map(|card| self.card_display_title(card))
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&review.target_title);
             rows.push(notice_detail(format!(
                 "Closed pane: “{}”\nLive pane: “{}”",
-                review.source_title, review.target_title
+                source_title, target_title
             )));
             rows.push(notice_detail("Only this exact closed owner's terminal will move to the live pane. Recovery does not start, stop, or replace the terminal. If either pane's identity or saved state changed, storage refuses the transfer."));
         }

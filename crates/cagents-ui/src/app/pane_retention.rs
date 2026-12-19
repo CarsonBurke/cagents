@@ -571,10 +571,17 @@ impl Cagents {
                 })
             })
             .unwrap_or_else(|| STARTING_DIRECTORY.clone());
-        let accessible_title = card.map_or_else(
-            || "Terminal".to_owned(),
-            |card| card.title.chars().take(80).collect::<String>(),
-        );
+        let accessible_title = chrome
+            .map(|chrome| chrome.title.as_str())
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                card.map(|card| self.card_display_title(card))
+                    .filter(|title| !title.is_empty())
+            })
+            .map_or_else(
+                || "Terminal".to_owned(),
+                |title| title.chars().take(80).collect::<String>(),
+            );
         let keyboard_focus_override = {
             let keyboard_focus = self.card_keyboard_focus(id);
             (keyboard_focus != focus_id).then_some(keyboard_focus)

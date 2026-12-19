@@ -63,6 +63,11 @@ pub(super) struct State {
     /// takes, rather than never received it, which this window publishes
     /// again (#3032, #3085).
     pub(super) published_titles: HashSet<CardId>,
+    /// Open, non-utility panes whose legacy `card.title == user_title` copy
+    /// was cleared during the one-time `titles_separated` migration (#7854).
+    /// Consumed when admitting or rebasing shared views so the cleared title
+    /// is published once instead of overwritten back from the registry.
+    pub(super) forgotten_titles: HashSet<CardId>,
     /// Names agents gave panes, as the registry holds them. A person's name
     /// in `user_titles` shows over one; the pane's own title shows without
     /// either. Never saved: the registry gives them back on every start.
@@ -2548,29 +2553,45 @@ impl Cagents {
     /// A pane named before a card kept its own title under its name took the
     /// name as its title too, so clearing the name would show it again. Each
     /// such card starts over from what its kind is titled before its runtime
-    /// names it, which the runtime's next title replaces.
-    pub(super) fn forget_names_taken_as_titles(&mut self) {
+    /// names it, which the runtime's next title replaces. Returns whether any
+    /// card's title was modified.
+    pub(super) fn forget_names_taken_as_titles(&mut self) -> bool {
         let user_titles = &self.chrome_ui.user_titles;
-        if !self
-            .durable
-            .cards
-            .iter()
-            .any(|card| user_titles.get(&card.id) == Some(&card.title))
-        {
-            return;
-        }
-        for card in Arc::make_mut(&mut self.durable).cards.iter_mut() {
+        let mut forgotten = HashSet::new();
+        let mut needs_clear = false;
+        for card in &self.durable.cards {
+            let shared_candidate = card.existence.is_open() && !card.kind.is_utility();
             if user_titles.get(&card.id) == Some(&card.title) {
-                card.title = untitled_card_title(&card.kind).to_owned();
+                needs_clear = true;
+                if shared_candidate {
+                    forgotten.insert(card.id);
+                }
+            } else if shared_candidate
+                && user_titles.contains_key(&card.id)
+                && card.title == untitled_card_title(&card.kind)
+            {
+                // A previous launch may have cleared and persisted `card.title`
+                // while disconnected before shared views reconciled; keep
+                // tracking it until admission or seed rebase settles.
+                forgotten.insert(card.id);
             }
         }
+        if needs_clear {
+            for card in Arc::make_mut(&mut self.durable).cards.iter_mut() {
+                if user_titles.get(&card.id) == Some(&card.title) {
+                    card.title = untitled_card_title(&card.kind).to_owned();
+                }
+            }
+        }
+        self.chrome_ui.forgotten_titles.extend(forgotten);
+        needs_clear
     }
 
     /// The rename field's placeholder, its caption, and the label of the
     /// button that submits it (none while submitting does nothing), for pane
     /// `id` with a `blank` draft or not. A blank draft gives back the name an
-    /// agent gave the pane, or else its own title, which the placeholder
-    /// shows.
+    /// agent gave the pane, or else its automatic tab title, which the
+    /// placeholder shows.
     pub(super) fn pane_rename_copy(
         &self,
         id: CardId,
@@ -2578,13 +2599,13 @@ impl Cagents {
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
         let given = self.chrome_ui.user_titles.get(&id).map(String::as_str);
         let agent = self.chrome_ui.agent_names.get(&id).map(String::as_str);
-        let revealed = agent.or_else(|| {
+        let revealed = agent.map(Cow::Borrowed).or_else(|| {
             self.card_state(id)
-                .map(|card| self.card_own_title(card))
-                .filter(|own| !own.is_empty() && Some(*own) != given)
+                .map(|card| self.card_automatic_title(card))
+                .filter(|own| !own.is_empty() && Some(own.as_ref()) != given)
         });
         (
-            revealed.map_or("Pane name".into(), Cow::Borrowed),
+            revealed.unwrap_or(Cow::Borrowed("Pane name")),
             match (blank, given.is_some(), agent.is_some()) {
                 (false, true, true) => "Clear the name to use the one an agent gave it.",
                 (false, true, false) => "Clear the name to use the pane's automatic title.",

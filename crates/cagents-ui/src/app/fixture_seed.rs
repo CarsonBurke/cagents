@@ -245,6 +245,7 @@ pub(crate) fn seed_store(
             .map(|(card, title)| (*card, title.clone()))
             .collect(),
         published_titles: HashSet::new(),
+        titles_separated: true,
         projects_sidebar_collapsed: false,
         sidebar_width: crate::layout_metrics::NAVIGATION_DEFAULT_WIDTH,
         inspector_width: crate::layout_metrics::INSPECTOR_DEFAULT_WIDTH,
