@@ -204,6 +204,11 @@ fn named<'a>(message: &str, skills: &'a [Skill]) -> Vec<Named<'a>> {
     named
 }
 
+/// Whether `message` names any of `skills`, however it spells it.
+pub fn names_skill(message: &str, skills: &[Skill]) -> bool {
+    !named(message, skills).is_empty()
+}
+
 /// The message with each skill it names spelled the way the provider
 /// invokes it, wherever in the message it is named.
 ///

@@ -1355,13 +1355,17 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let launch = &runtime.session.launch;
         let provider = launch.provider;
-        if !runtime.automatic_account_enabled()
+        let text = runtime.composer.text();
+        // The skills a draft names were read from the account it shows, and
+        // another account may not have them.
+        if crate::chat::compose::names_skill(&text, &runtime.snapshot.skills)
+            || !runtime.automatic_account_enabled()
             || !self.routes_new_chats(provider)
             || draft_start_backend().is_some()
             || self
                 .card_endpoint(target.card)
                 .is_ok_and(|endpoint| endpoint.is_remote())
-            || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
+            || slash_invocation(&text, &runtime.snapshot).is_some()
         {
             return None;
         }

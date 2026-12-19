@@ -6657,6 +6657,32 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
         app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
         Some(alternate)
     );
+    assert!(
+        chat_runtime(&app, card).routed_chat.is_none(),
+        "once a start begins, the next Send routes under an identity of its own"
+    );
+
+    // A draft that names a skill, read from the account it shows, starts
+    // there without asking.
+    let skilled = draft_chat(&mut app);
+    let skilled = chat_runtime(&app, skilled).target;
+    let runtime = app.chat_runtime_mut(skilled).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: "$review".into(),
+    }];
+    // Named as the composer spells it, or as the provider does.
+    for draft in ["/review the layout", "$review the layout"] {
+        let runtime = app.chat_runtime_mut(skilled).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        assert!(crate::chat::compose::names_skill(
+            &runtime.composer.text(),
+            &runtime.snapshot.skills
+        ));
+    }
+    drop(app.handle_chat_ui(Action::Submit(skilled, PromptMode::Send)));
+    assert!(!app.chat_ui.capacity_routes.contains_key(&skilled));
 }
 
 #[test]
