@@ -133,21 +133,18 @@ impl Cagents {
                     else {
                         continue;
                     };
-                    let attachment = &mut state.context.attachment;
-                    if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                        attachment.synchronize_runtime_change(
-                            &mut self.lsp,
-                            runtime,
-                            version,
-                            &edits,
-                            text,
-                        );
-                        runtime.dismiss_editor_results();
-                    } else if let Some(pending) =
-                        attachment.synchronize_change(&mut self.lsp, version, &edits, text)
-                    {
-                        self.lsp.cancel(pending);
-                    }
+                    let runtime = match self.cards.get_mut(&card) {
+                        Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
+                        _ => None,
+                    };
+                    state.context.attachment.apply_runtime_change(
+                        &mut self.lsp,
+                        runtime,
+                        version,
+                        &edits,
+                        text,
+                        true,
+                    );
                 }
                 LspIntent::Save { text } => {
                     if let Some(state) = self.lsp_contexts.get(&card) {
@@ -299,7 +296,11 @@ impl Cagents {
         let doc = LspDocumentId(self.next_lsp_document);
         self.next_lsp_document += 1;
         let state = self.lsp_contexts.entry(card).or_default();
-        let status = state.context.attachment.open_document(
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
+            _ => None,
+        };
+        let status = state.context.attachment.open_runtime_document(
             &mut self.lsp,
             OpenDocument {
                 id: doc,
@@ -309,11 +310,9 @@ impl Cagents {
                 version,
                 text,
             },
+            runtime,
         );
         state.context.set_status(status);
-        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-            runtime.set_lsp_document(Some(doc));
-        }
         self.lsp_documents.insert(doc, card);
         self.flush_pending_lsp_jump(card, path)
     }
@@ -340,15 +339,22 @@ impl Cagents {
     }
 
     pub(super) fn close_lsp_document(&mut self, card: CardId) {
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
+            _ => None,
+        };
         if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            if let Some(doc) = state.context.attachment.close_document(&mut self.lsp) {
+            if let Some(doc) = state
+                .context
+                .attachment
+                .close_runtime_document(&mut self.lsp, runtime)
+            {
                 self.lsp_documents.remove(&doc);
             }
             state.context.clear_server_status();
             state.path = None;
             state.blocked_by_other_buffer = false;
-        }
-        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+        } else if let Some(runtime) = runtime {
             runtime.set_lsp_document(None);
         }
     }
@@ -412,54 +418,7 @@ impl Cagents {
         source: &repository_widget::LspChangeText,
         at: LspPosition,
     ) -> Result<LspPosition, String> {
-        let outside = || {
-            format!(
-                "line {} UTF-16 character {} is outside this buffer",
-                at.line, at.character
-            )
-        };
-        let convert = |line: &str| {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let mut units = 0;
-            let mut scalars = 0;
-            for character in line.chars() {
-                if units == at.character {
-                    return Ok(LspPosition::new(at.line, scalars));
-                }
-                let width = character.len_utf16() as u32;
-                if at.character > units && at.character < units + width {
-                    return Err(format!(
-                        "UTF-16 offset {} on line {} splits a surrogate pair",
-                        at.character, at.line
-                    ));
-                }
-                units += width;
-                scalars += 1;
-            }
-            if units == at.character {
-                Ok(LspPosition::new(at.line, scalars))
-            } else {
-                Err(outside())
-            }
-        };
-        let from_text = |text: &str| {
-            text.split('\n')
-                .nth(at.line as usize)
-                .ok_or_else(outside)
-                .and_then(convert)
-        };
-        match source {
-            repository_widget::LspChangeText::Text(text) => from_text(text),
-            repository_widget::LspChangeText::Snapshot(source)
-                if source.protocol_compatible_lines() =>
-            {
-                source
-                    .line(at.line as usize)
-                    .ok_or_else(outside)
-                    .and_then(|line| convert(&line.text))
-            }
-            repository_widget::LspChangeText::Snapshot(source) => from_text(&source.text()),
-        }
+        editor_assistance::scalar_position_in_text(source, at)
     }
 
     /// Places the caret and gives the editor the keyboard.
@@ -607,12 +566,11 @@ impl Cagents {
                 // so the list on screen can describe text the buffer has moved
                 // past. Jumping into it would land the caret on a line the
                 // diagnostic never named.
-                let current = state
+                if !state
                     .context
                     .attachment
-                    .document
-                    .and_then(|doc| self.lsp.document_version(doc));
-                if !state.context.attachment.diagnostics_are_current(current) {
+                    .diagnostics_are_current_in(&self.lsp)
+                {
                     self.status = Some(TransientNotice::warning(
                         "these diagnostics describe an earlier version of the file",
                     ));

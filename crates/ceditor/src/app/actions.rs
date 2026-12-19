@@ -1415,7 +1415,7 @@ impl Editor {
                         let doc = LspDocumentId(self.next_document);
                         self.next_document += 1;
                         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                            let status = tab.attachment.open_document(
+                            let status = tab.attachment.open_runtime_document(
                                 &mut self.lsp,
                                 OpenDocument {
                                     id: doc,
@@ -1425,8 +1425,8 @@ impl Editor {
                                     version,
                                     text: &text,
                                 },
+                                Some(&mut tab.runtime),
                             );
-                            tab.runtime.set_lsp_document(Some(doc));
                             if let Some(error) = language_server_failure(status) {
                                 tab.lsp_error = Some(error);
                             }
@@ -1435,17 +1435,14 @@ impl Editor {
                 }
                 LspIntent::Change { version, text } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.attachment.synchronize_runtime_change(
+                        tab.attachment.apply_runtime_change(
                             &mut self.lsp,
-                            &mut tab.runtime,
+                            Some(&mut tab.runtime),
                             version,
                             &edits,
                             text,
+                            false,
                         );
-                        // Undo, Replace and an accepted completion change the
-                        // text without a caret action: the information described
-                        // the text before them.
-                        tab.runtime.set_editor_hover(None, None);
                     }
                 }
                 LspIntent::Save { text } => {
@@ -1476,11 +1473,8 @@ impl Editor {
                 tab.problems_shown = false;
                 tab.lsp_path = None;
             }
-            tab.attachment.close_document(&mut self.lsp);
-            tab.runtime.set_lsp_document(None);
-            tab.attachment.invalidate_answers();
-            tab.refresh_editor_diagnostics();
-            tab.runtime.set_editor_hover(None, None);
+            tab.attachment
+                .close_runtime_document(&mut self.lsp, Some(&mut tab.runtime));
         }
     }
 
@@ -1494,11 +1488,7 @@ impl Editor {
         let Some(tab) = self.tab(id) else {
             return false;
         };
-        let document_version = tab
-            .attachment
-            .document
-            .and_then(|doc| self.lsp.document_version(doc));
-        tab.attachment.diagnostics_are_current(document_version)
+        tab.attachment.diagnostics_are_current_in(&self.lsp)
     }
 
     /// The control a close prompt for `id` focuses, or nothing when the tab

@@ -451,3 +451,70 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
     ));
     assert!(state.results.diagnostics.is_empty());
 }
+
+#[tokio::test]
+async fn runtime_document_lifecycle_and_scalar_position_share_one_contract() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let card = CardId::new();
+    let doc = LspDocumentId(41);
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "lib.rs", "fn main() {}\n");
+    let mut manager = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![dir.path().join("absent-server").to_str().unwrap().into()],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let mut state = AttachmentState::default();
+
+    let text = LspChangeText::from("fn main() {}\n");
+    let _ = state.open_runtime_document(
+        &mut manager,
+        OpenDocument {
+            id: doc,
+            path: &path,
+            worktree: dir.path(),
+            language: LspLanguage {
+                server_id: "fixture".into(),
+                language_id: "rust".into(),
+            },
+            version: 1,
+            text: &text,
+        },
+        Some(&mut runtime),
+    );
+    assert_eq!(state.document, Some(doc));
+    assert_eq!(runtime.lsp_document(), Some(doc));
+    assert!(state.accept_diagnostics(vec![diagnostic("err")], 1, manager.document_version(doc)));
+    assert!(state.diagnostics_are_current_in(&manager));
+
+    // Closing retires the manager document, drops standing state, and detaches runtime.
+    assert_eq!(
+        state.close_runtime_document(&mut manager, Some(&mut runtime)),
+        Some(doc)
+    );
+    assert_eq!(state.document, None);
+    assert_eq!(runtime.lsp_document(), None);
+    assert!(state.results.diagnostics.is_empty());
+    assert!(!state.diagnostics_are_current_in(&manager));
+
+    // UTF-16 -> scalar position conversion handles surrogate pairs and rejects out-of-range offsets.
+    let emoji = LspChangeText::from("a😀b\r\nsecond");
+    assert_eq!(
+        scalar_position_in_text(&emoji, LspPosition::new(0, 3)),
+        Ok(LspPosition::new(0, 2))
+    );
+    assert!(scalar_position_in_text(&emoji, LspPosition::new(0, 2)).is_err());
+    assert!(scalar_position_in_text(&emoji, LspPosition::new(0, 10)).is_err());
+    assert!(scalar_position_in_text(&emoji, LspPosition::new(9, 0)).is_err());
+    assert_eq!(
+        scalar_position_in_text(&emoji, LspPosition::new(1, 6)),
+        Ok(LspPosition::new(1, 6))
+    );
+}
