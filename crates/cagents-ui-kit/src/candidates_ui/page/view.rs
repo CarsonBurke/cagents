@@ -85,15 +85,14 @@ impl Page {
             .id(widget::Id::new(BACK_ID))
             .on_press_maybe(self.gated(context, Action::Back));
         let Some(candidate) = &self.candidate else {
-            let body: Element<'a, Action> = match &self.error {
-                Some(error) => placeholder("This candidate couldn’t be read")
-                    .icon(Icon::Warning.handle())
-                    .detail(error.as_str())
-                    .action(
-                        crate::ui_controls::button::secondary("Try again")
-                            .on_press_maybe(self.gated(context, Action::RetryRead)),
-                    )
-                    .into(),
+            let body: Element<'a, Action> = match self.read.error() {
+                Some(error) => crate::live_read::failed(
+                    "This candidate couldn’t be read",
+                    error,
+                    self.gated(context, Action::RetryRead)
+                        .filter(|_| !self.read.reading()),
+                )
+                .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
                     20.0,
                     design::muted_color,
@@ -176,13 +175,23 @@ impl Page {
                 })
                 .into(),
         ];
-        if let Some(notice) = self.notice.as_ref().or(self.error.as_ref()) {
+        if let Some(notice) = &self.notice {
             lines.push(
                 design::caption(notice.as_str())
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .width(Length::Fill)
                     .into(),
             );
+        }
+        if let Some(error) = self.read.error() {
+            lines.push(crate::live_read::stale_notice(
+                "this candidate",
+                self.read.read_ms(),
+                context.now_ms,
+                error,
+                self.gated(context, Action::RetryRead)
+                    .filter(|_| !self.read.reading()),
+            ));
         }
         lines.push(self.tabs(context));
         widget::container(widget::column::with_children(lines).spacing(space::S))

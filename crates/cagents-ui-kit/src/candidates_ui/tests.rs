@@ -48,16 +48,17 @@ fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
 fn listed(candidates: Vec<Candidate>) -> State {
     let mut state = State::default();
     let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket)] => *ticket,
+        [Effect::List(ticket, _)] => *ticket,
         effects => panic!("{effects:?}"),
     };
     state.update(Action::Listed(
         ticket,
-        Ok(Listed {
+        Ok(Some(Listed {
             candidates,
             sessions: Vec::new(),
             truncated: false,
-        }),
+            revision: None,
+        })),
     ));
     state
 }
@@ -94,21 +95,33 @@ fn the_list_shows_open_candidates_newest_first_and_closed_ones_apart() {
 #[test]
 fn a_read_overtaken_by_a_newer_one_is_dropped_and_none_is_doubled() {
     let mut state = State::default();
-    let [Effect::List(first)] = state.update(Action::Refresh)[..] else {
+    let [Effect::List(first, _)] = state.update(Action::Refresh)[..] else {
         panic!("a read");
     };
     // The poll firing while the read is out asks for nothing more.
     assert!(state.update(Action::Refresh).is_empty());
     state.update(Action::Listed(
-        first.wrapping_add(1),
-        Ok(Listed {
+        crate::live_read::Ticket::outdated(),
+        Ok(Some(Listed {
             candidates: vec![candidate(1, "Stale", 1)],
             sessions: Vec::new(),
             truncated: false,
-        }),
+            revision: None,
+        })),
     ));
     assert!(state.shown().next().is_none());
     assert!(state.reading());
+    state.update(Action::Listed(
+        first,
+        Ok(Some(Listed {
+            candidates: vec![candidate(2, "Current", 2)],
+            sessions: Vec::new(),
+            truncated: false,
+            revision: None,
+        })),
+    ));
+    assert_eq!(titles(&state), ["Current"]);
+    assert!(!state.reading());
 }
 
 #[test]
@@ -251,7 +264,7 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
         .expect("the page reads its candidate");
     state.update(Action::Page(page::Action::Shown(
         ticket,
-        Ok(Box::new(page::Shown {
+        Ok(Some(Box::new(page::Shown {
             candidate,
             timeline: TimelinePage {
                 events,
@@ -259,7 +272,8 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
                 through_ms: None,
             },
             sessions: Vec::new(),
-        })),
+            revision: None,
+        }))),
     )));
     state
 }
@@ -413,7 +427,7 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
             .expect("a read");
         state.update(Action::Page(page::Action::Shown(
             ticket,
-            Ok(Box::new(page::Shown {
+            Ok(Some(Box::new(page::Shown {
                 candidate,
                 timeline: TimelinePage {
                     events: Vec::new(),
@@ -421,7 +435,8 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
                     through_ms: Some(400),
                 },
                 sessions: Vec::new(),
-            })),
+                revision: None,
+            }))),
         )))
     };
     let opened = state.update(Action::Open(id));
@@ -437,7 +452,8 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
         "{effects:?}"
     );
     fresh.last_viewed_ms = Some(400);
-    let again = state.update(Action::RefreshPage);
+    state.age_page(page::PAGE_POLL);
+    let again = state.update(Action::Tick);
     let effects = shown(&mut state, again, fresh);
     assert!(
         !effects
@@ -488,8 +504,8 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     state.update(Action::Answer(
         left,
         page::Action::Shown(
-            0,
-            Ok(Box::new(page::Shown {
+            crate::live_read::Ticket::outdated(),
+            Ok(Some(Box::new(page::Shown {
                 candidate: first.clone(),
                 timeline: TimelinePage {
                     events: Vec::new(),
@@ -497,7 +513,8 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
                     through_ms: None,
                 },
                 sessions: Vec::new(),
-            })),
+                revision: None,
+            }))),
         ),
     ));
     let page = state.page().expect("the second page is open");
@@ -770,7 +787,7 @@ fn the_selection_survives_a_new_read_and_drops_only_what_leaves_the_list() {
     state.update(Action::Check(id(4)));
     // The next poll: 4 was dismissed elsewhere, and a new candidate came.
     let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket), ..] => *ticket,
+        [Effect::List(ticket, _), ..] => *ticket,
         effects => panic!("{effects:?}"),
     };
     let mut candidates: Vec<_> = (1..=6)
@@ -780,11 +797,12 @@ fn the_selection_survives_a_new_read_and_drops_only_what_leaves_the_list() {
     candidates.push(candidate(7, "Arrived", 2_000));
     state.update(Action::Listed(
         ticket,
-        Ok(Listed {
+        Ok(Some(Listed {
             candidates,
             sessions: Vec::new(),
             truncated: false,
-        }),
+            revision: None,
+        })),
     ));
     assert_eq!(state.selected(), [id(1)]);
     // A filter that hides a selected row takes it out, so no action can
@@ -830,7 +848,7 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
             warning: true,
         },
         // The list is read again, superseding any read the batch overtook.
-        Effect::List(_),
+        Effect::List(..),
     ] = &effects[..]
     else {
         panic!("{effects:?}");
@@ -894,7 +912,7 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
                 warning: false,
                 ..
             },
-            Effect::List(_),
+            Effect::List(..),
         ] if dismissed == &[id(2), id(5)]
     ));
 }
@@ -904,15 +922,11 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
 #[test]
 fn catching_up_reads_the_open_page_only_when_due() {
     let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    assert!(state.freshen_page().is_empty(), "just read");
+    state.age_page(page::PAGE_POLL);
     assert!(
         state
-            .freshen_page(std::time::Duration::from_secs(5))
-            .is_empty(),
-        "just read"
-    );
-    assert!(
-        state
-            .freshen_page(std::time::Duration::ZERO)
+            .freshen_page()
             .iter()
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
         "due"
@@ -925,7 +939,7 @@ fn catching_up_reads_the_open_page_only_when_due() {
 fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
     let mut state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
     let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket)] => *ticket,
+        [Effect::List(ticket, _)] => *ticket,
         effects => panic!("{effects:?}"),
     };
     let shortcuts = crate::settings::KeyboardShortcuts::default();
@@ -947,7 +961,7 @@ fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
     let shown = names(&state);
     assert!(shown.iter().any(|name| name == "Try again"), "{shown:?}");
     assert!(
-        matches!(state.update(Action::Refresh).as_slice(), [Effect::List(_)]),
+        matches!(state.update(Action::Refresh).as_slice(), [Effect::List(..)]),
         "Try again reads the list"
     );
 }
@@ -1065,9 +1079,13 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
                 through_ms: None,
             },
             sessions: Vec::new(),
+            revision: None,
         })
     };
-    state.update(Action::Page(page::Action::Shown(ticket, Ok(shown_reply()))));
+    state.update(Action::Page(page::Action::Shown(
+        ticket,
+        Ok(Some(shown_reply())),
+    )));
 
     let effects = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
     assert!(
@@ -1110,7 +1128,8 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "topic-1".into(),
         Err("still unavailable".into()),
     )));
-    let poll_effects = state.freshen_page(std::time::Duration::ZERO);
+    state.age_page(page::PAGE_POLL);
+    let poll_effects = state.freshen_page();
     let poll_ticket = poll_effects
         .iter()
         .find_map(|effect| match effect {
@@ -1120,7 +1139,7 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         .expect("poll refreshes the candidate");
     let recovered = state.update(Action::Page(page::Action::Shown(
         poll_ticket,
-        Ok(shown_reply()),
+        Ok(Some(shown_reply())),
     )));
     assert!(
         recovered
@@ -1166,7 +1185,8 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     state.update(Action::Page(page::Action::Compared(Err(
         "still unavailable".into(),
     ))));
-    let poll_effects = state.freshen_page(std::time::Duration::ZERO);
+    state.age_page(page::PAGE_POLL);
+    let poll_effects = state.freshen_page();
     let poll_ticket = poll_effects
         .iter()
         .find_map(|effect| match effect {
@@ -1176,12 +1196,56 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         .unwrap();
     let recovered = state.update(Action::Page(page::Action::Shown(
         poll_ticket,
-        Ok(shown_reply()),
+        Ok(Some(shown_reply())),
     )));
     assert!(
         recovered
             .iter()
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Compare(_)))),
         "page poll retries a failed Files tab automatically: {recovered:?}"
+    );
+}
+
+/// A list read at a revision checks it before reading everything again,
+/// keeps the rows when nothing changed, asks again for the changed-line
+/// counts, and reads in full at least once a minute.
+#[test]
+fn an_unchanged_list_is_kept_and_read_in_full_once_a_minute() {
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(7),
+        sequence: 3,
+    };
+    let mut state = State::default();
+    state.set_local(true);
+    let [Effect::List(ticket, None)] = state.update(Action::Refresh)[..] else {
+        panic!("a full first read");
+    };
+    let effects = state.update(Action::Listed(
+        ticket,
+        Ok(Some(Listed {
+            candidates: vec![candidate(1, "Kept", 1)],
+            sessions: Vec::new(),
+            truncated: false,
+            revision: Some(revision),
+        })),
+    ));
+    assert!(matches!(effects[..], [Effect::Stats(_)]), "{effects:?}");
+    state.update(Action::Stats(Vec::new()));
+
+    state.age_list(LIST_POLL);
+    let [Effect::List(ticket, Some(known))] = state.update(Action::Tick)[..] else {
+        panic!("a revision check");
+    };
+    assert_eq!(known, revision);
+    let effects = state.update(Action::Listed(ticket, Ok(None)));
+    assert_eq!(titles(&state), ["Kept"]);
+    assert!(!state.reading());
+    assert!(matches!(effects[..], [Effect::Stats(_)]), "{effects:?}");
+    state.update(Action::Stats(Vec::new()));
+
+    state.age_list(crate::live_read::FULL_READ_EVERY);
+    assert!(
+        matches!(state.update(Action::Tick)[..], [Effect::List(_, None)]),
+        "a minute after the last full read, the next reads everything"
     );
 }

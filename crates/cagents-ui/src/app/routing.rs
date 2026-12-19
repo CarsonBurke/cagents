@@ -219,14 +219,14 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_reply()
                 && !matches!(
                     action,
-                    crate::candidates_ui::Action::Refresh
-                        | crate::candidates_ui::Action::RefreshPage
+                    crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
         Message::AgentsUi(action) => !matches!(
             action,
             crate::agents_ui::Action::Loaded { .. }
                 | crate::agents_ui::Action::Refresh
+                | crate::agents_ui::Action::Due
                 | crate::agents_ui::Action::Tick(_)
         ),
         Message::UpdateUi(update_ui::Action::Apply) => true,

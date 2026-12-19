@@ -24,10 +24,11 @@ use crate::{
     },
     chat::pricing::CostEstimate,
     design::{self, Tone, space},
+    live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     sidebar::AttentionState,
     ui_controls::{
-        Icon, badge, control_style, icon_button, placeholder,
+        Icon, badge, control_style, placeholder,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -39,8 +40,9 @@ pub const FILTER_TOGGLE_ID: &str = "agents.filter.toggle";
 pub const FILTER_ID: &str = "agents.filter";
 /// The toggle that narrows the view to sessions needing attention.
 pub const ATTENTION_CONTROL_ID: &str = "agents.attention";
-/// The manual refresh button.
-pub const REFRESH_CONTROL_ID: &str = "agents.refresh";
+/// How often the live session directory is read while the view is on
+/// screen.
+pub const POLL: std::time::Duration = std::time::Duration::from_secs(3);
 
 const FILTER: SearchIds = SearchIds {
     button: FILTER_TOGGLE_ID,
@@ -135,11 +137,13 @@ pub enum Action {
     Open,
     /// A daemon session-directory read completed for the given request ticket.
     Loaded {
-        ticket: u64,
+        ticket: Ticket,
         result: Result<Box<(Sessions, u64)>, String>,
     },
-    /// User asked to refresh the live agent directory now.
+    /// Try again: reads the directory now, unless a read is in flight.
     Refresh,
+    /// The schedule: reads the directory when a read is due.
+    Due,
     /// Search toggle or query changed.
     Filter(SearchEvent),
     /// Toggle showing only sessions needing attention.
@@ -161,7 +165,7 @@ pub enum Effect {
     Open,
     Focus(widget::Id),
     Layout(Layout),
-    Fetch(u64),
+    Fetch(Ticket),
     FocusSession(TerminalId),
 }
 
@@ -180,19 +184,27 @@ struct DerivedView {
     costs: CostBreakdown,
 }
 
+#[derive(Debug)]
+struct DirectoryRead(LiveRead);
+
+impl Default for DirectoryRead {
+    fn default() -> Self {
+        Self(LiveRead::new(POLL))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
     session_usage: HashMap<TerminalId, SessionUsage>,
     now_ms: u64,
-    loading: bool,
-    error: Option<String>,
+    /// The directory's read: in flight, when it last succeeded, and why it
+    /// last failed while the directory shown is what was read before.
+    read: DirectoryRead,
     filter: SearchToggle,
     attention_only: bool,
     provider: Option<Provider>,
     hides_candidates: bool,
-    in_flight: Option<u64>,
-    next_ticket: u64,
     derived: Option<DerivedView>,
     #[cfg(test)]
     topology_builds: u64,
@@ -227,38 +239,34 @@ impl State {
         }
     }
 
-    /// Starts a refresh if none is already in flight, returning its ticket.
-    pub fn begin_fetch(&mut self) -> Option<u64> {
-        if self.in_flight.is_some() {
-            return None;
-        }
-        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
-        let ticket = self.next_ticket;
-        self.in_flight = Some(ticket);
-        if self.directory.is_none() {
-            self.loading = true;
-        }
-        Some(ticket)
+    /// Starts a read unless one is in flight: the view came on screen.
+    pub fn begin_fetch(&mut self) -> Option<Ticket> {
+        self.read.0.start()
     }
 
-    /// Forces a fresh read even if an older read is still in flight (its
-    /// reply will be ignored once the newer ticket supersedes it).
-    pub fn force_fetch(&mut self) -> u64 {
-        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
-        let ticket = self.next_ticket;
-        self.in_flight = Some(ticket);
-        if self.directory.is_none() {
-            self.loading = true;
-        }
-        ticket
+    /// Starts a read when one is due and none is in flight: the view came
+    /// back in front of the reader, or its schedule.
+    pub fn freshen(&mut self) -> Option<Ticket> {
+        self.read.0.freshen(std::time::Instant::now())
     }
 
+    /// Owes the directory a read regardless of age: the daemon answers
+    /// again after an outage, or the computer woke.
+    pub fn owe(&mut self) {
+        self.read.0.owe(std::time::Instant::now());
+    }
+
+    /// When the next read falls due, while none is in flight.
+    pub fn due_at(&self) -> Option<std::time::Instant> {
+        self.read.0.next()
+    }
+
+    /// Forgets what was read when the view goes; an answer to a read from
+    /// before is dropped.
     pub fn reset(&mut self) {
         self.directory = None;
         self.derived = None;
-        self.error = None;
-        self.loading = false;
-        self.in_flight = None;
+        self.read.0.forget();
     }
 
     /// Installs a fixture directory directly (for tests and previews).
@@ -266,9 +274,7 @@ impl State {
     pub fn set_directory(&mut self, directory: Sessions, now_ms: u64) {
         self.directory = Some(directory);
         self.now_ms = now_ms;
-        self.loading = false;
-        self.error = None;
-        self.in_flight = None;
+        self.read.0.forget();
         self.rebuild_derived();
     }
 
@@ -276,26 +282,21 @@ impl State {
         match action {
             Action::Open => Some(Effect::Open),
             Action::Loaded { ticket, result } => {
-                if self.in_flight != Some(ticket) {
-                    return None;
-                }
-                self.in_flight = None;
-                self.loading = false;
-                match result {
-                    Ok(loaded) => {
-                        let (directory, now_ms) = *loaded;
-                        self.directory = Some(directory);
-                        self.now_ms = now_ms;
-                        self.error = None;
-                        self.rebuild_derived();
-                    }
-                    Err(error) => {
-                        self.error = Some(error);
-                    }
+                // A failure keeps the directory shown and says so.
+                if let Some(loaded) = self
+                    .read
+                    .0
+                    .finish(ticket, std::time::Instant::now(), result)
+                {
+                    let (directory, now_ms) = *loaded;
+                    self.directory = Some(directory);
+                    self.now_ms = now_ms;
+                    self.rebuild_derived();
                 }
                 None
             }
-            Action::Refresh => Some(Effect::Fetch(self.force_fetch())),
+            Action::Refresh => self.read.0.retry().map(Effect::Fetch),
+            Action::Due => self.freshen().map(Effect::Fetch),
             Action::Filter(event) => {
                 let before = self.filter.query().to_owned();
                 let focus = self.filter.update(event, FILTER).map(Effect::Focus);
@@ -521,12 +522,6 @@ impl State {
         }
 
         controls.push(
-            icon_button(Icon::Refresh, "Refresh agents")
-                .id(widget::Id::new(REFRESH_CONTROL_ID))
-                .on_press_maybe((!modal_open).then_some(Action::Refresh))
-                .into(),
-        );
-        controls.push(
             crate::work_ui::layout_switch(Layout::Agents, self.offers_candidates()).map(|action| {
                 match action {
                     crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
@@ -546,7 +541,7 @@ impl State {
     }
 
     fn body<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
-        if self.loading && self.directory.is_none() {
+        if self.directory.is_none() && self.read.0.error().is_none() {
             return widget::container(
                 widget::row::with_children(vec![
                     crate::ui_controls::activity_spinner(16.0, design::activity_color),
@@ -564,26 +559,14 @@ impl State {
             .into();
         }
 
-        if let Some(error) = &self.error
+        if let Some(error) = self.read.0.error()
             && self.directory.is_none()
         {
-            return widget::container(
-                widget::column::with_children(vec![
-                    placeholder("Could not read agents")
-                        .icon(Icon::Error.handle())
-                        .detail(error.as_str())
-                        .into(),
-                    widget::button::standard("Retry")
-                        .on_press_maybe((!modal_open).then_some(Action::Refresh))
-                        .into(),
-                ])
-                .spacing(space::M)
-                .align_x(Alignment::Center),
+            return crate::live_read::failed(
+                "Agents couldn’t be read",
+                error,
+                self.retry(modal_open),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
             .into();
         }
 
@@ -636,7 +619,7 @@ impl State {
         let costs = &derived.costs;
         let mut sections: Vec<Element<'a, Action>> = Vec::new();
 
-        if let Some(error) = &self.error {
+        if let Some(error) = self.read.0.stale() {
             sections.push(self.error_banner(error, modal_open));
         }
 
@@ -682,23 +665,19 @@ impl State {
         )
     }
 
+    /// Try again, while no read is in flight and no dialog is open.
+    fn retry(&self, modal_open: bool) -> Option<Action> {
+        (!modal_open && !self.read.0.reading()).then_some(Action::Refresh)
+    }
+
     fn error_banner<'a>(&self, error: &'a str, modal_open: bool) -> Element<'a, Action> {
-        widget::container(
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-                design::caption(format!("Last refresh failed: {error}"))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-                widget::button::standard("Retry")
-                    .on_press_maybe((!modal_open).then_some(Action::Refresh))
-                    .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center),
-        )
+        widget::container(crate::live_read::stale_notice(
+            "the agents",
+            self.read.0.read_ms(),
+            crate::live_read::now_ms(),
+            error,
+            self.retry(modal_open),
+        ))
         .padding([space::XS, space::S])
         .width(Length::Fill)
         .class(cosmic::theme::Container::Custom(Box::new(card_style)))
@@ -1671,22 +1650,9 @@ mod tests {
         assert_eq!(state.filtered_directory().unwrap().sessions.len(), 2);
     }
 
-    #[test]
-    fn stale_loaded_ticket_is_ignored() {
-        let mut state = State::default();
-        let first = state.force_fetch();
-        let second = state.force_fetch();
-        assert_ne!(first, second);
-
-        state.update(Action::Loaded {
-            ticket: first,
-            result: Err("stale error".into()),
-        });
-        assert!(state.error.is_none());
-        assert!(state.loading);
-
-        state.update(Action::Loaded {
-            ticket: second,
+    fn loaded(ticket: Ticket) -> Action {
+        Action::Loaded {
+            ticket,
             result: Ok(Box::new((
                 Sessions {
                     scope: Scope::All,
@@ -1695,9 +1661,59 @@ mod tests {
                 },
                 5_000,
             ))),
-        });
-        assert!(!state.loading);
+        }
+    }
+
+    #[test]
+    fn overlapping_reads_are_one_and_try_again_waits_for_it() {
+        let mut state = State::default();
+        let first = state
+            .begin_fetch()
+            .expect("the view coming on screen reads");
+        assert_eq!(state.update(Action::Refresh), None);
+        assert_eq!(state.update(Action::Due), None);
+        state.update(loaded(first));
         assert!(state.directory.is_some());
+        // A second answer to the same read changes nothing.
+        state.update(Action::Loaded {
+            ticket: first,
+            result: Err("late".into()),
+        });
+        assert_eq!(state.read.0.error(), None);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_directory_and_backs_off() {
+        let mut state = State::default();
+        let first = state.begin_fetch().unwrap();
+        state.update(loaded(first));
+        let Some(Effect::Fetch(second)) = state.update(Action::Refresh) else {
+            panic!("Try again reads");
+        };
+        state.update(Action::Loaded {
+            ticket: second,
+            result: Err("The daemon isn't running".into()),
+        });
+        assert!(state.directory.is_some(), "the last good directory stays");
+        assert_eq!(state.read.0.stale(), Some("The daemon isn't running"));
+        // Not read again at the 3 s cadence while it fails, but a daemon
+        // that answers again is read at once.
+        assert_eq!(state.update(Action::Due), None);
+        state.owe();
+        let Some(Effect::Fetch(third)) = state.update(Action::Due) else {
+            panic!("an owed read is due at once");
+        };
+        state.update(loaded(third));
+        assert_eq!(state.read.0.stale(), None);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_reset_is_dropped() {
+        let mut state = State::default();
+        let first = state.begin_fetch().unwrap();
+        state.reset();
+        state.update(loaded(first));
+        assert!(state.directory.is_none());
     }
 
     #[test]

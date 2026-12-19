@@ -33,8 +33,9 @@ pub use selection::Selection;
 
 use crate::{
     agent::{ActivityState, Provider},
-    candidates::{Candidate, CandidateId, State as CandidateState, StewardMode},
+    candidates::{Candidate, CandidateId, Revision, State as CandidateState, StewardMode},
     design::{self, Tone, space},
+    live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
     sidebar::SidebarProject,
@@ -65,6 +66,11 @@ const MENU_WIDTH: f32 = 300.0;
 const ROW_ESTIMATE: f32 = 56.0;
 /// The most candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
+/// How often the list is checked while it, or a view linking to it, is on
+/// screen. A check is one small revision request; the list itself is read
+/// only when the revision moved. It matches how often the daemon looks at
+/// the candidates' branches and sessions while someone asks.
+pub const LIST_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Which candidates the list shows, as a forge's Open and Closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -223,6 +229,32 @@ pub struct Listed {
     pub sessions: Vec<Session>,
     /// Whether there were more than [`MAX_LISTED`].
     pub truncated: bool,
+    /// The daemon's revision of the candidates, read before the pages, or
+    /// `None` from a daemon that keeps none.
+    pub revision: Option<Revision>,
+}
+
+/// The list's read, which is checked against the daemon's revision first.
+#[derive(Debug)]
+struct ListRead(LiveRead<Revision>);
+
+impl Default for ListRead {
+    fn default() -> Self {
+        Self(LiveRead::new(LIST_POLL))
+    }
+}
+
+impl std::ops::Deref for ListRead {
+    type Target = LiveRead<Revision>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ListRead {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// What the person asked to happen to every selected candidate.
@@ -252,12 +284,14 @@ pub enum Action {
     Dismiss(widget::Id),
     /// Shows one of the pane's other views instead.
     Layout(Layout),
-    /// Reads the list and the open page again: the poll, or Try again on
-    /// a list that couldn't be read.
+    /// Reads the list and the open page again now: Try again, or a change
+    /// made here that they should show.
     Refresh,
-    /// Reads the open page again, not the list.
-    RefreshPage,
-    Listed(u64, Result<Listed, String>),
+    /// Reads the list and the open page when each is due: their schedule.
+    Tick,
+    /// The answer to a list read: `None` when the revision it checked
+    /// first was the one the list shown was read at.
+    Listed(Ticket, Result<Option<Listed>, String>),
     Stats(Vec<(CandidateId, git::Stat)>),
     /// The keyboard moves through the list, by this many rows.
     Step(isize),
@@ -342,9 +376,10 @@ pub enum Effect {
     Layout(Layout),
     /// Remember the pull request filter, which the Worktrees view shares.
     SavePullRequestFilter(PullRequestFilter),
-    /// Read every candidate, a page at a time, and the live sessions, then
-    /// answer [`Action::Listed`] with this ticket.
-    List(u64),
+    /// Read the daemon's revision of the candidates and, unless it is the
+    /// one given, every candidate, a page at a time, and the live sessions,
+    /// then answer [`Action::Listed`] with this ticket.
+    List(Ticket, Option<Revision>),
     /// Count each candidate's changed lines, answering [`Action::Stats`].
     Stats(Vec<git::StatRequest>),
     /// What only a candidate's page asks for.
@@ -387,17 +422,10 @@ pub struct State {
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
     candidates: Vec<Candidate>,
-    /// The ticket of the list read in flight, if any.
-    reading: Option<u64>,
-    ticket: u64,
-    /// Whether a list has arrived since the view opened.
-    loaded: bool,
-    /// When the last list arrived, in Unix milliseconds.
-    listed_ms: u64,
+    /// The list's read: in flight, when it last succeeded, and why it last
+    /// failed while the list shown is what was read before.
+    list: ListRead,
     truncated: bool,
-    /// Why the last read failed, while the list shown is what was read
-    /// before it.
-    error: Option<String>,
     sessions: Vec<Session>,
     activity: HashMap<CandidateId, Activity>,
     stats: HashMap<CandidateId, (git::Tips, git::DiffStat)>,
@@ -446,6 +474,9 @@ impl State {
     pub fn reset(&mut self) {
         self.leave_page();
         let unsent = std::mem::take(&mut self.unsent);
+        // Answers to a read from before stay outdated.
+        let mut list = std::mem::take(&mut self.list);
+        list.forget();
         let (tab, project, sort, pull_requests, local, theme) = (
             self.tab,
             self.project.take(),
@@ -461,7 +492,7 @@ impl State {
             pull_requests,
             local,
             theme,
-            ticket: self.ticket,
+            list,
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
             unsent,
@@ -553,40 +584,59 @@ impl State {
 
     /// A list read, unless one is in flight.
     fn read(&mut self) -> Option<Effect> {
-        if self.reading.is_some() {
-            return None;
-        }
-        self.ticket = self.ticket.wrapping_add(1);
-        self.reading = Some(self.ticket);
-        Some(Effect::List(self.ticket))
+        let ticket = self.list.start()?;
+        Some(Effect::List(
+            ticket,
+            self.list.revision(std::time::Instant::now()).copied(),
+        ))
     }
 
-    /// A list read, when none is in flight and the list was last read more
-    /// than `max_age` ago: for a view elsewhere in the window that links
-    /// to candidates without showing this one.
-    pub fn freshen(&mut self, max_age: std::time::Duration) -> Option<Effect> {
-        let age = now_ms().saturating_sub(self.listed_ms);
-        if u128::from(age) < max_age.as_millis() {
-            return None;
+    /// A list read, when none is in flight and one is due: the list's
+    /// schedule, a view coming back into view, or a view elsewhere in the
+    /// window that links to candidates without showing this one.
+    pub fn freshen(&mut self) -> Option<Effect> {
+        if self.list.due(std::time::Instant::now()) {
+            self.read()
+        } else {
+            None
         }
-        self.read()
     }
 
-    /// A read of the open page, when its last read started more than
-    /// `max_age` ago.
-    pub fn freshen_page(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
+    /// A read of the open page, when one is due.
+    pub fn freshen_page(&mut self) -> Vec<Effect> {
         self.page
             .as_mut()
-            .map(|page| page.freshen(max_age))
+            .map(Page::freshen)
             .unwrap_or_default()
             .into_iter()
             .map(Effect::Page)
             .collect()
     }
 
+    /// Owes the list and the open page a read regardless of age: the daemon
+    /// answers again after an outage, or the computer woke, and either may
+    /// have changed meanwhile.
+    pub fn owe(&mut self) {
+        let now = std::time::Instant::now();
+        self.list.owe(now);
+        if let Some(page) = &mut self.page {
+            page.owe(now);
+        }
+    }
+
+    /// When the list's next read falls due, while none is in flight.
+    pub fn list_due_at(&self) -> Option<std::time::Instant> {
+        self.list.next()
+    }
+
+    /// When the open page's next read falls due, while none is in flight.
+    pub fn page_due_at(&self) -> Option<std::time::Instant> {
+        self.page.as_ref().and_then(Page::due_at)
+    }
+
     /// Whether a list read is in flight.
     pub fn reading(&self) -> bool {
-        self.reading.is_some()
+        self.list.reading()
     }
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
@@ -639,33 +689,30 @@ impl State {
                 }
             }
             Action::Layout(layout) => vec![Effect::Layout(layout)],
-            Action::Refresh => self.shown_again(),
-            Action::RefreshPage => self
-                .page
-                .as_mut()
-                .map(Page::refresh)
-                .unwrap_or_default()
-                .into_iter()
-                .map(Effect::Page)
-                .collect(),
+            Action::Refresh => {
+                // A read in flight may predate what this is to show.
+                self.list.owe(std::time::Instant::now());
+                self.shown_again()
+            }
+            Action::Tick => {
+                let mut effects: Vec<Effect> = self.freshen().into_iter().collect();
+                effects.extend(self.freshen_page());
+                effects
+            }
             Action::Listed(ticket, result) => {
-                if self.reading != Some(ticket) {
-                    return Vec::new();
-                }
-                self.reading = None;
-                match result {
-                    Ok(listed) => {
-                        self.loaded = true;
-                        self.listed_ms = self.now_ms;
-                        self.error = None;
+                match self.list.finish(ticket, std::time::Instant::now(), result) {
+                    Some(Some(listed)) => {
+                        self.list
+                            .set_revision(listed.revision, std::time::Instant::now());
                         self.truncated = listed.truncated;
                         self.take(listed.candidates, listed.sessions);
                         self.count()
                     }
-                    Err(error) => {
-                        self.error = Some(error);
-                        Vec::new()
-                    }
+                    // Unchanged since the list shown: the counts that
+                    // failed or were never taken are asked for again.
+                    Some(None) => self.count(),
+                    // Failed, which keeps the list shown and says so.
+                    None => Vec::new(),
                 }
             }
             Action::Stats(stats) => {
@@ -1038,7 +1085,7 @@ impl State {
         // A list read that started before the batch finished would bring
         // back rows as they were; a new one supersedes it, and shows what
         // the daemon made of every row, including any whose answer was lost.
-        self.reading = None;
+        self.list.cancel();
         effects.extend(self.read());
         effects
     }
@@ -1551,7 +1598,7 @@ impl<'a> View<'a> {
                                 "Candidates that became pull requests, or were dismissed".into()
                             }
                         },
-                        count: state.loaded.then(|| {
+                        count: state.list.loaded().then(|| {
                             (
                                 count.to_string().into(),
                                 crate::ui_controls::CountTone::Neutral,
@@ -1596,32 +1643,16 @@ impl<'a> View<'a> {
         .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header =
             widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
-        if let Some(error) = &state.error {
-            let caption = design::caption(if state.loaded {
-                format!("Showing the candidates read earlier: {error}")
-            } else {
-                error.clone()
-            })
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill);
-            // A list that never loaded offers Try again in its body instead.
-            header = header.push(if state.loaded {
-                widget::row::with_children(vec![
-                    caption.into(),
-                    crate::ui_controls::button::quiet("Try again")
-                        .on_press_maybe(
-                            self.gated(Action::Refresh)
-                                .filter(|_| state.reading.is_none()),
-                        )
-                        .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into()
-            } else {
-                Element::from(caption)
-            });
+        // A list that never loaded says why in its body instead.
+        if let Some(error) = state.list.stale() {
+            header = header.push(crate::live_read::stale_notice(
+                "the candidates",
+                state.list.read_ms(),
+                state.now_ms,
+                error,
+                self.gated(Action::Refresh)
+                    .filter(|_| !state.list.reading()),
+            ));
         }
         widget::container(header)
             .padding(Padding::from([space::S, space::L]))
@@ -1705,7 +1736,7 @@ impl<'a> View<'a> {
         let control = icon_button(icon, label)
             .chord(Some(if all { "Escape" } else { "Ctrl+A" }))
             .on_press_maybe(
-                (state.loaded && !state.row_ids.is_empty())
+                (state.list.loaded() && !state.row_ids.is_empty())
                     .then_some(action)
                     .and_then(|action| self.gated(action)),
             );
@@ -1937,16 +1968,15 @@ impl<'a> View<'a> {
 
     fn body(&self) -> Element<'a, Action> {
         let state = self.state;
-        if !state.loaded {
-            return match &state.error {
-                Some(_) => placeholder("Candidates couldn’t be read")
-                    .icon(Icon::Warning.handle())
-                    .detail("The reason is above. Cagents reads them again shortly.")
-                    .action(
-                        crate::ui_controls::button::secondary("Try again")
-                            .on_press_maybe(self.gated(Action::Refresh)),
-                    )
-                    .into(),
+        if !state.list.loaded() {
+            return match state.list.error() {
+                Some(error) => crate::live_read::failed(
+                    "Candidates couldn’t be read",
+                    error,
+                    self.gated(Action::Refresh)
+                        .filter(|_| !state.list.reading()),
+                )
+                .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
                     20.0,
                     design::muted_color,
@@ -2318,14 +2348,20 @@ impl State {
     }
 
     /// The ticket the list read in flight will answer with.
-    pub fn reading_ticket(&self) -> Option<u64> {
-        self.reading
+    pub fn reading_ticket(&self) -> Option<Ticket> {
+        self.list.in_flight()
     }
 
     /// Makes the list `by` older than it is.
     pub fn age_list(&mut self, by: std::time::Duration) {
-        let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
-        self.listed_ms = self.listed_ms.saturating_sub(by);
+        self.list.age(by);
+    }
+
+    /// Makes the open page's read `by` older than it is.
+    pub fn age_page(&mut self, by: std::time::Duration) {
+        if let Some(page) = &mut self.page {
+            page.age(by);
+        }
     }
 }
 

@@ -26,9 +26,10 @@ use crate::{
     agent::Provider,
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, InlineComment, MAX_TEXT_BYTES, TimelinePage,
+        FeedbackReceipt, InlineComment, MAX_TEXT_BYTES, Revision, TimelinePage,
     },
     diff_view::{DiffRowKind, RenderedDiff},
+    live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::SyntaxTheme,
 };
@@ -37,6 +38,10 @@ pub(super) use view::Context;
 
 /// How many events a timeline read asks for.
 pub const TIMELINE_PAGE: u16 = 50;
+/// How often an open page is checked while it is on screen: sooner than the
+/// list, as feedback's delivery and the agents' replies arrive there. A
+/// check is one small revision request; the page is read only when it moved.
+pub const PAGE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Unchanged lines kept beside each change when the rest fold away.
 const CONTEXT: usize = 3;
 
@@ -136,6 +141,8 @@ pub struct Shown {
     pub candidate: Candidate,
     pub timeline: TimelinePage,
     pub sessions: Vec<Session>,
+    /// The daemon's revision of the candidates, read before the candidate.
+    pub revision: Option<Revision>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -195,7 +202,9 @@ impl Line {
 #[derive(Debug, Clone)]
 pub enum Action {
     Tab(PageTab),
-    Shown(u64, Result<Box<Shown>, String>),
+    /// The answer to a page read: `None` when the revision it checked
+    /// first was the one the page shown was read at.
+    Shown(Ticket, Result<Option<Box<Shown>>, String>),
     Earlier,
     EarlierRead(Result<TimelinePage, String>),
     Commits(String, Result<Vec<git::Commit>, String>),
@@ -287,11 +296,13 @@ impl Action {
 pub enum Effect {
     Focus(widget::Id),
     ReturnFocus(widget::Id),
-    /// Read the candidate, its newest events and the live sessions,
+    /// Read the daemon's revision of the candidates and, unless it is
+    /// `known`, the candidate, its newest events and the live sessions,
     /// answering [`Action::Shown`] with this ticket.
     Show {
         id: CandidateId,
-        ticket: u64,
+        ticket: Ticket,
+        known: Option<Revision>,
     },
     /// Read the events before `before`, answering [`Action::EarlierRead`].
     Earlier {
@@ -352,12 +363,9 @@ pub enum Effect {
 pub struct Page {
     id: CandidateId,
     candidate: Option<Candidate>,
-    /// Why the last read failed.
-    error: Option<String>,
-    reading: Option<u64>,
-    ticket: u64,
-    /// When the last read of the candidate started.
-    read_at: Option<std::time::Instant>,
+    /// The candidate's read: in flight, when it last succeeded, and why
+    /// it last failed while what is shown was read before.
+    read: LiveRead<Revision>,
     sessions: Vec<Session>,
     sessions_changed: bool,
     events: BTreeMap<i64, Event>,
@@ -411,10 +419,7 @@ impl Page {
         Self {
             id,
             candidate,
-            error: None,
-            reading: None,
-            ticket: 0,
-            read_at: None,
+            read: LiveRead::new(PAGE_POLL),
             sessions,
             sessions_changed: false,
             events: BTreeMap::new(),
@@ -527,27 +532,54 @@ impl Page {
         self.menu.take().is_some()
     }
 
-    /// Reads the candidate again when its last read started at least
-    /// `max_age` ago, so catching the view up reads only what fell due.
-    pub(super) fn freshen(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
-        if self.read_at.is_some_and(|read| read.elapsed() < max_age) {
-            return Vec::new();
+    /// Reads the candidate again when a read is due, so catching the view
+    /// up reads only what fell due.
+    pub(super) fn freshen(&mut self) -> Vec<Effect> {
+        if self.read.due(std::time::Instant::now()) {
+            self.start_read()
+        } else {
+            Vec::new()
         }
-        self.refresh()
     }
 
-    /// Reads the candidate again, unless a read is in flight.
+    /// Reads the candidate again now, or, while a read is in flight that
+    /// may predate what this is to show, as soon as it answers.
     pub(super) fn refresh(&mut self) -> Vec<Effect> {
-        if self.reading.is_some() {
+        self.read.owe(std::time::Instant::now());
+        self.start_read()
+    }
+
+    /// Owes the candidate a read regardless of age.
+    pub(super) fn owe(&mut self, now: std::time::Instant) {
+        self.read.owe(now);
+    }
+
+    /// When the next read of the candidate falls due, while none is in
+    /// flight.
+    pub(super) fn due_at(&self) -> Option<std::time::Instant> {
+        self.read.next()
+    }
+
+    fn start_read(&mut self) -> Vec<Effect> {
+        let Some(ticket) = self.read.start() else {
             return Vec::new();
-        }
-        self.ticket = self.ticket.wrapping_add(1);
-        self.reading = Some(self.ticket);
-        self.read_at = Some(std::time::Instant::now());
+        };
         vec![Effect::Show {
             id: self.id,
-            ticket: self.ticket,
+            ticket,
+            known: self.read.revision(std::time::Instant::now()).copied(),
         }]
+    }
+
+    /// Whether a read of the candidate is in flight.
+    pub fn reading(&self) -> bool {
+        self.read.reading()
+    }
+
+    /// Makes the candidate's read `by` older than it is, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age(&mut self, by: std::time::Duration) {
+        self.read.age(by);
     }
 
     pub(super) fn update(&mut self, action: Action, local: bool) -> Vec<Effect> {
@@ -559,17 +591,16 @@ impl Page {
                 self.load_tab(local)
             }
             Action::Shown(ticket, result) => {
-                if self.reading != Some(ticket) {
-                    return Vec::new();
-                }
-                self.reading = None;
-                match result {
-                    Ok(shown) if shown.candidate.id == self.id => self.take(*shown, local),
-                    Ok(_) => Vec::new(),
-                    Err(error) => {
-                        self.error = Some(error);
-                        Vec::new()
+                match self.read.finish(ticket, std::time::Instant::now(), result) {
+                    Some(Some(shown)) if shown.candidate.id == self.id => {
+                        self.read
+                            .set_revision(shown.revision, std::time::Instant::now());
+                        self.take(*shown, local)
                     }
+                    // Nothing changed: a tab whose Git read failed is still
+                    // read again on the page's schedule.
+                    Some(None) => self.load_tab(local),
+                    Some(Some(_)) | None => Vec::new(),
                 }
             }
             Action::Earlier => match self.earlier {
@@ -707,12 +738,13 @@ impl Page {
                 }
             },
             Action::RetryRead => {
-                if self.candidate.is_none() {
-                    self.error = None;
+                let mut effects = if self.candidate.is_none() || self.read.error().is_some() {
                     self.refresh()
                 } else {
-                    self.load_tab(local)
-                }
+                    Vec::new()
+                };
+                effects.extend(self.load_tab(local));
+                effects
             }
             Action::SendElsewhere => match self.failed.take() {
                 Some((outgoing, _)) if self.sending.is_none() => {
@@ -1026,7 +1058,6 @@ impl Page {
 
     /// Takes a page read: the candidate, its newest events and the sessions.
     fn take(&mut self, shown: Shown, local: bool) -> Vec<Effect> {
-        self.error = None;
         let viewed = shown.candidate.last_viewed_ms;
         let first = self.candidate.is_none() || self.events.is_empty();
         self.set_candidate(shown.candidate);

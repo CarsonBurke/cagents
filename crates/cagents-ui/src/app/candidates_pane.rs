@@ -12,12 +12,6 @@ use crate::candidates_ui::{
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 
-/// How often the list is read again while it is on screen.
-const LIST_POLL: Duration = Duration::from_secs(15);
-/// How often an open candidate's page is read again while it is on screen:
-/// sooner, as feedback's delivery and the agents' replies arrive there.
-const PAGE_POLL: Duration = Duration::from_secs(5);
-
 impl Cagents {
     /// Whether the window offers candidates. While it does not, it neither
     /// shows nor reads them: every way in below does nothing, and an answer
@@ -70,6 +64,10 @@ impl Cagents {
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
         if !self.candidates_enabled() {
             return self.finish_candidates_change(action);
+        }
+        // The schedule reads only what is on screen and due.
+        if matches!(action, Action::Tick) {
+            return self.candidates_caught_up();
         }
         // Only an answer changes what is listed, so only one is carried to
         // the Worktrees view's rows.
@@ -184,7 +182,7 @@ impl Cagents {
         if !self.candidates_enabled() {
             return Task::none();
         }
-        match self.candidates_ui.freshen(LIST_POLL) {
+        match self.candidates_ui.freshen() {
             Some(effect) => self.candidates_effect(effect),
             None => Task::none(),
         }
@@ -199,18 +197,17 @@ impl Cagents {
             ));
     }
 
-    /// Catches the view up when it comes back in front of the reader, as
-    /// the window regains focus or the pane comes into view: the list when
-    /// it is older than its poll, and the open page when older than its
-    /// own, rather than at the poll's first tick, which starts over then.
+    /// Reads what is due, as the view comes back in front of the reader
+    /// (the window can be seen again or the pane comes into view), or its
+    /// schedule falls due: the list, and the open page when it is shown.
     pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
-        if !self.candidates_on_screen() || self.modal_is_open() {
+        if !self.candidates_watched() {
             return Task::none();
         }
         self.refresh_candidates_pane();
-        let mut effects: Vec<Effect> = self.candidates_ui.freshen(LIST_POLL).into_iter().collect();
+        let mut effects: Vec<Effect> = self.candidates_ui.freshen().into_iter().collect();
         if self.work_ui.shows_candidates() {
-            effects.extend(self.candidates_ui.freshen_page(PAGE_POLL));
+            effects.extend(self.candidates_ui.freshen_page());
         }
         Task::batch(
             effects
@@ -228,9 +225,15 @@ impl Cagents {
             && self.work_pane_visible()
     }
 
+    /// Whether candidates on screen are read on their schedule: in a window
+    /// someone can see, with nothing over them.
+    pub(super) fn candidates_watched(&self) -> bool {
+        self.refresh_ui.watching() && !self.modal_is_open() && self.candidates_on_screen()
+    }
+
     /// Whether an open Work pane is on screen, the only place that lists
-    /// candidates or links worktrees to them.
-    fn work_pane_visible(&self) -> bool {
+    /// candidates or links worktrees to them, or shows the agents.
+    pub(super) fn work_pane_visible(&self) -> bool {
         self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work
                 && card.existence.is_open()
@@ -238,24 +241,24 @@ impl Cagents {
         })
     }
 
-    /// Reads the list or the open page again while the view is on screen in
-    /// the focused window.
+    /// Reads the list or the open page again when the sooner falls due,
+    /// while the view is on screen in a window someone can see.
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.refresh_ui.watching() || !self.candidates_on_screen() {
+        if !self.candidates_watched() {
             return Subscription::none();
         }
-        let list =
-            cosmic::iced::time::every(LIST_POLL).map(|_| Message::CandidatesUi(Action::Refresh));
-        if self.work_ui.shows_candidates() && self.candidates_ui.page().is_some() {
-            return Subscription::batch([
-                list,
-                cosmic::iced::time::every(PAGE_POLL)
-                    .map(|_| Message::CandidatesUi(Action::RefreshPage)),
-            ]);
-        }
-        list
+        let page = self
+            .work_ui
+            .shows_candidates()
+            .then(|| self.candidates_ui.page_due_at())
+            .flatten();
+        let due = [self.candidates_ui.list_due_at(), page]
+            .into_iter()
+            .flatten()
+            .min();
+        super::live_panes::deadline(super::live_panes::LivePane::Candidates, due)
     }
 
     fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
@@ -268,9 +271,9 @@ impl Cagents {
             }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
-            Effect::List(ticket) => candidates_read(
+            Effect::List(ticket, known) => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
-                list,
+                move |client, authority| list(client, authority, known),
                 move |result| Action::Listed(ticket, result),
             ),
             // Uncounted candidates are counted again with the next list.
@@ -348,10 +351,10 @@ impl Cagents {
             PageEffect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            PageEffect::Show { id, ticket } => candidates_read(
+            PageEffect::Show { id, ticket, known } => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
-                move |client, authority| show(client, authority, id),
-                move |result| page(PageAction::Shown(ticket, result.map(Box::new))),
+                move |client, authority| show(client, authority, id, known),
+                move |result| page(PageAction::Shown(ticket, result)),
             ),
             PageEffect::Earlier { id, before } => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
@@ -552,12 +555,30 @@ impl Cagents {
     }
 }
 
+/// The daemon's revision of the candidates, unless it is `known`, the one
+/// what is shown was read at: then nothing needs reading. Read before the
+/// candidates, so a change made while they are read leaves a newer revision
+/// for the next check. A daemon that keeps none answers `None`, and
+/// everything is read each time.
+fn changed_since(
+    client: &mut crate::control::ControlClient,
+    known: Option<wire::Revision>,
+) -> Result<Option<Option<wire::Revision>>, crate::control::ControlError> {
+    let revision = client.candidate_revision()?;
+    Ok((revision.is_none() || revision != known).then_some(revision))
+}
+
 /// The candidates' facts, not their Git ones, from the daemon: every
-/// candidate a page at a time, newest first, and who is working.
+/// candidate a page at a time, newest first, and who is working; `None`
+/// when nothing changed since the revision `known`.
 fn list(
     client: &mut crate::control::ControlClient,
     authority: crate::agent_execution::Authority,
-) -> Result<Listed, crate::control::ControlError> {
+    known: Option<wire::Revision>,
+) -> Result<Option<Listed>, crate::control::ControlError> {
+    let Some(revision) = changed_since(client, known)? else {
+        return Ok(None);
+    };
     let mut candidates = Vec::new();
     let mut before = None;
     let truncated = loop {
@@ -581,19 +602,25 @@ fn list(
         }
     };
     candidates.truncate(MAX_LISTED);
-    Ok(Listed {
+    Ok(Some(Listed {
         candidates,
         sessions: sessions(client),
         truncated,
-    })
+        revision,
+    }))
 }
 
-/// One candidate, its newest events and who is working.
+/// One candidate, its newest events and who is working; `None` when
+/// nothing changed since the revision `known`.
 fn show(
     client: &mut crate::control::ControlClient,
     authority: crate::agent_execution::Authority,
     id: CandidateId,
-) -> Result<Shown, crate::control::ControlError> {
+    known: Option<wire::Revision>,
+) -> Result<Option<Box<Shown>>, crate::control::ControlError> {
+    let Some(revision) = changed_since(client, known)? else {
+        return Ok(None);
+    };
     let candidate = *candidate(client.candidates(authority.clone(), Request::Show { id })?)?;
     let timeline = match client.candidates(
         authority,
@@ -606,11 +633,12 @@ fn show(
         Response::Timeline(timeline) => timeline,
         response => return Err(unexpected(&response)),
     };
-    Ok(Shown {
+    Ok(Some(Box::new(Shown {
         candidate,
         timeline,
         sessions: sessions(client),
-    })
+        revision,
+    })))
 }
 
 /// The live sessions, for who filed and who works on each candidate. Not

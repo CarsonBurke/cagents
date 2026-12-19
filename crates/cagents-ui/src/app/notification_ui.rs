@@ -997,8 +997,15 @@ impl Cagents {
                 if self.notification_ui.host.as_ref() != Some(&proof) {
                     self.notification_ui.lifecycle_activation = None;
                 }
-                self.notification_ui.host = Some(proof);
-                Task::none()
+                // Watching again after the connection was lost, to this
+                // daemon or one that replaced it: what the live panes show
+                // may have changed meanwhile.
+                let rebound = self.notification_ui.host.replace(proof).is_some();
+                if rebound {
+                    self.live_panes_owed()
+                } else {
+                    Task::none()
+                }
             }
             Action::Activated(Target::Automation { id, sequence }) => {
                 // Invalidating the desired target does not cancel blocking I/O.
