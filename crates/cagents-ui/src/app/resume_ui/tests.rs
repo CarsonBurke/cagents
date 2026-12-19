@@ -1739,7 +1739,7 @@ fn resume_footer_remains_inside_short_and_scaled_window_layouts() {
         iced::Size::new(1100.0, 600.0),
         iced::Size::new(880.0, 480.0),
     ] {
-        (app.window_width, app.window_height) = (size.width, size.height);
+        (app.window_geometry.width, app.window_geometry.height) = (size.width, size.height);
         let mut element = app.resume_dialog().unwrap();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -1815,7 +1815,7 @@ fn the_header_is_as_tall_as_the_panel_allows_for() {
     }
     app.resume_ui.visible = (0..40).collect();
     let size = iced::Size::new(1_600.0, 1_000.0);
-    (app.window_width, app.window_height) = (size.width, size.height);
+    (app.window_geometry.width, app.window_geometry.height) = (size.width, size.height);
     let renderer = crate::app::tests::headless_renderer();
     let header = |app: &Cagents| {
         let mut element = app.resume_dialog().unwrap();

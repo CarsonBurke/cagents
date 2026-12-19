@@ -1134,7 +1134,7 @@ fn a_file_opened_from_a_panes_inspector_opens_directly_after_it() {
         focused: Some(ids[3]),
         ..WorkspaceState::default()
     });
-    app.window_width = 1_600.0;
+    app.window_geometry.width = 1_600.0;
     app.context_sections
         .set_open(context_sections::Section::Workspace, true);
     let _ = app.restore_worktree_scope();
@@ -1178,7 +1178,7 @@ fn file_selection_opens_beside_its_pane_and_leaves_the_inspector_showing_changes
         focused: Some(shell.id),
         ..WorkspaceState::default()
     });
-    app.window_width = 1_600.0;
+    app.window_geometry.width = 1_600.0;
     app.context_sections
         .set_open(context_sections::Section::Workspace, true);
     let _ = app.restore_worktree_scope();

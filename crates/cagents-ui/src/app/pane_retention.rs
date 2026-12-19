@@ -469,7 +469,7 @@ impl Cagents {
             system_is_high_contrast: system.is_high_contrast,
             terminal_theme: self.settings.terminal_theme,
             surface_scale: FloatBits(effective_surface_scale(
-                self.window_scale_factor,
+                self.window_geometry.scale_factor,
                 self.settings.ui_scale,
             )),
             modal_open: self.modal_is_open(),

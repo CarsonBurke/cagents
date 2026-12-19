@@ -952,7 +952,7 @@ fn first_pane_width_uses_current_empty_window_and_preserves_measured_panes() {
         app.workspace.resize_viewport(seed);
         drop(app.resize_main_window(window, 900.0));
         assert!(app.workspace.cards().is_empty());
-        assert_eq!(app.window_width, window);
+        assert_eq!(app.window_geometry.width, window);
         assert_eq!(app.workspace.viewport_width(), seed);
         assert_eq!(app.sidebar_model.projects.is_empty(), !with_project);
 
@@ -5894,7 +5894,7 @@ fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_bor
     for inspector in [false, true] {
         let mut app = context_inspector_test_app(true);
         app.settings.ui_scale = 1.0;
-        app.window_width = width;
+        app.window_geometry.width = width;
         assert_eq!(app.trailing_edge_inset(), border);
         if inspector {
             // A pane measured wide enough to dock its inspector, as the
@@ -6068,8 +6068,8 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
         app.core.set_main_window_id(Some(main));
         let message = window_geometry_message(&event, main).expect("native geometry event");
         let _ = app.update(message);
-        assert_eq!(app.window_width, 960.0);
-        assert_eq!(app.window_height, 600.0);
+        assert_eq!(app.window_geometry.width, 960.0);
+        assert_eq!(app.window_geometry.height, 600.0);
         // No window-wide inspector covers the workspace any more.
         assert!(!app.workspace_inputs_blocked());
     }
@@ -6550,7 +6550,7 @@ pub(super) fn live_agent_app(program: &str) -> (Cagents, CardId, tempfile::TempD
     use crate::model::{BootId, HostIncarnation, HostSessionId};
 
     let mut app = context_inspector_test_app(false);
-    app.window_width = 1600.0;
+    app.window_geometry.width = 1600.0;
     let mut card = terminal_card_state();
     let id = card.id;
     let CardKind::Terminal(terminal) = &mut card.kind else {
@@ -7000,7 +7000,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
     );
 
     app.pull_request_dialog = None;
-    app.window_width = 900.0;
+    app.window_geometry.width = 900.0;
     assert!(app.nested_modal_focus_target().is_none());
 }
 
@@ -8693,7 +8693,7 @@ fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
     let mut app = workspace_switcher_test_app(20);
     app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
-    let window = iced::Size::new(app.window_width, app.window_height);
+    let window = iced::Size::new(app.window_geometry.width, app.window_geometry.height);
     let mut renderer = headless_renderer();
     let mut ui = UserInterface::build(frame(&app), window, Cache::new(), &mut renderer);
     let mut list = ListBounds(None);
@@ -13138,7 +13138,7 @@ fn fresh_editor_load_returns_keyboard_without_saved_navigation() {
     });
     app.cards
         .insert(pane, CardRuntime::Repository(Box::new(runtime)));
-    app.window_width = 1900.0;
+    app.window_geometry.width = 1900.0;
     let update = app.workspace.resize_viewport(1200.0);
     drop(app.apply_viewport(update, false, DurableChange::None));
     assert!(app.card_holds_keyboard(pane));
@@ -13197,7 +13197,7 @@ fn restored_editor_focus_waits_for_its_file_in_a_narrow_window() {
     );
     // A narrow window still shows the pane, whose inspector keeps to the
     // pane, so the editor takes the keyboard as soon as its file loads.
-    app.window_width = 900.0;
+    app.window_geometry.width = 900.0;
     let update = app.workspace.resize_viewport(500.0);
     drop(app.apply_viewport(update, false, DurableChange::None));
     let (completed_read, loaded) = settle_repository_read(&mut app, pane, load);
@@ -14009,14 +14009,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_file_opens: Default::default(),
         device_copies: Default::default(),
         stored_image_opens: Default::default(),
-        window_scale_factor: 1.0,
-        window_scale_factor_observed: false,
-        window_width: 1_600.0,
-        window_height: 900.0,
-        window_filled: false,
-        window_state_observed: false,
-        right_edge_tiled: false,
-        window_controls_points: None,
+        window_geometry: window_lifecycle::WindowGeometry::default(),
         core,
         settings_path: None,
         uncertain_terminal_proofs: HashMap::new(),
@@ -17209,17 +17202,17 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
 #[test]
 fn rapid_interface_scale_changes_use_the_last_preference_before_cosmic_catches_up() {
     let mut app = context_inspector_test_app(true);
-    let original_width = app.window_width;
+    let original_width = app.window_geometry.width;
     // Deliberately do not execute the returned COSMIC actions: input can
     // arrive before the runtime has applied the previous scale action.
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.25".into());
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.5".into());
-    assert!((app.window_width - original_width / 1.5).abs() < 0.01);
+    assert!((app.window_geometry.width - original_width / 1.5).abs() < 0.01);
     let _ = app.apply_setting_input(SettingsField::UiScale, "NaN".into());
-    assert!((app.window_width - original_width / 1.5).abs() < 0.01);
+    assert!((app.window_geometry.width - original_width / 1.5).abs() < 0.01);
     assert_eq!(app.settings.ui_scale, 1.5);
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.0".into());
-    assert!((app.window_width - original_width).abs() < 0.01);
+    assert!((app.window_geometry.width - original_width).abs() < 0.01);
 }
 
 #[test]
@@ -18680,7 +18673,7 @@ fn the_header_leaves_the_window_controls_only_what_the_projects_pane_does_not() 
 
     let rail = design::NAVIGATION_RAIL_WIDTH;
     app.settings.ui_scale = 2.0;
-    app.window_controls_points = Some(WindowControls {
+    app.window_geometry.controls_points = Some(WindowControls {
         width: 2.0 * (rail + 20.0),
         height: 60.0,
         edge: WindowControlsEdge::Leading,
@@ -18691,7 +18684,7 @@ fn the_header_leaves_the_window_controls_only_what_the_projects_pane_does_not() 
     app.chrome_ui.projects_collapsed = false;
     assert_eq!(app.window_controls_reach(WindowControlsEdge::Leading), 0.0);
 
-    app.window_controls_points = Some(WindowControls {
+    app.window_geometry.controls_points = Some(WindowControls {
         width: 140.0,
         height: 60.0,
         edge: WindowControlsEdge::Trailing,

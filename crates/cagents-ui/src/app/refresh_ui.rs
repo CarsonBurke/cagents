@@ -1390,7 +1390,7 @@ mod tests {
         // the visible repository consumer or its stored refresh deadline.
         drop(app.update(Message::WindowScaleFactorChanged(
             cosmic::iced::window::Id::unique(),
-            app.window_scale_factor,
+            app.window_geometry.scale_factor,
         )));
         assert_eq!(recipe_identities(app.refresh_subscription()), before);
     }

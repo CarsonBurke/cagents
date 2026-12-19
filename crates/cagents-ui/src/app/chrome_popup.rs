@@ -404,7 +404,10 @@ impl Cagents {
     fn modal_size(&self) -> Option<(u32, u32)> {
         let ui_scale = self.settings.ui_scale;
         let px = |length: f32| (length * ui_scale).round();
-        let (width, height) = (px(self.window_width), px(self.window_height));
+        let (width, height) = (
+            px(self.window_geometry.width),
+            px(self.window_geometry.height),
+        );
         (width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0)
             .then_some((width as u32, height as u32))
     }
@@ -1339,8 +1342,8 @@ pub(super) mod tests {
     /// A window sized as the window system sized it, at 1600x1000.
     fn sized_app() -> Cagents {
         let mut app = surface_app();
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app
     }
 
@@ -1415,7 +1418,7 @@ pub(super) mod tests {
         )));
         assert!(app.chrome_popup.shown.as_ref().unwrap().focus_moved);
 
-        app.window_width = 1200.0;
+        app.window_geometry.width = 1200.0;
         drop(app.reconcile_chrome_popup(Task::none()));
         let shown = app.chrome_popup.shown.as_ref().unwrap();
         assert_eq!((shown.surface, shown.size), (surface, (1500, 1250)));
@@ -1433,8 +1436,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
@@ -1473,8 +1476,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         drop(app.update_chrome_popup(Action::SwitcherDrawn));
         let frames = |app: &Cagents| {
             cosmic::iced::advanced::subscription::into_recipes(app.chrome_popup_subscription())
@@ -1510,8 +1513,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.settings.show_status_bar = true;
         assert!(app.open_chrome_popup_by_itself(Popup::Phone));
         let opener = shown().anchor;
@@ -1538,8 +1541,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::on();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         assert!(!app.workspace_switcher_takes_surface());
         app.cycle_right();
         assert!(app.window_layer_open());
@@ -1574,8 +1577,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::on();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(shown_surface(&app).is_none());
@@ -1597,8 +1600,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
@@ -1620,8 +1623,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let (mut app, _) = crate::app::tests::alt_tab_test_app();
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let destinations = sidebar::workspace_cycle(&app.sidebar_model, &app.sidebar_state);
         for destination in &destinations {
             drop(app.update(Message::Sidebar(destination.clone())));
@@ -1658,8 +1661,8 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.window_width = 1600.0;
-        app.window_height = 1000.0;
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
@@ -1781,7 +1784,7 @@ pub(super) mod tests {
         let mut published = Vec::new();
         UserInterface::build(
             app.chrome_popup_view(surface),
-            iced::Size::new(app.window_width, app.window_height),
+            iced::Size::new(app.window_geometry.width, app.window_geometry.height),
             Cache::new(),
             &mut renderer,
         )
@@ -1921,8 +1924,8 @@ pub(super) mod tests {
         // As `synchronize_appearance` adjusts it, in the window's own
         // coordinates.
         app.settings.ui_scale = 1.25;
-        app.window_width /= 1.25;
-        app.window_height /= 1.25;
+        app.window_geometry.width /= 1.25;
+        app.window_geometry.height /= 1.25;
         drop(app.reconcile_chrome_popup(Task::none()));
         let shown = app.chrome_popup.shown.as_ref().unwrap();
         assert_eq!(

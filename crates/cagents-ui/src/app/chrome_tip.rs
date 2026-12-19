@@ -190,7 +190,7 @@ impl Cagents {
             return Task::none();
         };
         let ui_scale = self.settings.ui_scale;
-        let window_size = iced::Size::new(self.window_width, self.window_height);
+        let window_size = self.window_geometry.size();
         let surface = window::Id::unique();
         let positioner = positioner(&tip, window_size, ui_scale);
         if self.chrome_tip.asked.len() == ASKED {
@@ -246,7 +246,7 @@ impl Cagents {
             let destroyed = self.destroy_chrome_tip();
             return destroyed.chain(self.show_chrome_tip(source, tip));
         }
-        let window_size = iced::Size::new(self.window_width, self.window_height);
+        let window_size = self.window_geometry.size();
         let reposition = wayland_popup::Action::Reposition {
             id: shown.surface,
             positioner: positioner(&tip, window_size, shown.ui_scale),

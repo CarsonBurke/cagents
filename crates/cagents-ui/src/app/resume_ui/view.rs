@@ -175,7 +175,7 @@ impl Cagents {
     fn resume_geometry(&self) -> Geometry {
         let state = &self.resume_ui;
         Geometry::new(
-            iced::Size::new(self.window_width, self.window_height),
+            self.window_geometry.size(),
             state.visible.len(),
             header_height(state.scope.is_some())
                 + (self.resume_unlisted().len() + usize::from(state.withdrawn.is_some())) as f32

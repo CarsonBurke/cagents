@@ -6424,7 +6424,7 @@ fn account_popover_header_reserves_actions_before_long_plan_metadata() {
     let mut renderer = crate::app::tests::headless_renderer();
     for plan in ["pro".to_owned(), "unrecognized_provider_plan_".repeat(64)] {
         let mut app = context_inspector_test_app(false);
-        app.window_height = 600.0;
+        app.window_geometry.height = 600.0;
         let shown = app.account_ui.add_managed_fixture(Provider::Claude, 9913);
         let mut usage = UsageSnapshot::state(UsageStatus::Ok, "fixture", NOW);
         usage.plan = Some(plan.clone());
@@ -6529,7 +6529,7 @@ fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_fai
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
     let mut app = context_inspector_test_app(false);
-    app.window_height = 600.0;
+    app.window_geometry.height = 600.0;
     let shown = app.account_ui.add_managed_fixture(Provider::Codex, 9914);
     let mut usage = UsageSnapshot::state(UsageStatus::Ok, "fixture", NOW - 3 * 60_000);
     usage.windows = vec![UsageWindow {
@@ -6817,7 +6817,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
         }
     }
     let mut app = context_inspector_test_app(false);
-    app.window_height = 600.0;
+    app.window_geometry.height = 600.0;
     let shown = app.account_ui.add_managed_fixture(Provider::Codex, 9910);
     for key in [9911, 9912] {
         app.account_ui.add_managed_fixture(Provider::Codex, key);

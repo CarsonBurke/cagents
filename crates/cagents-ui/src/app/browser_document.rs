@@ -372,8 +372,10 @@ impl Cagents {
             }
             Action::Fetched(generation, result) => {
                 let tone = crate::pdf_viewer::theme_tone(&cosmic::theme::active());
-                let scale =
-                    effective_surface_scale(self.window_scale_factor, self.settings.ui_scale);
+                let scale = effective_surface_scale(
+                    self.window_geometry.scale_factor,
+                    self.settings.ui_scale,
+                );
                 let Some(document) = self
                     .browser_document_mut(card, Some(generation))
                     .filter(|document| matches!(document.fetch, Fetch::Running { .. }))
@@ -429,8 +431,10 @@ impl Cagents {
             Action::OpenExternally => self.open_browser_document(card),
             Action::Retry => {
                 let tone = crate::pdf_viewer::theme_tone(&cosmic::theme::active());
-                let scale =
-                    effective_surface_scale(self.window_scale_factor, self.settings.ui_scale);
+                let scale = effective_surface_scale(
+                    self.window_geometry.scale_factor,
+                    self.settings.ui_scale,
+                );
                 let Some(document) = self.browser_document_mut(card, None) else {
                     return Task::none();
                 };

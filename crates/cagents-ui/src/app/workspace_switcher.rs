@@ -515,7 +515,7 @@ impl Cagents {
 
     fn workspace_switcher_geometry(&self) -> Geometry {
         Geometry::new(
-            iced::Size::new(self.window_width, self.window_height),
+            self.window_geometry.size(),
             self.chrome_ui.workspace_switcher_rows.len(),
         )
     }
@@ -1231,7 +1231,7 @@ impl Cagents {
                     .font_size(TERMINAL_PREVIEW_FONT)
                     .font_family(&self.settings.terminal_font_family)
                     .scale_factor(effective_surface_scale(
-                        self.window_scale_factor,
+                        self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ))
                     .padding(space::M),
@@ -1500,21 +1500,21 @@ mod tests {
         drop(app.update(report(window::Event::Resized(menu), popup)));
         drop(app.update(Message::WindowScaleFactorChanged(popup, 2.0)));
         assert_eq!(
-            (app.window_width, app.window_height),
+            (app.window_geometry.width, app.window_geometry.height),
             (size.width, size.height)
         );
-        assert_eq!(app.window_scale_factor, 1.0);
-        assert!(!app.window_scale_factor_observed);
+        assert_eq!(app.window_geometry.scale_factor, 1.0);
+        assert!(!app.window_geometry.scale_factor_observed);
 
         // Once the main window's display scale factor is reported (either from
         // the startup/Opened query or a native Rescaled event), the effective
         // surface scale combines display scale and interface scale (#7945).
         app.settings.ui_scale = 1.25;
         drop(app.update(Message::WindowScaleFactorChanged(main, 2.0)));
-        assert_eq!(app.window_scale_factor, 2.0);
-        assert!(app.window_scale_factor_observed);
+        assert_eq!(app.window_geometry.scale_factor, 2.0);
+        assert!(app.window_geometry.scale_factor_observed);
         assert_eq!(
-            effective_surface_scale(app.window_scale_factor, app.settings.ui_scale),
+            effective_surface_scale(app.window_geometry.scale_factor, app.settings.ui_scale),
             2.5
         );
 

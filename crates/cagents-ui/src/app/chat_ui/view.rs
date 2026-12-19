@@ -3022,7 +3022,10 @@ impl Cagents {
                         .map(|state| self.card_display_title(state)),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
-                    effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
+                    effective_surface_scale(
+                        self.window_geometry.scale_factor,
+                        self.settings.ui_scale,
+                    ),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
