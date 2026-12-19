@@ -98,6 +98,26 @@ fn answer(mut stream: TcpStream) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return;
         }
+        ("GET", "/slow-finish.bin") => {
+            // Streams 12 chunks of 32 KiB with short pauses so a test can
+            // retire the pane mid-transfer and verify it still finishes.
+            let chunks = 12usize;
+            let chunk = [9u8; 32 * 1024];
+            let total = chunks * chunk.len();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"slow-finish.bin\"\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for _ in 0..chunks {
+                if stream.write_all(&chunk).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            return;
+        }
         ("GET", "/slow.bin") => {
             // A file that never finishes: a chunk at a time until the
             // browser hangs up.
@@ -500,6 +520,228 @@ fn an_interrupted_download_waits_to_be_resumed_or_cancelled() {
         match host.download() {
             (ended, DownloadState::Failed { .. }) if ended == id => break,
             (ended, DownloadState::Done { .. }) if ended == id => panic!("cancelled, yet done"),
+            _ => {}
+        }
+    }
+    assert!(emptied(folder.path()), "the partial file stays");
+}
+
+#[test]
+fn a_retired_pane_keeps_its_download_until_it_finishes_then_closes() {
+    let base = serve();
+    let host = Host::start("retire-finish");
+    let folder = tempfile::tempdir().unwrap();
+
+    host.navigate(format!("{base}/slow-finish.bin"));
+    let (id, started) = host.download();
+    assert!(
+        matches!(
+            started,
+            DownloadState::Started {
+                name,
+                total: Some(393_216),
+                ..
+            } if name == "slow-finish.bin"
+        ),
+        "expected slow-finish.bin to start"
+    );
+    let path = folder.path().join("slow-finish.bin");
+    host.decide(
+        id,
+        DownloadDecision::Accept {
+            path: path.to_string_lossy().into_owned(),
+        },
+    );
+    // Wait until bytes are flowing, then retire the pane.
+    loop {
+        match host.download() {
+            (progress, DownloadState::Progress { received, .. })
+                if progress == id && received > 0 =>
+            {
+                break;
+            }
+            (other, DownloadState::Done { .. }) if other == id => {
+                panic!("finished before pane could be retired")
+            }
+            (other, state @ (DownloadState::Failed { .. } | DownloadState::Interrupted { .. }))
+                if other == id =>
+            {
+                panic!("unexpected state before retire: {state:?}")
+            }
+            _ => {}
+        }
+    }
+
+    host.send(Request::Retire { pane: PANE });
+
+    // The download must finish and report Done BEFORE the host closes the pane.
+    let mut done_bytes = None;
+    let mut closed = false;
+    while !closed {
+        match host.next(Duration::from_secs(30)) {
+            Event::Download {
+                pane,
+                id: event_id,
+                state:
+                    DownloadState::Done {
+                        path: written,
+                        bytes,
+                    },
+            } if pane == PANE && event_id == id => {
+                assert_eq!(Path::new(&written), path);
+                done_bytes = Some(bytes);
+            }
+            Event::Download {
+                pane,
+                id: event_id,
+                state: DownloadState::Failed { reason },
+            } if pane == PANE && event_id == id => {
+                panic!("retired pane download failed: {reason}");
+            }
+            Event::Closed { pane } if pane == PANE => {
+                assert!(
+                    done_bytes.is_some(),
+                    "retired pane must not close before reporting DownloadState::Done"
+                );
+                closed = true;
+            }
+            _ => {}
+        }
+    }
+    let contents = std::fs::read(&path).unwrap();
+    assert_eq!(done_bytes, Some(393_216));
+    assert_eq!(contents.len(), 393_216);
+    assert!(contents.iter().all(|&byte| byte == 9));
+
+    // Retiring a pane while a download is waiting in `Stage::Asked` keeps it
+    // alive until the UI cancels it, then closes it immediately.
+    let asked = PaneId(3);
+    host.send(Request::Open {
+        pane: asked,
+        url: format!("{base}/report.zip"),
+        size: Size::new(400, 300),
+        scale: 1.0,
+        hidden: true,
+        focused: false,
+        profile: None,
+        driven: false,
+        software: true,
+        scroll: None,
+    });
+    let asked_id = loop {
+        if let Event::Download {
+            pane,
+            id,
+            state: DownloadState::Started { .. },
+        } = host.next(Duration::from_secs(30))
+            && pane == asked
+        {
+            break id;
+        }
+    };
+    host.send(Request::Retire { pane: asked });
+    host.send(Request::DownloadDecision {
+        pane: asked,
+        id: asked_id,
+        decision: DownloadDecision::Cancel,
+    });
+    while !matches!(host.next(Duration::from_secs(30)), Event::Closed { pane } if pane == asked) {}
+
+    // Retiring a pane with no active downloads closes it immediately.
+    let idle = PaneId(2);
+    host.send(Request::Open {
+        pane: idle,
+        url: "about:blank".into(),
+        size: Size::new(400, 300),
+        scale: 1.0,
+        hidden: true,
+        focused: false,
+        profile: None,
+        driven: false,
+        software: true,
+        scroll: None,
+    });
+    host.send(Request::Retire { pane: idle });
+    while !matches!(host.next(Duration::from_secs(30)), Event::Closed { pane } if pane == idle) {}
+}
+
+#[test]
+fn a_retired_pane_allows_resume_and_cancel_and_closes_on_cancel() {
+    let base = serve();
+    let host = Host::start("retire-resume-cancel");
+    let folder = tempfile::tempdir().unwrap();
+
+    host.navigate(format!("{base}/broken.bin"));
+    let (id, _) = host.download();
+    host.decide(
+        id,
+        DownloadDecision::Accept {
+            path: folder
+                .path()
+                .join("broken.bin")
+                .to_string_lossy()
+                .into_owned(),
+        },
+    );
+    loop {
+        match host.download() {
+            (interrupted, DownloadState::Interrupted { .. }) if interrupted == id => break,
+            (ended, state @ (DownloadState::Done { .. } | DownloadState::Failed { .. }))
+                if ended == id =>
+            {
+                panic!("the broken download ended: {state:?}")
+            }
+            _ => {}
+        }
+    }
+
+    // Retire the pane while the download is interrupted; it stays alive.
+    host.send(Request::Retire { pane: PANE });
+
+    // Resuming on a retired pane still works (and interrupts again here).
+    host.decide(id, DownloadDecision::Resume);
+    loop {
+        match host.next(Duration::from_secs(30)) {
+            Event::Download {
+                pane,
+                id: interrupted,
+                state: DownloadState::Interrupted { .. },
+            } if pane == PANE && interrupted == id => break,
+            Event::Closed { pane } if pane == PANE => {
+                panic!("retired pane closed while interrupted download was still active")
+            }
+            Event::Download {
+                pane,
+                id: ended,
+                state: state @ (DownloadState::Done { .. } | DownloadState::Failed { .. }),
+            } if pane == PANE && ended == id => {
+                panic!("the resumed download ended: {state:?}")
+            }
+            _ => {}
+        }
+    }
+
+    // Cancelling the interrupted download reports Failed and then closes the
+    // retired pane, leaving no partial file behind.
+    host.decide(id, DownloadDecision::Cancel);
+    let mut failed = false;
+    let mut closed = false;
+    while !closed {
+        match host.next(Duration::from_secs(30)) {
+            Event::Download {
+                pane,
+                id: ended,
+                state: DownloadState::Failed { .. },
+            } if pane == PANE && ended == id => {
+                failed = true;
+            }
+            Event::Closed { pane } if pane == PANE => {
+                assert!(
+                    failed,
+                    "retired pane must report Failed before closing on cancel"
+                );
+                closed = true;
+            }
             _ => {}
         }
     }

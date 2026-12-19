@@ -47,6 +47,7 @@ use super::{
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
     DownloadDecision, DownloadId, DownloadUpdate, ImportOffer, ImportReport, ImportRequest,
     InputMethodState, PdfFetchUpdate, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
+    downloads::{DownloadBridge, DownloadCommand},
     engine::Registration,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -98,13 +99,10 @@ impl Import {
     }
 }
 
-/// Why a download under way stopped with its page's browser: the pane
-/// closed it, the page closed itself, the page was reopened to draw its
-/// frames in software, the page stopped, or the host did.
+/// Why a download under way stopped with its page's browser: the window or
+/// pane closed it, the page closed itself, the page stopped, or the host did.
 const DOWNLOAD_CLOSED: &str = "The download stopped when its page closed.";
 const DOWNLOAD_CLOSED_BY_PAGE: &str = "The page closed itself, which stopped the download.";
-const DOWNLOAD_REOPENED: &str =
-    "The page was reopened to show it another way, which stopped the download.";
 const DOWNLOAD_PAGE_STOPPED: &str = "The page stopped, and the download with it.";
 const DOWNLOAD_HOST_GONE: &str = "The browser stopped unexpectedly, and the download with it.";
 
@@ -353,10 +351,6 @@ struct Card {
     /// Its pane's frames are drawn in software.
     software: bool,
     loading: LoadingIndicator,
-    /// The person's downloads under way, each with the pane and the host's
-    /// id for it. The pane doesn't hibernate while it has any, since its
-    /// browser takes them with it.
-    downloads: Vec<(DownloadId, PaneId, u32)>,
     /// An active host-side PDF fetch for an agent pane, by job and pane.
     pdf_fetch: Option<(u64, PaneId)>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
@@ -396,25 +390,8 @@ impl Card {
         changed
     }
 
-    /// Tells the UI how download `id` is getting on. A start or an end
-    /// always reaches it; progress the UI hasn't caught up with is replaced.
-    fn download_update(&self, id: DownloadId, update: DownloadUpdate) {
-        if !self.events.semantic(BrowserEvent::Download { id, update }) {
-            tracing::debug!(?id, "a download's progress waits for the next");
-        }
-    }
-
-    /// Its downloads under way end, `reason` being why: the host cancels
-    /// them as their browser closes, or they went with it.
-    fn downloads_lost(&mut self, reason: &str) {
-        for (id, ..) in std::mem::take(&mut self.downloads) {
-            self.download_update(
-                id,
-                DownloadUpdate::Failed {
-                    reason: reason.to_owned(),
-                },
-            );
-        }
+    /// Its active PDF fetch ends, `reason` being why its browser stopped.
+    fn pdf_fetch_lost(&mut self, reason: &str) {
         if let Some((job, _)) = self.pdf_fetch.take() {
             let pdf_reason = if reason == DOWNLOAD_HOST_GONE {
                 "The browser stopped unexpectedly before the PDF finished loading."
@@ -462,72 +439,7 @@ impl Card {
         };
         let ended = update.is_edge();
         self.pdf_fetch_update(job, update);
-        ended && self.downloads.is_empty() && self.pdf_fetch.is_none()
-    }
-
-    /// Passes on how download `host_id` of `pane` is getting on, returning
-    /// whether its end left the card with none under way.
-    fn download_event(&mut self, pane: PaneId, host_id: u32, state: wire::DownloadState) -> bool {
-        let known = self
-            .downloads
-            .iter()
-            .position(|&(_, of, id)| of == pane && id == host_id);
-        let fresh = || DownloadId(DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
-        let (id, update) = match (state, known) {
-            (
-                wire::DownloadState::Started {
-                    name,
-                    url,
-                    total,
-                    unasked,
-                    ..
-                },
-                None,
-            ) => {
-                let id = fresh();
-                self.downloads.push((id, pane, host_id));
-                (
-                    id,
-                    DownloadUpdate::Started {
-                        name,
-                        url,
-                        total,
-                        unasked,
-                    },
-                )
-            }
-            // It never began, so nothing waits on it.
-            (wire::DownloadState::Refused { name }, None) => {
-                (fresh(), DownloadUpdate::Refused { name })
-            }
-            (wire::DownloadState::Progress { received, total }, Some(index)) => (
-                self.downloads[index].0,
-                DownloadUpdate::Progress { received, total },
-            ),
-            (wire::DownloadState::Interrupted { reason }, Some(index)) => (
-                self.downloads[index].0,
-                DownloadUpdate::Interrupted { reason },
-            ),
-            (wire::DownloadState::Done { path, bytes }, Some(index)) => (
-                self.downloads.remove(index).0,
-                DownloadUpdate::Finished {
-                    path: path.into(),
-                    bytes,
-                },
-            ),
-            (wire::DownloadState::Failed { reason }, Some(index)) => (
-                self.downloads.remove(index).0,
-                DownloadUpdate::Failed { reason },
-            ),
-            // One the UI cancelled, or a repeat.
-            _ => return false,
-        };
-        let ended = matches!(
-            update,
-            DownloadUpdate::Finished { .. } | DownloadUpdate::Failed { .. }
-        );
-        self.download_update(id, update);
-        ended && self.downloads.is_empty()
+        ended && self.pdf_fetch.is_none()
     }
 
     fn lifecycle_changed(&self) {
@@ -612,11 +524,23 @@ struct Client {
     /// Whether the host asked to tell the person once that cookies are stored
     /// without the system keyring, until one of the person's cards delivers it.
     cookies_without_keyring: bool,
+    /// Shared window-level download bridge (#8120).
+    downloads_bridge: Arc<DownloadBridge>,
+    /// The person's downloads under way across open and retired panes, each
+    /// with the pane and the host's id for it.
+    downloads: Vec<(DownloadId, PaneId, u32)>,
+    /// Host panes whose UI cards closed (or reopened in software) while their
+    /// downloads were still running; the host closes each once its last active
+    /// download ends or is cancelled.
+    retired_panes: HashSet<PaneId>,
 }
 
 impl Client {
     fn run(registrations: Receiver<(Registration, Option<AgentPane>)>, wake: Arc<Wake>) {
         crate::runtime_state::enter_browser_engine_thread();
+        let downloads_bridge = super::downloads::live_bridge();
+        let download_wake = wake.clone();
+        downloads_bridge.set_waker(Some(Waker(Box::new(move || download_wake.wake()))));
         let mut client = Client {
             registrations: Some(registrations),
             wake,
@@ -634,12 +558,16 @@ impl Client {
             offer: None,
             unsandboxed: None,
             cookies_without_keyring: false,
+            downloads_bridge,
+            downloads: Vec::new(),
+            retired_panes: HashSet::new(),
         };
         loop {
             client.wake.clear();
             client.accept_registrations();
             client.take_connected();
             client.serve_cards();
+            client.serve_downloads();
             client.read_host();
             client.watch_import();
             client.pass_on_offer();
@@ -653,6 +581,7 @@ impl Client {
             client.flush();
             client.wait();
         }
+        client.downloads_bridge.set_waker(None);
         client.flush();
         if let Some(host) = client.host.take() {
             host.stop();
@@ -711,7 +640,6 @@ impl Client {
             connected: false,
             driven,
             hibernation_deferred: false,
-            downloads: Vec::new(),
             pdf_fetch: None,
             pane: None,
             history: navigation::PaneHistory::default(),
@@ -834,33 +762,244 @@ impl Client {
         Ok(shared)
     }
 
-    /// Closes card `index`'s browser; its downloads under way stop, as
-    /// `downloads` says why. The host's confirmation is not awaited.
-    fn close_browser(&mut self, index: usize, downloads: &str) {
-        self.close_browser_inner(index, true, downloads);
+    /// Closes card `index`'s browser, retiring it in the host if
+    /// `retire_downloads` is set and it still has active downloads. The host's
+    /// confirmation is not awaited.
+    fn close_browser(&mut self, index: usize, retire_downloads: bool, downloads: &str) {
+        self.close_browser_inner(index, true, retire_downloads, downloads);
     }
 
-    fn close_browser_inner(&mut self, index: usize, emit_loading: bool, downloads: &str) {
-        let card = &mut self.cards[index];
-        card.history.close(&mut card.restore);
-        if let Some(pane) = card.pane.take() {
-            if let Some(host) = &mut self.host {
+    fn close_browser_inner(
+        &mut self,
+        index: usize,
+        emit_loading: bool,
+        retire_downloads: bool,
+        downloads: &str,
+    ) {
+        let pane = {
+            let card = &mut self.cards[index];
+            card.history.close(&mut card.restore);
+            let pane = card.pane.take();
+            if pane.is_some() {
+                gone(self.relay.as_ref(), card);
+                card.pdf_fetch_lost(downloads);
+                // A closed browser has no text field for an input method, and
+                // its pointer shape goes with it.
+                card.events.semantic(BrowserEvent::InputMethod(None));
+                card.events
+                    .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
+            }
+            card.surface = None;
+            if emit_loading {
+                let change = card.loading.closed();
+                card.emit_loading(change);
+            } else {
+                card.loading.reopening();
+            }
+            pane
+        };
+        if let Some(pane) = pane {
+            if retire_downloads && self.pane_has_downloads(pane) {
+                self.retired_panes.insert(pane);
+                if let Some(host) = &mut self.host {
+                    host.send(Request::Retire { pane });
+                }
+            } else {
+                if let Some(host) = &mut self.host {
+                    host.send(Request::Close { pane });
+                }
+                self.downloads_lost_for_pane(pane, downloads);
+            }
+        }
+    }
+
+    fn pane_has_downloads(&self, pane: PaneId) -> bool {
+        self.downloads.iter().any(|&(_, of, _)| of == pane)
+    }
+
+    fn card_has_downloads(&self, index: usize) -> bool {
+        self.cards[index]
+            .pane
+            .is_some_and(|pane| self.pane_has_downloads(pane))
+    }
+
+    fn download_update(&self, id: DownloadId, update: DownloadUpdate) {
+        self.downloads_bridge.publish(id, update);
+    }
+
+    fn downloads_lost_for_pane(&mut self, pane: PaneId, reason: &str) {
+        let mut lost = Vec::new();
+        self.downloads.retain(|&(id, of, _)| {
+            if of == pane {
+                lost.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in lost {
+            self.download_update(
+                id,
+                DownloadUpdate::Failed {
+                    reason: reason.to_owned(),
+                },
+            );
+        }
+    }
+
+    fn all_downloads_lost(&mut self, reason: &str) {
+        self.retired_panes.clear();
+        for (id, ..) in std::mem::take(&mut self.downloads) {
+            self.download_update(
+                id,
+                DownloadUpdate::Failed {
+                    reason: reason.to_owned(),
+                },
+            );
+        }
+    }
+
+    /// Passes on how download `host_id` of `pane` is getting on, returning the
+    /// owning card's index if its end left that card with no active downloads.
+    fn download_event(
+        &mut self,
+        pane: PaneId,
+        host_id: u32,
+        state: wire::DownloadState,
+    ) -> Option<usize> {
+        let known = self
+            .downloads
+            .iter()
+            .position(|&(_, of, id)| of == pane && id == host_id);
+        let fresh = || DownloadId(DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let (id, update) = match (state, known) {
+            (
+                wire::DownloadState::Started {
+                    name,
+                    url,
+                    total,
+                    unasked,
+                    ..
+                },
+                None,
+            ) => {
+                // Only live cards can start new downloads. If a retired pane
+                // emitted Started before Request::Retire reached the host,
+                // cancel it immediately so the host doesn't hold the retired
+                // pane open waiting for a decision.
+                if self.card_for(pane).is_none() {
+                    if self.retired_panes.contains(&pane)
+                        && let Some(host) = &mut self.host
+                    {
+                        host.send(Request::DownloadDecision {
+                            pane,
+                            id: host_id,
+                            decision: wire::DownloadDecision::Cancel,
+                        });
+                    }
+                    return None;
+                }
+                let id = fresh();
+                self.downloads.push((id, pane, host_id));
+                (
+                    id,
+                    DownloadUpdate::Started {
+                        name,
+                        url,
+                        total,
+                        unasked,
+                    },
+                )
+            }
+            // It never began, so nothing waits on it.
+            (wire::DownloadState::Refused { name }, None) => {
+                (fresh(), DownloadUpdate::Refused { name })
+            }
+            (wire::DownloadState::Progress { received, total }, Some(index)) => (
+                self.downloads[index].0,
+                DownloadUpdate::Progress { received, total },
+            ),
+            (wire::DownloadState::Interrupted { reason }, Some(index)) => (
+                self.downloads[index].0,
+                DownloadUpdate::Interrupted { reason },
+            ),
+            (wire::DownloadState::Done { path, bytes }, Some(index)) => (
+                self.downloads.remove(index).0,
+                DownloadUpdate::Finished {
+                    path: path.into(),
+                    bytes,
+                },
+            ),
+            (wire::DownloadState::Failed { reason }, Some(index)) => (
+                self.downloads.remove(index).0,
+                DownloadUpdate::Failed { reason },
+            ),
+            // One the UI cancelled, or a repeat.
+            _ => return None,
+        };
+        let ended = matches!(
+            update,
+            DownloadUpdate::Finished { .. } | DownloadUpdate::Failed { .. }
+        );
+        self.download_update(id, update);
+        if ended && !self.pane_has_downloads(pane) {
+            self.card_for(pane)
+        } else {
+            None
+        }
+    }
+
+    fn serve_downloads(&mut self) {
+        let mut served = 0;
+        while let Some(command) = self.downloads_bridge.try_recv() {
+            match command {
+                DownloadCommand::Decide { id, decision } => self.decide_download(id, decision),
+                DownloadCommand::Retry { id, url } => self.retry_download(id, url),
+                DownloadCommand::CancelAll => self.cancel_all_downloads(),
+            }
+            served += 1;
+            if served == 64 {
+                self.wake.wake();
+                break;
+            }
+        }
+    }
+
+    fn retry_download(&mut self, id: DownloadId, url: String) {
+        let pane = self
+            .cards
+            .iter()
+            .find(|card| {
+                card.profile.is_none() && card.pane.is_some() && !card.closed && card.visible
+            })
+            .or_else(|| {
+                self.cards
+                    .iter()
+                    .find(|card| card.profile.is_none() && card.pane.is_some() && !card.closed)
+            })
+            .and_then(|card| card.pane);
+        if let (Some(pane), Some(host)) = (pane, &mut self.host) {
+            host.send(Request::StartDownload { pane, url });
+            self.download_update(id, DownloadUpdate::RetryStarted);
+        } else {
+            self.download_update(id, DownloadUpdate::RetryUnavailable);
+        }
+    }
+
+    fn cancel_all_downloads(&mut self) {
+        let downloads = std::mem::take(&mut self.downloads);
+        let retired = std::mem::take(&mut self.retired_panes);
+        if let Some(host) = &mut self.host {
+            for (_, pane, host_id) in downloads {
+                host.send(Request::DownloadDecision {
+                    pane,
+                    id: host_id,
+                    decision: wire::DownloadDecision::Cancel,
+                });
+            }
+            for pane in retired {
                 host.send(Request::Close { pane });
             }
-            gone(self.relay.as_ref(), card);
-            card.downloads_lost(downloads);
-            // A closed browser has no text field for an input method, and
-            // its pointer shape goes with it.
-            card.events.semantic(BrowserEvent::InputMethod(None));
-            card.events
-                .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
-        }
-        card.surface = None;
-        if emit_loading {
-            let change = card.loading.closed();
-            card.emit_loading(change);
-        } else {
-            card.loading.reopening();
         }
     }
 
@@ -944,12 +1083,6 @@ impl Client {
                     .ok();
                 self.paste(index, id, text);
             }
-            Command::Download { id, decision } => self.decide_download(index, id, decision),
-            Command::RetryDownload { url } => {
-                if let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) {
-                    host.send(Request::StartDownload { pane, url });
-                }
-            }
             Command::FetchPdf {
                 job,
                 url,
@@ -1005,22 +1138,22 @@ impl Client {
         }
     }
 
-    /// Passes the UI's decision on download `id` to the host. One cancelled
-    /// is the UI's no longer, whatever the host says of it after.
-    fn decide_download(&mut self, index: usize, id: DownloadId, decision: DownloadDecision) {
-        let card = &mut self.cards[index];
-        let Some(position) = card.downloads.iter().position(|(known, ..)| *known == id) else {
+    /// Passes the UI's decision on download `id` to the host, whether its
+    /// owning pane is still open or retired. One cancelled is the UI's no
+    /// longer, whatever the host says of it after.
+    fn decide_download(&mut self, id: DownloadId, decision: DownloadDecision) {
+        let Some(position) = self.downloads.iter().position(|(known, ..)| *known == id) else {
             return;
         };
-        let (_, pane, host_id) = card.downloads[position];
+        let (_, pane, host_id) = self.downloads[position];
         let decision = match decision {
             DownloadDecision::Accept(path) => match path.to_str() {
                 Some(path) => wire::DownloadDecision::Accept {
                     path: path.to_owned(),
                 },
                 None => {
-                    card.downloads.remove(position);
-                    card.download_update(
+                    self.downloads.remove(position);
+                    self.download_update(
                         id,
                         DownloadUpdate::Failed {
                             reason: "The browser can't write to the app's cache folder.".to_owned(),
@@ -1031,11 +1164,11 @@ impl Client {
             },
             DownloadDecision::Resume => wire::DownloadDecision::Resume,
             DownloadDecision::Cancel => {
-                card.downloads.remove(position);
+                self.downloads.remove(position);
                 wire::DownloadDecision::Cancel
             }
         };
-        if card.pane == Some(pane)
+        if (self.card_for(pane).is_some() || self.retired_panes.contains(&pane))
             && let Some(host) = &mut self.host
         {
             host.send(Request::DownloadDecision {
@@ -1044,7 +1177,9 @@ impl Client {
                 decision,
             });
         }
-        self.hibernate_when_idle(index);
+        if let Some(index) = self.card_for(pane) {
+            self.hibernate_when_idle(index);
+        }
     }
 
     /// Starts a host-side fetch of an agent pane's PDF into `path`.
@@ -1108,14 +1243,15 @@ impl Client {
     /// Hibernates card `index` once nothing holds it open, if the window let
     /// it hibernate meanwhile.
     fn hibernate_when_idle(&mut self, index: usize) {
-        let card = &mut self.cards[index];
-        if card.downloads.is_empty()
-            && card.pdf_fetch.is_none()
-            && !card.driven
-            && !card.visible
-            && std::mem::take(&mut card.hibernation_deferred)
-        {
-            self.hibernate(index);
+        if !self.card_has_downloads(index) {
+            let card = &mut self.cards[index];
+            if card.pdf_fetch.is_none()
+                && !card.driven
+                && !card.visible
+                && std::mem::take(&mut card.hibernation_deferred)
+            {
+                self.hibernate(index);
+            }
         }
     }
 
@@ -1274,7 +1410,7 @@ impl Client {
             return;
         }
         if self.cards[index].driven
-            || !self.cards[index].downloads.is_empty()
+            || self.card_has_downloads(index)
             || self.cards[index].pdf_fetch.is_some()
         {
             self.cards[index].hibernation_deferred = true;
@@ -1283,7 +1419,7 @@ impl Client {
         if self.cards[index].lifecycle.begin_hibernation().is_ok() {
             self.cards[index].lifecycle_changed();
         }
-        self.close_browser(index, DOWNLOAD_CLOSED);
+        self.close_browser(index, false, DOWNLOAD_CLOSED);
         if self.cards[index].lifecycle.resources_destroyed().is_ok() {
             self.cards[index].lifecycle_changed();
         }
@@ -1494,10 +1630,11 @@ impl Client {
                     .into(),
             ));
         }
+        self.all_downloads_lost(DOWNLOAD_HOST_GONE);
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
-                card.downloads_lost(DOWNLOAD_HOST_GONE);
+                card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
                 card.fault(reason.clone());
             }
         }
@@ -1605,6 +1742,23 @@ impl Client {
             }
             // Only a snapshot host draws snapshots, and panes never ask one.
             Event::Snapshot { .. } => return,
+            Event::Download { pane, id, state } => {
+                if let Some(index) = self.download_event(*pane, *id, state.clone()) {
+                    self.hibernate_when_idle(index);
+                }
+                return;
+            }
+            Event::Closed { pane } if self.retired_panes.remove(pane) => {
+                self.downloads_lost_for_pane(*pane, DOWNLOAD_CLOSED);
+                return;
+            }
+            Event::Terminated { pane, .. } if self.retired_panes.remove(pane) => {
+                if let Some(host) = &mut self.host {
+                    host.send(Request::Close { pane: *pane });
+                }
+                self.downloads_lost_for_pane(*pane, DOWNLOAD_PAGE_STOPPED);
+                return;
+            }
             Event::Failed {
                 pane: None,
                 message,
@@ -1632,6 +1786,7 @@ impl Client {
         let card = &mut self.cards[index];
         let mut released = Vec::new();
         let mut close = None;
+        let mut lost_downloads: Option<(PaneId, &'static str)> = None;
         // Its GPU frames failed: it opens again, drawn in software.
         let mut reopen = None;
         // A paste the UI couldn't take, answered at once.
@@ -1667,9 +1822,12 @@ impl Client {
                     Err(error) => {
                         tracing::warn!(error, "the browser shared a buffer that can't be shown");
                         close = card.pane.take();
+                        if let Some(pane) = close {
+                            lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
+                        }
                         gone(self.relay.as_ref(), card);
                         card.surface = None;
-                        card.downloads_lost(DOWNLOAD_PAGE_STOPPED);
+                        card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                         card.fault("The desktop can't show this browser's frames.".to_owned());
                     }
                 }
@@ -1865,22 +2023,26 @@ impl Client {
             Event::Terminated { reason, .. } | Event::SoftwareNeeded { reason, .. } => {
                 // The browser outlives its page's process; close it too.
                 close = card.pane.take();
+                if let Some(pane) = close {
+                    lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
+                }
                 card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
-                card.downloads_lost(DOWNLOAD_PAGE_STOPPED);
+                card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                 card.fault(reason);
             }
-            Event::Closed { .. } => {
+            Event::Closed { pane } => {
                 // A browser the card closed is no longer its pane, so this
                 // is one the page closed itself.
                 card.pane = None;
+                lost_downloads = Some((pane, DOWNLOAD_CLOSED_BY_PAGE));
                 card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
                 let change = card.loading.closed();
                 card.emit_loading(change);
-                card.downloads_lost(DOWNLOAD_CLOSED_BY_PAGE);
+                card.pdf_fetch_lost(DOWNLOAD_CLOSED_BY_PAGE);
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
@@ -1907,13 +2069,11 @@ impl Client {
                 }
                 None => tracing::debug!(bytes = url.len(), "ignored a PDF not the page shown"),
             },
-            Event::Download { pane, id, state } => {
-                rehibernate = card.download_event(pane, id, state);
-            }
             Event::PdfFetch { pane, job, state } => {
                 rehibernate = card.pdf_fetch_event(pane, job, state);
             }
-            Event::Ready { .. }
+            Event::Download { .. }
+            | Event::Ready { .. }
             | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
@@ -1928,6 +2088,9 @@ impl Client {
                 pool,
                 index: buffer,
             });
+        }
+        if let Some((pane, reason)) = lost_downloads {
+            self.downloads_lost_for_pane(pane, reason);
         }
         if let (Some(pane), Some(host)) = (close, &mut self.host) {
             host.send(Request::Close { pane });
@@ -1954,7 +2117,7 @@ impl Client {
         set_frame_mode(Some(wire::FrameMode::Software {
             reason: reason.to_owned(),
         }));
-        self.close_browser_inner(index, false, DOWNLOAD_REOPENED);
+        self.close_browser_inner(index, false, true, DOWNLOAD_PAGE_STOPPED);
         if self.cards[index].wants_browser() {
             self.open(index);
         } else {
@@ -2047,17 +2210,26 @@ impl Client {
     }
 
     fn reap(&mut self) {
+        let retire_downloads = self.registrations.is_some();
         for index in 0..self.cards.len() {
             if self.cards[index].mailbox.shutdown_requested() {
                 self.cards[index].closed = true;
             }
             if self.cards[index].closed {
-                self.close_browser(index, DOWNLOAD_CLOSED);
+                self.close_browser(index, retire_downloads, DOWNLOAD_CLOSED);
                 let card = &mut self.cards[index];
                 card.lifecycle.close();
                 card.mailbox.mark_engine_gone();
                 card.events
                     .semantic(BrowserEvent::LifecycleChanged(BrowserLifecycle::Closed));
+            }
+        }
+        if !retire_downloads {
+            for pane in std::mem::take(&mut self.retired_panes) {
+                if let Some(host) = &mut self.host {
+                    host.send(Request::Close { pane });
+                }
+                self.downloads_lost_for_pane(pane, DOWNLOAD_CLOSED);
             }
         }
         // Without a surface the presenter has nothing to do, and a later
@@ -2467,6 +2639,9 @@ mod tests {
             offer: None,
             unsandboxed: None,
             cookies_without_keyring: false,
+            downloads_bridge: DownloadBridge::new(),
+            downloads: Vec::new(),
+            retired_panes: HashSet::new(),
         };
         let (import, answer) = pending_import();
         client.import = Some(import);
@@ -2575,5 +2750,247 @@ mod tests {
             }),
             "software"
         );
+    }
+
+    fn test_client_with_card(pane: PaneId, keep_alive: bool) -> (Client, Receiver<()>) {
+        let (reg_tx, reg_rx) = crossbeam_channel::unbounded();
+        if !keep_alive {
+            drop(reg_tx);
+        } else {
+            std::mem::forget(reg_tx);
+        }
+        let (teardown_tx, teardown_rx) = crossbeam_channel::bounded(0);
+        let restore = BrowserRestoreState {
+            url: Url::parse("https://example.test/").unwrap(),
+            history: vec![Url::parse("https://example.test/").unwrap()],
+            history_index: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            viewport: PhysicalViewport::new(800, 600),
+        };
+        let card = Card {
+            mailbox: CommandMailbox::new(),
+            events: EventBus::new(),
+            factory: None,
+            lifecycle: LifecycleMachine::new(true),
+            residency: true,
+            presentation: true,
+            visible: true,
+            focused: false,
+            placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
+            restore,
+            profile: None,
+            browser: None,
+            connected: false,
+            driven: false,
+            hibernation_deferred: false,
+            pane: Some(pane),
+            history: navigation::PaneHistory::default(),
+            requests: HashMap::new(),
+            surface: None,
+            software: false,
+            loading: LoadingIndicator::default(),
+            pdf_fetch: None,
+            _teardown: teardown_tx,
+            closed: false,
+        };
+        let client = Client {
+            registrations: keep_alive.then_some(reg_rx),
+            wake: Arc::new(Wake::new().unwrap()),
+            cards: vec![card],
+            host: None,
+            relay: None,
+            reported: Arc::default(),
+            connected: HashSet::new(),
+            presenter: None,
+            checking_frames: false,
+            panes: pane.0,
+            software: false,
+            import: None,
+            imports: 0,
+            offer: None,
+            unsandboxed: None,
+            cookies_without_keyring: false,
+            downloads_bridge: DownloadBridge::new(),
+            downloads: Vec::new(),
+            retired_panes: HashSet::new(),
+        };
+        (client, teardown_rx)
+    }
+
+    #[test]
+    fn closing_a_card_with_active_download_retires_pane_releases_teardown_and_routes_updates() {
+        let pane = PaneId(10);
+        let (mut client, teardown_rx) = test_client_with_card(pane, true);
+
+        // Start a download on the live card.
+        client.host_event(
+            Event::Download {
+                pane,
+                id: 7,
+                state: wire::DownloadState::Started {
+                    name: "archive.zip".into(),
+                    url: "https://example.test/archive.zip".into(),
+                    mime: "application/zip".into(),
+                    total: Some(100),
+                    unasked: false,
+                },
+            },
+            Vec::new(),
+        );
+        let started = client.downloads_bridge.events().try_recv().unwrap();
+        let download_id = started.id;
+        assert!(matches!(started.update, DownloadUpdate::Started { .. }));
+
+        // Closing the card retires the pane instead of failing the download,
+        // and immediately reaps the card so BrowserHandle::shutdown returns.
+        client.cards[0].mailbox.request_shutdown();
+        client.reap();
+        assert!(client.cards.is_empty());
+        assert!(
+            teardown_rx.recv().is_err(),
+            "card teardown barrier must release immediately on reap"
+        );
+        assert!(client.retired_panes.contains(&pane));
+        assert!(client.downloads_bridge.events().try_recv().is_err());
+
+        // Subsequent progress and completion for the retired pane still reach
+        // the window download bridge.
+        client.host_event(
+            Event::Download {
+                pane,
+                id: 7,
+                state: wire::DownloadState::Progress {
+                    received: 50,
+                    total: Some(100),
+                },
+            },
+            Vec::new(),
+        );
+        client.host_event(
+            Event::Download {
+                pane,
+                id: 7,
+                state: wire::DownloadState::Done {
+                    path: "/cache/archive.zip".into(),
+                    bytes: 100,
+                },
+            },
+            Vec::new(),
+        );
+        let progress = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(progress.id, download_id);
+        assert!(matches!(
+            progress.update,
+            DownloadUpdate::Progress { received: 50, .. }
+        ));
+        let done = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(done.id, download_id);
+        assert!(matches!(
+            done.update,
+            DownloadUpdate::Finished { bytes: 100, .. }
+        ));
+
+        // When the retired pane then reports Closed, it is removed cleanly with
+        // no spurious failure event.
+        client.host_event(Event::Closed { pane }, Vec::new());
+        assert!(!client.retired_panes.contains(&pane));
+        assert!(client.downloads_bridge.events().try_recv().is_err());
+    }
+
+    #[test]
+    fn retired_pane_termination_shutdown_cancel_all_and_retry_unavailable() {
+        let pane = PaneId(11);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        client.host_event(
+            Event::Download {
+                pane,
+                id: 1,
+                state: wire::DownloadState::Started {
+                    name: "a.bin".into(),
+                    url: "https://example.test/a.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    total: None,
+                    unasked: false,
+                },
+            },
+            Vec::new(),
+        );
+        let id = client.downloads_bridge.events().try_recv().unwrap().id;
+        client.cards[0].mailbox.request_shutdown();
+        client.reap();
+        assert!(client.retired_panes.contains(&pane));
+
+        // A late Started arriving for a retired pane is ignored rather than
+        // added to `client.downloads`.
+        client.host_event(
+            Event::Download {
+                pane,
+                id: 2,
+                state: wire::DownloadState::Started {
+                    name: "late.bin".into(),
+                    url: "https://example.test/late.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    total: None,
+                    unasked: false,
+                },
+            },
+            Vec::new(),
+        );
+        assert_eq!(client.downloads.len(), 1);
+        assert!(client.downloads_bridge.events().try_recv().is_err());
+
+        // Unexpected termination of a retired pane fails its active download
+        // and clears `retired_panes`.
+        client.host_event(
+            Event::Terminated {
+                pane,
+                reason: "crashed".into(),
+            },
+            Vec::new(),
+        );
+        assert!(!client.retired_panes.contains(&pane));
+        let failed = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(failed.id, id);
+        assert!(matches!(failed.update, DownloadUpdate::Failed { .. }));
+
+        // Retrying when no live person pane exists emits RetryUnavailable
+        // instead of silently dropping the request.
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id,
+            url: "https://example.test/a.bin".into(),
+        });
+        client.serve_downloads();
+        let unavailable = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(unavailable.id, id);
+        assert_eq!(unavailable.update, DownloadUpdate::RetryUnavailable);
+
+        // CancelAll clears both active downloads and retired panes.
+        client
+            .downloads
+            .push((DownloadId::fixture(99), PaneId(20), 5));
+        client.retired_panes.insert(PaneId(20));
+        client.downloads_bridge.send(DownloadCommand::CancelAll);
+        client.serve_downloads();
+        assert!(client.downloads.is_empty());
+        assert!(client.retired_panes.is_empty());
+
+        // Process shutdown (`registrations == None`) fails remaining retired
+        // downloads and clears `retired_panes`.
+        client.registrations = None;
+        client
+            .downloads
+            .push((DownloadId::fixture(100), PaneId(21), 6));
+        client.retired_panes.insert(PaneId(21));
+        client.reap();
+        assert!(client.downloads.is_empty());
+        assert!(client.retired_panes.is_empty());
+        let shutdown_fail = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(shutdown_fail.id, DownloadId::fixture(100));
+        assert!(matches!(
+            shutdown_fail.update,
+            DownloadUpdate::Failed { .. }
+        ));
     }
 }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -111,8 +111,9 @@ pub const MAX_SNAPSHOT_PAGE: usize = 1024 * 1024;
 /// The most bytes of the PNG image [`Event::Snapshot`] returns.
 pub const MAX_SNAPSHOT_IMAGE: usize = 32 * 1024 * 1024;
 
-/// The most downloads one of the person's panes has under way at once; a
-/// page starting more has them refused, with [`DownloadState::Refused`].
+/// The most downloads the person's panes may have under way at once across the
+/// host (including retired panes finishing their downloads); starting more has
+/// them refused, with [`DownloadState::Refused`].
 pub const MAX_DOWNLOADS: usize = 16;
 
 /// DRM fourcc codes for the formats frames use. CEF paints BGRA in memory
@@ -416,6 +417,16 @@ pub enum Request {
     },
     /// Closes a pane's browser; the host answers with [`Event::Closed`].
     Close {
+        pane: PaneId,
+    },
+    /// Retires a pane's browser when its card closes while downloads are under
+    /// way: hides and mutes it, drops its frame buffers, navigates to
+    /// `about:blank`, refuses new downloads/popups, and keeps routing
+    /// [`Event::Download`] and [`Request::DownloadDecision`] until its last
+    /// active download ends or is cancelled, at which point the host closes it
+    /// and sends [`Event::Closed`]. If the pane has no active downloads, it
+    /// closes immediately.
+    Retire {
         pane: PaneId,
     },
     /// The UI runs no browser in agent profile `profile` any more. A
@@ -1560,6 +1571,10 @@ mod tests {
         };
         let text = serde_json::to_string(&retry).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retry);
+        let retire = Request::Retire { pane: PaneId(7) };
+        let text = serde_json::to_string(&retire).unwrap();
+        assert!(text.starts_with(r#"{"type":"retire""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retire);
     }
 
     #[test]

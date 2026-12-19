@@ -891,6 +891,11 @@ impl Cagents {
     /// `Drop` runs it again for an exit this application did not drive.
     #[cfg(target_os = "linux")]
     pub(super) fn release_browser_parent(&mut self) {
+        // Cancel window-owned downloads and drop in-flight reservations before
+        // tearing down browser panes so closing cards don't retire into the
+        // host during window shutdown (#8120).
+        self.browser_downloads_handle.cancel_all();
+        self.browser_downloads.clear();
         let cards = self
             .cards
             .iter()
@@ -912,6 +917,9 @@ impl Cagents {
         for teardown in self.browser_teardowns.drain(..) {
             let _ = teardown.join();
         }
+        // Backstop: cancel any download that arrived between the initial cancel
+        // and card shutdown.
+        self.browser_downloads_handle.cancel_all();
         self.browser_backend.retire();
         if let Some(factory) = self.browser_factory.take() {
             factory.release_parent();

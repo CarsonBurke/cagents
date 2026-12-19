@@ -419,6 +419,9 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                return 1;
+            }
             let url = text(target_url).filter(|url| !url.is_empty());
             // An agent's page opens no window it couldn't navigate to. A
             // popup opens a whole page, of the opener's origin if a blob,
@@ -637,6 +640,12 @@ wrap_request_handler! {
             user_gesture: ::std::os::raw::c_int,
             is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                let url = request
+                    .map(|request| CefString::from(&request.url()).to_string())
+                    .unwrap_or_default();
+                return i32::from(url != "about:blank");
+            }
             if !self.pane.1 {
                 return 0;
             }
@@ -800,6 +809,12 @@ wrap_dialog_handler! {
             _accept_descriptions: Option<&mut CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                if let Some(callback) = callback {
+                    callback.cancel();
+                }
+                return 1;
+            }
             // An agent opens no dialog on the person's desktop. One that
             // wants a page's file chooser intercepts it over DevTools, and
             // then this is never asked.
@@ -835,6 +850,9 @@ wrap_jsdialog_handler! {
             callback: Option<&mut JsdialogCallback>,
             _suppress_message: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                return 0;
+            }
             callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, false)).into()
         }
 
@@ -845,6 +863,12 @@ wrap_jsdialog_handler! {
             _is_reload: ::std::os::raw::c_int,
             callback: Option<&mut JsdialogCallback>,
         ) -> ::std::os::raw::c_int {
+            if host::is_retiring(self.pane.0) {
+                if let Some(callback) = callback {
+                    callback.cont(1, None);
+                }
+                return 1;
+            }
             callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, true)).into()
         }
 

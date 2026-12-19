@@ -18,12 +18,12 @@ use crate::sidebar::{self, SidebarAction};
 use crate::ui_controls::Icon;
 use crate::workspace_widget;
 
+#[cfg(target_os = "linux")]
+use super::browser_document;
 use super::{
     CaptionSource, MutationKind, card_accessible_name, card_close_name, card_control_id, chat_ui,
     chrome_ui, terminal_failure,
 };
-#[cfg(target_os = "linux")]
-use super::{browser_document, browser_downloads};
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,8 +121,6 @@ pub(super) struct BrowserRuntime {
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     pub(super) document: Option<Box<browser_document::BrowserDocument>>,
-    /// Files the page downloaded or is downloading, shown under it.
-    pub(super) downloads: browser_downloads::Downloads,
     /// The agent profile the page runs in, or `None` for the person's.
     pub(super) profile: Option<crate::browser::Profile>,
     /// Its agent controls it, as the engine was last told.

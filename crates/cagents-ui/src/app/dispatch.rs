@@ -2126,7 +2126,11 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
             #[cfg(target_os = "linux")]
-            Message::BrowserDownload(card, action) => self.update_browser_download(card, action),
+            Message::BrowserDownload(action) => self.update_browser_download(action),
+            #[cfg(target_os = "linux")]
+            Message::BrowserDownloadEvent { id, update } => {
+                self.browser_download_updated(id, update)
+            }
             #[cfg(target_os = "linux")]
             Message::BrowserDocumentOpened(result) => {
                 if let Err(error) = result {

@@ -14045,6 +14045,10 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(target_os = "linux")]
         browser_clipboard: browser_clipboard::State::default(),
         #[cfg(target_os = "linux")]
+        browser_downloads: browser_downloads::Downloads::default(),
+        #[cfg(target_os = "linux")]
+        browser_downloads_handle: crate::browser::BrowserDownloadsHandle::fixture(),
+        #[cfg(target_os = "linux")]
         chrome_popup: chrome_popup::State::default(),
         #[cfg(target_os = "linux")]
         chrome_tip: chrome_tip::State::default(),

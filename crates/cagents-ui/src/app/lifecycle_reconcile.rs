@@ -1218,12 +1218,6 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
-            BrowserEvent::Download {
-                id: download,
-                update,
-            } => {
-                tasks.push(self.browser_download_updated(id, download, update));
-            }
             BrowserEvent::PdfFetch { job, update } => {
                 tasks.push(self.browser_document_pdf_fetch(id, job, update));
             }

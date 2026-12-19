@@ -8,6 +8,7 @@
 
 mod cef;
 mod content;
+mod downloads;
 mod engine;
 mod file;
 mod handle;
@@ -20,6 +21,7 @@ mod types;
 mod widget;
 
 pub use content::{UnrenderableDocument, is_pdf_type};
+pub use downloads::BrowserDownloadsHandle;
 pub use engine::ProcessShutdown;
 pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};
 pub use handle::BrowserHandle;
