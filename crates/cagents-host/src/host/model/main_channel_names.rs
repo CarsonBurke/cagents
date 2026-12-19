@@ -249,9 +249,13 @@ mod tests {
                 .unwrap();
         }
         let before = super::super::Registry::at(&path).unwrap().model().unwrap();
-        // Restore the published schema 60 header the old daemon left.
+        // Convert back to the published schema 60 layout, then restore the
+        // branch name the old daemon gave the channel.
+        assert_eq!(
+            super::super::Registry::downgrade_at(&path, 60).unwrap(),
+            Some(super::super::SCHEMA_VERSION)
+        );
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.pragma_update(None, "user_version", 60).unwrap();
         db.execute("UPDATE channels SET title = ?1", [&branch])
             .unwrap();
         drop(db);
