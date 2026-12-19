@@ -2616,7 +2616,8 @@ impl Cagents {
         } else {
             self.workspace.focused()
         };
-        if let Some(path) = focused.and_then(|card| self.terminal_working_directories.get(&card)) {
+        if let Some(path) = focused.and_then(|card| self.terminal_ui.working_directories.get(&card))
+        {
             return Some(path.clone());
         }
         // A channel's directory rather than the strip it installed: the

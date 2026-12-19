@@ -996,7 +996,7 @@ impl Cagents {
         let mut residency = Residency::Hydrating { epoch: 1 };
         match &mut card.kind {
             CardKind::Terminal(session) => {
-                if let Some(path) = self.terminal_working_directories.get(&source_id) {
+                if let Some(path) = self.terminal_ui.working_directories.get(&source_id) {
                     session.launch.working_directory = path.clone();
                 }
                 if crate::agent::Provider::from_program(&session.launch.program).is_some() {

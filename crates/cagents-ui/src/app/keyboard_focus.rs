@@ -635,7 +635,11 @@ impl Cagents {
         }
         if let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
-            && self.terminal_find.get(&card).is_some_and(|find| find.open)
+            && self
+                .terminal_ui
+                .find
+                .get(&card)
+                .is_some_and(|find| find.open)
             && let keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key),
                 ..

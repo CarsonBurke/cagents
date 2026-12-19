@@ -121,7 +121,7 @@ impl Cagents {
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog_open(),
             ModalLayer::Device => self.device_ui.open,
             ModalLayer::ChatImageGallery => self.chat_ui.image_dialog.is_some(),
-            ModalLayer::TerminalPaste => self.terminal_paste.is_some(),
+            ModalLayer::TerminalPaste => self.terminal_ui.paste.is_some(),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => self.browser_import.open(),
             ModalLayer::SessionRecovery => self.session_recovery.open(),
@@ -303,7 +303,8 @@ impl Cagents {
             ModalLayer::ChatImageGallery => None,
             ModalLayer::TerminalPaste => (!captured)
                 .then(|| {
-                    self.terminal_paste
+                    self.terminal_ui
+                        .paste
                         .as_ref()
                         .map(|(card, _)| *card)
                         .map(|card| {

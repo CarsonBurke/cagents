@@ -227,8 +227,13 @@ impl Snapshot {
                 .map(|(card, owner)| (*card, owner.clone()))
                 .collect(),
             protections: app.projected_protections.clone(),
-            terminal_directories: app.terminal_working_directories.keys().copied().collect(),
-            terminal_finds: app.terminal_find.keys().copied().collect(),
+            terminal_directories: app
+                .terminal_ui
+                .working_directories
+                .keys()
+                .copied()
+                .collect(),
+            terminal_finds: app.terminal_ui.find.keys().copied().collect(),
             source_reads: format!(
                 "source {} running {}; {}; {}",
                 app.refresh_ui.source_generation,

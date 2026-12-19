@@ -1009,7 +1009,7 @@ impl Cagents {
                     self.set_terminal_review_owner(Some(card));
                     self.choose_workspace_card(card)
                 } else {
-                    if self.terminal_review_card == Some(card) {
+                    if self.terminal_ui.review_card == Some(card) {
                         self.set_terminal_review_owner(None);
                     }
                     Task::none()
@@ -1708,7 +1708,7 @@ impl Cagents {
                         || self.chat_menu_open()
                         // The pointer leaving the menu over the next pane
                         // must not take the focus, and the menu, from it.
-                        || self.terminal_context.is_some()
+                        || self.terminal_ui.context.is_some()
                         // A popup that opened by itself, which leaves the
                         // panes their keys, all the same.
                         || self.chrome_ui.popup_opened_itself())
@@ -2007,11 +2007,11 @@ impl Cagents {
                 // The terminal's menu offers the link too, and closes once
                 // it opens, as its other rows do.
                 if self
-                    .terminal_context
+                    .terminal_ui.context
                     .as_ref()
                     .is_some_and(|context| context.card == card)
                 {
-                    self.terminal_context = None;
+                    self.terminal_ui.context = None;
                 }
                 if url.scheme() == "file" {
                     self.open_document_link(Some(card), url.as_str())

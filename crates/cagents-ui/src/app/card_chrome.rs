@@ -243,10 +243,8 @@ impl Cagents {
         #[cfg(test)]
         terminal_output_tests::record_chrome();
         self.follow_hovered_tab();
-        self.terminal_working_directories
-            .retain(|card, _| self.cards.contains_key(card));
-        self.terminal_find
-            .retain(|card, _| self.cards.contains_key(card));
+        self.terminal_ui
+            .retain_cards(|card| self.cards.contains_key(card));
         self.index_cards();
         if self.chrome_ui.terminal_ordinals_revision
             != Some(self.durable.cards.structural_revision())
@@ -448,7 +446,8 @@ impl Cagents {
                 chrome.terminal_ordinal_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
                 let reported = reported.unwrap_or_else(|| self.card_display_title(card));
                 let directory = self
-                    .terminal_working_directories
+                    .terminal_ui
+                    .working_directories
                     .get(&card.id)
                     .unwrap_or(&session.launch.working_directory);
                 chrome.terminal_title_source = Some(TerminalTitleSource {
@@ -538,10 +537,8 @@ impl Cagents {
         }
         #[cfg(test)]
         terminal_output_tests::record_chrome();
-        self.terminal_working_directories
-            .retain(|card, _| self.cards.contains_key(card));
-        self.terminal_find
-            .retain(|card, _| self.cards.contains_key(card));
+        self.terminal_ui
+            .retain_cards(|card| self.cards.contains_key(card));
         for id in cards {
             if self
                 .card_state(*id)
@@ -599,7 +596,8 @@ impl Cagents {
             && self.given_pane_name(card.id).is_none()
         {
             let directory = self
-                .terminal_working_directories
+                .terminal_ui
+                .working_directories
                 .get(&card.id)
                 .unwrap_or(&session.launch.working_directory);
             let ordinal = self.shown_terminal_ordinal(card.id);
@@ -667,7 +665,8 @@ impl Cagents {
             return None;
         }
         let directory = self
-            .terminal_working_directories
+            .terminal_ui
+            .working_directories
             .get(&card.id)
             .unwrap_or(&session.launch.working_directory);
         let reported = self.card_display_title(card);
@@ -712,7 +711,7 @@ impl Cagents {
             };
         }
         if matches!(card.kind, CardKind::Terminal(_))
-            && let Some(directory) = self.terminal_working_directories.get(&card.id)
+            && let Some(directory) = self.terminal_ui.working_directories.get(&card.id)
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
@@ -802,7 +801,8 @@ impl Cagents {
             return title;
         }
         let directory = self
-            .terminal_working_directories
+            .terminal_ui
+            .working_directories
             .get(&card.id)
             .unwrap_or(&session.launch.working_directory);
         if !place.is_some_and(|place| directory.starts_with(place)) {
@@ -1099,8 +1099,7 @@ impl Cagents {
             }
         }
         self.lifecycle.remove(card);
-        self.terminal_working_directories.remove(&card);
-        self.terminal_find.remove(&card);
+        self.terminal_ui.retire_card(card);
         self.card_chrome.remove(&card);
         self.presence.remove(&card);
         self.released_repository_navigation.remove(&card);
@@ -1117,9 +1116,6 @@ impl Cagents {
         if self.latency_focus == Some(card) {
             self.latency_focus = None;
         }
-        if self.terminal_review_card == Some(card) {
-            self.set_terminal_review_owner(None);
-        }
         if self
             .workspace_resize
             .as_ref()
@@ -1131,16 +1127,6 @@ impl Cagents {
             .retain(|target| *target != card);
         self.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
-        if self
-            .terminal_paste
-            .as_ref()
-            .is_some_and(|(target, _)| *target == card)
-        {
-            self.terminal_paste = None;
-            if let Some(input) = self.terminal_paste_input.take() {
-                input.discard();
-            }
-        }
     }
 
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {
@@ -1197,16 +1183,7 @@ impl Cagents {
         signal: Option<&str>,
         intentional: bool,
     ) {
-        if self
-            .terminal_paste
-            .as_ref()
-            .is_some_and(|(target, _)| *target == card)
-        {
-            self.terminal_paste = None;
-            if let Some(input) = self.terminal_paste_input.take() {
-                input.discard();
-            }
-        }
+        self.terminal_ui.discard_paste_for(card);
         // An end is one fact, recorded by whichever report of it arrives
         // first. A surface attached to a terminal that had already ended
         // replays that report; recording it again would move the exit to now
