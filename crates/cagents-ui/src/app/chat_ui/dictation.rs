@@ -229,6 +229,274 @@ fn installed_models() -> Vec<&'static str> {
         .collect()
 }
 
+/// Writes an utterance's text where `session` is writing inside `content`,
+/// keeping the reader's caret where it was if they moved it. Returns the text
+/// change and the original caret cursor when text was inserted.
+fn insert_dictated_utterance(
+    content: &mut text_editor::Content<cosmic::Renderer>,
+    session: &mut Session,
+    text: &str,
+) -> Option<(crate::editor_history::TextChange, text_editor::Cursor)> {
+    session.partial.clear();
+    if text.is_empty() {
+        return None;
+    }
+    // Names said in the middle of a sentence keep their capital when an
+    // utterance starts with one.
+    remember_names(&mut session.names, text);
+    let mut end = session.end;
+    if !end.valid {
+        // The place was edited away: the text goes at the end.
+        end = attachment_draft::Bookmark::new(text_editor::Cursor {
+            position: last_position(content),
+            selection: None,
+        });
+    }
+    let caret = attachment_draft::Bookmark::capture(content);
+    attachment_draft::move_to(content, end.cursor);
+    // What the line holds before the words: whether they need a space,
+    // and whether they start a sentence.
+    let left = content
+        .line(end.cursor.position.line)
+        .and_then(|line| {
+            line.text
+                .get(..end.cursor.position.column)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let before = left.chars().next_back();
+    let after = content.line(end.cursor.position.line).and_then(|line| {
+        line.text
+            .get(end.cursor.position.column..)
+            .and_then(|right| right.chars().next())
+    });
+    // The recognizer starts every utterance with a capital, which only
+    // belongs where a sentence starts. A name keeps it: a word heard or
+    // written with a capital in the middle of a sentence.
+    let names = &session.names;
+    let text = fit_case(text, &left, |word| {
+        names.contains(word)
+            || (0..content.line_count())
+                .filter_map(|line| content.line(line))
+                .any(|line| mid_sentence_capitals(&line.text).any(|name| name == word))
+    });
+    let mut insertion = String::new();
+    if before.is_some_and(|before| !before.is_whitespace()) {
+        insertion.push(' ');
+    }
+    insertion.push_str(&text);
+    // A space keeps the words apart from what follows; the next words go
+    // before it, after these.
+    let spaced = after.is_some_and(|after| !after.is_whitespace());
+    if spaced {
+        insertion.push(' ');
+    }
+    let change = attachment_draft::edit(content, text_editor::Edit::Paste(Arc::new(insertion)))?;
+    session.start.changed(&change);
+    let mut position = change.inserted_end();
+    if spaced {
+        position.column -= 1;
+    }
+    session.end = attachment_draft::Bookmark::new(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+    // A caret elsewhere stays there; one at the insertion point follows
+    // the text, as typing would.
+    if caret.valid
+        && caret.cursor != end.cursor
+        && let Some(mapped) = attachment_draft::mapped(caret.cursor, &change)
+    {
+        attachment_draft::move_to(content, mapped);
+    }
+    Some((change, caret.cursor))
+}
+
+fn dictation_control_button<'a>(
+    pane: Option<&Pane>,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+    id: widget::Id,
+    on_press: Option<Message>,
+) -> Option<Element<'a, Message>> {
+    use crate::workspace_widget::{GlobalShortcut, shortcut_tooltip_named};
+    if !crate::dictation::available() {
+        return None;
+    }
+    let (tooltip, selected) = match pane {
+        Some(Pane::Session(session)) if session.phase == Phase::Finishing => (
+            crate::interaction::RichTip::new("Finishing dictation"),
+            true,
+        ),
+        Some(Pane::Session(_)) => (
+            shortcut_tooltip_named(GlobalShortcut::Dictate, shortcuts, "Stop dictating"),
+            true,
+        ),
+        _ => (
+            shortcut_tooltip_named(GlobalShortcut::Dictate, shortcuts, "Dictate"),
+            false,
+        ),
+    };
+    Some(
+        crate::ui_controls::icon_button(Icon::Microphone, tooltip)
+            .id(id)
+            .selected(selected)
+            .tone(crate::design::Tone::Themed(if selected {
+                design::accent_color
+            } else {
+                design::muted_icon_color
+            }))
+            .on_press_maybe(on_press)
+            .into(),
+    )
+}
+
+fn dictation_strip<'a>(
+    children: Vec<Element<'a, Message>>,
+    radii: [f32; 4],
+    bordered: bool,
+) -> Element<'a, Message> {
+    widget::container(
+        widget::row::with_children(children)
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(step::GAP_S)
+    .class(design::surface(Some(design::sunken), radii, bordered))
+    .into()
+}
+
+fn dictation_caption<'a>(
+    text: String,
+    class: fn(&cosmic::Theme) -> iced::widget::text::Style,
+) -> Element<'a, Message> {
+    design::caption(text)
+        .class(cosmic::theme::Text::Custom(class))
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .width(Length::Fill)
+        .into()
+}
+
+struct DictationViewSpec {
+    consent_suffix: &'static str,
+    download_id: widget::Id,
+    dismiss: Message,
+    download: Message,
+    ready_dismiss: Element<'static, Message>,
+    dictate: Message,
+    discard: Message,
+    stop: Message,
+    radii: [f32; 4],
+    bordered: bool,
+}
+
+fn dictation_pane_view<'a>(
+    pane: &Pane,
+    progress: Option<(u64, u64)>,
+    spec: DictationViewSpec,
+) -> Element<'a, Message> {
+    let strip = |children| dictation_strip(children, spec.radii, spec.bordered);
+    match pane {
+        Pane::Consent(model) => strip(vec![
+            crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
+            dictation_caption(
+                format!(
+                    "Dictation recognizes speech on this computer with {}, a {} MB \
+                     download. {}",
+                    model.name,
+                    megabytes(model.size()),
+                    spec.consent_suffix,
+                ),
+                design::secondary_text,
+            ),
+            crate::ui_controls::button::quiet("Not now")
+                .on_press(spec.dismiss)
+                .into(),
+            crate::ui_controls::button::primary("Download")
+                .id(spec.download_id)
+                .on_press(spec.download)
+                .into(),
+        ]),
+        Pane::Downloading(model) => {
+            let text = match progress {
+                Some((done, total)) if total > 0 => format!(
+                    "Downloading {}: {} of {} MB",
+                    model.name,
+                    megabytes(done),
+                    megabytes(total)
+                ),
+                _ => format!("Downloading {}…", model.name),
+            };
+            strip(vec![
+                crate::ui_controls::activity_spinner(
+                    f32::from(design::COMPACT_ICON_SIZE),
+                    design::muted_icon_color,
+                ),
+                dictation_caption(text, design::secondary_text),
+                crate::ui_controls::button::quiet("Cancel")
+                    .on_press(action(Action::DictationCancelDownload))
+                    .into(),
+            ])
+        }
+        Pane::Ready(model) => strip(vec![
+            crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
+            dictation_caption(
+                format!("{} is ready. Start dictating when you are.", model.name),
+                design::secondary_text,
+            ),
+            spec.ready_dismiss,
+            crate::ui_controls::button::primary("Dictate")
+                .on_press(spec.dictate)
+                .into(),
+        ]),
+        Pane::Session(session) => {
+            let heard = if !session.partial.is_empty() {
+                dictation_caption(session.partial.clone(), design::muted_text)
+            } else {
+                dictation_caption(
+                    match session.phase {
+                        Phase::Starting => "Opening the microphone…",
+                        Phase::Finishing => "Finishing…",
+                        Phase::Listening if session.silent => {
+                            "Listening, but the microphone hears nothing. Check that it \
+                             is not muted."
+                        }
+                        Phase::Listening if !session.loaded => {
+                            "Listening. The speech model is loading; keep talking."
+                        }
+                        Phase::Listening => "Listening…",
+                    }
+                    .to_owned(),
+                    if session.silent {
+                        design::warning_text
+                    } else {
+                        design::secondary_text
+                    },
+                )
+            };
+            let indicator: Element<'_, Message> = if session.phase == Phase::Finishing {
+                crate::ui_controls::activity_spinner(
+                    f32::from(design::COMPACT_ICON_SIZE),
+                    design::muted_icon_color,
+                )
+            } else {
+                meter(session.level.clone())
+            };
+            let finishing = session.phase == Phase::Finishing;
+            strip(vec![
+                indicator,
+                heard,
+                crate::ui_controls::button::quiet("Discard")
+                    .on_press(spec.discard)
+                    .into(),
+                crate::ui_controls::button::secondary("Done")
+                    .on_press_maybe((!finishing).then_some(spec.stop))
+                    .into(),
+            ])
+        }
+    }
+}
+
 impl Runtime {
     /// Whether this pane is listening, as opposed to finishing or idle.
     #[cfg(test)]
@@ -249,101 +517,25 @@ impl Runtime {
     /// Writes an utterance's text where this session's text goes, keeping
     /// the reader's caret where it was if they moved it.
     fn dictation_insert(&mut self, id: SessionId, text: &str) {
-        let Some(session) = self.session_mut(id) else {
+        let Some(Pane::Session(session)) = &mut self.dictation else {
             return;
         };
-        session.partial.clear();
-        if text.is_empty() {
+        if session.id != id {
             return;
         }
-        // Names said in the middle of a sentence keep their capital when an
-        // utterance starts with one.
-        remember_names(&mut session.names, text);
-        let mut end = session.end;
-        if !end.valid {
-            // The place was edited away: the text goes at the end.
-            end = attachment_draft::Bookmark::new(text_editor::Cursor {
-                position: last_position(&self.composer),
-                selection: None,
-            });
-        }
-        let caret = attachment_draft::Bookmark::capture(&self.composer);
-        attachment_draft::move_to(&mut self.composer, end.cursor);
-        // What the line holds before the words: whether they need a space,
-        // and whether they start a sentence.
-        let left = self
-            .composer
-            .line(end.cursor.position.line)
-            .and_then(|line| {
-                line.text
-                    .get(..end.cursor.position.column)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        let before = left.chars().next_back();
-        let after = self
-            .composer
-            .line(end.cursor.position.line)
-            .and_then(|line| {
-                line.text
-                    .get(end.cursor.position.column..)
-                    .and_then(|right| right.chars().next())
-            });
-        // The recognizer starts every utterance with a capital, which only
-        // belongs where a sentence starts. A name keeps it: a word heard or
-        // written with a capital in the middle of a sentence.
-        let composer = &self.composer;
-        let text = fit_case(text, &left, |word| {
-            matches!(&self.dictation, Some(Pane::Session(session)) if session.names.contains(word))
-                || (0..composer.line_count())
-                    .filter_map(|line| composer.line(line))
-                    .any(|line| mid_sentence_capitals(&line.text).any(|name| name == word))
-        });
-        let mut insertion = String::new();
-        if before.is_some_and(|before| !before.is_whitespace()) {
-            insertion.push(' ');
-        }
-        insertion.push_str(&text);
-        // A space keeps the words apart from what follows; the next words go
-        // before it, after these.
-        let spaced = after.is_some_and(|after| !after.is_whitespace());
-        if spaced {
-            insertion.push(' ');
-        }
-        let Some(change) = attachment_draft::edit(
-            &mut self.composer,
-            text_editor::Edit::Paste(Arc::new(insertion)),
-        ) else {
+        let Some((change, caret_before)) =
+            insert_dictated_utterance(&mut self.composer, session, text)
+        else {
             return;
         };
         self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
         self.refresh_reference_counts();
-        let undo_change = change.clone();
-        if let Some(Pane::Session(session)) = &mut self.dictation {
-            session.start.changed(&change);
-            let mut position = change.inserted_end();
-            if spaced {
-                position.column -= 1;
-            }
-            session.end = attachment_draft::Bookmark::new(text_editor::Cursor {
-                position,
-                selection: None,
-            });
-        }
-        // A caret elsewhere stays there; one at the insertion point follows
-        // the text, as typing would.
-        if caret.valid
-            && caret.cursor != end.cursor
-            && let Some(mapped) = attachment_draft::mapped(caret.cursor, &change)
-        {
-            attachment_draft::move_to(&mut self.composer, mapped);
-        }
         // Each utterance is a step of its own: undo takes it back out and
         // returns the caret to where the reader had it.
         self.composer_undo.record(
-            undo_change,
+            change,
             crate::editor_history::EditKind::Other,
-            caret.cursor,
+            caret_before,
             self.composer.cursor(),
             std::time::Instant::now(),
         );
@@ -426,164 +618,36 @@ impl Runtime {
         shortcuts: &crate::settings::KeyboardShortcuts,
         enabled: bool,
     ) -> Option<Element<'_, Message>> {
-        use crate::workspace_widget::{GlobalShortcut, shortcut_tooltip_named};
-        if !crate::dictation::available() {
-            return None;
-        }
         let target = self.target;
-        let (tooltip, selected) = match &self.dictation {
-            Some(Pane::Session(session)) if session.phase == Phase::Finishing => (
-                crate::interaction::RichTip::new("Finishing dictation"),
-                true,
-            ),
-            Some(Pane::Session(_)) => (
-                shortcut_tooltip_named(GlobalShortcut::Dictate, shortcuts, "Stop dictating"),
-                true,
-            ),
-            _ => (
-                shortcut_tooltip_named(GlobalShortcut::Dictate, shortcuts, "Dictate"),
-                false,
-            ),
-        };
-        let control = crate::ui_controls::icon_button(Icon::Microphone, tooltip)
-            .id(card_control_id(target.card, "chat-dictate"))
-            .selected(selected)
-            .tone(crate::design::Tone::Themed(if selected {
-                design::accent_color
-            } else {
-                design::muted_icon_color
-            }))
-            .on_press_maybe(enabled.then(|| action(Action::Dictate(target))));
-        Some(control.into())
+        dictation_control_button(
+            self.dictation.as_ref(),
+            shortcuts,
+            card_control_id(target.card, "chat-dictate"),
+            enabled.then(|| action(Action::Dictate(target))),
+        )
     }
 
     /// What dictation shows above the draft: the words being heard while
     /// listening, or the question and progress of the first download.
     pub(super) fn dictation_view(&self) -> Option<Element<'_, Message>> {
         let target = self.target;
-        fn strip(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-            widget::container(
-                widget::row::with_children(children)
-                    .spacing(step::GAP_S)
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(step::GAP_S)
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
-                false,
-            ))
-            .into()
-        }
-        let caption = |text: String,
-                       class: fn(&cosmic::Theme) -> iced::widget::text::Style|
-         -> Element<'_, Message> {
-            design::caption(text)
-                .class(cosmic::theme::Text::Custom(class))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into()
-        };
-        Some(match self.dictation.as_ref()? {
-            Pane::Consent(model) => strip(vec![
-                crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
-                caption(
-                    format!(
-                        "Dictation recognizes speech on this computer with {}, a {} MB \
-                         download. Your voice is not sent anywhere; the text is sent \
-                         like anything you type.",
-                        model.name,
-                        megabytes(model.size()),
-                    ),
-                    design::secondary_text,
-                ),
-                crate::ui_controls::button::quiet("Not now")
-                    .on_press(action(Action::DictationDismiss(target)))
-                    .into(),
-                crate::ui_controls::button::primary("Download")
-                    .id(card_control_id(target.card, "chat-dictation-download"))
-                    .on_press(action(Action::DictationDownload(target)))
-                    .into(),
-            ]),
-            Pane::Downloading(model) => {
-                let text = match self.dictation_progress {
-                    Some((done, total)) if total > 0 => format!(
-                        "Downloading {}: {} of {} MB",
-                        model.name,
-                        megabytes(done),
-                        megabytes(total)
-                    ),
-                    _ => format!("Downloading {}…", model.name),
-                };
-                strip(vec![
-                    crate::ui_controls::activity_spinner(
-                        f32::from(design::COMPACT_ICON_SIZE),
-                        design::muted_icon_color,
-                    ),
-                    caption(text, design::secondary_text),
-                    crate::ui_controls::button::quiet("Cancel")
-                        .on_press(action(Action::DictationCancelDownload))
-                        .into(),
-                ])
-            }
-            Pane::Ready(model) => strip(vec![
-                crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
-                caption(
-                    format!("{} is ready. Start dictating when you are.", model.name),
-                    design::secondary_text,
-                ),
-                small_icon(Icon::Close, "Dismiss", Action::DictationDismiss(target)),
-                crate::ui_controls::button::primary("Dictate")
-                    .on_press(action(Action::Dictate(target)))
-                    .into(),
-            ]),
-            Pane::Session(session) => {
-                let heard = if !session.partial.is_empty() {
-                    caption(session.partial.clone(), design::muted_text)
-                } else {
-                    caption(
-                        match session.phase {
-                            Phase::Starting => "Opening the microphone…",
-                            Phase::Finishing => "Finishing…",
-                            Phase::Listening if session.silent => {
-                                "Listening, but the microphone hears nothing. Check that it \
-                                 is not muted."
-                            }
-                            Phase::Listening if !session.loaded => {
-                                "Listening. The speech model is loading; keep talking."
-                            }
-                            Phase::Listening => "Listening…",
-                        }
-                        .to_owned(),
-                        if session.silent {
-                            design::warning_text
-                        } else {
-                            design::secondary_text
-                        },
-                    )
-                };
-                let indicator: Element<'_, Message> = if session.phase == Phase::Finishing {
-                    crate::ui_controls::activity_spinner(
-                        f32::from(design::COMPACT_ICON_SIZE),
-                        design::muted_icon_color,
-                    )
-                } else {
-                    meter(session.level.clone())
-                };
-                let finishing = session.phase == Phase::Finishing;
-                strip(vec![
-                    indicator,
-                    heard,
-                    crate::ui_controls::button::quiet("Discard")
-                        .on_press(action(Action::DictationDiscard(target)))
-                        .into(),
-                    crate::ui_controls::button::secondary("Done")
-                        .on_press_maybe((!finishing).then(|| action(Action::DictationStop(target))))
-                        .into(),
-                ])
-            }
-        })
+        let pane = self.dictation.as_ref()?;
+        Some(dictation_pane_view(
+            pane,
+            self.dictation_progress,
+            DictationViewSpec {
+                consent_suffix: "Your voice is not sent anywhere; the text is sent like anything you type.",
+                download_id: card_control_id(target.card, "chat-dictation-download"),
+                dismiss: action(Action::DictationDismiss(target)),
+                download: action(Action::DictationDownload(target)),
+                ready_dismiss: small_icon(Icon::Close, "Dismiss", Action::DictationDismiss(target)),
+                dictate: action(Action::Dictate(target)),
+                discard: action(Action::DictationDiscard(target)),
+                stop: action(Action::DictationStop(target)),
+                radii: [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
+                bordered: false,
+            },
+        ))
     }
 }
 
@@ -731,14 +795,115 @@ fn last_position(content: &text_editor::Content<cosmic::Renderer>) -> text_edito
 }
 
 impl Cagents {
-    /// The microphone or its shortcut: starts dictating in `target`, or
-    /// stops if it is dictating. `held` is the key that pressed it.
-    pub(super) fn dictation_toggle(
+    fn dictation_target_present(&self, target: DictationTarget) -> bool {
+        match target {
+            DictationTarget::Chat(target) => self.chat_runtime(target).is_some(),
+            DictationTarget::PullRequestBody => self.dialogs.pull_request.is_some(),
+        }
+    }
+
+    fn dictation_pane_mut(&mut self, target: DictationTarget) -> Option<&mut Option<Pane>> {
+        match target {
+            DictationTarget::Chat(target) => self
+                .chat_runtime_mut(target)
+                .map(|runtime| &mut runtime.dictation),
+            DictationTarget::PullRequestBody => self
+                .dialogs
+                .pull_request
+                .is_some()
+                .then_some(&mut self.chat_ui.dictation.pull_request.pane),
+        }
+    }
+
+    fn dictation_session_mut(
         &mut self,
-        target: Target,
+        target: DictationTarget,
+        id: SessionId,
+    ) -> Option<&mut Session> {
+        match self.dictation_pane_mut(target)? {
+            Some(Pane::Session(session)) if session.id == id => Some(session),
+            _ => None,
+        }
+    }
+
+    fn dictation_set_progress(&mut self, target: DictationTarget, progress: Option<(u64, u64)>) {
+        match target {
+            DictationTarget::Chat(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.dictation_progress = progress;
+                }
+            }
+            DictationTarget::PullRequestBody => {
+                self.chat_ui.dictation.pull_request.progress = progress;
+            }
+        }
+    }
+
+    fn dictation_note(&mut self, target: DictationTarget, note: Option<String>) {
+        match target {
+            DictationTarget::Chat(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    match note {
+                        Some(message) => runtime.note_attempt(message),
+                        None => runtime.drop_attempt_note(),
+                    }
+                }
+            }
+            DictationTarget::PullRequestBody => {
+                self.chat_ui.dictation.pull_request.note = note;
+            }
+        }
+    }
+
+    fn dictation_capture_start(
+        &self,
+        target: DictationTarget,
+    ) -> Option<attachment_draft::Bookmark> {
+        let editor = match target {
+            DictationTarget::Chat(target) => &self.chat_runtime(target)?.composer,
+            DictationTarget::PullRequestBody => &self.dialogs.pull_request.as_ref()?.body.0,
+        };
+        let here = attachment_draft::Bookmark::capture(editor);
+        Some(if here.valid {
+            attachment_draft::Bookmark::new(text_editor::Cursor {
+                position: here.cursor.position,
+                selection: None,
+            })
+        } else {
+            here
+        })
+    }
+
+    fn dictation_focus_composer(target: DictationTarget) -> Task<Message> {
+        match target {
+            DictationTarget::Chat(target) => focus(target, "chat-composer"),
+            DictationTarget::PullRequestBody => Task::none(),
+        }
+    }
+
+    fn dictation_focus_download(target: DictationTarget) -> Task<Message> {
+        match target {
+            DictationTarget::Chat(target) => focus(target, "chat-dictation-download"),
+            DictationTarget::PullRequestBody => Task::none(),
+        }
+    }
+
+    fn dictation_default_send(&self, target: DictationTarget) -> Option<PromptMode> {
+        match target {
+            DictationTarget::Chat(target) if self.settings.dictation_sends => self
+                .chat_runtime(target)
+                .map(|runtime| runtime.submit_modes()[0]),
+            _ => None,
+        }
+    }
+
+    /// Starts dictating into `target`, or stops if it is already dictating.
+    /// `held` is the key that pressed the shortcut.
+    fn dictation_toggle_target(
+        &mut self,
+        target: DictationTarget,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        let sends = self.settings.dictation_sends;
         let model = chosen_model(
             self.settings
                 .dictation_model
@@ -758,99 +923,92 @@ impl Cagents {
             self.chat_ui.dictation.installed = installed_models();
         }
         let installed = self.chat_ui.dictation.installed.contains(&model.id);
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let send = self.dictation_default_send(target);
+        let Some(pane) = self.dictation_pane_mut(target) else {
             return Task::none();
         };
-        match &runtime.dictation {
+        match pane {
             Some(Pane::Session(session)) => {
                 if session.phase != Phase::Finishing {
                     let id = session.id;
-                    let send = sends.then(|| runtime.submit_modes()[0]);
-                    return self.dictation_stop(target, id, send);
+                    return self.dictation_stop_target(target, id, send);
                 }
                 return Task::none();
             }
             Some(Pane::Consent(_)) => {
-                runtime.dictation = None;
+                *pane = None;
                 return Task::none();
             }
             Some(Pane::Downloading(_)) => return Task::none(),
             Some(Pane::Ready(_)) | None => {}
         }
         if installing == Some(model.id) {
-            runtime.dictation = Some(Pane::Downloading(model));
-            runtime.dictation_progress = progress;
+            *pane = Some(Pane::Downloading(model));
+            self.dictation_set_progress(target, progress);
             return Task::none();
         }
         if !installed {
-            runtime.dictation = Some(Pane::Consent(model));
-            return focus(target, "chat-dictation-download");
+            *pane = Some(Pane::Consent(model));
+            if target == DictationTarget::PullRequestBody {
+                self.dictation_note(target, None);
+            }
+            return Self::dictation_focus_download(target);
         }
         // One microphone: dictation elsewhere stops, keeping its words,
         // which still reach it by its session.
         self.stop_active_dictation_for_switch();
         let started = self.chat_ui.dictation.client.start(model.id);
         let level = self.chat_ui.dictation.client.level();
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(here) = self.dictation_capture_start(target) else {
             return Task::none();
         };
         match started {
             Ok(id) => {
-                let here = attachment_draft::Bookmark::capture(&runtime.composer);
-                let here = if here.valid {
-                    attachment_draft::Bookmark::new(text_editor::Cursor {
-                        position: here.cursor.position,
-                        selection: None,
-                    })
-                } else {
-                    here
-                };
                 // Listening again answers a dictation that failed before.
-                runtime.drop_attempt_note();
-                runtime.dictation = Some(Pane::Session(Session {
-                    id,
-                    phase: Phase::Starting,
-                    loaded: false,
-                    silent: false,
-                    partial: String::new(),
-                    start: here,
-                    end: here,
-                    send: None,
-                    level,
-                    names: HashSet::new(),
-                }));
-                self.chat_ui.dictation.active = Some((DictationTarget::Chat(target), id));
-                self.chat_ui
-                    .dictation
-                    .sessions
-                    .insert(id, DictationTarget::Chat(target));
+                self.dictation_note(target, None);
+                if let Some(pane) = self.dictation_pane_mut(target) {
+                    *pane = Some(Pane::Session(Session {
+                        id,
+                        phase: Phase::Starting,
+                        loaded: false,
+                        silent: false,
+                        partial: String::new(),
+                        start: here,
+                        end: here,
+                        send: None,
+                        level,
+                        names: HashSet::new(),
+                    }));
+                }
+                self.chat_ui.dictation.active = Some((target, id));
+                self.chat_ui.dictation.sessions.insert(id, target);
                 self.chat_ui.dictation.uses += 1;
                 self.chat_ui.dictation.held = held.map(|key| (key, Instant::now()));
             }
             Err(message) => {
-                runtime.dictation = None;
-                runtime.note_attempt(message);
+                if let Some(pane) = self.dictation_pane_mut(target) {
+                    *pane = None;
+                }
+                self.dictation_note(target, Some(message));
             }
         }
-        focus(target, "chat-composer")
+        Self::dictation_focus_composer(target)
+    }
+
+    /// The microphone or its shortcut: starts dictating in `target`, or
+    /// stops if it is dictating. `held` is the key that pressed it.
+    pub(super) fn dictation_toggle(
+        &mut self,
+        target: Target,
+        held: Option<keyboard::key::Physical>,
+    ) -> Task<Message> {
+        self.dictation_toggle_target(DictationTarget::Chat(target), held)
     }
 
     fn stop_active_dictation_for_switch(&mut self) {
         if let Some((other, id)) = self.chat_ui.dictation.active.take() {
-            match other {
-                DictationTarget::Chat(chat_target) => {
-                    if let Some(session) = self
-                        .chat_runtime_mut(chat_target)
-                        .and_then(|runtime| runtime.session_mut(id))
-                    {
-                        session.phase = Phase::Finishing;
-                    }
-                }
-                DictationTarget::PullRequestBody => {
-                    if let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) {
-                        session.phase = Phase::Finishing;
-                    }
-                }
+            if let Some(session) = self.dictation_session_mut(other, id) {
+                session.phase = Phase::Finishing;
             }
             self.chat_ui.dictation.client.stop(id);
         }
@@ -861,94 +1019,10 @@ impl Cagents {
         &mut self,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        if !crate::dictation::available() || self.dialogs.pull_request.is_none() {
+        if !crate::dictation::available() {
             return Task::none();
         }
-        let model = chosen_model(
-            self.settings
-                .dictation_model
-                .as_deref()
-                .unwrap_or(catalog::DEFAULT),
-        );
-        let installing = self.chat_ui.dictation.client.installing();
-        let progress = self
-            .chat_ui
-            .dictation
-            .progress
-            .map(|(_, done, total)| (done, total));
-        if !self.chat_ui.dictation.installed.contains(&model.id) {
-            self.chat_ui.dictation.installed = installed_models();
-        }
-        let installed = self.chat_ui.dictation.installed.contains(&model.id);
-        match &self.chat_ui.dictation.pull_request.pane {
-            Some(Pane::Session(session)) => {
-                if session.phase != Phase::Finishing {
-                    let id = session.id;
-                    return self.pull_request_dictation_stop(id);
-                }
-                return Task::none();
-            }
-            Some(Pane::Consent(_)) => {
-                self.chat_ui.dictation.pull_request.pane = None;
-                return Task::none();
-            }
-            Some(Pane::Downloading(_)) => return Task::none(),
-            Some(Pane::Ready(_)) | None => {}
-        }
-        if installing == Some(model.id) {
-            self.chat_ui.dictation.pull_request.pane = Some(Pane::Downloading(model));
-            self.chat_ui.dictation.pull_request.progress = progress;
-            return Task::none();
-        }
-        if !installed {
-            self.chat_ui.dictation.pull_request.pane = Some(Pane::Consent(model));
-            self.chat_ui.dictation.pull_request.note = None;
-            return Task::none();
-        }
-        self.stop_active_dictation_for_switch();
-        let started = self.chat_ui.dictation.client.start(model.id);
-        let level = self.chat_ui.dictation.client.level();
-        let Some(dialog) = self.dialogs.pull_request.as_ref() else {
-            return Task::none();
-        };
-        match started {
-            Ok(id) => {
-                let here = attachment_draft::Bookmark::capture(&dialog.body.0);
-                let here = if here.valid {
-                    attachment_draft::Bookmark::new(text_editor::Cursor {
-                        position: here.cursor.position,
-                        selection: None,
-                    })
-                } else {
-                    here
-                };
-                self.chat_ui.dictation.pull_request.note = None;
-                self.chat_ui.dictation.pull_request.pane = Some(Pane::Session(Session {
-                    id,
-                    phase: Phase::Starting,
-                    loaded: false,
-                    silent: false,
-                    partial: String::new(),
-                    start: here,
-                    end: here,
-                    send: None,
-                    level,
-                    names: HashSet::new(),
-                }));
-                self.chat_ui.dictation.active = Some((DictationTarget::PullRequestBody, id));
-                self.chat_ui
-                    .dictation
-                    .sessions
-                    .insert(id, DictationTarget::PullRequestBody);
-                self.chat_ui.dictation.uses += 1;
-                self.chat_ui.dictation.held = held.map(|key| (key, Instant::now()));
-            }
-            Err(message) => {
-                self.chat_ui.dictation.pull_request.pane = None;
-                self.chat_ui.dictation.pull_request.note = Some(message);
-            }
-        }
-        Task::none()
+        self.dictation_toggle_target(DictationTarget::PullRequestBody, held)
     }
 
     pub(in crate::app) fn pull_request_dictation_stop_active(&mut self) -> Task<Message> {
@@ -959,69 +1033,15 @@ impl Cagents {
             return Task::none();
         }
         let id = session.id;
-        self.pull_request_dictation_stop(id)
-    }
-
-    fn pull_request_dictation_stop(&mut self, id: SessionId) -> Task<Message> {
-        let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) else {
-            return Task::none();
-        };
-        session.phase = Phase::Finishing;
-        if self
-            .chat_ui
-            .dictation
-            .active
-            .is_some_and(|(_, active)| active == id)
-        {
-            self.chat_ui.dictation.active = None;
-        }
-        self.chat_ui.dictation.held = None;
-        self.chat_ui.dictation.client.stop(id);
-        Task::none()
+        self.dictation_stop_target(DictationTarget::PullRequestBody, id, None)
     }
 
     pub(in crate::app) fn pull_request_dictation_discard(&mut self) -> Task<Message> {
-        let Some(Pane::Session(session)) = &self.chat_ui.dictation.pull_request.pane else {
-            return Task::none();
-        };
-        let id = session.id;
-        let (start, end) = (session.start, session.end);
-        if let Some(dialog) = &mut self.dialogs.pull_request
-            && start.valid
-            && end.valid
-            && start.cursor.position != end.cursor.position
-        {
-            attachment_draft::move_to(
-                &mut dialog.body.0,
-                text_editor::Cursor {
-                    position: end.cursor.position,
-                    selection: Some(start.cursor.position),
-                },
-            );
-            let _ = attachment_draft::edit(&mut dialog.body.0, text_editor::Edit::Delete);
-        }
-        self.chat_ui.dictation.pull_request.pane = None;
-        self.dictation_ended(id);
-        self.chat_ui.dictation.client.cancel(id);
-        self.dictation_idle_later()
+        self.dictation_discard_target(DictationTarget::PullRequestBody)
     }
 
     pub(in crate::app) fn pull_request_dictation_download(&mut self) -> Task<Message> {
-        let Some(Pane::Consent(model)) = self.chat_ui.dictation.pull_request.pane else {
-            return Task::none();
-        };
-        match self.dictation_install(model.id) {
-            Ok(()) => {
-                self.chat_ui.dictation.pull_request.pane = Some(Pane::Downloading(model));
-                self.chat_ui.dictation.pull_request.progress = None;
-                self.chat_ui.dictation.pull_request.note = None;
-            }
-            Err(message) => {
-                self.chat_ui.dictation.pull_request.pane = None;
-                self.chat_ui.dictation.pull_request.note = Some(message);
-            }
-        }
-        Task::none()
+        self.dictation_download_target(DictationTarget::PullRequestBody)
     }
 
     pub(in crate::app) fn pull_request_dictation_dismiss(&mut self) {
@@ -1066,257 +1086,51 @@ impl Cagents {
         let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) else {
             return;
         };
-        session.partial.clear();
-        if text.is_empty() {
-            return;
-        }
-        remember_names(&mut session.names, text);
-        let mut end = session.end;
-        if !end.valid {
-            end = attachment_draft::Bookmark::new(text_editor::Cursor {
-                position: last_position(&dialog.body.0),
-                selection: None,
-            });
-        }
-        let caret = attachment_draft::Bookmark::capture(&dialog.body.0);
-        attachment_draft::move_to(&mut dialog.body.0, end.cursor);
-        let left = dialog
-            .body
-            .0
-            .line(end.cursor.position.line)
-            .and_then(|line| {
-                line.text
-                    .get(..end.cursor.position.column)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        let before = left.chars().next_back();
-        let after = dialog
-            .body
-            .0
-            .line(end.cursor.position.line)
-            .and_then(|line| {
-                line.text
-                    .get(end.cursor.position.column..)
-                    .and_then(|right| right.chars().next())
-            });
-        let names = &session.names;
-        let text = fit_case(text, &left, |word| {
-            names.contains(word)
-                || (0..dialog.body.0.line_count())
-                    .filter_map(|line| dialog.body.0.line(line))
-                    .any(|line| mid_sentence_capitals(&line.text).any(|name| name == word))
-        });
-        let mut insertion = String::new();
-        if before.is_some_and(|before| !before.is_whitespace()) {
-            insertion.push(' ');
-        }
-        insertion.push_str(&text);
-        let spaced = after.is_some_and(|after| !after.is_whitespace());
-        if spaced {
-            insertion.push(' ');
-        }
-        let Some(change) = attachment_draft::edit(
-            &mut dialog.body.0,
-            text_editor::Edit::Paste(Arc::new(insertion)),
-        ) else {
-            return;
-        };
-        session.start.changed(&change);
-        let mut position = change.inserted_end();
-        if spaced {
-            position.column -= 1;
-        }
-        session.end = attachment_draft::Bookmark::new(text_editor::Cursor {
-            position,
-            selection: None,
-        });
-        if caret.valid
-            && caret.cursor != end.cursor
-            && let Some(mapped) = attachment_draft::mapped(caret.cursor, &change)
-        {
-            attachment_draft::move_to(&mut dialog.body.0, mapped);
-        }
+        let _ = insert_dictated_utterance(&mut dialog.body.0, session, text);
     }
 
     pub(in crate::app) fn pull_request_dictation_control(&self) -> Option<Element<'_, Message>> {
-        use crate::workspace_widget::{GlobalShortcut, shortcut_tooltip_named};
-        if !crate::dictation::available() {
-            return None;
-        }
-        let (tooltip, selected) = match &self.chat_ui.dictation.pull_request.pane {
-            Some(Pane::Session(session)) if session.phase == Phase::Finishing => (
-                crate::interaction::RichTip::new("Finishing dictation"),
-                true,
-            ),
-            Some(Pane::Session(_)) => (
-                shortcut_tooltip_named(
-                    GlobalShortcut::Dictate,
-                    &self.settings.keyboard_shortcuts,
-                    "Stop dictating",
-                ),
-                true,
-            ),
-            _ => (
-                shortcut_tooltip_named(
-                    GlobalShortcut::Dictate,
-                    &self.settings.keyboard_shortcuts,
-                    "Dictate",
-                ),
-                false,
-            ),
-        };
-        Some(
-            crate::ui_controls::icon_button(Icon::Microphone, tooltip)
-                .id(widget::Id::new("dialog.pull-request.dictate"))
-                .selected(selected)
-                .tone(crate::design::Tone::Themed(if selected {
-                    design::accent_color
-                } else {
-                    design::muted_icon_color
-                }))
-                .on_press(Message::PullRequestDictate)
-                .into(),
+        dictation_control_button(
+            self.chat_ui.dictation.pull_request.pane.as_ref(),
+            &self.settings.keyboard_shortcuts,
+            widget::Id::new("dialog.pull-request.dictate"),
+            Some(Message::PullRequestDictate),
         )
     }
 
     pub(in crate::app) fn pull_request_dictation_view(&self) -> Option<Element<'_, Message>> {
-        fn strip(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-            widget::container(
-                widget::row::with_children(children)
-                    .spacing(step::GAP_S)
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(step::GAP_S)
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_S; 4],
-                true,
-            ))
-            .into()
-        }
-        let caption = |text: String,
-                       class: fn(&cosmic::Theme) -> iced::widget::text::Style|
-         -> Element<'_, Message> {
-            design::caption(text)
-                .class(cosmic::theme::Text::Custom(class))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into()
-        };
         let pr = &self.chat_ui.dictation.pull_request;
         if let Some(pane) = pr.pane.as_ref() {
-            return Some(match pane {
-                Pane::Consent(model) => strip(vec![
-                    crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
-                    caption(
-                        format!(
-                            "Dictation recognizes speech on this computer with {}, a {} MB \
-                             download. Your voice is not sent anywhere.",
-                            model.name,
-                            megabytes(model.size()),
-                        ),
-                        design::secondary_text,
-                    ),
-                    crate::ui_controls::button::quiet("Not now")
+            return Some(dictation_pane_view(
+                pane,
+                pr.progress,
+                DictationViewSpec {
+                    consent_suffix: "Your voice is not sent anywhere.",
+                    download_id: widget::Id::new("dialog.pull-request.dictation-download"),
+                    dismiss: Message::PullRequestDictationDismiss,
+                    download: Message::PullRequestDictationDownload,
+                    ready_dismiss: crate::ui_controls::button::quiet("Dismiss")
                         .on_press(Message::PullRequestDictationDismiss)
                         .into(),
-                    crate::ui_controls::button::primary("Download")
-                        .id(widget::Id::new("dialog.pull-request.dictation-download"))
-                        .on_press(Message::PullRequestDictationDownload)
-                        .into(),
-                ]),
-                Pane::Downloading(model) => {
-                    let text = match pr.progress {
-                        Some((done, total)) if total > 0 => format!(
-                            "Downloading {}: {} of {} MB",
-                            model.name,
-                            megabytes(done),
-                            megabytes(total)
-                        ),
-                        _ => format!("Downloading {}…", model.name),
-                    };
-                    strip(vec![
-                        crate::ui_controls::activity_spinner(
-                            f32::from(design::COMPACT_ICON_SIZE),
-                            design::muted_icon_color,
-                        ),
-                        caption(text, design::secondary_text),
-                        crate::ui_controls::button::quiet("Cancel")
-                            .on_press(action(Action::DictationCancelDownload))
-                            .into(),
-                    ])
-                }
-                Pane::Ready(model) => strip(vec![
-                    crate::ui_controls::passive_icon(Icon::Microphone, design::COMPACT_ICON_SIZE),
-                    caption(
-                        format!("{} is ready. Start dictating when you are.", model.name),
-                        design::secondary_text,
-                    ),
+                    dictate: Message::PullRequestDictate,
+                    discard: Message::PullRequestDictationDiscard,
+                    stop: Message::PullRequestDictationStop,
+                    radii: [design::RADIUS_S; 4],
+                    bordered: true,
+                },
+            ));
+        }
+        pr.note.as_ref().map(|note| {
+            dictation_strip(
+                vec![
+                    dictation_caption(note.clone(), design::warning_text),
                     crate::ui_controls::button::quiet("Dismiss")
                         .on_press(Message::PullRequestDictationDismiss)
                         .into(),
-                    crate::ui_controls::button::primary("Dictate")
-                        .on_press(Message::PullRequestDictate)
-                        .into(),
-                ]),
-                Pane::Session(session) => {
-                    let heard = if !session.partial.is_empty() {
-                        caption(session.partial.clone(), design::muted_text)
-                    } else {
-                        caption(
-                            match session.phase {
-                                Phase::Starting => "Opening the microphone…",
-                                Phase::Finishing => "Finishing…",
-                                Phase::Listening if session.silent => {
-                                    "Listening, but the microphone hears nothing. Check that it \
-                                     is not muted."
-                                }
-                                Phase::Listening if !session.loaded => {
-                                    "Listening. The speech model is loading; keep talking."
-                                }
-                                Phase::Listening => "Listening…",
-                            }
-                            .to_owned(),
-                            if session.silent {
-                                design::warning_text
-                            } else {
-                                design::secondary_text
-                            },
-                        )
-                    };
-                    let indicator: Element<'_, Message> = if session.phase == Phase::Finishing {
-                        crate::ui_controls::activity_spinner(
-                            f32::from(design::COMPACT_ICON_SIZE),
-                            design::muted_icon_color,
-                        )
-                    } else {
-                        meter(session.level.clone())
-                    };
-                    let finishing = session.phase == Phase::Finishing;
-                    strip(vec![
-                        indicator,
-                        heard,
-                        crate::ui_controls::button::quiet("Discard")
-                            .on_press(Message::PullRequestDictationDiscard)
-                            .into(),
-                        crate::ui_controls::button::secondary("Done")
-                            .on_press_maybe(
-                                (!finishing).then_some(Message::PullRequestDictationStop),
-                            )
-                            .into(),
-                    ])
-                }
-            });
-        }
-        pr.note.as_ref().map(|note| {
-            strip(vec![
-                caption(note.clone(), design::warning_text),
-                crate::ui_controls::button::quiet("Dismiss")
-                    .on_press(Message::PullRequestDictationDismiss)
-                    .into(),
-            ])
+                ],
+                [design::RADIUS_S; 4],
+                true,
+            )
         })
     }
 
@@ -1354,21 +1168,20 @@ impl Cagents {
     }
 
     /// Stops listening in `target`; `send` sends the draft that way once
-    /// the last words are in.
-    pub(super) fn dictation_stop(
+    /// the last words are in (only applicable to chat targets).
+    fn dictation_stop_target(
         &mut self,
-        target: Target,
+        target: DictationTarget,
         id: SessionId,
         send: Option<PromptMode>,
     ) -> Task<Message> {
-        let Some(session) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.session_mut(id))
-        else {
+        let Some(session) = self.dictation_session_mut(target, id) else {
             return Task::none();
         };
         session.phase = Phase::Finishing;
-        session.send = send.or(session.send);
+        if matches!(target, DictationTarget::Chat(_)) {
+            session.send = send.or(session.send);
+        }
         if self
             .chat_ui
             .dictation
@@ -1379,7 +1192,18 @@ impl Cagents {
         }
         self.chat_ui.dictation.held = None;
         self.chat_ui.dictation.client.stop(id);
-        focus(target, "chat-composer")
+        Self::dictation_focus_composer(target)
+    }
+
+    /// Stops listening in `target`; `send` sends the draft that way once
+    /// the last words are in.
+    pub(super) fn dictation_stop(
+        &mut self,
+        target: Target,
+        id: SessionId,
+        send: Option<PromptMode>,
+    ) -> Task<Message> {
+        self.dictation_stop_target(DictationTarget::Chat(target), id, send)
     }
 
     /// Whether a session waits for the helper to end it: one told to stop,
@@ -1566,45 +1390,88 @@ impl Cagents {
         .into()
     }
 
-    pub(super) fn dictation_discard(&mut self, target: Target) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
+    fn dictation_discard_target(&mut self, target: DictationTarget) -> Task<Message> {
+        let id = match target {
+            DictationTarget::Chat(chat) => {
+                let Some(runtime) = self.chat_runtime_mut(chat) else {
+                    return Task::none();
+                };
+                let Some(Pane::Session(session)) = &runtime.dictation else {
+                    return Task::none();
+                };
+                let id = session.id;
+                runtime.dictation_take_back();
+                runtime.dictation = None;
+                id
+            }
+            DictationTarget::PullRequestBody => {
+                let Some(Pane::Session(session)) = &self.chat_ui.dictation.pull_request.pane else {
+                    return Task::none();
+                };
+                let id = session.id;
+                let (start, end) = (session.start, session.end);
+                if let Some(dialog) = &mut self.dialogs.pull_request
+                    && start.valid
+                    && end.valid
+                    && start.cursor.position != end.cursor.position
+                {
+                    attachment_draft::move_to(
+                        &mut dialog.body.0,
+                        text_editor::Cursor {
+                            position: end.cursor.position,
+                            selection: Some(start.cursor.position),
+                        },
+                    );
+                    let _ = attachment_draft::edit(&mut dialog.body.0, text_editor::Edit::Delete);
+                }
+                self.chat_ui.dictation.pull_request.pane = None;
+                id
+            }
         };
-        let Some(Pane::Session(session)) = &runtime.dictation else {
-            return Task::none();
-        };
-        let id = session.id;
-        runtime.dictation_take_back();
-        runtime.dictation = None;
         self.dictation_ended(id);
         self.chat_ui.dictation.client.cancel(id);
-        Task::batch([self.dictation_idle_later(), focus(target, "chat-composer")])
+        Task::batch([
+            self.dictation_idle_later(),
+            Self::dictation_focus_composer(target),
+        ])
     }
 
-    /// The reader agreed to download the model.
-    pub(super) fn dictation_download(&mut self, target: Target) -> Task<Message> {
-        let Some(Pane::Consent(model)) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.dictation.as_ref())
-        else {
+    pub(super) fn dictation_discard(&mut self, target: Target) -> Task<Message> {
+        self.dictation_discard_target(DictationTarget::Chat(target))
+    }
+
+    fn dictation_download_target(&mut self, target: DictationTarget) -> Task<Message> {
+        let Some(Some(Pane::Consent(model))) = self.dictation_pane_mut(target) else {
             return Task::none();
         };
         let model = *model;
         let result = self.dictation_install(model.id);
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        if !self.dictation_target_present(target) {
             return Task::none();
-        };
+        }
         match result {
             Ok(()) => {
-                runtime.dictation = Some(Pane::Downloading(model));
-                runtime.dictation_progress = None;
+                if let Some(pane) = self.dictation_pane_mut(target) {
+                    *pane = Some(Pane::Downloading(model));
+                }
+                self.dictation_set_progress(target, None);
+                if target == DictationTarget::PullRequestBody {
+                    self.dictation_note(target, None);
+                }
             }
             Err(message) => {
-                runtime.dictation = None;
-                runtime.note_attempt(message);
+                if let Some(pane) = self.dictation_pane_mut(target) {
+                    *pane = None;
+                }
+                self.dictation_note(target, Some(message));
             }
         }
         Task::none()
+    }
+
+    /// The reader agreed to download the model.
+    pub(super) fn dictation_download(&mut self, target: Target) -> Task<Message> {
+        self.dictation_download_target(DictationTarget::Chat(target))
     }
 
     /// Starts downloading `model`, from a pane or from Settings.
@@ -1695,18 +1562,8 @@ impl Cagents {
             return None;
         }
         let (target, id) = self.chat_ui.dictation.active?;
-        match target {
-            DictationTarget::Chat(target) => {
-                let send = if self.settings.dictation_sends {
-                    self.chat_runtime_mut(target)
-                        .map(|runtime| runtime.submit_modes()[0])
-                } else {
-                    None
-                };
-                Some(self.dictation_stop(target, id, send))
-            }
-            DictationTarget::PullRequestBody => Some(self.pull_request_dictation_stop(id)),
-        }
+        let send = self.dictation_default_send(target);
+        Some(self.dictation_stop_target(target, id, send))
     }
 
     /// The window lost the keyboard while the shortcut was held down, so
@@ -1717,8 +1574,7 @@ impl Cagents {
             return Task::none();
         }
         match self.chat_ui.dictation.active {
-            Some((DictationTarget::Chat(target), id)) => self.dictation_stop(target, id, None),
-            Some((DictationTarget::PullRequestBody, id)) => self.pull_request_dictation_stop(id),
+            Some((target, id)) => self.dictation_stop_target(target, id, None),
             None => Task::none(),
         }
     }
@@ -1862,16 +1718,17 @@ impl Cagents {
         let Some(&target) = self.chat_ui.dictation.sessions.get(&id) else {
             return Task::none();
         };
-        let target = match target {
-            DictationTarget::Chat(target) => target,
+        let target_missing = match target {
+            DictationTarget::Chat(chat) => self.chat_runtime(chat).is_none(),
             DictationTarget::PullRequestBody => {
-                return self.pull_request_dictation_event(id, event);
+                self.dialogs.pull_request.is_none()
+                    || self.chat_ui.dictation.pull_request.session(id).is_none()
             }
         };
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            // Its pane has closed. It ends when the helper says so; until
-            // then it waits, as a cancelled session, for a stuck helper to
-            // be given up on.
+        if target_missing {
+            // Its pane or dialog has closed. It ends when the helper says so;
+            // until then it waits, as a cancelled session, for a stuck helper
+            // to be given up on.
             if matches!(
                 event,
                 Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. }
@@ -1883,102 +1740,60 @@ impl Cagents {
                 self.chat_ui.dictation.client.cancel(id);
             }
             return Task::none();
-        };
+        }
         match event {
             Event::Listening { .. } => {
-                if let Some(session) = runtime.session_mut(id)
+                if let Some(session) = self.dictation_session_mut(target, id)
                     && session.phase == Phase::Starting
                 {
                     session.phase = Phase::Listening;
                 }
             }
             Event::Ready { .. } => {
-                if let Some(session) = runtime.session_mut(id) {
+                if let Some(session) = self.dictation_session_mut(target, id) {
                     session.loaded = true;
                 }
             }
             Event::Signal { present, .. } => {
-                if let Some(session) = runtime.session_mut(id) {
+                if let Some(session) = self.dictation_session_mut(target, id) {
                     session.silent = !present;
                 }
             }
             Event::Partial { text, .. } => {
-                if let Some(session) = runtime.session_mut(id) {
+                if let Some(session) = self.dictation_session_mut(target, id) {
                     session.partial = text;
                 }
             }
-            Event::Final { text, .. } => runtime.dictation_insert(id, &text),
+            Event::Final { text, .. } => match target {
+                DictationTarget::Chat(chat) => {
+                    if let Some(runtime) = self.chat_runtime_mut(chat) {
+                        runtime.dictation_insert(id, &text);
+                    }
+                }
+                DictationTarget::PullRequestBody => self.pull_request_dictation_insert(id, &text),
+            },
             Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
-                let send = runtime.session_mut(id).and_then(|session| session.send);
-                if runtime.session_mut(id).is_some() {
-                    runtime.dictation = None;
+                let send = self
+                    .dictation_session_mut(target, id)
+                    .and_then(|session| session.send);
+                if self.dictation_session_mut(target, id).is_some()
+                    && let Some(pane) = self.dictation_pane_mut(target)
+                {
+                    *pane = None;
                 }
                 if let Event::Error { kind, message, .. } = &event {
-                    runtime.note_attempt(problem(*kind, message));
+                    self.dictation_note(target, Some(problem(*kind, message)));
                 }
                 self.dictation_ended(id);
                 let idle = self.dictation_idle_later();
-                return match send {
-                    Some(mode) if matches!(event, Event::Stopped { .. }) => {
-                        Task::batch([idle, self.handle_chat_ui(Action::Submit(target, mode))])
+                return match (target, send) {
+                    (DictationTarget::Chat(chat), Some(mode))
+                        if matches!(event, Event::Stopped { .. }) =>
+                    {
+                        Task::batch([idle, self.handle_chat_ui(Action::Submit(chat, mode))])
                     }
                     _ => idle,
                 };
-            }
-            Event::Hello { .. } | Event::Level { .. } => {}
-        }
-        Task::none()
-    }
-
-    fn pull_request_dictation_event(&mut self, id: SessionId, event: Event) -> Task<Message> {
-        if self.dialogs.pull_request.is_none()
-            || self.chat_ui.dictation.pull_request.session(id).is_none()
-        {
-            if matches!(
-                event,
-                Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. }
-            ) {
-                self.dictation_ended(id);
-                return self.dictation_idle_later();
-            }
-            if self.chat_ui.dictation.forgotten.insert(id) {
-                self.chat_ui.dictation.client.cancel(id);
-            }
-            return Task::none();
-        }
-        match event {
-            Event::Listening { .. } => {
-                if let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id)
-                    && session.phase == Phase::Starting
-                {
-                    session.phase = Phase::Listening;
-                }
-            }
-            Event::Ready { .. } => {
-                if let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) {
-                    session.loaded = true;
-                }
-            }
-            Event::Signal { present, .. } => {
-                if let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) {
-                    session.silent = !present;
-                }
-            }
-            Event::Partial { text, .. } => {
-                if let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) {
-                    session.partial = text;
-                }
-            }
-            Event::Final { text, .. } => self.pull_request_dictation_insert(id, &text),
-            Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
-                if self.chat_ui.dictation.pull_request.session(id).is_some() {
-                    self.chat_ui.dictation.pull_request.pane = None;
-                }
-                if let Event::Error { kind, message, .. } = &event {
-                    self.chat_ui.dictation.pull_request.note = Some(problem(*kind, message));
-                }
-                self.dictation_ended(id);
-                return self.dictation_idle_later();
             }
             Event::Hello { .. } | Event::Level { .. } => {}
         }
