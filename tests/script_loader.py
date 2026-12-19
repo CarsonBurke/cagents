@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Contract tests for scripts/script_loader.py."""
 
+import os
 import pathlib
 import sys
 import tempfile
@@ -53,6 +54,33 @@ class ScriptLoaderTests(unittest.TestCase):
             register=False,
         )
         self.assertTrue(hasattr(sentinel, "TEST_LANES"))
+
+    def test_no_other_script_or_test_duplicates_source_file_loader(self):
+        offenders = []
+        allowed = {
+            (ROOT / "scripts" / "script_loader.py").resolve(),
+            pathlib.Path(__file__).resolve(),
+        }
+        for folder in (ROOT / "scripts", ROOT / "tests"):
+            for current, dirnames, filenames in os.walk(folder):
+                dirnames[:] = sorted(d for d in dirnames if d not in {"__pycache__", ".git"})
+                for filename in sorted(filenames):
+                    path = pathlib.Path(current) / filename
+                    if path.is_symlink() or not path.is_file() or path.resolve() in allowed:
+                        continue
+                    if path.suffix not in {".py", ""}:
+                        continue
+                    try:
+                        text = path.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    if "SourceFileLoader" in text:
+                        offenders.append(path.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            offenders,
+            [],
+            "Use scripts/script_loader.py instead of duplicating SourceFileLoader boilerplate",
+        )
 
 
 if __name__ == "__main__":
