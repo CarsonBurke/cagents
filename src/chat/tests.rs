@@ -318,7 +318,11 @@ fn a_subagent_fleet_is_counted_by_the_phase_each_row_shows() {
         ),
         (3, 1, 1, 1)
     );
-    let live = snapshot.subagents.iter().filter(|agent| agent.is_live()).count();
+    let live = snapshot
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_live())
+        .count();
     assert_eq!(
         live,
         activity.working + activity.waiting + activity.on_background_work

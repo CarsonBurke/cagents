@@ -5518,6 +5518,24 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
         ]
     );
     assert!(!acp.subagents.working());
+    // A command it streams finishing mid-work does not list it finished: its
+    // conversation decides that.
+    for status in ["in_progress", "completed"] {
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(&child(23), "call_build", "cargo build", status),
+            ))
+            .unwrap();
+        assert!(
+            listed(&step)
+                .iter()
+                .all(|(id, _, status, _)| *id != "tool:call_23"
+                    || !status.is_some_and(|status| !status.is_live())),
+            "{:?}",
+            listed(&step)
+        );
+    }
     records.steps(
         &child(23),
         &[(USER_INPUT, DONE), (TOOL, DONE), (PLANNER_RESPONSE, DONE)],
@@ -5755,8 +5773,10 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
     assert_eq!(acp.observation_deadline(), None);
 
     // The only notification of new work may race a database replacement.
+    // It is read again at the looks after, while it stays missing.
     acp.receive(update(&session, parent_call("more"))).unwrap();
     std::fs::remove_file(path).unwrap();
+    assert_eq!(look(&mut acp), []);
     assert_eq!(look(&mut acp), []);
     records.steps(
         CHILD,

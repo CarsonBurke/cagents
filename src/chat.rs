@@ -1639,9 +1639,10 @@ impl Subagent {
             ToolStatus::Running => SubagentPhase::Working,
             ToolStatus::Waiting => SubagentPhase::OnBackgroundWork,
             ToolStatus::Failed => SubagentPhase::Failed,
-            ToolStatus::Succeeded | ToolStatus::Stopped | ToolStatus::Ended | ToolStatus::Denied => {
-                SubagentPhase::Finished
-            }
+            ToolStatus::Succeeded
+            | ToolStatus::Stopped
+            | ToolStatus::Ended
+            | ToolStatus::Denied => SubagentPhase::Finished,
         }
     }
 

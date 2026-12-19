@@ -51,6 +51,9 @@ pub(super) const LOOK_INTERVAL: Duration = Duration::from_secs(2);
 const SCANS_PER_LOOK: usize = 8;
 /// The spawns of one turn remembered for calls the stream has yet to show.
 const MAX_SPAWNED: usize = 1024;
+/// How many further looks read a finished subagent the parent stirred,
+/// while its conversation is missing or busy, before it is left as it was.
+const REVISITS: u8 = 4;
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -80,10 +83,10 @@ impl Listing {
 struct Watch {
     /// Its conversation, once known.
     child: Option<String>,
-    /// Whether the next look reads it again though it finished: a read
-    /// after the parent acted found its conversation missing or busy. Set
-    /// only by such a read, so a conversation gone for good is tried once.
-    revisit: bool,
+    /// How many more looks read it again though it finished: a read after
+    /// the parent acted found its conversation missing or busy, as while agy
+    /// writes it. Bounded, so a conversation gone for good is let go.
+    revisits: u8,
     stamp: Option<Stamp>,
     state: Option<ChildState>,
     /// The step at which it was listed finished.
@@ -409,7 +412,10 @@ impl Subagents {
                 item: tool_item(item, content),
             });
         }
-        if !new_row && working != was_working && !known.calls.has_requests() {
+        // A child watched in the background has ended only when its
+        // conversation shows it: a streamed tool can finish mid-work.
+        let watched = !working && self.background.contains(&known.subagent);
+        if !new_row && working != was_working && !known.calls.has_requests() && !watched {
             events.push(detached(
                 known.subagent.clone(),
                 if working {
@@ -882,7 +888,7 @@ impl Subagents {
             .chain(&self.background)
             .filter_map(|id| self.watch.get(id))
             .any(|watch| watch.finished.is_none());
-        let revisit = self.watch.values().any(|watch| watch.revisit);
+        let revisit = self.watch.values().any(|watch| watch.revisits > 0);
         self.next_look = (working || self.recheck || revisit).then(|| now + LOOK_INTERVAL);
         events
     }
@@ -900,13 +906,17 @@ impl Subagents {
                 continue;
             };
             let finished = watch.finished.is_some();
-            if finished && !recheck && !watch.revisit {
+            if finished && !recheck && watch.revisits == 0 {
                 continue;
             }
-            // A read the parent's act asked for is tried once more if the
-            // conversation is missing or busy.
-            let retry = finished && recheck;
-            watch.revisit = false;
+            // A read the parent's act asked for is tried again, a few looks
+            // at most, while the conversation is missing or busy.
+            let retry = match (finished, recheck) {
+                (false, _) => 0,
+                (true, true) => REVISITS,
+                (true, false) => watch.revisits - 1,
+            };
+            watch.revisits = 0;
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
@@ -914,14 +924,14 @@ impl Subagents {
             // as while agy writes it, is read at the next look rather than
             // taken as it was.
             let Some(stamp) = records.stamp(child) else {
-                watch.revisit = retry;
+                watch.revisits = retry;
                 continue;
             };
             let previous = watch.state;
             let changed = watch.stamp != Some(stamp);
             if changed {
                 let Some(state) = records.child(child) else {
-                    watch.revisit = retry;
+                    watch.revisits = retry;
                     continue;
                 };
                 watch.stamp = Some(stamp);
