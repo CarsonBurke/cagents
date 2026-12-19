@@ -560,7 +560,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.settings.editor_auto_save = false;
     app.settings.language_servers.clear();
-    app.lsp = LspManager::new(Vec::new());
+    app.lsp_ui.manager = LspManager::new(Vec::new());
     app.sidebar_model.projects.push(
         SidebarProject::new(
             project,

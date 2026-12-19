@@ -632,7 +632,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
-        let reaped = self.lsp.begin_shutdown();
+        let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
             Message::LanguageServersReaped

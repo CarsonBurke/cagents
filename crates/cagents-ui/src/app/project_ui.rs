@@ -615,7 +615,7 @@ impl Cagents {
             })
             .collect();
         WorktreeRemovalCapture {
-            lsp: self.lsp.capture_worktree_removal(&target.path),
+            lsp: self.lsp_ui.manager.capture_worktree_removal(&target.path),
             cards,
             inventory: self.repository_generations.get(&target.project).copied(),
             device: removal_device_key(),
@@ -2351,7 +2351,7 @@ impl Cagents {
                                 if runtime.selected_path().is_some() || runtime.blocks_navigation())
                     }).map(|owner| owner.state.id).collect::<Vec<_>>();
                         if capture.device == removal_device_key() {
-                            let closed = self.lsp.remove_captured_worktree(capture.lsp);
+                            let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                         }
                         if let Some(id) = target.worktree {

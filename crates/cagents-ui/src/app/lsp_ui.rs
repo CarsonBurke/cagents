@@ -63,16 +63,136 @@ impl LspInspectorState {
     }
 }
 
+/// Window-wide language-server manager, document-to-card ownership map,
+/// per-card inspector state, and parked cross-file jumps.
+///
+/// Keeping these together guarantees that closing a card, clearing removed
+/// worktree documents, or rebuilding the manager on settings changes updates
+/// the manager and all three per-card maps atomically.
+pub(super) struct State {
+    /// The shared language-server client. One manager serves every card; a
+    /// session is per project root, not per card, so two cards in one worktree
+    /// share the server rather than starting a second copy of it.
+    pub(super) manager: LspManager,
+    /// Which card owns each open LSP document, so an event that names only a
+    /// document reaches the surface that asked for it.
+    pub(super) documents: HashMap<LspDocumentId, CardId>,
+    /// Results the inspector renders. Owned here rather than by the widget
+    /// because they arrive on the manager's channel, not from widget state.
+    pub(super) contexts: HashMap<CardId, LspInspectorState>,
+    /// A jump whose target file is not the card's open buffer, held until that
+    /// file is open. A location's column is only placeable against the text it
+    /// indexes, and for a `Utf16` location the text is not even loaded yet, so
+    /// the jump waits for the open rather than landing on the wrong column.
+    pub(super) pending_jumps: HashMap<CardId, PendingLspJump>,
+    pub(super) next_document: u64,
+}
+
+impl State {
+    pub(super) fn new(manager: LspManager) -> Self {
+        Self {
+            manager,
+            documents: HashMap::new(),
+            contexts: HashMap::new(),
+            pending_jumps: HashMap::new(),
+            next_document: 0,
+        }
+    }
+
+    pub(super) fn allocate_document(&mut self) -> LspDocumentId {
+        let doc = LspDocumentId(self.next_document);
+        self.next_document += 1;
+        doc
+    }
+
+    pub(super) fn document(&self, card: CardId) -> Option<LspDocumentId> {
+        self.contexts.get(&card)?.context.attachment.document
+    }
+
+    pub(super) fn has_other_buffer(&self, card: CardId, path: &Path) -> bool {
+        self.contexts.iter().any(|(other, state)| {
+            *other != card
+                && state.context.attachment.document.is_some()
+                && state.path.as_deref() == Some(path)
+        })
+    }
+
+    pub(super) fn replace_manager(&mut self, manager: LspManager) {
+        self.manager = manager;
+        self.contexts.clear();
+        self.documents.clear();
+        self.pending_jumps.clear();
+    }
+
+    pub(super) fn close_document(
+        &mut self,
+        card: CardId,
+        runtime: Option<&mut repository_widget::RepositoryRuntime>,
+    ) {
+        if let Some(state) = self.contexts.get_mut(&card) {
+            if let Some(doc) = state
+                .context
+                .attachment
+                .close_runtime_document(&mut self.manager, runtime)
+            {
+                self.documents.remove(&doc);
+            }
+            state.context.clear_server_status();
+            state.path = None;
+            state.blocked_by_other_buffer = false;
+        } else if let Some(runtime) = runtime {
+            runtime.set_lsp_document(None);
+        }
+    }
+
+    pub(super) fn retire_card(
+        &mut self,
+        card: CardId,
+        runtime: Option<&mut repository_widget::RepositoryRuntime>,
+    ) {
+        self.close_document(card, runtime);
+        self.contexts.remove(&card);
+        self.pending_jumps.remove(&card);
+    }
+
+    /// Apply only exact original IDs the manager actually closed. Returns the
+    /// `(card, doc)` pairs whose matching runtime should be detached.
+    pub(super) fn clear_removed_documents(
+        &mut self,
+        closed: &[LspDocumentId],
+    ) -> Vec<(CardId, LspDocumentId)> {
+        let mut detached = Vec::new();
+        for &doc in closed {
+            let Some(card) = self.documents.remove(&doc) else {
+                continue;
+            };
+            if let Some(state) = self.contexts.get_mut(&card)
+                && state.context.attachment.document == Some(doc)
+            {
+                *state = LspInspectorState::default();
+                self.pending_jumps.remove(&card);
+            }
+            detached.push((card, doc));
+        }
+        detached
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.manager.shutdown();
+        self.manager.kill_retired_now();
+    }
+}
+
 impl Cagents {
     pub(super) fn reconcile_completion_intent(&mut self, card: CardId) {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return;
         };
-        if let Some(state) = self.lsp_contexts.get_mut(&card) {
+        if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
             state
                 .context
                 .attachment
-                .reconcile_runtime_completion(&mut self.lsp, runtime);
+                .reconcile_runtime_completion(&mut self.lsp_ui.manager, runtime);
         }
     }
 
@@ -111,7 +231,7 @@ impl Cagents {
                     // The buffer the card had is gone, along with its path
                     // and status.
                     self.close_lsp_document(card);
-                    self.lsp_contexts.entry(card).or_default().dormant = true;
+                    self.lsp_ui.contexts.entry(card).or_default().dormant = true;
                 }
                 LspIntent::Open {
                     absolute_path,
@@ -127,7 +247,8 @@ impl Cagents {
                 )),
                 LspIntent::Change { version, text } => {
                     let Some(state) = self
-                        .lsp_contexts
+                        .lsp_ui
+                        .contexts
                         .get_mut(&card)
                         .filter(|state| state.context.attachment.document.is_some())
                     else {
@@ -138,7 +259,7 @@ impl Cagents {
                         _ => None,
                     };
                     state.context.attachment.apply_runtime_change(
-                        &mut self.lsp,
+                        &mut self.lsp_ui.manager,
                         runtime,
                         version,
                         &edits,
@@ -147,8 +268,11 @@ impl Cagents {
                     );
                 }
                 LspIntent::Save { text } => {
-                    if let Some(state) = self.lsp_contexts.get(&card) {
-                        state.context.attachment.save_document(&mut self.lsp, &text);
+                    if let Some(state) = self.lsp_ui.contexts.get(&card) {
+                        state
+                            .context
+                            .attachment
+                            .save_document(&mut self.lsp_ui.manager, &text);
                     }
                 }
                 LspIntent::Close => self.close_lsp_document(card),
@@ -165,13 +289,15 @@ impl Cagents {
     /// session. A card is closed far more often than a file is, so this is the
     /// path that decides whether a long session accumulates dead documents.
     pub(super) fn retire_lsp_card(&mut self, card: CardId) {
-        self.close_lsp_document(card);
-        self.lsp_contexts.remove(&card);
-        self.lsp_pending_jumps.remove(&card);
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
+            _ => None,
+        };
+        self.lsp_ui.retire_card(card, runtime);
     }
 
     pub(super) fn lsp_document(&self, card: CardId) -> Option<LspDocumentId> {
-        self.lsp_contexts.get(&card)?.context.attachment.document
+        self.lsp_ui.document(card)
     }
 
     /// Whether the lifecycle has released, or is releasing, the card.
@@ -193,7 +319,7 @@ impl Cagents {
         if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_))) {
             return None;
         }
-        let state = self.lsp_contexts.get_mut(&card)?;
+        let state = self.lsp_ui.contexts.get_mut(&card)?;
         // A file no server claims holds nothing, and its status says so.
         if state.context.attachment.document.is_none() && !state.blocked_by_other_buffer {
             return None;
@@ -204,7 +330,7 @@ impl Cagents {
             .document
             .and_then(|_| state.path.take());
         self.close_lsp_document(card);
-        let state = self.lsp_contexts.entry(card).or_default();
+        let state = self.lsp_ui.contexts.entry(card).or_default();
         // The reopened document is analysed afresh, so nothing the old one
         // reported still applies to it.
         state.failure = None;
@@ -224,7 +350,7 @@ impl Cagents {
             .iter()
             .copied()
             .filter(|card| {
-                self.lsp_contexts.get(card).is_some_and(|state| {
+                self.lsp_ui.contexts.get(card).is_some_and(|state| {
                     state.blocked_by_other_buffer && state.path.as_deref() == Some(path)
                 })
             })
@@ -238,7 +364,7 @@ impl Cagents {
     /// Reopens the document a hibernated pane closed, from the buffer as it
     /// is now.
     pub(super) fn resume_lsp_document(&mut self, card: CardId) -> Task<Message> {
-        let Some(state) = self.lsp_contexts.get_mut(&card) else {
+        let Some(state) = self.lsp_ui.contexts.get_mut(&card) else {
             return Task::none();
         };
         if !std::mem::take(&mut state.dormant) {
@@ -270,38 +396,33 @@ impl Cagents {
         // text nobody is editing, and its diagnostics would keep arriving for
         // a card that has moved on.
         self.close_lsp_document(card);
-        let state = self.lsp_contexts.entry(card).or_default();
+        let state = self.lsp_ui.contexts.entry(card).or_default();
         state.dormant = false;
         state.path = Some(path.to_path_buf());
-        let Some(language) = self.lsp.language_for(path) else {
+        let Some(language) = self.lsp_ui.manager.language_for(path) else {
             // No configured server claims this extension. That is a supported
             // configuration, not a failure, so the surface says the file has
             // no server rather than reporting one that is broken.
-            let state = self.lsp_contexts.entry(card).or_default();
+            let state = self.lsp_ui.contexts.entry(card).or_default();
             state.context.set_status(LspStatus::Disabled);
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         };
-        if self.lsp_contexts.iter().any(|(other, state)| {
-            *other != card
-                && state.context.attachment.document.is_some()
-                && state.path.as_deref() == Some(path)
-        }) {
-            let state = self.lsp_contexts.entry(card).or_default();
+        if self.lsp_ui.has_other_buffer(card, path) {
+            let state = self.lsp_ui.contexts.entry(card).or_default();
             state.blocked_by_other_buffer = true;
             state.context.set_status(LspStatus::Unavailable {
                 reason: "This file is already open for language tools in another pane. Close it there, then choose Retry here.".into(),
             });
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         }
-        let doc = LspDocumentId(self.next_lsp_document);
-        self.next_lsp_document += 1;
-        let state = self.lsp_contexts.entry(card).or_default();
+        let doc = self.lsp_ui.allocate_document();
+        let state = self.lsp_ui.contexts.entry(card).or_default();
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
             _ => None,
         };
         let status = state.context.attachment.open_runtime_document(
-            &mut self.lsp,
+            &mut self.lsp_ui.manager,
             OpenDocument {
                 id: doc,
                 path,
@@ -313,23 +434,14 @@ impl Cagents {
             runtime,
         );
         state.context.set_status(status);
-        self.lsp_documents.insert(doc, card);
+        self.lsp_ui.documents.insert(doc, card);
         self.flush_pending_lsp_jump(card, path)
     }
 
     /// Apply only exact original IDs the manager actually closed. A retained
     /// buffer or replacement attachment at the same path is never recaptured.
     pub(super) fn clear_removed_lsp_documents(&mut self, closed: &[LspDocumentId]) {
-        for &doc in closed {
-            let Some(card) = self.lsp_documents.remove(&doc) else {
-                continue;
-            };
-            if let Some(state) = self.lsp_contexts.get_mut(&card)
-                && state.context.attachment.document == Some(doc)
-            {
-                *state = LspInspectorState::default();
-                self.lsp_pending_jumps.remove(&card);
-            }
+        for (card, doc) in self.lsp_ui.clear_removed_documents(closed) {
             if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
                 && runtime.lsp_document() == Some(doc)
             {
@@ -343,20 +455,7 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
             _ => None,
         };
-        if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            if let Some(doc) = state
-                .context
-                .attachment
-                .close_runtime_document(&mut self.lsp, runtime)
-            {
-                self.lsp_documents.remove(&doc);
-            }
-            state.context.clear_server_status();
-            state.path = None;
-            state.blocked_by_other_buffer = false;
-        } else if let Some(runtime) = runtime {
-            runtime.set_lsp_document(None);
-        }
+        self.lsp_ui.close_document(card, runtime);
     }
 
     /// Applies a parked jump now that `path` is the card's open buffer.
@@ -375,7 +474,7 @@ impl Cagents {
         // caret be yanked minutes later, when the user opens that file
         // themselves, to a position from an answer they have forgotten asking
         // for and against text that has since changed.
-        let Some(jump) = self.lsp_pending_jumps.remove(&card) else {
+        let Some(jump) = self.lsp_ui.pending_jumps.remove(&card) else {
             return Task::none();
         };
         if jump.path != path {
@@ -394,7 +493,8 @@ impl Cagents {
                     let Some(doc) = self.lsp_document(card) else {
                         return Task::none();
                     };
-                    self.lsp
+                    self.lsp_ui
+                        .manager
                         .scalar_position(doc, jump.at)
                         .map_err(|error| error.to_string())
                 };
@@ -457,11 +557,11 @@ impl Cagents {
         &mut self,
         event: LspEvent,
     ) -> Option<(CardId, Vec<crate::lsp::LspLocation>)> {
-        let event = match editor_assistance::route_event(&mut self.lsp, event)? {
+        let event = match editor_assistance::route_event(&mut self.lsp_ui.manager, event)? {
             RoutedEvent::Document(event) => event,
             RoutedEvent::Discovery { document, status } => {
-                if let Some(card) = self.lsp_documents.get(&document)
-                    && let Some(state) = self.lsp_contexts.get_mut(card)
+                if let Some(card) = self.lsp_ui.documents.get(&document)
+                    && let Some(state) = self.lsp_ui.contexts.get_mut(card)
                 {
                     state.context.set_status(status);
                 }
@@ -469,13 +569,13 @@ impl Cagents {
             }
         };
         if matches!(event, LspEvent::Resources { .. } | LspEvent::Status { .. }) {
-            for state in self.lsp_contexts.values_mut() {
+            for state in self.lsp_ui.contexts.values_mut() {
                 if matches!(event, LspEvent::Resources { .. })
                     && let Some(doc) = state.context.attachment.document
                 {
                     // A shared session can retire after its last routing document
                     // closed. Refresh every attachment before resolving that identity.
-                    let status = self.lsp.status(doc);
+                    let status = self.lsp_ui.manager.status(doc);
                     // Admission can retain a document without a backend (for
                     // example at the session cap). Resource telemetry cannot
                     // replace that actionable refusal with "not configured".
@@ -484,7 +584,7 @@ impl Cagents {
                             state.context.status.as_ref(),
                             Some(LspStatus::Unavailable { .. })
                         )
-                        && self.lsp.document_version(doc).is_some();
+                        && self.lsp_ui.manager.document_version(doc).is_some();
                     if !retained_refusal {
                         state.context.set_status(status);
                     }
@@ -495,15 +595,15 @@ impl Cagents {
         // An event for a document that has since been closed has no surface to
         // land on, and diagnostics arrive on every recheck, so this is a map
         // rather than a scan of the open cards.
-        let &card = self.lsp_documents.get(&doc)?;
-        let state = self.lsp_contexts.get_mut(&card)?;
+        let &card = self.lsp_ui.documents.get(&doc)?;
+        let state = self.lsp_ui.contexts.get_mut(&card)?;
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
             _ => None,
         };
         let outcome = state.context.attachment.apply_runtime_event(
             card,
-            &mut self.lsp,
+            &mut self.lsp_ui.manager,
             event,
             RuntimeEventPolicy {
                 inline_completion_popup: true,
@@ -552,14 +652,14 @@ impl Cagents {
 
     /// The LSP results to render beside `card`, if it is showing any.
     pub(super) fn lsp_context(&self, card: CardId) -> Option<&inspector::LspInspectorContext> {
-        self.lsp_contexts.get(&card).map(|state| &state.context)
+        self.lsp_ui.contexts.get(&card).map(|state| &state.context)
     }
 
     /// Handles the inspector's language-server actions.
     pub(super) fn update_lsp(&mut self, action: InspectorAction) -> Task<Message> {
         match action {
             InspectorAction::JumpToLspDiagnostic { card, at } => {
-                let Some(state) = self.lsp_contexts.get(&card) else {
+                let Some(state) = self.lsp_ui.contexts.get(&card) else {
                     return Task::none();
                 };
                 // Diagnostics are unsolicited and replace each other wholesale,
@@ -569,7 +669,7 @@ impl Cagents {
                 if !state
                     .context
                     .attachment
-                    .diagnostics_are_current_in(&self.lsp)
+                    .diagnostics_are_current_in(&self.lsp_ui.manager)
                 {
                     self.status = Some(TransientNotice::warning(
                         "these diagnostics describe an earlier version of the file",
@@ -587,7 +687,8 @@ impl Cagents {
             InspectorAction::RestartLanguageServer(card) => {
                 let Some(doc) = self.lsp_document(card) else {
                     if self
-                        .lsp_contexts
+                        .lsp_ui
+                        .contexts
                         .get(&card)
                         .is_some_and(|state| state.blocked_by_other_buffer)
                     {
@@ -595,8 +696,8 @@ impl Cagents {
                     }
                     return Task::none();
                 };
-                self.lsp.restart(doc);
-                if let Some(state) = self.lsp_contexts.get_mut(&card) {
+                self.lsp_ui.manager.restart(doc);
+                if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
                     // The replacement process republishes from scratch. Keeping
                     // the dead session's diagnostics on screen would show the
                     // user results from a server that no longer exists.
@@ -607,7 +708,7 @@ impl Cagents {
                     state.refresh_notice();
                     state.context.details_open = false;
                     state.context.restarting = true;
-                    state.context.set_status(self.lsp.status(doc));
+                    state.context.set_status(self.lsp_ui.manager.status(doc));
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.dismiss_editor_results();
@@ -616,13 +717,13 @@ impl Cagents {
                 Task::none()
             }
             InspectorAction::ToggleLanguageServerDetails(card) => {
-                if let Some(state) = self.lsp_contexts.get_mut(&card) {
+                if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
                     state.context.details_open = !state.context.details_open;
                 }
                 Task::none()
             }
             InspectorAction::DismissLspResults(card) => {
-                if let Some(state) = self.lsp_contexts.get_mut(&card) {
+                if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
                     state.context.attachment.invalidate_answers();
                     state.context.details_open = false;
                     state.failure = None;
@@ -645,7 +746,8 @@ impl Cagents {
         coordinates: LspCoordinates,
     ) -> Task<Message> {
         let open_path = self
-            .lsp_contexts
+            .lsp_ui
+            .contexts
             .get(&card)
             .and_then(|state| state.path.clone());
         if open_path.as_deref() == Some(path.as_path()) {
@@ -660,7 +762,7 @@ impl Cagents {
                     let Some(doc) = self.lsp_document(card) else {
                         return Task::none();
                     };
-                    match self.lsp.scalar_position(doc, at) {
+                    match self.lsp_ui.manager.scalar_position(doc, at) {
                         Ok(at) => return self.move_lsp_caret(card, at),
                         Err(error) => {
                             self.status = Some(TransientNotice::warning(format!(
@@ -702,7 +804,7 @@ impl Cagents {
             )));
             return Task::none();
         }
-        self.lsp_pending_jumps.insert(
+        self.lsp_ui.pending_jumps.insert(
             card,
             PendingLspJump {
                 path,
@@ -722,7 +824,7 @@ impl Cagents {
         index: usize,
         target: &repository_widget::CompletionTarget,
     ) -> Task<Message> {
-        let Some(state) = self.lsp_contexts.get_mut(&card) else {
+        let Some(state) = self.lsp_ui.contexts.get_mut(&card) else {
             return Task::none();
         };
         let outcome = match self.cards.get_mut(&card) {
@@ -776,13 +878,14 @@ impl Cagents {
         };
         match kind {
             LspRequestKind::Completion => self
-                .lsp_contexts
+                .lsp_ui
+                .contexts
                 .entry(card)
                 .or_default()
                 .context
                 .attachment
-                .request_completion_for(&mut self.lsp, doc, at),
-            LspRequestKind::References => self.lsp.request_references(doc, at),
+                .request_completion_for(&mut self.lsp_ui.manager, doc, at),
+            LspRequestKind::References => self.lsp_ui.manager.request_references(doc, at),
         };
         Task::none()
     }
@@ -797,14 +900,17 @@ impl Cagents {
             Action::Complete => self.request_lsp(card, LspRequestKind::Completion),
             Action::CompleteAt { doc, version, at }
                 if self.lsp_document(card) == Some(doc)
-                    && self.lsp.document_version(doc) == Some(version)
+                    && self.lsp_ui.manager.document_version(doc) == Some(version)
                     && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.cursor_position() == Some(at)) =>
             {
                 self.request_lsp(card, LspRequestKind::Completion)
             }
             Action::Hover(at) => {
-                if let Some(state) = self.lsp_contexts.get_mut(&card) {
-                    state.context.attachment.cancel_hover(&mut self.lsp);
+                if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
+                    state
+                        .context
+                        .attachment
+                        .cancel_hover(&mut self.lsp_ui.manager);
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_hover(None, at);
@@ -813,12 +919,13 @@ impl Cagents {
                     && let Some(doc) = self.lsp_document(card)
                 {
                     let _ = self
-                        .lsp_contexts
+                        .lsp_ui
+                        .contexts
                         .entry(card)
                         .or_default()
                         .context
                         .attachment
-                        .request_hover_for(&mut self.lsp, doc, at);
+                        .request_hover_for(&mut self.lsp_ui.manager, doc, at);
                 }
                 Task::none()
             }
@@ -831,8 +938,9 @@ impl Cagents {
                     _ => None,
                 });
                 if let Some(at) = at {
-                    let request = self.lsp.request_definition(doc, at);
-                    self.lsp_contexts
+                    let request = self.lsp_ui.manager.request_definition(doc, at);
+                    self.lsp_ui
+                        .contexts
                         .entry(card)
                         .or_default()
                         .context
@@ -852,7 +960,7 @@ impl Cagents {
             Action::Choose { index, target } => self.apply_lsp_completion(card, index, &target),
             Action::Next(_) | Action::Diagnostic(_) | Action::Dismiss => {
                 if matches!(action, Action::Dismiss)
-                    && let Some(state) = self.lsp_contexts.get_mut(&card)
+                    && let Some(state) = self.lsp_ui.contexts.get_mut(&card)
                 {
                     state.context.attachment.invalidate_answers();
                 }
@@ -865,5 +973,57 @@ impl Cagents {
             }
             Action::CompleteAt { .. } => Task::none(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_ui_state_atomic_replace_and_retire_clear_all_tracking_maps() {
+        let mut state = State::new(LspManager::new(Vec::new()));
+        let card = CardId::new();
+        let doc = state.allocate_document();
+        assert_eq!(doc, LspDocumentId(0));
+        state.documents.insert(doc, card);
+        state
+            .contexts
+            .entry(card)
+            .or_default()
+            .context
+            .attachment
+            .document = Some(doc);
+        state.pending_jumps.insert(
+            card,
+            PendingLspJump {
+                path: PathBuf::from("/tmp/a.rs"),
+                at: LspPosition::new(1, 0),
+                coordinates: LspCoordinates::Scalar,
+            },
+        );
+
+        state.retire_card(card, None);
+        assert!(state.documents.is_empty());
+        assert!(state.contexts.is_empty());
+        assert!(state.pending_jumps.is_empty());
+
+        let doc2 = state.allocate_document();
+        assert_eq!(doc2, LspDocumentId(1));
+        state.documents.insert(doc2, card);
+        state.contexts.entry(card).or_default().path = Some(PathBuf::from("/tmp/b.rs"));
+        state.pending_jumps.insert(
+            card,
+            PendingLspJump {
+                path: PathBuf::from("/tmp/b.rs"),
+                at: LspPosition::new(2, 0),
+                coordinates: LspCoordinates::Scalar,
+            },
+        );
+        state.replace_manager(LspManager::new(Vec::new()));
+        assert!(state.documents.is_empty());
+        assert!(state.contexts.is_empty());
+        assert!(state.pending_jumps.is_empty());
+        assert_eq!(state.allocate_document(), LspDocumentId(2));
     }
 }

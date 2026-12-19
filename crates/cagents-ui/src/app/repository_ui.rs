@@ -196,8 +196,8 @@ impl Cagents {
         tasks.push(self.restore_repository_editor_focus());
         if let Some(character) = completion_character
             && let Some(doc) = self.lsp_document(card)
-            && self.lsp.completion_trigger(doc, character)
-            && let Some(version) = self.lsp.document_version(doc)
+            && self.lsp_ui.manager.completion_trigger(doc, character)
+            && let Some(version) = self.lsp_ui.manager.document_version(doc)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
             && let Some(at) = runtime.cursor_position()
         {

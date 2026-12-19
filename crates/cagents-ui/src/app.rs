@@ -104,7 +104,9 @@ mod workspace_persistence;
 mod worktree_pr_refresh;
 use card_helpers::*;
 use card_runtime::*;
-use lsp_ui::{LspInspectorState, PendingLspJump, lsp_event_stream};
+use lsp_ui::lsp_event_stream;
+#[cfg(test)]
+use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
 use notices::*;
 use projection_state::*;
@@ -418,22 +420,7 @@ pub struct Cagents {
     /// saves it. A card with no entry is offscreen and cold.
     presence: HashMap<CardId, PanePresence>,
     lifecycle: LifecycleManager,
-    /// The shared language-server client. One manager serves every card; a
-    /// session is per project root, not per card, so two cards in one worktree
-    /// share the server rather than starting a second copy of it.
-    lsp: LspManager,
-    /// Which card owns each open LSP document, so an event that names only a
-    /// document reaches the surface that asked for it.
-    lsp_documents: HashMap<LspDocumentId, CardId>,
-    /// Results the inspector renders. Owned here rather than by the widget
-    /// because they arrive on the manager's channel, not from widget state.
-    lsp_contexts: HashMap<CardId, LspInspectorState>,
-    /// A jump whose target file is not the card's open buffer, held until that
-    /// file is open. A location's column is only placeable against the text it
-    /// indexes, and for a `Utf16` location the text is not even loaded yet, so
-    /// the jump waits for the open rather than landing on the wrong column.
-    lsp_pending_jumps: HashMap<CardId, PendingLspJump>,
-    next_lsp_document: u64,
+    lsp_ui: lsp_ui::State,
     // A sweep is a full lifecycle reconcile plus a view rebuild, and scrolling
     // requests one per visibility transition, so requests are debounced onto a
     // single in-flight timer. `lifecycle_sweep_deadline` is `Some` exactly when
@@ -1702,12 +1689,10 @@ impl Application for Cagents {
                 max_hot_cards: settings.max_hot_cards,
                 offscreen_grace: Duration::from_millis(settings.hibernation_delay_ms),
             }),
-            lsp: LspManager::new(settings.language_servers.clone())
-                .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
-            lsp_documents: HashMap::new(),
-            lsp_contexts: HashMap::new(),
-            lsp_pending_jumps: HashMap::new(),
-            next_lsp_document: 0,
+            lsp_ui: lsp_ui::State::new(
+                LspManager::new(settings.language_servers.clone())
+                    .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
+            ),
             terminal_wake_tx,
             terminal_wake_rx,
             hosted_terminals_rx,
@@ -2238,7 +2223,10 @@ impl Application for Cagents {
         }
         subscriptions.push(
             Subscription::run_with(
-                LspEventSource(self.lsp.events(), self.lsp.generation()),
+                LspEventSource(
+                    self.lsp_ui.manager.events(),
+                    self.lsp_ui.manager.generation(),
+                ),
                 lsp_event_stream,
             )
             .map(Message::Lsp),
@@ -2833,8 +2821,7 @@ impl Drop for Cagents {
         // application did not drive - so nothing has awaited the reap and the
         // runtime is going away regardless. `shutdown` alone would leave every
         // server merely asked to stop, with nobody left to insist.
-        self.lsp.shutdown();
-        self.lsp.kill_retired_now();
+        self.lsp_ui.shutdown();
 
         // The exit path already released the parent before closing the
         // window. Otherwise the window is still open, and this must complete

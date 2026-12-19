@@ -1080,7 +1080,7 @@ fn removal_lsp_app() -> (Cagents, tempfile::TempDir, Target) {
         initialization_options: None,
     }];
     app.settings.language_servers = servers.clone();
-    app.lsp = LspManager::new(servers);
+    app.lsp_ui.manager = LspManager::new(servers);
     (
         app,
         root,
@@ -1106,7 +1106,7 @@ fn removal_editor_at(
 ) -> (CardId, LspDocumentId) {
     let card = removal_pane(app, target, dirty, file);
     let doc = app.lsp_document(card).unwrap();
-    assert_eq!(app.lsp.status(doc), LspStatus::Starting);
+    assert_eq!(app.lsp_ui.manager.status(doc), LspStatus::Starting);
     (card, doc)
 }
 
@@ -1309,7 +1309,7 @@ fn worktree_removal_callback_retires_only_original_documents_and_preserves_same_
             result: Ok(()),
         };
         drop(app.update(Message::ProjectUi(action)));
-        assert_eq!(app.lsp.status(old_doc), LspStatus::Disabled);
+        assert_eq!(app.lsp_ui.manager.status(old_doc), LspStatus::Disabled);
         assert!(
             !app.card_state(empty).unwrap().existence.is_open(),
             "unchanged captured empty card is retired"
@@ -1320,7 +1320,7 @@ fn worktree_removal_callback_retires_only_original_documents_and_preserves_same_
             app.card_state(original).unwrap().existence.is_open(),
             "the original loaded buffer remains recoverable"
         );
-        assert_eq!(app.lsp.status(new_doc), LspStatus::Starting);
+        assert_eq!(app.lsp_ui.manager.status(new_doc), LspStatus::Starting);
         assert_eq!(app.lsp_document(successor), Some(new_doc));
         let current = app.card_state(successor).unwrap();
         assert_eq!(current.kind, before.kind);
@@ -1498,8 +1498,11 @@ fn merged_worktree_notice_keeps_editor_documents_and_cards() {
         }
         assert_eq!(app.lsp_document(original), Some(original_doc));
         assert_eq!(app.lsp_document(successor), Some(successor_doc));
-        assert_eq!(app.lsp.status(original_doc), LspStatus::Starting);
-        assert_eq!(app.lsp.status(successor_doc), LspStatus::Starting);
+        assert_eq!(app.lsp_ui.manager.status(original_doc), LspStatus::Starting);
+        assert_eq!(
+            app.lsp_ui.manager.status(successor_doc),
+            LspStatus::Starting
+        );
     });
 }
 
@@ -1509,15 +1512,15 @@ fn worktree_removal_callback_retains_dirty_buffer_but_clears_original_language_s
         let (mut app, _root, target) = removal_lsp_app();
         let (card, doc) = removal_editor(&mut app, &target, true);
         let capture = app.capture_worktree_removal(&target);
-        app.lsp_contexts.get_mut(&card).unwrap().failure = Some("old attachment failure".into());
+        app.lsp_ui.contexts.get_mut(&card).unwrap().failure = Some("old attachment failure".into());
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
             result: Ok(()),
         })));
-        assert_eq!(app.lsp.status(doc), LspStatus::Disabled);
-        assert!(!app.lsp_documents.contains_key(&doc));
-        assert!(app.lsp_contexts[&card].failure.is_none());
+        assert_eq!(app.lsp_ui.manager.status(doc), LspStatus::Disabled);
+        assert!(!app.lsp_ui.documents.contains_key(&doc));
+        assert!(app.lsp_ui.contexts[&card].failure.is_none());
         assert!(app.card_state(card).unwrap().existence.is_open());
         let runtime = crate::app::tests::repository_runtime(&app, card);
         assert!(runtime.is_dirty());
@@ -1537,7 +1540,7 @@ fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_
             capture: Box::new(capture.clone()),
             result: Err("removal refused".into()),
         })));
-        assert_eq!(app.lsp.status(original_doc), LspStatus::Starting);
+        assert_eq!(app.lsp_ui.manager.status(original_doc), LspStatus::Starting);
         assert_eq!(app.lsp_document(card), Some(original_doc));
         assert!(app.card_state(card).unwrap().existence.is_open());
         drop(app.open_lsp_document(
@@ -1549,15 +1552,15 @@ fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_
         ));
         let reopened = app.lsp_document(card).unwrap();
         assert_ne!(original_doc, reopened);
-        assert_eq!(app.lsp.status(original_doc), LspStatus::Disabled);
+        assert_eq!(app.lsp_ui.manager.status(original_doc), LspStatus::Disabled);
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
             result: Ok(()),
         })));
-        assert_eq!(app.lsp.status(reopened), LspStatus::Starting);
+        assert_eq!(app.lsp_ui.manager.status(reopened), LspStatus::Starting);
         assert_eq!(app.lsp_document(card), Some(reopened));
-        assert_eq!(app.lsp_documents.get(&reopened), Some(&card));
+        assert_eq!(app.lsp_ui.documents.get(&reopened), Some(&card));
         assert!(app.card_state(card).unwrap().existence.is_open());
         let runtime = crate::app::tests::repository_runtime(&app, card);
         assert_eq!(runtime.lsp_document(), Some(reopened));
