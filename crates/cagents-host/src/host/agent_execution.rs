@@ -96,20 +96,10 @@ pub(super) fn checked_caller(
     };
     let session = source.as_ref().map(HostedSession::id);
     if let Some(source) = source {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let live = match source {
-            HostedSession::Chat(source) => state.chats.get(&source.id).is_some_and(|record| {
-                !record.handle.is_completed()
-                    && record.session.proof == source.proof
-                    && record.session.launch.recipe == source.launch.recipe
-                    && record.session.launch.provider == source.launch.provider
-            }),
+            HostedSession::Chat(source) => host.chat_presentation().has_live_chat_source(&source),
             HostedSession::Terminal(source) => {
-                state.terminals.get(&source.id).is_some_and(|record| {
-                    !record.handle.is_completed()
-                        && record.session.launch == source.launch
-                        && source.continuity.live_proof().as_ref() == Some(state.proof())
-                })
+                host.presentation().has_live_terminal_source(&source)
             }
         };
         if !live {
@@ -168,17 +158,7 @@ fn session_ceiling(
     use crate::agent_execution::permission::Ceiling;
     match source {
         HostedSession::Chat(source) => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .get(&source.id)
-                .filter(|record| {
-                    record.session.proof == source.proof
-                        && record.session.launch.provider == source.launch.provider
-                        && record.session.launch.recipe == source.launch.recipe
-                })
-                .map(|record| record.handle.clone());
+            let handle = host.chat_presentation().chat_handle_for_source(&source);
             let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
             let ceiling = Ceiling::conversation(
                 source.launch.provider,
@@ -199,17 +179,7 @@ fn session_ceiling(
             // the stricter of that snapshot and the current read (#7875).
             let session = source.id.to_string();
             let current = Ceiling::terminal(&source.launch, &session);
-            let snapshot = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                state
-                    .terminals
-                    .get(&source.id)
-                    .filter(|record| {
-                        record.session.launch == source.launch
-                            && source.continuity.live_proof().as_ref() == Some(state.proof())
-                    })
-                    .and_then(|record| record.launched_ceiling.clone())
-            };
+            let snapshot = host.presentation().launched_ceiling_for(&source);
             let launched = match snapshot {
                 Some(snapshot) => snapshot.within(current),
                 None => current,
@@ -637,15 +607,7 @@ enum Provider {
 }
 
 fn live_chat(host: &SharedHost, session: &chat::Session) -> Option<chat::runtime::Handle> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&session.id)
-        .filter(|record| {
-            record.provider_running()
-                && crate::agent_execution::same_chat_process(&record.session, session)
-        })
-        .map(|record| record.handle.clone())
+    host.chat_presentation().live_chat_handle(session)
 }
 
 fn provider(
@@ -1784,9 +1746,7 @@ fn dispatch(
             run: accepted.run.id,
         };
         await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .shutting_down()
+            host.shutting_down()
         })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());

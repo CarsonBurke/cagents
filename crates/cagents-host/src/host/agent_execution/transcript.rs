@@ -65,35 +65,19 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         .map(|member| member.session.id)
         .filter(|id| durable_consoles.contains(id))
         .collect();
-    {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        for (id, record) in &state.chats {
-            if bound_consoles.contains(id) {
-                continue;
-            }
-            if let Some(conversation) = record
-                .handle
-                .confirmed_session_id()
-                .or_else(|| record.session.launch.session_id.clone())
-            {
-                conversations.insert(*id, conversation);
-            }
-        }
-        // A terminal's agent is named by the conversation it was last seen in.
-        for (id, record) in &state.terminals {
-            if let Some(conversation) = record
-                .session
-                .resume_hint
-                .as_deref()
-                .and_then(crate::model::agent_recovery::recipe_from_hint)
-                .and_then(|recipe| {
-                    Provider::recognize_launch(&recipe)?
-                        .resume_id(&recipe.arguments)
-                        .map(str::to_owned)
-                })
-            {
-                conversations.entry(*id).or_insert(conversation);
-            }
+    for (id, conversation) in host.chat_presentation().conversation_ids(&bound_consoles) {
+        conversations.insert(id, conversation);
+    }
+    // A terminal's agent is named by the conversation it was last seen in.
+    for (id, hint) in host.presentation().resume_hints() {
+        if let Some(conversation) =
+            crate::model::agent_recovery::recipe_from_hint(&hint).and_then(|recipe| {
+                Provider::recognize_launch(&recipe)?
+                    .resume_id(&recipe.arguments)
+                    .map(str::to_owned)
+            })
+        {
+            conversations.entry(id).or_insert(conversation);
         }
     }
     let mut session = resolve(&listing, &conversations, &durable_consoles, &query.session)?;
@@ -413,13 +397,15 @@ fn add_saved_consoles(
         consoles.push((member, session.launch.clone()));
     }
     drop(store);
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    for (member, launch) in consoles {
-        let id = member.session.id;
-        if !state.is_live(&id) {
-            listing.saved.insert(id, launch);
-            listing.sessions.push(member);
-            durable_consoles.insert(id);
+    if !consoles.is_empty() {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        for (member, launch) in consoles {
+            let id = member.session.id;
+            if !state.is_live(&id) {
+                listing.saved.insert(id, launch);
+                listing.sessions.push(member);
+                durable_consoles.insert(id);
+            }
         }
     }
     Ok(durable_consoles)
@@ -429,34 +415,18 @@ fn add_saved_consoles(
 /// though the panes still show them, each named by the conversation its
 /// agent was last seen in, as an exited chat is by its own.
 fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> Result<(), String> {
-    let exited: Vec<_> = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .terminals
-            .iter()
-            .filter(|(id, record)| {
-                record.handle.is_completed()
-                    && !state.chats.contains_key(id)
-                    // A managed agent's console is read through its binding.
-                    && crate::agent_execution::console_agent(&record.session.launch).is_none()
-            })
-            .filter_map(|(id, record)| {
-                let recipe = record
-                    .session
-                    .resume_hint
-                    .as_deref()
-                    .and_then(crate::model::agent_recovery::recipe_from_hint)?;
-                let provider = Provider::recognize_launch(&recipe)?;
-                provider.resume_id(&recipe.arguments)?;
-                Some((
-                    *id,
-                    provider,
-                    record.conversation_title().map(str::to_owned),
-                    record.current_directory().to_path_buf(),
-                ))
-            })
-            .collect()
-    };
+    let chat_ids = host.chat_presentation().chat_ids();
+    let exited: Vec<_> = host
+        .presentation()
+        .completed_non_console_terminals(&chat_ids)
+        .into_iter()
+        .filter_map(|(id, hint, title, directory)| {
+            let recipe = crate::model::agent_recovery::recipe_from_hint(&hint)?;
+            let provider = Provider::recognize_launch(&recipe)?;
+            provider.resume_id(&recipe.arguments)?;
+            Some((id, provider, title, directory))
+        })
+        .collect();
     if exited.is_empty() {
         return Ok(());
     }
@@ -2116,6 +2086,7 @@ mod tests {
             Default::default(),
             Default::default(),
         );
+        let session_for_worker = session.clone();
         host.lock().unwrap().chats.insert(
             chat_id,
             crate::host::chat::Record {
@@ -2135,16 +2106,42 @@ mod tests {
         let worker_host = std::sync::Arc::clone(&host);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = done_tx.send(source(&worker_host, chat_id, false, None));
+            let resolved = source(&worker_host, chat_id, false, None);
+            let conversations = worker_host
+                .chat_presentation()
+                .conversation_ids(&std::collections::HashSet::new());
+            let live_source = worker_host
+                .chat_presentation()
+                .has_live_chat_source(&session_for_worker);
+            let ceiling_handle = worker_host
+                .chat_presentation()
+                .chat_handle_for_source(&session_for_worker)
+                .is_some();
+            let mut listing = directory::Listing {
+                caller: None,
+                sessions: Vec::new(),
+                served: directory::Wanted::Channel(None),
+                saved: HashMap::new(),
+                placement: std::collections::BTreeMap::new(),
+            };
+            let exited = add_exited_terminals(&worker_host, &mut listing);
+            let _ = done_tx.send((resolved, conversations, live_source, ceiling_handle, exited));
         });
-        let resolved = done_rx
+        let (resolved, conversations, live_source, ceiling_handle, exited) = done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("transcript::source must not block on HostMutex")
-            .expect("hosted chat source");
+            .expect("transcript and authority helpers must not block on HostMutex");
+        let resolved = resolved.expect("hosted chat source");
         assert_eq!(
             resolved.launch.session_id.as_deref(),
             Some("session-lock-free")
         );
+        assert_eq!(
+            conversations,
+            vec![(chat_id, "session-lock-free".to_owned())]
+        );
+        assert!(live_source);
+        assert!(ceiling_handle);
+        exited.expect("add_exited_terminals must succeed without HostMutex");
         worker.join().unwrap();
     }
 }
