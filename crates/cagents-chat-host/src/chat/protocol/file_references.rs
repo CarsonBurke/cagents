@@ -7,7 +7,7 @@
 //! conversation back turns it into the attachment it was rather than prose
 //! the reader never typed.
 use crate::chat::{ImageReference, Item, ItemContent, Role};
-use std::io::{BufRead, Seek};
+use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "Attached file (read this exact path): ";
@@ -28,6 +28,42 @@ pub(super) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
 /// that carries the conversation, so it goes by its path instead.
 pub(super) fn image_type(bytes: &[u8], max_side: u32) -> Option<&'static str> {
     header_type(std::io::Cursor::new(bytes), max_side)
+}
+
+/// The MIME type implied by a file extension that providers accept inline as
+/// an image (`png`, `jpg`, `jpeg`, `gif`, `webp`, case-insensitive).
+pub(super) fn image_extension_mime(extension: &str) -> Option<&'static str> {
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Reads an image file at `path` for inline transmission when its size is at
+/// most `max_bytes` and its decoded header is a valid PNG, JPEG, GIF, or WebP
+/// within `max_side` pixels per side.
+///
+/// Returns `Ok(None)` when the file exceeds `max_bytes` (including if it grows
+/// while reading) or its header cannot be validated, so callers can fall back
+/// to sending the file by path rather than failing the prompt.
+pub(super) fn read_inline_image(
+    path: &Path,
+    max_bytes: u64,
+    max_side: u32,
+) -> Result<Option<(&'static str, Vec<u8>)>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max_bytes)
+        .then(|| image_type(&bytes, max_side).map(|mime| (mime, bytes)))
+        .flatten())
 }
 
 /// [`image_type`] for the file at `path`, reading only its header.
@@ -210,6 +246,25 @@ pub(super) mod tests {
             image_file_type(&directory.path().join("missing.png"), 8000),
             None
         );
+
+        assert_eq!(image_extension_mime("PNG"), Some("image/png"));
+        assert_eq!(image_extension_mime("jpeg"), Some("image/jpeg"));
+        assert_eq!(image_extension_mime("gif"), Some("image/gif"));
+        assert_eq!(image_extension_mime("WebP"), Some("image/webp"));
+        assert_eq!(image_extension_mime("txt"), None);
+
+        assert_eq!(
+            read_inline_image(&path, PIXEL.len() as u64, u32::MAX).unwrap(),
+            Some(("image/png", PIXEL.to_vec()))
+        );
+        assert_eq!(
+            read_inline_image(&path, (PIXEL.len() - 1) as u64, u32::MAX).unwrap(),
+            None
+        );
+        let corrupt = directory.path().join("corrupt.png");
+        std::fs::write(&corrupt, b"not png bytes").unwrap();
+        assert_eq!(read_inline_image(&corrupt, 1024, u32::MAX).unwrap(), None);
+        assert!(read_inline_image(&directory.path().join("missing.png"), 1024, u32::MAX).is_err());
     }
 
     #[test]

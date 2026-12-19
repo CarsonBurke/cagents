@@ -188,37 +188,47 @@ impl Adapter for Omp {
                     let (path, ext) = if let Some(reference) = &attachment.reference {
                         (None, reference.extension.clone())
                     } else {
-                        let path=attachment.path.canonicalize().map_err(|e|format!("Cannot attach {}: {e}",attachment.path.display()))?;
-                        let ext=path.extension().and_then(|s|s.to_str()).unwrap_or_default().to_ascii_lowercase();
+                        let path = attachment
+                            .path
+                            .canonicalize()
+                            .map_err(|e| format!("Cannot attach {}: {e}", attachment.path.display()))?;
+                        let ext = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_owned();
                         (Some(path), ext)
                     };
-                    let mime=match ext.as_str(){"png"=>Some("image/png"),"jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),_=>None};
+                    let mime = super::super::file_references::image_extension_mime(&ext);
                     prepared.push((attachment, path, mime));
                 }
-                let mut message=message;
-                let mut images=Vec::new();
-                let mut listed=Vec::new();
+                let mut message = message;
+                let mut images = Vec::new();
+                let mut listed = Vec::new();
                 for (attachment, path, mime) in prepared {
                     let path = match path {
                         Some(path) => path,
                         None => {
                             let owned = crate::chat::attachment_assets::resolve(attachment)?;
-                            owned.path.canonicalize().map_err(|e|format!("Cannot attach {}: {e}",owned.path.display()))?
+                            owned
+                                .path
+                                .canonicalize()
+                                .map_err(|e| format!("Cannot attach {}: {e}", owned.path.display()))?
                         }
                     };
                     // An image within OMP's inline limit goes as pixels; any
                     // other file, a larger image, or one past those the image
                     // list captions, goes by its path, unread.
-                    let mut inline=None;
-                    if mime.is_some() && listed.len() < super::super::image_references::MAX_IMAGE_LIST {
-                        let file=File::open(&path).map_err(|e|e.to_string())?;
-                        if file.metadata().map_err(|e|e.to_string())?.len()<=MAX_IMAGE {
-                            let mut bytes=Vec::new();
-                            file.take(MAX_IMAGE+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-                            // Only an image whose header reads goes as pixels.
-                            inline=(bytes.len() as u64<=MAX_IMAGE).then(||super::super::file_references::image_type(&bytes,u32::MAX)).flatten().map(|mime|(mime,bytes));
-                        }
-                    }
+                    let inline = if mime.is_some()
+                        && listed.len() < super::super::image_references::MAX_IMAGE_LIST
+                    {
+                        super::super::file_references::read_inline_image(
+                            &path, MAX_IMAGE, u32::MAX,
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        None
+                    };
                     match inline {
                         Some((mime,bytes)) => {
                             listed.push((attachment.reference.as_ref(), path));
