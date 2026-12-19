@@ -337,7 +337,7 @@ impl Cagents {
         }
         let mut tasks = Vec::new();
         for (card, session, visible) in reconnect {
-            self.terminal_recovery_attempts.remove(&session.id);
+            self.terminal_recovery.recovery_attempts.remove(&session.id);
             let residency = Residency::Hydrating {
                 epoch: unix_millis().max(1) as u64,
             };
@@ -508,7 +508,7 @@ impl Cagents {
             && crate::agent_execution::console_agent(&session.launch).is_none()
             // A terminal in the middle of a native-chat handoff is already this
             // window's, even before the card that will hold it is written.
-            && !self.pending_terminal_handoffs.contains_key(&session.id)
+            && !self.terminal_recovery.pending_handoffs.contains_key(&session.id)
             && !self
                 .durable
                 .cards

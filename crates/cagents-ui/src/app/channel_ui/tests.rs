@@ -1291,9 +1291,14 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
         // question; the channel and the editor are both still there.
         drop(app.handle_channel_ui(Action::ConfirmDelete));
         assert!(channel_exists(&app, doomed));
-        assert!(app.dirty_repository_close.as_ref().is_some_and(|close| {
-            close.card == editor && close.intent == DirtyCloseIntent::Channel(doomed)
-        }));
+        assert!(
+            app.dialogs
+                .dirty_repository_close
+                .as_ref()
+                .is_some_and(|close| {
+                    close.card == editor && close.intent == DirtyCloseIntent::Channel(doomed)
+                })
+        );
         assert!(app.editor_holds_unsaved_work(editor));
 
         // Routes with no dialog of their own, such as a group deletion or
@@ -1418,13 +1423,15 @@ fn every_unsaved_editor_is_resolved_before_the_channel_goes() {
     );
     drop(app.handle_channel_ui(Action::ConfirmDelete));
     assert!(
-        app.dirty_repository_close
+        app.dialogs
+            .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == first)
     );
     drop(app.update(Message::DiscardAndCloseRepository(first)));
     assert!(
-        app.dirty_repository_close
+        app.dialogs
+            .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == second)
     );
@@ -1445,7 +1452,7 @@ fn discarding_the_named_editor_completes_the_confirmed_deletion_and_cancel_keeps
         drop(app.handle_channel_ui(Action::ConfirmDelete));
         if discard {
             drop(app.update(Message::DiscardAndCloseRepository(editor)));
-            assert!(app.dirty_repository_close.is_none());
+            assert!(app.dialogs.dirty_repository_close.is_none());
             assert!(
                 app.channel_ui.is_deleting(doomed),
                 "the deletion the user confirmed goes ahead"

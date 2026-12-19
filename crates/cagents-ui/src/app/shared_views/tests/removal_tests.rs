@@ -2394,7 +2394,7 @@ fn a_deferred_removal_survives_a_restart() {
     // The restarted window.
     app.durable = Arc::new(saved);
     app.shared_views = State::for_workspace(&app.durable);
-    app.terminal_releases = Default::default();
+    app.terminal_recovery.releases = Default::default();
     let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     drop(app.release_owed_terminals());

@@ -961,7 +961,7 @@ impl Cagents {
                             .state(card)
                             .filter(|(_, residency)| **residency == Residency::Hibernated)
                             .map(|(exposure, _)| *exposure);
-                        if self.terminal_recovery_attempts.insert(session.id) {
+                        if self.terminal_recovery.recovery_attempts.insert(session.id) {
                             recovery = Some((session, visible, hibernated));
                         }
                     }

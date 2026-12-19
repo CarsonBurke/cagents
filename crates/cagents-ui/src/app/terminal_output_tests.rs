@@ -1932,7 +1932,7 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     let (mut app, card, mut peer) = fixture();
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-    let recovery_attempts = app.terminal_recovery_attempts.clone();
+    let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
     let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.reject_next_paste.store(true, Ordering::Relaxed);
@@ -1958,7 +1958,7 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     assert_eq!(counts(), (0, 0), "rejection changes only a notice");
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
-    assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
+    assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
     assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(
         matches!(app.cards.get(&card), Some(CardRuntime::Terminal(surface))
@@ -2086,7 +2086,7 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     let (mut app, card, mut peer) = fixture();
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-    let recovery_attempts = app.terminal_recovery_attempts.clone();
+    let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
     let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.handle.input(b"accepted prefix".to_vec()).unwrap();
@@ -2114,7 +2114,7 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     assert_eq!(counts(), (0, 0), "input notice changes only presentation");
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
-    assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
+    assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
     assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(matches!(
         app.cards.get(&card),
@@ -2402,7 +2402,7 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
         let proof = peer.handle.proof().unwrap();
         let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
         let uncertain = app.terminal_close_state.uncertain_proofs.clone();
-        let recovery_attempts = app.terminal_recovery_attempts.clone();
+        let recovery_attempts = app.terminal_recovery.recovery_attempts.clone();
         let mut observed = peer.observed.try_iter().collect::<Vec<_>>();
         *peer.reject_next_key.lock().unwrap() = Some(refusal);
         let key = crate::terminal::KeyInput {
@@ -2444,7 +2444,7 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
             app.ended_terminal(card).is_none(),
             "a refusal is not an exit receipt"
         );
-        assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
+        assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
         assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
         assert!(
             app.notices

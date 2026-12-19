@@ -494,13 +494,14 @@ impl Cagents {
     /// in a `remote` device window, with the device's gh in its checkout.
     pub(super) fn submit_pull_request(&mut self, remote: bool) -> Task<Message> {
         if self
-            .pull_request_dialog
+            .dialogs
+            .pull_request
             .as_ref()
             .is_some_and(|dialog| !dialog.can_submit())
         {
             return Task::none();
         }
-        let Some(dialog) = self.pull_request_dialog.take() else {
+        let Some(dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
         self.pull_request_dictation_forget();
@@ -519,7 +520,7 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 "GitHub identity is stale. Refresh and reopen Create pull request.",
             ));
-            self.pull_request_dialog = Some(dialog);
+            self.dialogs.pull_request = Some(dialog);
             return Task::none();
         }
         let request = CreatePullRequestRequest {
@@ -537,11 +538,11 @@ impl Cagents {
             // the user types anywhere in the application, and a rejected
             // title is no reason to take it away from them.
             self.status = Some(TransientNotice::error(error.to_string()));
-            self.pull_request_dialog = Some(dialog);
+            self.dialogs.pull_request = Some(dialog);
             return iced::widget::operation::focus(pull_request_dialog_focus_id())
                 .map(cosmic::Action::App);
         }
-        let generation = self.pull_request_dialog_generation;
+        let generation = self.dialogs.pull_request_generation;
         // A device window's checkouts are on the device, whose gh
         // creates it.
         let device_request = if remote {
@@ -556,7 +557,7 @@ impl Cagents {
                 }
                 Err(reason) => {
                     self.status = Some(TransientNotice::error(reason.to_owned()));
-                    self.pull_request_dialog = Some(dialog);
+                    self.dialogs.pull_request = Some(dialog);
                     return Task::none();
                 }
             }

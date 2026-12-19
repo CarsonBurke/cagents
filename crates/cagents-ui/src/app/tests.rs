@@ -137,7 +137,7 @@ fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
     assert!(receiver.try_recv().unwrap().starts_with("error:"));
     assert!(!app.window_exit.update_prepared);
     assert!(app.cards.contains_key(&card));
-    assert!(app.dirty_repository_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn opening_a_pull_request_does_not_guess_main_or_the_first_branch() {
         project_id,
         worktree: None,
     }));
-    let dialog = app.pull_request_dialog.as_ref().unwrap();
+    let dialog = app.dialogs.pull_request.as_ref().unwrap();
     assert_eq!(dialog.head, "");
     assert_eq!(dialog.base, "");
     assert!(dialog.worktree.is_none());
@@ -496,7 +496,7 @@ fn opening_a_pull_request_does_not_guess_main_or_the_first_branch() {
         project_id,
         worktree: Some(selected.clone()),
     }));
-    let dialog = app.pull_request_dialog.as_ref().unwrap();
+    let dialog = app.dialogs.pull_request.as_ref().unwrap();
     assert_eq!(dialog.head, "selected");
     assert_eq!(dialog.base, "");
     assert_eq!(dialog.worktree.as_deref(), Some(selected.as_path()));
@@ -656,16 +656,18 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
         &superseded_success,
         &superseded_failure,
     ] {
-        app.pending_terminal_handoffs
+        app.terminal_recovery
+            .pending_handoffs
             .insert(terminal.id, terminal.clone());
     }
     for terminal in [&superseded_success, &superseded_failure] {
-        app.pending_terminal_handoffs
+        app.terminal_recovery
+            .pending_handoffs
             .get_mut(&terminal.id)
             .unwrap()
             .resume_hint = Some("new descriptor".into());
     }
-    app.terminal_handoff_commit_inflight = true;
+    app.terminal_recovery.handoff_commit_inflight = true;
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Ok(vec![
             (accepted.clone(), Ok(())),
@@ -674,9 +676,13 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             (superseded_failure.clone(), Err("obsolete failure".into())),
         ]),
     });
-    assert!(!app.terminal_handoff_commit_inflight);
-    assert!(!app.pending_terminal_handoffs.contains_key(&accepted.id));
-    assert_eq!(app.pending_terminal_handoffs.len(), 3);
+    assert!(!app.terminal_recovery.handoff_commit_inflight);
+    assert!(
+        !app.terminal_recovery
+            .pending_handoffs
+            .contains_key(&accepted.id)
+    );
+    assert_eq!(app.terminal_recovery.pending_handoffs.len(), 3);
     let notices = app
         .notices
         .entries
@@ -700,8 +706,12 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Ok(vec![(refused.clone(), Ok(()))]),
     });
-    assert!(!app.pending_terminal_handoffs.contains_key(&refused.id));
-    assert_eq!(app.pending_terminal_handoffs.len(), 2);
+    assert!(
+        !app.terminal_recovery
+            .pending_handoffs
+            .contains_key(&refused.id)
+    );
+    assert_eq!(app.terminal_recovery.pending_handoffs.len(), 2);
 }
 
 #[test]
@@ -725,7 +735,8 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         unreachable!()
     };
     Arc::make_mut(&mut app.durable).cards.push(card.clone());
-    app.pending_terminal_handoffs
+    app.terminal_recovery
+        .pending_handoffs
         .insert(terminal.id, terminal.clone());
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
@@ -738,7 +749,9 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
 
     // The report names no pane or storage detail, and is withdrawn as soon
     // as a flush saves the return, even if the daemon refuses the receipt.
-    app.unsaved_chat_returns.insert(terminal.id, card.id);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 1);
     let details = app
@@ -753,10 +766,12 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         result: Ok(vec![(terminal.clone(), Err("receipt refused".into()))]),
     });
     assert_eq!(reports(&app), 0);
-    assert!(app.unsaved_chat_returns.is_empty());
+    assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
 
     // Closing the pane ends what the report was about.
-    app.unsaved_chat_returns.insert(terminal.id, card.id);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 1);
     Arc::make_mut(&mut app.durable)
@@ -781,15 +796,16 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
     let CardKind::Terminal(terminal) = terminal_card_state().kind else {
         unreachable!()
     };
-    app.pending_terminal_handoffs
+    app.terminal_recovery
+        .pending_handoffs
         .insert(terminal.id, terminal.clone());
-    app.terminal_handoff_commit_inflight = true;
+    app.terminal_recovery.handoff_commit_inflight = true;
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Err("session flush: unavailable".into()),
     });
-    assert!(!app.terminal_handoff_commit_inflight);
+    assert!(!app.terminal_recovery.handoff_commit_inflight);
     assert_eq!(
-        app.pending_terminal_handoffs.get(&terminal.id),
+        app.terminal_recovery.pending_handoffs.get(&terminal.id),
         Some(&terminal)
     );
 }
@@ -1235,8 +1251,8 @@ async fn popup_close_callbacks_and_requests_preserve_the_main_window() {
     drop(app.update(Message::WindowCloseRequested(popup)));
 
     assert!(app.window_exit.exit.is_none());
-    assert!(app.dirty_repository_close.is_none());
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
     assert_eq!(app.workspace.focused(), focused);
@@ -1274,8 +1290,8 @@ fn popup_close_preserves_unsaved_work_without_opening_application_confirmation()
     drop(app.update(Message::WindowCloseRequested(popup)));
 
     assert!(app.window_exit.exit.is_none());
-    assert!(app.dirty_repository_close.is_none());
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
     assert!(
         matches!(app.cards.get(&card), Some(CardRuntime::Repository(runtime))
@@ -1288,7 +1304,7 @@ fn popup_close_preserves_unsaved_work_without_opening_application_confirmation()
     drop(app.update(close));
     assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
-    let confirmation = app.dirty_repository_close.as_ref().unwrap();
+    let confirmation = app.dialogs.dirty_repository_close.as_ref().unwrap();
     assert_eq!(confirmation.card, card);
     assert_eq!(confirmation.intent, DirtyCloseIntent::Application(main));
     assert!(
@@ -1326,7 +1342,7 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
     // exit again or raise a dialog in a window that no longer exists.
     insert_dirty_repository(&mut app, card);
     let _ = app.update(Message::WindowCloseRequested(window));
-    assert!(app.dirty_repository_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
     assert_eq!(app.window_exit.exit, closing);
 }
 
@@ -1346,7 +1362,7 @@ async fn termination_persists_window_state_without_waiting_for_a_close_confirmat
     insert_dirty_repository(&mut app, card);
 
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.dirty_repository_close.is_some());
+    assert!(app.dialogs.dirty_repository_close.is_some());
     assert!(app.window_exit.exit.is_none());
 
     drop(app.update(Message::TerminationRequested));
@@ -1487,7 +1503,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert_eq!(
-            app.worktree_dialog.is_some(),
+            app.dialogs.worktree.is_some(),
             changed == "none",
             "{changed}"
         );
@@ -1541,7 +1557,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(window));
-    assert_eq!(app.transient_work_close, Some(window));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert!(app.cards.contains_key(&card));
     drop(app.update(Message::CancelTransientWorkClose));
     drop(app.update(Message::PullRequestReview {
@@ -1597,15 +1613,15 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
         ));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
-    assert_eq!(app.transient_work_close, Some(window));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert!(app.modal_is_open());
     assert!(app.dialog().is_some());
     drop(app.update(Message::CancelTransientWorkClose));
     assert!(app.automation_ui.draft_dirty());
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     drop(app.update(Message::WindowCloseRequested(window)));
     drop(app.update(Message::DiscardAutomationAndClose(
-        app.automation_close_generation,
+        app.dialogs.automation_close_generation,
     )));
     assert!(!app.automation_ui.has_draft());
     // The discard schedules a fresh close request so device/repository/chat
@@ -1628,7 +1644,7 @@ fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
             "First draft".into(),
         ));
     drop(app.update(Message::WindowCloseRequested(window)));
-    let old = app.automation_close_generation;
+    let old = app.dialogs.automation_close_generation;
     drop(app.update(Message::CancelTransientWorkClose));
     assert!(app.automation_ui.discard_draft_before_close());
     app.automation_ui.update(crate::automation_ui::Action::New);
@@ -1638,10 +1654,10 @@ fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
             "Second draft".into(),
         ));
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert_ne!(old, app.automation_close_generation);
+    assert_ne!(old, app.dialogs.automation_close_generation);
     drop(app.update(Message::DiscardAutomationAndClose(old)));
     assert!(app.automation_ui.draft_dirty());
-    assert_eq!(app.transient_work_close, Some(window));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert!(app.window_exit.exit.is_none());
 }
 #[test]
@@ -1757,7 +1773,7 @@ fn unresolved_repository_keeps_the_window_open_on_close() {
 
     let _ = app.update(Message::WindowCloseRequested(window));
 
-    assert!(app.dirty_repository_close.is_some());
+    assert!(app.dialogs.dirty_repository_close.is_some());
     assert_eq!(app.window_exit.exit, None);
     assert_eq!(app.core.main_window_id(), Some(window));
 }
@@ -1790,7 +1806,8 @@ fn close_rejects_discard_for_post_persist_edit_back_fence() {
         let _ = app.update(Message::DiscardAndCloseRepository(card));
 
         assert!(
-            app.dirty_repository_close
+            app.dialogs
+                .dirty_repository_close
                 .as_ref()
                 .is_some_and(|close| close.card == card && close.intent == intent),
             "window close: {window_close}"
@@ -4509,7 +4526,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
 
     let _ = app.update(Message::CloseCard(card));
     assert!(
-        app.dirty_repository_close.is_some(),
+        app.dialogs.dirty_repository_close.is_some(),
         "closing a card with an unsaved buffer asks before destroying it"
     );
     present(&app, &mut renderer, &mut tree);
@@ -4541,7 +4558,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
         if runtime.is_dirty() && runtime.can_abandon_unsaved_changes())
     );
     assert!(
-        app.dirty_repository_close.is_some(),
+        app.dialogs.dirty_repository_close.is_some(),
         "a failed save leaves the dialog up"
     );
     present(&app, &mut renderer, &mut tree);
@@ -4560,7 +4577,7 @@ fn card_close_still_discards_ordinary_editor_dirtiness() {
     let _ = app.update(Message::CloseCard(card));
     drop(app.update(Message::DiscardAndCloseRepository(card)));
 
-    assert!(app.dirty_repository_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
     assert!(matches!(
         app.cards.get(&card),
         Some(CardRuntime::Repository(runtime)) if !runtime.blocks_navigation()
@@ -4612,7 +4629,8 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     let _ = app.update(Message::WindowCloseRequested(window));
     let _ = app.update(Message::DiscardAndCloseRepository(first));
     assert!(
-        app.dirty_repository_close
+        app.dialogs
+            .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == first && close.remaining == [second])
     );
@@ -4621,7 +4639,8 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     let _ = app.update(completion);
 
     assert!(
-        app.dirty_repository_close
+        app.dialogs
+            .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == second
                 && close.remaining.is_empty()
@@ -4651,7 +4670,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         let card = app.workspace.focused().unwrap();
         let fixture = CloseSaveFixture::install(&mut app, card);
         let failure = fixture.post_persist_warning(&mut app, card);
-        app.dirty_repository_close = Some(DirtyRepositoryClose {
+        app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
             card,
             remaining: VecDeque::new(),
             intent: if window_close {
@@ -4666,7 +4685,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         let _ = app.update(failure);
 
         assert!(
-            app.dirty_repository_close.is_some(),
+            app.dialogs.dirty_repository_close.is_some(),
             "window close: {window_close}"
         );
         let runtime = repository_runtime(&app, card);
@@ -4683,7 +4702,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         let retry_error = fixture.failed_retry(&mut app, card);
 
         assert!(
-            app.dirty_repository_close.is_some(),
+            app.dialogs.dirty_repository_close.is_some(),
             "window close: {window_close}"
         );
         let runtime = repository_runtime(&app, card);
@@ -4705,7 +4724,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         let _close = app.update(completion);
 
         assert!(
-            app.dirty_repository_close.is_none(),
+            app.dialogs.dirty_repository_close.is_none(),
             "window close: {window_close}"
         );
         // The runtime remains until the close is committed.
@@ -4927,9 +4946,9 @@ fn not_created() -> Result<PullRequestCreationOutcome, String> {
 fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
     let dialog = pull_request_test_dialog();
     authorize_pull_request_test(app, &dialog);
-    app.pull_request_dialog = Some(dialog.clone());
+    app.dialogs.pull_request = Some(dialog.clone());
     let _ = app.update(Message::SubmitPullRequest);
-    assert!(app.pull_request_dialog.is_none());
+    assert!(app.dialogs.pull_request.is_none());
     dialog
 }
 
@@ -4941,7 +4960,7 @@ fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
-        generation: app.pull_request_dialog_generation,
+        generation: app.dialogs.pull_request_generation,
         result,
     }
 }
@@ -4990,7 +5009,7 @@ fn pull_request_single_line_fields_submit_on_enter() {
     let mut app = context_inspector_test_app(false);
     let dialog = pull_request_test_dialog();
     authorize_pull_request_test(&mut app, &dialog);
-    app.pull_request_dialog = Some(dialog);
+    app.dialogs.pull_request = Some(dialog);
     for id in [
         pull_request_dialog_focus_id(),
         widget::Id::new("dialog.pull-request.head"),
@@ -5033,7 +5052,7 @@ fn pull_request_enter_and_reducer_refuse_blank_fields_without_creator_task() {
                 1 => dialog.head = value.into(),
                 _ => dialog.base = value.into(),
             }
-            app.pull_request_dialog = Some(dialog.clone());
+            app.dialogs.pull_request = Some(dialog.clone());
             assert!(!app.pull_request_submission_allowed());
             for id in [
                 pull_request_dialog_focus_id(),
@@ -5053,7 +5072,7 @@ fn pull_request_enter_and_reducer_refuse_blank_fields_without_creator_task() {
             }
             let task = app.update(Message::SubmitPullRequest);
             assert_eq!(task.units(), 0, "invalid form must schedule no creator");
-            assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+            assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         }
     }
 }
@@ -5064,7 +5083,7 @@ fn pull_request_editor_preserves_multiline_markdown_on_rejection() {
     let mut dialog = pull_request_test_dialog();
     authorize_pull_request_test(&mut app, &dialog);
     dialog.title.clear();
-    app.pull_request_dialog = Some(dialog);
+    app.dialogs.pull_request = Some(dialog);
     let markdown = "Summary\n\n- [ ] First task\n- [x] Second task\n\n~~~rust\nlet value = 1;\n~~~";
     let _ = app.update(Message::PullRequestBodyChanged(
         iced::widget::text_editor::Action::SelectAll,
@@ -5076,7 +5095,7 @@ fn pull_request_editor_preserves_multiline_markdown_on_rejection() {
     ));
     let _ = app.update(Message::SubmitPullRequest);
     assert_eq!(
-        app.pull_request_dialog.as_ref().unwrap().body.0.text(),
+        app.dialogs.pull_request.as_ref().unwrap().body.0.text(),
         markdown
     );
 }
@@ -5087,11 +5106,11 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     let mut dialog = pull_request_test_dialog();
     authorize_pull_request_test(&mut app, &dialog);
     dialog.title.clear();
-    app.pull_request_dialog = Some(dialog.clone());
+    app.dialogs.pull_request = Some(dialog.clone());
 
     let _ = app.update(Message::SubmitPullRequest);
 
-    assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
 }
 
 #[test]
@@ -5103,9 +5122,9 @@ fn pull_request_remote_failure_restores_hidden_draft_for_retry() {
         let dialog = submitted_pull_request(&mut app);
         let _ = app.update(pull_request_completion(&app, &dialog, result));
 
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         let _ = app.update(Message::SubmitPullRequest);
-        assert!(app.pull_request_dialog.is_none(), "retry should submit");
+        assert!(app.dialogs.pull_request.is_none(), "retry should submit");
     }
 }
 
@@ -5122,7 +5141,7 @@ fn pull_request_failure_leaves_focus_with_a_dialog_opened_meanwhile() {
         );
         let failed = app.update(pull_request_completion(&app, &dialog, result));
         frames.settle(&mut app, failed);
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         assert!(app.resume_ui.open);
         assert!(frames.contains("conversation-resume.search"));
         assert!(!frames.contains("dialog.pull-request.title"));
@@ -5132,7 +5151,7 @@ fn pull_request_failure_leaves_focus_with_a_dialog_opened_meanwhile() {
         assert!(!frames.contains("conversation-resume.search"));
         assert!(frames.contains("dialog.pull-request.title"));
         assert_eq!(frames.focused, Some(pull_request_dialog_focus_id()));
-        assert_eq!(app.pull_request_dialog, Some(dialog));
+        assert_eq!(app.dialogs.pull_request, Some(dialog));
     }
 }
 
@@ -5157,7 +5176,7 @@ fn pull_request_failure_leaves_focus_with_the_command_palette() {
         assert!(!frames.contains("palette.query"));
         assert!(frames.contains("dialog.pull-request.title"));
         assert_eq!(frames.focused, Some(pull_request_dialog_focus_id()));
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
     }
 }
 
@@ -5508,7 +5527,7 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
                 Some(pull_request_dialog_focus_id()),
                 "{action:?}"
             );
-            assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+            assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         }
     }
 }
@@ -5534,7 +5553,7 @@ fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
 
         frames.press(&mut app, keyboard::key::Named::Enter);
         assert!(!frames.contains("palette.query"));
-        assert!(app.dirty_repository_close.is_some());
+        assert!(app.dialogs.dirty_repository_close.is_some());
         let cancel = dirty_close_control_id(card, DirtyCloseControl::Cancel);
         assert!(frames.contains(&cancel.to_string()));
         assert_eq!(frames.focused, Some(cancel));
@@ -5542,10 +5561,10 @@ fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
 
         let cancel = app.update(Message::CancelRepositoryClose);
         frames.settle(&mut app, cancel);
-        assert!(app.dirty_repository_close.is_none());
+        assert!(app.dialogs.dirty_repository_close.is_none());
         assert!(frames.contains("dialog.pull-request.title"));
         assert_eq!(frames.focused, Some(pull_request_dialog_focus_id()));
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
     }
 }
 
@@ -5729,12 +5748,12 @@ fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
         let mut app = context_inspector_test_app(false);
         let dialog = submitted_pull_request(&mut app);
         let failed = app.update(pull_request_completion(&app, &dialog, result));
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         let mut frames = AppFrames::new();
         frames.settle(&mut app, failed);
         assert!(frames.contains("dialog.pull-request.title"));
         assert_eq!(frames.focused, Some(pull_request_dialog_focus_id()));
-        assert_eq!(app.pull_request_dialog, Some(dialog));
+        assert_eq!(app.dialogs.pull_request, Some(dialog));
     }
 }
 
@@ -5752,7 +5771,7 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     ));
     let mut expected = dialog;
     expected.retry_confirmation = Some(false);
-    assert_eq!(app.pull_request_dialog.as_ref(), Some(&expected));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let revised_body = "Revised description after checking the remote".to_owned();
     let _ = app.update(Message::PullRequestBodyChanged(
@@ -5765,11 +5784,11 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     ));
     let _ = app.update(Message::SubmitPullRequest);
     expected.body = revised_body.into();
-    assert_eq!(app.pull_request_dialog.as_ref(), Some(&expected));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let _ = app.update(Message::PullRequestRetryConfirmed(true));
     let _ = app.update(Message::SubmitPullRequest);
-    assert!(app.pull_request_dialog.is_none());
+    assert!(app.dialogs.pull_request.is_none());
 }
 
 #[test]
@@ -5789,14 +5808,14 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
         }),
     ));
 
-    assert!(app.pull_request_dialog.is_none());
+    assert!(app.dialogs.pull_request.is_none());
 }
 
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
     let dialog = submitted_pull_request(&mut app);
-    let generation = app.pull_request_dialog_generation;
+    let generation = app.dialogs.pull_request_generation;
     let project_id = ProjectId::new();
     app.repository_load.generations.insert(project_id, 0);
     app.repository_load.github_availability.insert(
@@ -5819,7 +5838,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
             std::sync::Arc::new("Newer description".into()),
         )),
     ));
-    let newer = app.pull_request_dialog.clone().unwrap();
+    let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
         generation,
@@ -5827,20 +5846,20 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     };
 
     let _ = app.update(failure.clone());
-    assert_eq!(app.pull_request_dialog.as_ref(), Some(&newer));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&newer));
 
     let _ = app.update(Message::SubmitPullRequest);
-    assert!(app.pull_request_dialog.is_none());
+    assert!(app.dialogs.pull_request.is_none());
     let _ = app.update(failure.clone());
     assert!(
-        app.pull_request_dialog.is_none(),
+        app.dialogs.pull_request.is_none(),
         "newer request is in flight"
     );
 
     let _ = app.update(Message::CancelDialog);
     let _ = app.update(failure);
     assert!(
-        app.pull_request_dialog.is_none(),
+        app.dialogs.pull_request.is_none(),
         "dismissed drafts stay closed"
     );
 }
@@ -5855,7 +5874,7 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
             project_id: ProjectId::new(),
             repository: PathBuf::from("/repo"),
         }));
-        assert!(app.worktree_dialog.is_some());
+        assert!(app.dialogs.worktree.is_some());
         if complete_before_cancel {
             let _ = app.update(completion.clone());
         }
@@ -5863,10 +5882,10 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
         if !complete_before_cancel {
             let _ = app.update(completion);
         }
-        assert!(app.worktree_dialog.is_none());
-        assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
+        assert!(app.dialogs.worktree.is_none());
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
         let _ = app.update(Message::CancelDialog);
-        assert!(app.pull_request_dialog.is_none());
+        assert!(app.dialogs.pull_request.is_none());
     }
 }
 
@@ -6151,7 +6170,7 @@ fn dirty_editor_confirmation_starts_on_cancel_and_enter_preserves_edits() {
     let message = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
     assert!(matches!(message, Message::CancelRepositoryClose));
     drop(app.update(message));
-    assert!(app.dirty_repository_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(
         matches!(&app.cards[&card],CardRuntime::Repository(runtime) if runtime.is_dirty() && !runtime.is_saving())
@@ -6968,7 +6987,7 @@ fn a_refused_switch_keeps_the_terminal_on_screen() {
 fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
     let mut app = context_inspector_test_app(true);
     let project = ProjectId::new();
-    app.worktree_dialog = Some(WorktreeDialog::new(
+    app.dialogs.worktree = Some(WorktreeDialog::new(
         project,
         PathBuf::from("/repo"),
         WorktreeDraft {
@@ -6982,8 +7001,8 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         worktree_dialog_focus_id().to_string()
     );
 
-    app.worktree_dialog = None;
-    app.pull_request_dialog = Some(PullRequestDialog {
+    app.dialogs.worktree = None;
+    app.dialogs.pull_request = Some(PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
         worktree: None,
@@ -7000,7 +7019,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         pull_request_dialog_focus_id().to_string()
     );
 
-    app.pull_request_dialog = None;
+    app.dialogs.pull_request = None;
     app.window_geometry.width = 900.0;
     assert!(app.nested_modal_focus_target().is_none());
 }
@@ -11833,7 +11852,7 @@ fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
         let pending = request_test_completion(&mut app, card);
         let action_card = match control {
             0 => {
-                app.worktree_dialog = Some(WorktreeDialog::new(
+                app.dialogs.worktree = Some(WorktreeDialog::new(
                     ProjectId::new(),
                     PathBuf::from("/repo"),
                     WorktreeDraft::default(),
@@ -14011,13 +14030,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         window_geometry: window_lifecycle::WindowGeometry::default(),
         core,
         settings_path: None,
-        rejoining_terminals: super::terminal_rejoin::Rejoins::default(),
-        terminal_releases: super::terminal_release::Releases::default(),
-        terminal_recovery_attempts: HashSet::new(),
-        retained_outputs: HashMap::new(),
-        pending_terminal_handoffs: HashMap::new(),
-        unsaved_chat_returns: HashMap::new(),
-        terminal_handoff_commit_inflight: false,
+        terminal_recovery: super::terminal_rejoin::RecoveryState::default(),
         settings_write_blocked: true,
         notices: NoticeLog::default(),
         sidebar_model: SidebarModel::ready(SidebarMode::Expanded, Vec::new()),
@@ -14070,14 +14083,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         workspace_view_generation: 0,
         workspace_scroll_id: widget::Id::new("workspace-strip-0"),
         repository_load: review_request_ui::RepositoryLoadState::default(),
-        worktree_dialog: None,
-        dont_ask_again: BTreeSet::new(),
-        pull_request_dialog: None,
-        pull_request_dialog_generation: 0,
-        dirty_repository_close: None,
-        chat_close_confirm: None,
-        transient_work_close: None,
-        automation_close_generation: 0,
+        dialogs: overlay_stack::Dialogs::default(),
         terminal_close_state: terminal_close::State::default(),
         // As before a window view is restored: tests that do not restore one
         // never show a workspace.
@@ -16107,7 +16113,7 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
         let mut app = context_inspector_test_app(false);
         app.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
-        app.dirty_repository_close = Some(DirtyRepositoryClose {
+        app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
             card,
             remaining: VecDeque::new(),
             intent: DirtyCloseIntent::Card(card),
@@ -17400,14 +17406,14 @@ fn discard_reexposed_after_transient_close_still_focuses_cancel() {
     })));
     // The transient close owner is drawn above discard. Its actual Cancel
     // reducer must restore the lower confirmation's safe focus target.
-    app.transient_work_close = Some(window::Id::unique());
+    app.dialogs.transient_work_close = Some(window::Id::unique());
     let cancel_upper = dialog_ui::tests::enter_control(
         app.dialog().unwrap(),
         widget::Id::new("dialog.transient-close.cancel"),
     );
     assert!(matches!(cancel_upper, Message::CancelTransientWorkClose));
     let restoring = app.update(cancel_upper);
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), restoring),

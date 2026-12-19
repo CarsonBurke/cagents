@@ -762,7 +762,7 @@ impl Cagents {
     /// this set once their handoff has settled.
     fn reconciliation_refresh_needed(&self) -> bool {
         self.document_tone.is_stale()
-            || !self.pending_terminal_handoffs.is_empty()
+            || !self.terminal_recovery.pending_handoffs.is_empty()
             || self.shared_views.blocked.iter().any(|scope| {
                 !self
                     .shared_views
@@ -1358,7 +1358,9 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.pending_terminal_handoffs.insert(terminal.id, terminal);
+        app.terminal_recovery
+            .pending_handoffs
+            .insert(terminal.id, terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }

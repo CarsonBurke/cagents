@@ -146,7 +146,11 @@ impl Cagents {
         } else {
             Task::none()
         };
-        let closing_card = self.dirty_repository_close.as_ref().map(|close| close.card);
+        let closing_card = self
+            .dialogs
+            .dirty_repository_close
+            .as_ref()
+            .map(|close| close.card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)

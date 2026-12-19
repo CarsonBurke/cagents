@@ -466,9 +466,12 @@ impl Cagents {
             let accepted = writer.offer_conversion(offer).is_ok();
             self.snapshot_offer_answered(accepted);
         }
-        self.pending_terminal_handoffs
+        self.terminal_recovery
+            .pending_handoffs
             .insert(session.id, session.clone());
-        self.unsaved_chat_returns.insert(session.id, card);
+        self.terminal_recovery
+            .unsaved_chat_returns
+            .insert(session.id, card);
         let commit = self.commit_terminal_handoffs();
         let attach = self.start_terminal(
             card,
@@ -481,17 +484,21 @@ impl Cagents {
 
     /// The open card of a return to terminal that no flush has saved yet.
     pub(super) fn unsaved_chat_return(&self) -> Option<CardId> {
-        self.unsaved_chat_returns.values().copied().find(|&card| {
-            self.card_state(card)
-                .is_some_and(|state| state.existence.is_open())
-        })
+        self.terminal_recovery
+            .unsaved_chat_returns
+            .values()
+            .copied()
+            .find(|&card| {
+                self.card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+            })
     }
 
     /// The flush is ordered after conversion snapshots. Never release daemon
     /// replay evidence based only on receiving or attaching its replacement.
     pub(super) fn commit_terminal_handoffs(&mut self) -> Task<Message> {
-        if self.terminal_handoff_commit_inflight
-            || self.pending_terminal_handoffs.is_empty()
+        if self.terminal_recovery.handoff_commit_inflight
+            || self.terminal_recovery.pending_handoffs.is_empty()
             || self.save_health.as_ref().is_some_and(|health| {
                 !matches!(
                     health.health,
@@ -509,11 +516,12 @@ impl Cagents {
             return Task::none();
         };
         let terminals = self
-            .pending_terminal_handoffs
+            .terminal_recovery
+            .pending_handoffs
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        self.terminal_handoff_commit_inflight = true;
+        self.terminal_recovery.handoff_commit_inflight = true;
         cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
                 flush

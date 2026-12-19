@@ -226,7 +226,7 @@ mod tests {
 
         drop(app.update(Message::BrowserImport(Action::Open)));
         app.browser_import.phase = Phase::Selection;
-        app.transient_work_close = Some(window::Id::unique());
+        app.dialogs.transient_work_close = Some(window::Id::unique());
         drop(app.update(Message::KeyEvent {
             event: dialog_ui::tests::key_press(keyboard::key::Named::Escape),
             captured: true,
@@ -235,7 +235,7 @@ mod tests {
             app.browser_import.open(),
             "an obscured import must not consume the upper owner's Escape"
         );
-        assert!(app.transient_work_close.is_some());
+        assert!(app.dialogs.transient_work_close.is_some());
     }
 
     #[test]
@@ -331,10 +331,10 @@ mod tests {
 
         // A profile that asks while an unrelated modal is open is offered when
         // the page next shows.
-        app.transient_work_close = Some(window::Id::unique());
+        app.dialogs.transient_work_close = Some(window::Id::unique());
         drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
         assert!(!app.browser_import.open());
-        app.transient_work_close = None;
+        app.dialogs.transient_work_close = None;
         drop(app.handle_browser_event(card, visible()));
         assert!(notices(&app).contains("keyring isn't available"));
         drop(app.update(Message::BrowserImport(Action::Cancel)));

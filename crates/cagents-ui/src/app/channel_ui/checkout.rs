@@ -1687,7 +1687,7 @@ mod tests {
         drop(fixture.app.update(Message::MissingCheckout(
             super::super::missing_checkout::Action::Recreate(missing),
         )));
-        let dialog = fixture.app.worktree_dialog.as_ref().expect("the dialog");
+        let dialog = fixture.app.dialogs.worktree.as_ref().expect("the dialog");
         assert_eq!(dialog.draft.branch, "", "an unknown branch is asked for");
         assert_eq!(dialog.draft.destination, gone.display().to_string());
         assert_eq!(
@@ -1695,7 +1695,7 @@ mod tests {
             Some("feature-two"),
             "named by its folder while its branch is unknown"
         );
-        fixture.app.worktree_dialog = None;
+        fixture.app.dialogs.worktree = None;
 
         fixture
             .app
@@ -1705,7 +1705,7 @@ mod tests {
         drop(fixture.app.update(Message::MissingCheckout(
             super::super::missing_checkout::Action::Recreate(missing),
         )));
-        let dialog = fixture.app.worktree_dialog.as_ref().expect("the dialog");
+        let dialog = fixture.app.dialogs.worktree.as_ref().expect("the dialog");
         assert_eq!(dialog.draft.branch, "feat/two");
         assert_eq!(dialog.draft.recreates.as_deref(), Some("feat/two"));
     }

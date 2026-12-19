@@ -656,7 +656,7 @@ impl Cagents {
             }
         }
         if let Some(backwards) = is_tab_press(&event)
-            && self.dirty_repository_close.is_some()
+            && self.dialogs.dirty_repository_close.is_some()
         {
             return (self.cycle_dirty_close_focus(backwards), Projection::Full);
         }
@@ -759,7 +759,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.pull_request_dialog.is_some() {
+                let task = if self.dialogs.pull_request.is_some() {
                     self.pull_request_dictation_toggle(held)
                 } else if self.workspace_inputs_blocked() {
                     Task::none()

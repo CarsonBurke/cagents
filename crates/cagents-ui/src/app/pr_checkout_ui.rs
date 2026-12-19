@@ -195,7 +195,7 @@ impl Cagents {
                     },
                     None,
                 );
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.set_checkout_notice(notice);
                 }
                 task

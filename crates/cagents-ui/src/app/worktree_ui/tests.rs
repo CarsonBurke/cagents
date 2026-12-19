@@ -2477,7 +2477,10 @@ fn application_close_protects_unsaved_editors_in_hidden_worktrees() {
     app.core.set_main_window_id(Some(main));
     let _ = app.update(Message::WindowCloseRequested(main));
     assert_eq!(
-        app.dirty_repository_close.as_ref().map(|close| close.card),
+        app.dialogs
+            .dirty_repository_close
+            .as_ref()
+            .map(|close| close.card),
         Some(editor.id)
     );
 }

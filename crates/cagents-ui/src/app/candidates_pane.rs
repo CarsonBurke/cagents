@@ -519,7 +519,7 @@ impl Cagents {
             project_id,
             worktree: Some(candidate.worktree.clone()),
         }));
-        if let Some(dialog) = &mut self.pull_request_dialog
+        if let Some(dialog) = &mut self.dialogs.pull_request
             && dialog.project_id == project_id
             && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
         {

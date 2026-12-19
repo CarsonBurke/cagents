@@ -157,7 +157,7 @@ impl Cagents {
         confirm: widget::Id,
     ) -> Task<Message> {
         if let Some(confirmation) = question.skippable() {
-            self.dont_ask_again.remove(&confirmation);
+            self.dialogs.dont_ask_again.remove(&confirmation);
         }
         question.focus(dismiss, confirm)
     }
@@ -165,7 +165,7 @@ impl Cagents {
     /// The question was dismissed: a tick in "Don't ask again" is only
     /// a choice once the action it guards goes ahead.
     pub(super) fn dismiss_confirmation(&mut self, confirmation: settings::Confirmation) {
-        self.dont_ask_again.remove(&confirmation);
+        self.dialogs.dont_ask_again.remove(&confirmation);
     }
 
     /// The question was answered by going ahead; remembers a tick in
@@ -174,7 +174,7 @@ impl Cagents {
         &mut self,
         confirmation: settings::Confirmation,
     ) -> Task<Message> {
-        if self.dont_ask_again.remove(&confirmation) {
+        if self.dialogs.dont_ask_again.remove(&confirmation) {
             self.apply_setting_input(SettingsField::Confirm(confirmation), "false".into())
         } else {
             Task::none()
@@ -188,7 +188,7 @@ impl Cagents {
         confirmation: settings::Confirmation,
         enabled: bool,
     ) -> Element<'_, Message> {
-        let ticked = self.dont_ask_again.contains(&confirmation);
+        let ticked = self.dialogs.dont_ask_again.contains(&confirmation);
         let toggle = move |ticked| Message::DontAskAgain(confirmation, ticked);
         widget::button::custom(
             crate::ui_controls::field::checkbox(ticked)

@@ -107,7 +107,7 @@ impl Cagents {
         }
         let restore_keyboard_nav = self.core.keyboard_nav();
         let keeps_unsent = self.close_keeps_unsent(card, question);
-        self.chat_close_confirm = Some(ChatCloseConfirm {
+        self.dialogs.chat_close_confirm = Some(ChatCloseConfirm {
             card,
             session,
             certain,
@@ -132,13 +132,15 @@ impl Cagents {
     }
 
     pub(super) fn chat_close_asked(&self, card: CardId) -> bool {
-        self.chat_close_confirm
+        self.dialogs
+            .chat_close_confirm
             .as_ref()
             .is_some_and(|intent| intent.card == card)
     }
 
     pub(super) fn chat_close_dialog_visible(&self) -> bool {
-        self.chat_close_confirm
+        self.dialogs
+            .chat_close_confirm
             .as_ref()
             .is_some_and(|intent| self.chat_close_target_current(intent))
     }
@@ -146,7 +148,7 @@ impl Cagents {
     /// A popup that opened or closed around the question recorded its own
     /// keyboard state; the question restores the reader's.
     pub(super) fn adopt_chat_close_keyboard_nav(&mut self, restore: bool) -> bool {
-        match self.chat_close_confirm.as_mut() {
+        match self.dialogs.chat_close_confirm.as_mut() {
             Some(intent) => {
                 intent.restore_keyboard_nav = restore;
                 true
@@ -158,7 +160,7 @@ impl Cagents {
     /// Ends the question once its conversation has gone, so no modal state
     /// outlives the dialog it belonged to, and lets closes waiting on it go on.
     pub(super) fn settle_chat_close_confirm(&mut self) -> Option<Task<Message>> {
-        if self.chat_close_confirm.is_none() || self.chat_close_dialog_visible() {
+        if self.dialogs.chat_close_confirm.is_none() || self.chat_close_dialog_visible() {
             return None;
         }
         self.finish_chat_close_question();
@@ -167,7 +169,7 @@ impl Cagents {
     }
 
     fn finish_chat_close_question(&mut self) -> Option<ChatCloseConfirm> {
-        let intent = self.chat_close_confirm.take()?;
+        let intent = self.dialogs.chat_close_confirm.take()?;
         self.core.set_keyboard_nav(intent.restore_keyboard_nav);
         Some(intent)
     }
@@ -212,7 +214,7 @@ impl Cagents {
     }
 
     pub(super) fn chat_close_dialog(&self) -> Element<'_, Message> {
-        let intent = self.chat_close_confirm.as_ref();
+        let intent = self.dialogs.chat_close_confirm.as_ref();
         // Several closes can ask in turn, so each says which conversation it means.
         // A conversation still sending its first message has no name of its
         // own yet; that message is what the reader knows it by.

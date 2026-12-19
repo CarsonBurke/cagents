@@ -8,6 +8,40 @@
 
 use super::*;
 
+/// Window-level modal dialog and confirmation state owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct Dialogs {
+    pub(super) worktree: Option<WorktreeDialog>,
+    /// Routine questions whose open dialog has "Don't ask again" ticked. The
+    /// tick is kept in settings only once the action goes ahead.
+    pub(super) dont_ask_again: BTreeSet<settings::Confirmation>,
+    pub(super) pull_request: Option<PullRequestDialog>,
+    /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
+    pub(super) pull_request_generation: u64,
+    pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
+    pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
+    pub(super) transient_work_close: Option<window::Id>,
+    pub(super) automation_close_generation: u64,
+}
+
+#[cfg(test)]
+mod dialogs_tests {
+    use super::*;
+
+    #[test]
+    fn default_dialogs_start_closed_with_zero_generations() {
+        let dialogs = Dialogs::default();
+        assert!(dialogs.worktree.is_none());
+        assert!(dialogs.dont_ask_again.is_empty());
+        assert!(dialogs.pull_request.is_none());
+        assert_eq!(dialogs.pull_request_generation, 0);
+        assert!(dialogs.dirty_repository_close.is_none());
+        assert!(dialogs.chat_close_confirm.is_none());
+        assert!(dialogs.transient_work_close.is_none());
+        assert_eq!(dialogs.automation_close_generation, 0);
+    }
+}
+
 /// The category of a [`ModalLayer`], governing how input-blocking and
 /// dialog-layering predicates classify it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +151,7 @@ impl Cagents {
     pub(super) fn is_modal_layer_open(&self, layer: ModalLayer) -> bool {
         match layer {
             ModalLayer::AutomationApproval => self.automation_approval_open(),
-            ModalLayer::TransientWorkClose => self.transient_work_close.is_some(),
+            ModalLayer::TransientWorkClose => self.dialogs.transient_work_close.is_some(),
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog_open(),
             ModalLayer::Device => self.device_ui.open,
             ModalLayer::ChatImageGallery => self.chat_ui.image_dialog.is_some(),
@@ -139,14 +173,14 @@ impl Cagents {
             ModalLayer::SidebarGitConfirmation => {
                 self.sidebar_state.pending_git_confirmation().is_some()
             }
-            ModalLayer::DirtyRepositoryClose => self.dirty_repository_close.is_some(),
+            ModalLayer::DirtyRepositoryClose => self.dialogs.dirty_repository_close.is_some(),
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
             ModalLayer::Project => self.project_ui.modal_open(),
             ModalLayer::Channel => self.channel_ui.modal_open(),
-            ModalLayer::Worktree => self.worktree_dialog.is_some(),
+            ModalLayer::Worktree => self.dialogs.worktree.is_some(),
             ModalLayer::Resume => self.resume_ui.open,
-            ModalLayer::PullRequest => self.pull_request_dialog.is_some(),
+            ModalLayer::PullRequest => self.dialogs.pull_request.is_some(),
         }
     }
 
@@ -223,7 +257,7 @@ impl Cagents {
                     return self.update_daemon_health_ui(daemon_health_ui::Action::Cancel);
                 }
                 ModalLayer::Worktree => {
-                    if let Some(dialog) = self.worktree_dialog.take() {
+                    if let Some(dialog) = self.dialogs.worktree.take() {
                         dialog.cancel();
                     }
                     if let Some(target) = self.nested_modal_focus_target() {
@@ -233,10 +267,10 @@ impl Cagents {
                 }
                 ModalLayer::Resume => return self.update_resume(resume_ui::Action::Close),
                 ModalLayer::PullRequest => {
-                    if self.pull_request_dialog.take().is_some() {
+                    if self.dialogs.pull_request.take().is_some() {
                         self.pull_request_dictation_forget();
-                        self.pull_request_dialog_generation =
-                            self.pull_request_dialog_generation.wrapping_add(1);
+                        self.dialogs.pull_request_generation =
+                            self.dialogs.pull_request_generation.wrapping_add(1);
                     }
                     if let Some(target) = self.nested_modal_focus_target() {
                         return iced::widget::operation::focus(target).map(cosmic::Action::App);
@@ -362,11 +396,16 @@ impl Cagents {
                 )
             }),
             ModalLayer::DirtyRepositoryClose => (!captured).then(|| {
-                if self.dirty_repository_close.as_ref().is_some_and(|close| {
-                    self.cards
-                        .get(&close.card)
-                        .is_some_and(CardRuntime::is_saving)
-                }) {
+                if self
+                    .dialogs
+                    .dirty_repository_close
+                    .as_ref()
+                    .is_some_and(|close| {
+                        self.cards
+                            .get(&close.card)
+                            .is_some_and(CardRuntime::is_saving)
+                    })
+                {
                     (Task::none(), Projection::Unchanged)
                 } else {
                     (
@@ -610,7 +649,7 @@ impl Cagents {
     }
 
     fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
-        self.transient_work_close.as_ref()?;
+        self.dialogs.transient_work_close.as_ref()?;
         let mut controls: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::button::secondary("Cancel close")
                 .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
@@ -635,7 +674,7 @@ impl Cagents {
                     crate::ui_controls::button::destructive("Discard automation changes")
                         .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
                         .on_press(Message::DiscardAutomationAndClose(
-                            self.automation_close_generation,
+                            self.dialogs.automation_close_generation,
                         ))
                         .into(),
                 );
@@ -652,7 +691,7 @@ impl Cagents {
                     crate::ui_controls::button::destructive("Discard command changes")
                         .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
                         .on_press(Message::DiscardCommandAndClose(
-                            self.automation_close_generation,
+                            self.dialogs.automation_close_generation,
                         ))
                         .into(),
                 );
@@ -713,7 +752,7 @@ impl Cagents {
     }
 
     fn dirty_repository_close_dialog_view(&self) -> Option<Element<'_, Message>> {
-        let close = self.dirty_repository_close.as_ref()?;
+        let close = self.dialogs.dirty_repository_close.as_ref()?;
         let card = close.card;
         let runtime = match self.cards.get(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime,
@@ -798,7 +837,7 @@ impl Cagents {
     }
 
     fn pull_request_dialog_view(&self) -> Option<Element<'_, Message>> {
-        let dialog = self.pull_request_dialog.as_ref()?;
+        let dialog = self.dialogs.pull_request.as_ref()?;
         let head = dialog.head.trim();
         let base = dialog.base.trim();
         let draft = if dialog.draft { ", draft" } else { "" };
@@ -967,7 +1006,7 @@ mod tests {
         assert!(app.modal_view().is_some());
 
         // Higher-precedence blocking modal (TransientWorkClose) supersedes SettingsResetConfirm.
-        app.transient_work_close = Some(window::Id::unique());
+        app.dialogs.transient_work_close = Some(window::Id::unique());
         assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
         assert!(app.modal_view().is_some());
 
@@ -986,10 +1025,10 @@ mod tests {
         // TransientWorkClose sits above DaemonHealth in ModalLayer::ALL, so
         // cancel_form_dialog dismisses TransientWorkClose first.
         app.daemon_health_ui.confirmation = true;
-        app.transient_work_close = Some(window::Id::unique());
+        app.dialogs.transient_work_close = Some(window::Id::unique());
         assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
         drop(app.cancel_form_dialog());
-        assert!(app.transient_work_close.is_none());
+        assert!(app.dialogs.transient_work_close.is_none());
         assert!(app.daemon_health_ui.confirmation);
         assert_eq!(app.top_modal(), Some(ModalLayer::DaemonHealth));
         drop(app.cancel_form_dialog());
@@ -1012,7 +1051,7 @@ mod tests {
         // DirtyRepositoryClose sits above Resume in ModalLayer::ALL; Escape
         // dismisses DirtyRepositoryClose first, not Resume beneath it.
         app.resume_ui.open = true;
-        app.dirty_repository_close = Some(DirtyRepositoryClose {
+        app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
             card: CardId::new(),
             remaining: VecDeque::new(),
             intent: DirtyCloseIntent::PaneGroup,
@@ -1021,7 +1060,7 @@ mod tests {
         });
         assert_eq!(app.top_modal(), Some(ModalLayer::DirtyRepositoryClose));
         assert!(app.dismiss_top_modal_on_escape(false).is_some());
-        assert!(app.dirty_repository_close.is_none());
+        assert!(app.dialogs.dirty_repository_close.is_none());
         assert!(app.resume_ui.open);
         assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
         assert!(app.dismiss_top_modal_on_escape(false).is_some());
@@ -1036,7 +1075,7 @@ mod tests {
         // Worktree is painted above Resume in ModalLayer::ALL, so when both are
         // open, focus restoration must land on Worktree rather than Resume.
         app.resume_ui.open = true;
-        app.worktree_dialog = Some(WorktreeDialog::new(
+        app.dialogs.worktree = Some(WorktreeDialog::new(
             ProjectId::new(),
             PathBuf::from("/repo"),
             WorktreeDraft {
@@ -1068,7 +1107,7 @@ mod tests {
             app.nested_modal_focus_target().unwrap().to_string(),
             worktree_dialog_focus_id().to_string()
         );
-        app.worktree_dialog = None;
+        app.dialogs.worktree = None;
         assert_eq!(
             app.nested_modal_focus_target().unwrap().to_string(),
             resume_ui::focus_id().to_string()

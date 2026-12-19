@@ -516,17 +516,19 @@ impl Cagents {
             // A sign-in's screen can hold a pasted authorization code, which
             // is why it keeps no saved output either; it stays gone.
             if crate::account::login::is_sign_in(&session.launch) {
-                self.retained_outputs
+                self.terminal_recovery
+                    .retained_outputs
                     .entry(session.id)
                     .or_insert(RetainedOutput::Withheld);
                 continue;
             }
-            match self.retained_outputs.get(&session.id) {
+            match self.terminal_recovery.retained_outputs.get(&session.id) {
                 None => {}
                 Some(RetainedOutput::Unreachable { retry_at }) if *retry_at <= now => {}
                 Some(_) => continue,
             }
-            self.retained_outputs
+            self.terminal_recovery
+                .retained_outputs
                 .insert(session.id, RetainedOutput::Attaching);
             let sender = self.terminal_adoption.wake_tx.clone();
             let endpoint = self.card_endpoint(card);
@@ -564,7 +566,7 @@ impl Cagents {
                 .is_some_and(|session| session.id == terminal);
         let outcome = match result {
             Ok(Some(surface)) if current => {
-                self.retained_outputs.remove(&terminal);
+                self.terminal_recovery.retained_outputs.remove(&terminal);
                 let previous = self.card_keyboard_focus(card);
                 self.cards.insert(card, CardRuntime::Terminal(surface));
                 let mut tasks = vec![self.drain_terminal(card, 0)];
@@ -574,7 +576,7 @@ impl Cagents {
                 return Task::batch(tasks);
             }
             Ok(Some(surface)) => {
-                self.retained_outputs.remove(&terminal);
+                self.terminal_recovery.retained_outputs.remove(&terminal);
                 self.retire_terminal_surface(surface, false);
                 return Task::none();
             }
@@ -586,7 +588,9 @@ impl Cagents {
                 }
             }
         };
-        self.retained_outputs.insert(terminal, outcome);
+        self.terminal_recovery
+            .retained_outputs
+            .insert(terminal, outcome);
         // The primary action stays mounted when the screen is unavailable.
         Task::none()
     }
@@ -654,7 +658,8 @@ impl Cagents {
         card: CardId,
         session: Option<&TerminalSession>,
     ) -> Element<'a, Message> {
-        let outcome = session.and_then(|session| self.retained_outputs.get(&session.id));
+        let outcome =
+            session.and_then(|session| self.terminal_recovery.retained_outputs.get(&session.id));
         let detail = match outcome {
             Some(RetainedOutput::Discarded) => {
                 "The terminal host no longer holds its final screen."
@@ -914,7 +919,7 @@ mod tests {
         // Dropping the task never connects to a daemon.
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Attaching)
         );
 
@@ -924,7 +929,7 @@ mod tests {
             result: Ok(None),
         });
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Discarded)
         );
         // The card keeps its place and its end; nothing asks again.
@@ -932,7 +937,7 @@ mod tests {
         assert!(app.ended_terminal(card).is_some());
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Discarded)
         );
     }
@@ -948,7 +953,7 @@ mod tests {
             result: Err("daemon unreachable".into()),
         });
         assert!(matches!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(RetainedOutput::Unreachable { .. })
         ));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
@@ -969,12 +974,12 @@ mod tests {
         // The next visibility pass, moments later, does not ask again.
         drop(app.attach_retained_outputs([card]));
         assert!(matches!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(RetainedOutput::Unreachable { .. })
         ));
 
         // Once the pause has passed, it does.
-        app.retained_outputs.insert(
+        app.terminal_recovery.retained_outputs.insert(
             terminal,
             RetainedOutput::Unreachable {
                 retry_at: Instant::now(),
@@ -982,7 +987,7 @@ mod tests {
         );
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Attaching)
         );
     }
@@ -997,7 +1002,7 @@ mod tests {
         session.launch.arguments = vec!["auth".into(), "login".into()];
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
-            app.retained_outputs.get(&terminal),
+            app.terminal_recovery.retained_outputs.get(&terminal),
             Some(&RetainedOutput::Withheld)
         );
     }
@@ -1008,7 +1013,7 @@ mod tests {
         let card = app.workspace.focused().unwrap();
         app.cards.insert(card, CardRuntime::Loading);
         drop(app.attach_retained_outputs([card]));
-        assert!(app.retained_outputs.is_empty());
+        assert!(app.terminal_recovery.retained_outputs.is_empty());
     }
 
     #[test]

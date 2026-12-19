@@ -1401,7 +1401,9 @@ impl Cagents {
             // Retiring that attribution does not acknowledge the old journal.
             self.sidebar_state.forget_card_attention(card);
             // The ended identity's final-screen outcome is spent.
-            self.retained_outputs.remove(expected_terminal_id);
+            self.terminal_recovery
+                .retained_outputs
+                .remove(expected_terminal_id);
         }
         if let Some((expected_terminal_id, replacement, transcript)) = terminal_replacement
             && let Some(session) = &self.session
@@ -1418,7 +1420,7 @@ impl Cagents {
         match state.kind {
             CardKind::Terminal(session) => {
                 self.startup_gate.initial_panes.explicit_action(card);
-                self.terminal_recovery_attempts.remove(&session.id);
+                self.terminal_recovery.recovery_attempts.remove(&session.id);
                 self.cards.insert(card, CardRuntime::Loading);
                 let task = self.start_terminal(
                     card,

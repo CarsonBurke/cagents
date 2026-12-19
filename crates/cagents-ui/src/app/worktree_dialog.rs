@@ -373,13 +373,14 @@ impl Cagents {
         if self.refuse_project_elsewhere(project_id) {
             return Task::none();
         }
-        if let Some(replaced) = self.worktree_dialog.take() {
+        if let Some(replaced) = self.dialogs.worktree.take() {
             replaced.cancel();
         }
         let probe_token = CancellationToken::new();
         let probe_repo = repository.clone();
         let dialog = self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .insert(WorktreeDialog::new(project_id, repository, draft));
         dialog.setup_probe = Some(probe_token.clone());
         let focus = match error {
@@ -396,10 +397,10 @@ impl Cagents {
         repository: PathBuf,
         result: Result<Option<Box<LoadedWorktreeSetup>>, String>,
     ) {
-        let Some(dialog) = self
-            .worktree_dialog
-            .as_mut()
-            .filter(|dialog| dialog.project_id == project_id && dialog.repository == repository)
+        let Some(dialog) =
+            self.dialogs.worktree.as_mut().filter(|dialog| {
+                dialog.project_id == project_id && dialog.repository == repository
+            })
         else {
             return;
         };
@@ -419,7 +420,7 @@ impl Cagents {
     }
 
     pub(super) fn trust_worktree_setup(&mut self) -> Task<Message> {
-        let Some(dialog) = self.worktree_dialog.as_mut() else {
+        let Some(dialog) = self.dialogs.worktree.as_mut() else {
             return Task::none();
         };
         if dialog.resolving.is_some() {
@@ -470,7 +471,8 @@ impl Cagents {
         result: Result<(), String>,
     ) {
         let Some(dialog) = self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_mut()
             .filter(|dialog| dialog.project_id == project_id)
         else {
@@ -576,7 +578,8 @@ impl Cagents {
             return Task::none();
         }
         if let Some(project) = self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .map(|dialog| dialog.project_id)
             && self.refuse_project_elsewhere(project)
@@ -584,7 +587,7 @@ impl Cagents {
             return Task::none();
         }
         if self.session.is_none() {
-            if let Some(dialog) = &mut self.worktree_dialog {
+            if let Some(dialog) = &mut self.dialogs.worktree {
                 dialog.error = Some(WorktreeInputError::general(
                     "Worktree creation requires an available durable journal.",
                 ));
@@ -592,21 +595,20 @@ impl Cagents {
             return Task::none();
         }
         if self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .and_then(|dialog| dialog.draft.pr_checkout.as_ref())
             .is_some_and(|origin| !self.pr_creation_origin_is_current(origin))
         {
-            return self
-                .worktree_dialog
-                .as_mut()
-                .unwrap()
-                .show_error(WorktreeInputError::general(
+            return self.dialogs.worktree.as_mut().unwrap().show_error(
+                WorktreeInputError::general(
                     "The owning PR changed or closed. Prepare checkout again from its review.",
-                ));
+                ),
+            );
         }
         let managed_directory = self.settings.managed_worktree_directory.clone();
-        let Some(dialog) = &mut self.worktree_dialog else {
+        let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
         if dialog.resolving.is_some() {
@@ -663,7 +665,7 @@ impl Cagents {
     ) -> Task<Message> {
         if self.workspace_write_held()
             && result.is_ok()
-            && let Some(dialog) = self.worktree_dialog.as_mut().filter(|dialog| {
+            && let Some(dialog) = self.dialogs.worktree.as_mut().filter(|dialog| {
                 dialog.project_id == project_id
                     && dialog
                         .resolving
@@ -675,7 +677,8 @@ impl Cagents {
             return dialog.show_error(WorktreeInputError::general(chat_ui::WAITING_FOR_WORKSPACE));
         }
         if self
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .filter(|dialog| {
                 dialog.project_id == project_id
@@ -687,13 +690,13 @@ impl Cagents {
             .and_then(|dialog| dialog.draft.pr_checkout.as_ref())
             .is_some_and(|origin| !self.pr_creation_origin_is_current(origin))
         {
-            let dialog = self.worktree_dialog.as_mut().unwrap();
+            let dialog = self.dialogs.worktree.as_mut().unwrap();
             dialog.resolving = None;
             return dialog.show_error(WorktreeInputError::general(
                 "The owning PR changed while resolving. Prepare checkout again from its review.",
             ));
         }
-        let Some(dialog) = self.worktree_dialog.as_mut().filter(|dialog| {
+        let Some(dialog) = self.dialogs.worktree.as_mut().filter(|dialog| {
             dialog.project_id == project_id
                 && dialog
                     .resolving
@@ -708,7 +711,7 @@ impl Cagents {
                 let draft = dialog.draft.clone();
                 let replaces = dialog.replaces;
                 request.setup_intent = dialog.setup_intent();
-                self.worktree_dialog = None;
+                self.dialogs.worktree = None;
                 if let Some(replaced) = replaces {
                     let _ = self.dismiss_worktree_operation(replaced);
                 }
@@ -731,7 +734,7 @@ impl Cagents {
         id: OperationId,
         submit: bool,
     ) -> Task<Message> {
-        if self.worktree_dialog.is_some() {
+        if self.dialogs.worktree.is_some() {
             return Task::none();
         }
         let Some((project_id, repository, draft, failure)) =
@@ -759,7 +762,7 @@ impl Cagents {
         };
         let error = failure.filter(|_| !submit);
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
-        if let Some(dialog) = &mut self.worktree_dialog {
+        if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
         }
         if submit {
@@ -772,7 +775,7 @@ impl Cagents {
     /// The dialog's surface, and what a click on the backdrop does: nothing
     /// while a resolution is running, so a stray click cannot throw it away.
     pub(super) fn worktree_dialog_view(&self) -> Option<(Element<'_, Message>, Option<Message>)> {
-        let dialog = self.worktree_dialog.as_ref()?;
+        let dialog = self.dialogs.worktree.as_ref()?;
         let editable = dialog.resolving.is_none();
         let field_error = |field| {
             dialog
@@ -1268,7 +1271,7 @@ mod tests {
     }
 
     fn dialog(app: &Cagents) -> &WorktreeDialog {
-        app.worktree_dialog.as_ref().expect("the dialog is open")
+        app.dialogs.worktree.as_ref().expect("the dialog is open")
     }
 
     fn resolution(app: &Cagents) -> OperationId {
@@ -1582,7 +1585,7 @@ mod tests {
         let id = resolution(&app);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
         let _ = app.update(Message::CancelDialog);
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
 
         // A new dialog is not answered by the old resolution.
@@ -1623,7 +1626,7 @@ mod tests {
         let Fixture {
             mut app, _state, ..
         } = fixture();
-        let dialog = app.worktree_dialog.as_mut().unwrap();
+        let dialog = app.dialogs.worktree.as_mut().unwrap();
         dialog.draft.branch = "feature/topic".into();
         dialog.advanced = true;
         dialog.error = Some(WorktreeInputError {
@@ -1647,7 +1650,7 @@ mod tests {
         let Fixture {
             mut app, _state, ..
         } = fixture();
-        let dialog = app.worktree_dialog.as_mut().unwrap();
+        let dialog = app.dialogs.worktree.as_mut().unwrap();
         dialog.draft.branch = "feature/topic".into();
         dialog.advanced = true;
         dialog.error = Some(WorktreeInputError {
@@ -1677,14 +1680,14 @@ mod tests {
         // Under a dialog mounted above the form, the key is not the form's.
         app.settings_ui.reset_confirm = true;
         let _ = app.update(escape(true));
-        assert!(app.worktree_dialog.is_some());
+        assert!(app.dialogs.worktree.is_some());
         app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::SubmitWorktree);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
         let _ = app.update(escape(true));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
     }
 
@@ -1740,7 +1743,7 @@ mod tests {
             operation_id: id,
             result: Ok(Box::new(request(id))),
         });
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         assert!(app.worktree_operations[&id].reopenable_draft().is_none());
 
         not_created(
@@ -1795,7 +1798,7 @@ mod tests {
         let _ = app.finish_worktree_operation(id, 1, Err("worker lost".into()));
         assert!(!app.sidebar_model.projects[0].operations[0].reopenable);
         let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
     }
 
     #[test]
@@ -2473,7 +2476,8 @@ mod tests {
         });
         let intent = fixture
             .app
-            .worktree_dialog
+            .dialogs
+            .worktree
             .as_ref()
             .unwrap()
             .setup_intent()
@@ -2487,7 +2491,8 @@ mod tests {
         assert!(
             fixture
                 .app
-                .worktree_dialog
+                .dialogs
+                .worktree
                 .as_ref()
                 .unwrap()
                 .setup_intent()
@@ -2501,7 +2506,7 @@ mod tests {
             fingerprint: "abc123".into(),
             result: Ok(()),
         });
-        let dialog = fixture.app.worktree_dialog.as_ref().unwrap();
+        let dialog = fixture.app.dialogs.worktree.as_ref().unwrap();
         assert!(matches!(
             dialog.setup,
             WorktreeSetupView::Ready {
@@ -2528,7 +2533,7 @@ mod tests {
             repository: repo,
             result: Err("invalid TOML".into()),
         });
-        let dialog = fixture.app.worktree_dialog.as_ref().unwrap();
+        let dialog = fixture.app.dialogs.worktree.as_ref().unwrap();
         assert!(
             dialog.can_submit(),
             "invalid setup config must not block creation"

@@ -1302,7 +1302,8 @@ fn open_draft(app: &mut Cagents, project: ProjectId) {
         worktree: None,
     }));
     let dialog = app
-        .pull_request_dialog
+        .dialogs
+        .pull_request
         .as_mut()
         .expect("a confirmed repository authorizes a draft");
     dialog.head = "topic".into();
@@ -1337,7 +1338,7 @@ fn every_completed_degraded_github_refresh_revokes_prior_dialog_authority() {
             .insert(project, unavailable);
         let _ = app.update(Message::SubmitPullRequest);
         assert!(
-            app.pull_request_dialog.is_some(),
+            app.dialogs.pull_request.is_some(),
             "a revoked draft was submitted"
         );
         let _ = app.update(Message::CancelDialog);
@@ -1346,7 +1347,7 @@ fn every_completed_degraded_github_refresh_revokes_prior_dialog_authority() {
             worktree: None,
         }));
         assert!(
-            app.pull_request_dialog.is_none(),
+            app.dialogs.pull_request.is_none(),
             "a revoked identity opened a mutation"
         );
     }
@@ -1410,7 +1411,7 @@ fn a_refresh_confirming_the_same_repository_leaves_an_open_draft_submittable() {
     // observable difference between an accepted and a rejected submission.
     let _unpolled = app.update(Message::SubmitPullRequest);
     assert!(
-        app.pull_request_dialog.is_none(),
+        app.dialogs.pull_request.is_none(),
         "a refresh confirming the same repository invalidated an authored draft"
     );
 
@@ -1427,7 +1428,7 @@ fn a_refresh_confirming_the_same_repository_leaves_an_open_draft_submittable() {
     );
     let _ = app.update(Message::SubmitPullRequest);
     assert!(
-        app.pull_request_dialog.is_some(),
+        app.dialogs.pull_request.is_some(),
         "a draft authored against another repository was submitted"
     );
 }

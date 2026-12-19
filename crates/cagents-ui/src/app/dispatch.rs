@@ -382,22 +382,22 @@ impl Cagents {
             ),
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
-                self.terminal_handoff_commit_inflight = false;
+                self.terminal_recovery.handoff_commit_inflight = false;
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.pending_terminal_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.pending_terminal_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
                                 }
                                 Err(error) => failures.push((terminal.id, error)),
                             }
@@ -1115,7 +1115,7 @@ impl Cagents {
                 }
                 self.apply_viewport(update, true, DurableChange::None)
             }
-            Message::CloseCard(_) if self.dirty_repository_close.is_some() => Task::none(),
+            Message::CloseCard(_) if self.dialogs.dirty_repository_close.is_some() => Task::none(),
             Message::CloseCard(id)
                 if self
                     .cards
@@ -1447,7 +1447,7 @@ impl Cagents {
                 // request, and a second close must not reopen the exit.
                 if self.window_exit.exit.is_some()
                     || self.window_exit.window_close_save.is_some()
-                    || self.dirty_repository_close.is_some()
+                    || self.dialogs.dirty_repository_close.is_some()
                 {
                     return Task::none();
                 }
@@ -1461,7 +1461,7 @@ impl Cagents {
             // question. Persist through the usual exit while it can finish.
             Message::TerminationRequested => self.commit_application_exit(None),
             Message::CancelTransientWorkClose => {
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
                     Some(crate::automation_ui::draft_dialog_focus_id())
                 } else if self.automation_ui.draft_close_blocker().is_some() {
@@ -1482,12 +1482,12 @@ impl Cagents {
                 })
             }
             Message::ReturnToAutomationBeforeClose => {
-                if self.transient_work_close.is_none()
+                if self.dialogs.transient_work_close.is_none()
                     || self.automation_ui.draft_close_blocker().is_none()
                 {
                     return Task::none();
                 }
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
                 }
@@ -1498,10 +1498,10 @@ impl Cagents {
                 ])
             }
             Message::DiscardAutomationAndClose(generation) => {
-                if generation != self.automation_close_generation {
+                if generation != self.dialogs.automation_close_generation {
                     return Task::none();
                 }
-                let Some(window) = self.transient_work_close else {
+                let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
                 if self.automation_ui.draft_close_blocker().is_none()
@@ -1509,16 +1509,16 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::ReturnToCommandBeforeClose => {
-                if self.transient_work_close.is_none()
+                if self.dialogs.transient_work_close.is_none()
                     || self.commands.pane.draft_close_blocker().is_none()
                 {
                     return Task::none();
                 }
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 Task::batch([
                     self.show_commands(),
                     iced::widget::operation::focus(crate::command_ui::name_id())
@@ -1526,10 +1526,10 @@ impl Cagents {
                 ])
             }
             Message::DiscardCommandAndClose(generation) => {
-                if generation != self.automation_close_generation {
+                if generation != self.dialogs.automation_close_generation {
                     return Task::none();
                 }
-                let Some(window) = self.transient_work_close else {
+                let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
                 if self.commands.pane.draft_close_blocker().is_none()
@@ -1537,14 +1537,14 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::ReturnToDeviceBeforeClose => {
-                if self.transient_work_close.is_none() || !self.device_ui.dirty() {
+                if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();
                 }
-                self.transient_work_close = None;
+                self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
                 }
@@ -1572,9 +1572,9 @@ impl Cagents {
             Message::CancelChatClose => self.cancel_chat_close(),
             Message::DontAskAgain(confirmation, ticked) => {
                 if ticked {
-                    self.dont_ask_again.insert(confirmation);
+                    self.dialogs.dont_ask_again.insert(confirmation);
                 } else {
-                    self.dont_ask_again.remove(&confirmation);
+                    self.dialogs.dont_ask_again.remove(&confirmation);
                 }
                 Task::none()
             }
@@ -1603,7 +1603,7 @@ impl Cagents {
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
-                if self.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
+                if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
                 }
                 if !self.prepare_editor_save(id) {
@@ -1616,7 +1616,7 @@ impl Cagents {
             }
             Message::DiscardAndCloseRepository(id) => {
                 if self
-                    .dirty_repository_close
+                    .dialogs.dirty_repository_close
                     .as_ref()
                     .is_none_or(|close| close.card != id)
                 {
@@ -2241,25 +2241,25 @@ impl Cagents {
                 Task::none()
             }
             Message::WorktreeBranchChanged(value) => {
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Branch, value);
                 }
                 Task::none()
             }
             Message::WorktreeBaseChanged(value) => {
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
                 }
                 Task::none()
             }
             Message::WorktreeDestinationChanged(value) => {
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Destination, value);
                 }
                 Task::none()
             }
             Message::ToggleWorktreeAdvanced => {
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.toggle_options();
                 }
                 Task::none()
@@ -2273,7 +2273,7 @@ impl Cagents {
                 Task::none()
             }
             Message::ToggleWorktreeSetupSkip => {
-                if let Some(dialog) = &mut self.worktree_dialog {
+                if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.toggle_setup_skip();
                 }
                 Task::none()
@@ -2378,31 +2378,31 @@ impl Cagents {
                 ])
             }
             Message::PullRequestBaseChanged(value) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.base = value;
                 }
                 Task::none()
             }
             Message::PullRequestHeadChanged(value) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.head = value;
                 }
                 Task::none()
             }
             Message::PullRequestTitleChanged(value) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.title = value;
                 }
                 Task::none()
             }
             Message::PullRequestBodyCursor(cursor) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.body.0.move_to(cursor);
                 }
                 Task::none()
             }
             Message::PullRequestBodyChanged(action) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     let is_edit = action.is_edit();
                     dialog.body.0.perform(action);
                     if is_edit {
@@ -2412,13 +2412,13 @@ impl Cagents {
                 Task::none()
             }
             Message::PullRequestDraftChanged(value) => {
-                if let Some(dialog) = &mut self.pull_request_dialog {
+                if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.draft = value;
                 }
                 Task::none()
             }
             Message::PullRequestRetryConfirmed(confirmed) => {
-                if let Some(dialog) = &mut self.pull_request_dialog
+                if let Some(dialog) = &mut self.dialogs.pull_request
                     && dialog.retry_confirmation.is_some()
                 {
                     dialog.retry_confirmation = Some(confirmed);
