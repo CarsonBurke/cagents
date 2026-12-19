@@ -1040,7 +1040,7 @@ impl ExecutionEvidence {
     /// pane's only execution is the actors the census registered for it.
     fn classify_proofless(&self, source: &Session) -> SavedExecution {
         use crate::daemon::holder_registry::{self, Kind};
-        if source.launch.provider != crate::agent::Provider::Claude
+        if !crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.terminal.is_some()
             || source.owned_codex_listener.is_some()
         {

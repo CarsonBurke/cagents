@@ -288,13 +288,13 @@ pub(in crate::host) fn guard_predecessor_removal(
     let CardKind::Chat(source) = &before.kind else {
         return Ok(());
     };
-    // An ended Claude actor can name its conversation in the retirement
+    // An ended retained actor can name its conversation in the retirement
     // receipt after the last pane descriptor was saved.
-    let unnamed_claude = source.has_unnamed_retained_actor();
+    let unnamed_retained = source.has_unnamed_retained_actor();
     let possible_successor = |session: &Session| {
         session.id != source.id
             && (same_conversation(&source.launch, &session.launch)
-                || (unnamed_claude && session.launch.provider == Provider::Claude))
+                || (unnamed_retained && session.launch.provider == source.launch.provider))
     };
     let starting = state
         .chat_spawning
