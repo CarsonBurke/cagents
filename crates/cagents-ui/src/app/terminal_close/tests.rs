@@ -2044,7 +2044,8 @@ fn a_pane_waiting_in_a_dirty_close_or_a_group_is_owned() {
         CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(first))),
     );
     drop(app.update(Message::CloseCard(first)));
-    app.dirty_repository_close
+    app.dialogs
+        .dirty_repository_close
         .as_mut()
         .unwrap()
         .remaining
@@ -2054,7 +2055,7 @@ fn a_pane_waiting_in_a_dirty_close_or_a_group_is_owned() {
     assert!(!app.pane_close_owned(bystander));
     assert!(app.another_close_under_way(bystander));
 
-    app.dirty_repository_close = None;
+    app.dialogs.dirty_repository_close = None;
     assert!(!app.pane_close_owned(behind));
     assert!(!app.another_close_under_way(bystander));
 
@@ -2134,9 +2135,9 @@ fn a_discarded_edit_closes_ahead_of_the_panes_already_queued() {
     );
     app.queue_card_close(behind, true);
     drop(app.update(Message::CloseCard(first)));
-    assert!(app.dirty_repository_close.is_some());
+    assert!(app.dialogs.dirty_repository_close.is_some());
     drop(app.update(Message::DiscardAndCloseRepository(first)));
-    assert!(app.dirty_repository_close.is_none());
+    assert!(app.dialogs.dirty_repository_close.is_none());
     assert_eq!(
         app.terminal_close_state
             .intent

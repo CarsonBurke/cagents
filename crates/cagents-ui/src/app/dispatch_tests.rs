@@ -129,16 +129,16 @@ fn escape_cancels_a_confirmation_within_its_own_update() {
                 drop(app.update(Message::CloseCard(card)));
                 app
             },
-            |app| app.dirty_repository_close.is_some(),
+            |app| app.dialogs.dirty_repository_close.is_some(),
         ),
         (
             "closing a window with work in it",
             || {
                 let mut app = tests::context_inspector_test_app(false);
-                app.transient_work_close = Some(window::Id::unique());
+                app.dialogs.transient_work_close = Some(window::Id::unique());
                 app
             },
-            |app| app.transient_work_close.is_some(),
+            |app| app.dialogs.transient_work_close.is_some(),
         ),
     ];
     for (confirmation, open, is_open) in cases {

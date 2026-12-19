@@ -177,7 +177,7 @@ impl Cagents {
             return true;
         }
         self.automation_approval_open()
-            || self.transient_work_close.is_some()
+            || self.dialogs.transient_work_close.is_some()
             || self.automation_ui.draft_dialog_open()
             || self.device_ui.open
             || self.chat_ui.image_dialog.is_some()
@@ -235,7 +235,7 @@ impl Cagents {
         // Close that visible cover even when its field captured Escape.
         if self.device_ui.open
             && !self.automation_approval_open()
-            && self.transient_work_close.is_none()
+            && self.dialogs.transient_work_close.is_none()
             && !self.automation_ui.draft_dialog_open()
         {
             return is_escape_press(event).then(|| self.update_device(device_ui::Action::Close));

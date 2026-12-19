@@ -1900,7 +1900,7 @@ pub(super) mod tests {
                 app.daemon_health_ui.confirmation = true
             }),
             ("transient work close", |app| {
-                app.transient_work_close = Some(window::Id::unique());
+                app.dialogs.transient_work_close = Some(window::Id::unique());
             }),
         ];
         let app = sized_app();

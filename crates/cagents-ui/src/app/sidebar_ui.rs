@@ -682,9 +682,9 @@ impl Cagents {
                         )
                     })
                     .unwrap_or_default();
-                self.pull_request_dialog_generation =
-                    self.pull_request_dialog_generation.wrapping_add(1);
-                self.pull_request_dialog = Some(PullRequestDialog {
+                self.dialogs.pull_request_generation =
+                    self.dialogs.pull_request_generation.wrapping_add(1);
+                self.dialogs.pull_request = Some(PullRequestDialog {
                     project_id,
                     repository,
                     worktree,

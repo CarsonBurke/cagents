@@ -11849,7 +11849,7 @@ fn window_close_protects_attachments_local_followups_and_request_answers() {
         app.core.set_main_window_id(Some(window));
         drop(app.update(Message::WindowCloseRequested(window)));
         assert!(app.window_exit.exit.is_none());
-        assert_eq!(app.transient_work_close, Some(window));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
         drop(app.update(Message::CancelTransientWorkClose));
         assert!(app.window_close_transient_blocker().is_some());
         if let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) {
@@ -11860,7 +11860,7 @@ fn window_close_protects_attachments_local_followups_and_request_answers() {
             app.window_exit.exit.is_none(),
             "hidden chat input also blocks closing"
         );
-        assert_eq!(app.transient_work_close, Some(window));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
     }
 }
 

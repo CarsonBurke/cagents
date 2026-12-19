@@ -1032,7 +1032,7 @@ async fn window_close_receipt_rechecks_background_edits_and_withdraws_attention(
     assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(window));
     assert_eq!(
-        app.dirty_repository_close.as_ref().unwrap().intent,
+        app.dialogs.dirty_repository_close.as_ref().unwrap().intent,
         crate::app::DirtyCloseIntent::Application(window)
     );
     assert_eq!(app.notification_ui.focused_session_for_test(), None);
@@ -1062,7 +1062,7 @@ fn attention_early_window_close_modal_and_escape_fence_presence_and_old_dwell() 
             "Keep this unsaved draft".into(),
         ));
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert_eq!(app.transient_work_close, Some(window));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert!(app.modal_is_open());
     assert_eq!(app.notification_ui.focused_session_for_test(), None);
     assert_ne!(app.attention_focus_epoch, original_epoch);
@@ -1106,7 +1106,7 @@ fn attention_early_window_close_modal_and_escape_fence_presence_and_old_dwell() 
     });
     // Drive only the actual Escape dismissal message. A newly scheduled
     // dwell remains a separate fenced message, not blanket task draining.
-    if app.transient_work_close.is_some() {
+    if app.dialogs.transient_work_close.is_some() {
         let cancellations = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1136,7 +1136,7 @@ fn attention_early_window_close_modal_and_escape_fence_presence_and_old_dwell() 
     } else {
         drop(escape);
     }
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     assert!(app.automation_ui.draft_dirty());
     assert_eq!(
         app.notification_ui.focused_session_for_test(),

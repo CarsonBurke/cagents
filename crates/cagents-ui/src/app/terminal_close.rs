@@ -452,6 +452,7 @@ impl Cagents {
             .as_ref()
             .map(|intent| intent.card);
         let dirty = self
+            .dialogs
             .dirty_repository_close
             .iter()
             .flat_map(|close| std::iter::once(close.card).chain(close.remaining.iter().copied()));
@@ -506,6 +507,7 @@ impl Cagents {
             && !self.terminal_close_state.hidden.contains(&blocker)
             && !self.chrome_ui.closing_group.contains(&blocker)
             && !self
+                .dialogs
                 .dirty_repository_close
                 .as_ref()
                 .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
@@ -518,6 +520,7 @@ impl Cagents {
         let name = self.pane_name(blocker);
         let me = self.pane_name(card);
         let message = if self
+            .dialogs
             .dirty_repository_close
             .as_ref()
             .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
@@ -1406,7 +1409,7 @@ impl Cagents {
         self.teardown_removed_card(id);
         if let Some(CardKind::Terminal(session)) = self.card_state(id).map(|card| &card.kind) {
             let terminal = session.id;
-            self.retained_outputs.remove(&terminal);
+            self.terminal_recovery.retained_outputs.remove(&terminal);
         }
         // A closed card is never reopened, so its filing and admission are spent.
         let durable = Arc::make_mut(&mut self.durable);

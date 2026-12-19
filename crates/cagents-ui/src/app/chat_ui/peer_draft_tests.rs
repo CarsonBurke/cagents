@@ -1839,7 +1839,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     drop(app.update(Message::CloseCard(card)));
     assert!(app.chat_close_dialog_visible());
     assert!(
-        !app.dont_ask_again.contains(&StopWorkingChat),
+        !app.dialogs.dont_ask_again.contains(&StopWorkingChat),
         "a new question starts unticked"
     );
     drop(app.update(Message::DontAskAgain(StopWorkingChat, true)));

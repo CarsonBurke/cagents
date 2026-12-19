@@ -595,14 +595,15 @@ impl Cagents {
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         if self.window_close_transient_blocker().is_some() {
-            self.automation_close_generation = self.automation_close_generation.wrapping_add(1);
-            self.transient_work_close = Some(window);
+            self.dialogs.automation_close_generation =
+                self.dialogs.automation_close_generation.wrapping_add(1);
+            self.dialogs.transient_work_close = Some(window);
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
                 widget::Id::new(TRANSIENT_CLOSE_DISCARD),
             );
         }
-        self.transient_work_close = None;
+        self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
     }
@@ -731,7 +732,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.dirty_repository_close.is_some() {
+        if self.dialogs.dirty_repository_close.is_some() {
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
@@ -993,7 +994,7 @@ impl Cagents {
         // and uses this only when none remains.
         let restore_card = self.workspace.focused();
         let focused = DirtyCloseControl::Cancel;
-        self.dirty_repository_close = Some(DirtyRepositoryClose {
+        self.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
             card,
             remaining: cards,
             intent,
@@ -1121,7 +1122,7 @@ impl Cagents {
     }
 
     pub(super) fn advance_dirty_close(&mut self) -> Task<Message> {
-        let Some(mut close) = self.dirty_repository_close.take() else {
+        let Some(mut close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
         // Every close resolution is revalidated at this boundary. In
@@ -1136,7 +1137,7 @@ impl Cagents {
             let card = close.card;
             let focused = DirtyCloseControl::Cancel;
             close.focused = focused;
-            self.dirty_repository_close = Some(close);
+            self.dialogs.dirty_repository_close = Some(close);
             return iced::widget::operation::focus(dirty_close_control_id(card, focused))
                 .map(cosmic::Action::App);
         }
@@ -1147,7 +1148,7 @@ impl Cagents {
         }) {
             let focused = DirtyCloseControl::Cancel;
             close.focused = focused;
-            self.dirty_repository_close = Some(close);
+            self.dialogs.dirty_repository_close = Some(close);
             return iced::widget::operation::focus(dirty_close_control_id(card, focused))
                 .map(cosmic::Action::App);
         }
@@ -1162,14 +1163,19 @@ impl Cagents {
     }
 
     pub(super) fn cancel_dirty_close(&mut self) -> Task<Message> {
-        if self.dirty_repository_close.as_ref().is_some_and(|close| {
-            self.cards
-                .get(&close.card)
-                .is_some_and(CardRuntime::is_saving)
-        }) {
+        if self
+            .dialogs
+            .dirty_repository_close
+            .as_ref()
+            .is_some_and(|close| {
+                self.cards
+                    .get(&close.card)
+                    .is_some_and(CardRuntime::is_saving)
+            })
+        {
             return Task::none();
         }
-        let Some(close) = self.dirty_repository_close.take() else {
+        let Some(close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
         match close.intent {
@@ -1188,7 +1194,7 @@ impl Cagents {
     }
 
     pub(super) fn pull_request_submission_allowed(&self) -> bool {
-        self.pull_request_dialog.as_ref().is_some_and(|dialog| {
+        self.dialogs.pull_request.as_ref().is_some_and(|dialog| {
             dialog.can_submit()
                 && self
                     .repository_load
@@ -1204,7 +1210,8 @@ impl Cagents {
         dialog: PullRequestDialog,
         generation: u64,
     ) -> Task<Message> {
-        if generation != self.pull_request_dialog_generation || self.pull_request_dialog.is_some() {
+        if generation != self.dialogs.pull_request_generation || self.dialogs.pull_request.is_some()
+        {
             return Task::none();
         }
         if self.palette.is_open() {
@@ -1216,7 +1223,7 @@ impl Cagents {
         }
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
-        self.pull_request_dialog = Some(dialog);
+        self.dialogs.pull_request = Some(dialog);
         if covered {
             return close_chrome;
         }
@@ -1226,7 +1233,7 @@ impl Cagents {
     }
 
     pub(super) fn cycle_dirty_close_focus(&mut self, backwards: bool) -> Task<Message> {
-        let Some(close) = self.dirty_repository_close.as_mut() else {
+        let Some(close) = self.dialogs.dirty_repository_close.as_mut() else {
             return Task::none();
         };
         let saving = self

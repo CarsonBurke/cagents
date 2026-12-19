@@ -2733,7 +2733,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     // The device checks the worktree's own branch out again where it was.
     let offered = controls(&app);
     recreate(&mut app);
-    assert!(app.worktree_dialog.is_none(), "not this computer's dialog");
+    assert!(app.dialogs.worktree.is_none(), "not this computer's dialog");
     assert!(!app.device_ui.open, "nothing to ask");
     assert_eq!(app.device_ui.pending, in_place(Some("feat/reporting")));
     assert!(app.recreating_device_worktree(&linked));
@@ -3855,10 +3855,10 @@ fn window_close_preserves_device_edits_until_explicit_resolution() {
     app.core.set_main_window_id(Some(window));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
-    assert_eq!(app.transient_work_close, Some(window));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert_eq!(app.device_ui.content.text(), "unsaved draft");
     drop(app.update(Message::ReturnToDeviceBeforeClose));
-    assert!(app.transient_work_close.is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
     assert!(app.device_ui.open);
     drop(app.update_device(Action::Save));
     drop(app.update(Message::WindowCloseRequested(window)));

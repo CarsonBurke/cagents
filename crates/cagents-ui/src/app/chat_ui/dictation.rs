@@ -861,7 +861,7 @@ impl Cagents {
         &mut self,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        if !crate::dictation::available() || self.pull_request_dialog.is_none() {
+        if !crate::dictation::available() || self.dialogs.pull_request.is_none() {
             return Task::none();
         }
         let model = chosen_model(
@@ -908,7 +908,7 @@ impl Cagents {
         self.stop_active_dictation_for_switch();
         let started = self.chat_ui.dictation.client.start(model.id);
         let level = self.chat_ui.dictation.client.level();
-        let Some(dialog) = self.pull_request_dialog.as_ref() else {
+        let Some(dialog) = self.dialogs.pull_request.as_ref() else {
             return Task::none();
         };
         match started {
@@ -986,7 +986,7 @@ impl Cagents {
         };
         let id = session.id;
         let (start, end) = (session.start, session.end);
-        if let Some(dialog) = &mut self.pull_request_dialog
+        if let Some(dialog) = &mut self.dialogs.pull_request
             && start.valid
             && end.valid
             && start.cursor.position != end.cursor.position
@@ -1060,7 +1060,7 @@ impl Cagents {
     }
 
     fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) {
-        let Some(dialog) = &mut self.pull_request_dialog else {
+        let Some(dialog) = &mut self.dialogs.pull_request else {
             return;
         };
         let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) else {
@@ -1931,7 +1931,7 @@ impl Cagents {
     }
 
     fn pull_request_dictation_event(&mut self, id: SessionId, event: Event) -> Task<Message> {
-        if self.pull_request_dialog.is_none()
+        if self.dialogs.pull_request.is_none()
             || self.chat_ui.dictation.pull_request.session(id).is_none()
         {
             if matches!(
@@ -2975,7 +2975,7 @@ mod tests {
     fn pull_request_dialog_dictation_inserts_discards_and_forgets_on_close() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project_id = ProjectId::new();
-        app.pull_request_dialog = Some(crate::app::PullRequestDialog {
+        app.dialogs.pull_request = Some(crate::app::PullRequestDialog {
             repository: crate::github::GitHubRepoKey {
                 host: "github.com".into(),
                 port: None,
@@ -2993,16 +2993,16 @@ mod tests {
             candidate: None,
         });
         // Put the caret at the end of "Summary:".
-        let end = last_position(&app.pull_request_dialog.as_ref().unwrap().body.0);
+        let end = last_position(&app.dialogs.pull_request.as_ref().unwrap().body.0);
         attachment_draft::move_to(
-            &mut app.pull_request_dialog.as_mut().unwrap().body.0,
+            &mut app.dialogs.pull_request.as_mut().unwrap().body.0,
             text_editor::Cursor {
                 position: end,
                 selection: None,
             },
         );
         let here =
-            attachment_draft::Bookmark::capture(&app.pull_request_dialog.as_ref().unwrap().body.0);
+            attachment_draft::Bookmark::capture(&app.dialogs.pull_request.as_ref().unwrap().body.0);
         let level = app.chat_ui.dictation.client.level();
         app.chat_ui.dictation.pull_request.pane = Some(Pane::Session(Session {
             id: SESSION,
@@ -3035,7 +3035,8 @@ mod tests {
             text: "Extends dictation to pull requests.".into(),
         }));
         assert_eq!(
-            app.pull_request_dialog
+            app.dialogs
+                .pull_request
                 .as_ref()
                 .unwrap()
                 .body
@@ -3048,7 +3049,8 @@ mod tests {
         // Discard takes back only the dictated span, leaving the prior text intact.
         drop(app.pull_request_dictation_discard());
         assert_eq!(
-            app.pull_request_dialog
+            app.dialogs
+                .pull_request
                 .as_ref()
                 .unwrap()
                 .body
@@ -3080,7 +3082,7 @@ mod tests {
             .sessions
             .insert(SESSION + 1, DictationTarget::PullRequestBody);
         drop(app.update(Message::CancelDialog));
-        assert!(app.pull_request_dialog.is_none());
+        assert!(app.dialogs.pull_request.is_none());
         assert!(app.chat_ui.dictation.active.is_none());
         assert!(app.chat_ui.dictation.pull_request.pane.is_none());
         assert!(app.chat_ui.dictation.forgotten.contains(&(SESSION + 1)));

@@ -1066,7 +1066,7 @@ mod tests {
             None,
         ));
         assert!(refused(&app));
-        assert!(app.worktree_dialog.is_none());
+        assert!(app.dialogs.worktree.is_none());
         // Opened while the project was the primary's, submitted after.
         quiet(&mut app);
         app.project_devices.forget(there);
@@ -1076,7 +1076,7 @@ mod tests {
             super::super::worktree_dialog::WorktreeDraft::branch("main"),
             None,
         ));
-        assert!(app.worktree_dialog.is_some());
+        assert!(app.dialogs.worktree.is_some());
         app.project_devices.assign(there, away());
         drop(app.submit_worktree_dialog());
         assert!(refused(&app));

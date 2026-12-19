@@ -571,36 +571,15 @@ pub struct Cagents {
     /// Per-project GitHub availability, review-request watches, and repository
     /// load generations/cancellations.
     repository_load: review_request_ui::RepositoryLoadState,
-    worktree_dialog: Option<WorktreeDialog>,
-    /// Routine questions whose open dialog has "Don't ask again" ticked. The
-    /// tick is kept in settings only once the action goes ahead.
-    dont_ask_again: BTreeSet<settings::Confirmation>,
-    pull_request_dialog: Option<PullRequestDialog>,
-    /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
-    pull_request_dialog_generation: u64,
-    dirty_repository_close: Option<DirtyRepositoryClose>,
-    chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
-    transient_work_close: Option<window::Id>,
-    automation_close_generation: u64,
+    /// Window-level modal dialogs and confirmation state.
+    dialogs: overlay_stack::Dialogs,
     /// Active terminal-close dialog, close queue, hidden-pane staging, and
     /// close-proof tracking.
     terminal_close_state: terminal_close::State,
     /// Workspace-slots runtime state.
     slots_ui: slots::State,
-    /// Terminals waiting to rejoin what the daemon still hosts, and those
-    /// rejoining now (see `terminal_rejoin`).
-    rejoining_terminals: terminal_rejoin::Rejoins,
-    /// Closed panes' terminals the window is releasing in the background
-    /// (see `terminal_release`).
-    terminal_releases: terminal_release::Releases,
-    terminal_recovery_attempts: HashSet<TerminalId>,
-    /// Restored ended terminals whose final screen the daemon was asked for.
-    retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
-    pending_terminal_handoffs: HashMap<TerminalId, TerminalSession>,
-    /// The handoffs above that a user's return to terminal started, with their
-    /// cards, until a flush has saved them. Others are ordinary terminal starts.
-    unsaved_chat_returns: HashMap<TerminalId, CardId>,
-    terminal_handoff_commit_inflight: bool,
+    /// Terminal rejoin, release, retained-output, and handoff recovery state.
+    terminal_recovery: terminal_rejoin::RecoveryState,
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
     preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
@@ -1648,23 +1627,10 @@ impl Application for Cagents {
             workspace_view_generation: 0,
             workspace_scroll_id: widget::Id::new("workspace-strip-0"),
             repository_load: review_request_ui::RepositoryLoadState::default(),
-            worktree_dialog: None,
-            dont_ask_again: BTreeSet::new(),
-            pull_request_dialog: None,
-            pull_request_dialog_generation: 0,
-            dirty_repository_close: None,
-            chat_close_confirm: None,
-            transient_work_close: None,
-            automation_close_generation: 0,
+            dialogs: overlay_stack::Dialogs::default(),
             terminal_close_state: terminal_close::State::default(),
             slots_ui: slots::State::default(),
-            rejoining_terminals: terminal_rejoin::Rejoins::default(),
-            terminal_releases: terminal_release::Releases::default(),
-            terminal_recovery_attempts: HashSet::new(),
-            retained_outputs: HashMap::new(),
-            pending_terminal_handoffs: HashMap::new(),
-            unsaved_chat_returns: HashMap::new(),
-            terminal_handoff_commit_inflight: false,
+            terminal_recovery: terminal_rejoin::RecoveryState::default(),
             worktree_operations: HashMap::new(),
             preparing_pr_checkouts: HashMap::new(),
             pending_panel_open: None,
@@ -1801,7 +1767,8 @@ impl Application for Cagents {
                 _ => None,
             };
             if let Some(terminal) = terminal {
-                app.pending_terminal_handoffs
+                app.terminal_recovery
+                    .pending_handoffs
                     .insert(terminal.id, terminal.clone());
             }
         }

@@ -725,7 +725,7 @@ impl Cagents {
                 && !pane.pending_terminal_start;
             if completed_became_live {
                 if let CardKind::Terminal(s) = &pane.kind {
-                    self.retained_outputs.remove(&s.id);
+                    self.terminal_recovery.retained_outputs.remove(&s.id);
                 }
                 self.shared_views.terminal_source_workers.remove(&pane.id);
                 // The canonical live source attaches; saved exit state cannot

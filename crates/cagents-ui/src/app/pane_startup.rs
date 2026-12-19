@@ -426,17 +426,22 @@ impl Cagents {
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
                     // A replacement daemon cannot own the previous
                     // daemon's in-memory receipts.
-                    self.pending_terminal_handoffs.retain(|_, pending| {
-                        pending
-                            .continuity
-                            .live_proof()
-                            .is_none_or(|stored| stored == proof)
-                    });
-                    self.pending_terminal_handoffs
+                    self.terminal_recovery
+                        .pending_handoffs
+                        .retain(|_, pending| {
+                            pending
+                                .continuity
+                                .live_proof()
+                                .is_none_or(|stored| stored == proof)
+                        });
+                    self.terminal_recovery
+                        .pending_handoffs
                         .insert(started.session.id, started.session.clone());
                 }
-                self.terminal_recovery_attempts.remove(&terminal);
-                self.terminal_recovery_attempts.remove(&started.session.id);
+                self.terminal_recovery.recovery_attempts.remove(&terminal);
+                self.terminal_recovery
+                    .recovery_attempts
+                    .remove(&started.session.id);
                 if started.session.id != terminal
                     && let Some(writer) = &self.session
                 {
