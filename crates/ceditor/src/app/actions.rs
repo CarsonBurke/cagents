@@ -1388,9 +1388,10 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let (intents, edits) = editor_assistance::take_updates(&mut tab.runtime);
-        let autosave = repository_task(tab.runtime.auto_save_task(id));
-        let working_diff = repository_task(tab.runtime.working_diff_task(id));
+        let updates = editor_assistance::take_runtime_updates(id, &mut tab.runtime);
+        let (intents, edits) = (updates.intents, updates.edits);
+        let autosave = repository_task(updates.auto_save);
+        let working_diff = repository_task(updates.working_diff);
         for intent in intents {
             match intent {
                 LspIntent::Open {
@@ -1994,19 +1995,14 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let action = match action {
-            pull_request_review::Action::Select(number) => match tab.review.listed_target(number) {
-                Some(target) => pull_request_review::Action::Open(target),
-                None => return Task::none(),
-            },
-            action => action,
+        let Some(action) = tab.review.resolve_action(action, |_| None) else {
+            return Task::none();
         };
-        let updated = tab
-            .review
-            .update(action)
+        let (review_task, applied) = tab.review.apply_action(id, action, &mut tab.runtime);
+        let updated = review_task
             .map(move |action| Message::PullRequestReview(id, action))
             .map(cosmic::Action::App);
-        Task::batch([updated, self.apply_review_effects(id)])
+        Task::batch([updated, self.finish_review_effects(id, applied)])
     }
 
     /// Carries out what a tab's review asked of the shell since the last
@@ -2014,11 +2010,19 @@ impl Editor {
     /// re-sourcing a snapshot triggers, so nothing waits in the outbox for
     /// the next keystroke.
     pub(super) fn apply_review_effects(&mut self, id: CardId) -> Task<Message> {
-        self.invalidate_stale_checkout();
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
         let applied = tab.review.apply_repository_effects(id, &mut tab.runtime);
+        self.finish_review_effects(id, applied)
+    }
+
+    fn finish_review_effects(
+        &mut self,
+        id: CardId,
+        applied: pull_request_review::AppliedRepositoryEffects,
+    ) -> Task<Message> {
+        self.invalidate_stale_checkout();
         let mut tasks: Vec<Task<Message>> = applied
             .repository_tasks
             .into_iter()

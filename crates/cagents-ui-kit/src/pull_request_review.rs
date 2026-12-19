@@ -1166,6 +1166,38 @@ impl State {
         applied
     }
 
+    /// Resolves `Action::Select(number)` against the review's listed PRs (with
+    /// an optional host-provided fallback target) into `Action::Open(target)`,
+    /// returning `None` when the selected PR is unknown. All other actions pass
+    /// through unchanged.
+    pub fn resolve_action(
+        &self,
+        action: Action,
+        fallback: impl FnOnce(u64) -> Option<ReviewTarget>,
+    ) -> Option<Action> {
+        match action {
+            Action::Select(number) => self
+                .listed_target(number)
+                .or_else(|| fallback(number))
+                .map(Action::Open),
+            action => Some(action),
+        }
+    }
+
+    /// Updates review state for `action` and immediately drains accumulated
+    /// repository/shell effects against `runtime` so no host can leave pending
+    /// review effects undrained in the outbox.
+    pub fn apply_action(
+        &mut self,
+        card: crate::model::CardId,
+        action: Action,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> (ActionTask, AppliedRepositoryEffects) {
+        let task = self.update(action);
+        let applied = self.apply_repository_effects(card, runtime);
+        (task, applied)
+    }
+
     /// Takes the effects accumulated since the last drain, oldest first.
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)

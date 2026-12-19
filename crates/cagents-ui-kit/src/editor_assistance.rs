@@ -42,6 +42,28 @@ pub fn take_updates(runtime: &mut RepositoryRuntime) -> (Vec<LspIntent>, Vec<Lsp
     (intents, runtime.take_lsp_edits())
 }
 
+/// Pending LSP intents, incremental edits, and background repository follow-up
+/// tasks drained together from a [`RepositoryRuntime`].
+pub struct RuntimeUpdates {
+    pub intents: Vec<LspIntent>,
+    pub edits: Vec<LspTextEdit>,
+    pub auto_save: cosmic::iced::Task<crate::repository_widget::RepositoryAction>,
+    pub working_diff: cosmic::iced::Task<crate::repository_widget::RepositoryAction>,
+}
+
+/// Collects pending LSP intents, incremental edits, and the runtime's
+/// `auto_save` and `working_diff` follow-up tasks in one call so every editor
+/// host drains all four together.
+pub fn take_runtime_updates(card: CardId, runtime: &mut RepositoryRuntime) -> RuntimeUpdates {
+    let (intents, edits) = take_updates(runtime);
+    RuntimeUpdates {
+        intents,
+        edits,
+        auto_save: runtime.auto_save_task(card),
+        working_diff: runtime.working_diff_task(card),
+    }
+}
+
 pub struct OpenDocument<'a> {
     pub id: LspDocumentId,
     pub path: &'a Path,
